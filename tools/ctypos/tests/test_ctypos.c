@@ -1,0 +1,530 @@
+#include "ctypos.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define ASSERT_TRUE(cond)                                                                          \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                        \
+            g_fail++;                                                                              \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+#define ASSERT_EQ_U64(a, b)                                                                        \
+    do {                                                                                           \
+        uint64_t _a = (uint64_t)(a);                                                               \
+        uint64_t _b = (uint64_t)(b);                                                               \
+        if (_a != _b) {                                                                            \
+            fprintf(stderr, "FAIL %s:%d: %s (%llu) != %s (%llu)\n", __FILE__, __LINE__, #a,        \
+                    (unsigned long long)_a, #b, (unsigned long long)_b);                           \
+            g_fail++;                                                                              \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+#define ASSERT_STREQ(a, b)                                                                         \
+    do {                                                                                           \
+        const char *_a = (a);                                                                      \
+        const char *_b = (b);                                                                      \
+        if (_a == nullptr || _b == nullptr || strcmp(_a, _b) != 0) {                               \
+            fprintf(stderr, "FAIL %s:%d: '%s' != '%s'\n", __FILE__, __LINE__, _a ? _a : "(null)",  \
+                    _b ? _b : "(null)");                                                           \
+            g_fail++;                                                                              \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+#define RUN_TEST(fn)                                                                               \
+    do {                                                                                           \
+        int before = g_fail;                                                                       \
+        fn();                                                                                      \
+        if (g_fail == before) {                                                                    \
+            g_pass++;                                                                              \
+        } else {                                                                                   \
+            fprintf(stderr, "  in test: %s\n", #fn);                                               \
+        }                                                                                          \
+    } while (0)
+
+static bool write_text_file(const char *path, const char *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    bool ok = ag_write_all_fd(fd, data, len);
+    close(fd);
+    return ok;
+}
+
+static bool write_str_file(const char *path, const char *s) {
+    return write_text_file(path, s, strlen(s));
+}
+
+static void rm_rf_tmp(const char *dir) {
+    // Only ever called on mkdtemp paths under /tmp or $TMPDIR
+    char cmd[1024];
+    int n = snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (n > 0 && (size_t)n < sizeof(cmd)) {
+        (void)system(cmd);
+    }
+}
+
+static int run_cli(const char *const *argv, ag_buf_t *stdout_buf) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    stdout_buf->len = 0;
+    (void)ag_read_all_fd(pipefd[0], stdout_buf);
+    close(pipefd[0]);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+static void test_builtin_dict_invariants(void) {
+    size_t nchunks = 0;
+    size_t count = 0;
+    const ct_dict_chunk_t *chunks = ct_builtin_dict_chunks(&nchunks, &count);
+    ASSERT_TRUE(count >= 600);
+
+    // Verify all keys lowercase [a-z]+, len >= 3, typo != correction, and zero duplicates
+    ct_dict_t d;
+    ASSERT_TRUE(ct_dict_init(&d));
+    ASSERT_EQ_U64(d.words.count, count);
+
+    size_t seen = 0;
+    for (size_t ci = 0; ci < nchunks; ++ci) {
+        const char *blob = chunks[ci].data;
+        size_t blob_len = chunks[ci].len;
+        size_t pos = 0;
+        while (pos < blob_len) {
+            const char *k = blob + pos;
+            size_t klen = strlen(k);
+            pos += klen + 1;
+            const char *v = blob + pos;
+            size_t vlen = strlen(v);
+            pos += vlen + 1;
+
+            ASSERT_TRUE(klen >= 3 && klen <= CT_MAX_WORD_LEN);
+            ASSERT_TRUE(strcmp(k, v) != 0);
+            for (size_t j = 0; j < klen; ++j) {
+                ASSERT_TRUE(k[j] >= 'a' && k[j] <= 'z');
+            }
+            char low[CT_MAX_WORD_LEN + 1];
+            uint64_t h = ct_lower_and_hash(k, klen, low);
+            const ct_dict_slot_t *s = ct_htab_find(&d.words, low, klen, h);
+            ASSERT_TRUE(s != nullptr);
+            ASSERT_STREQ(s->val, v);
+            seen++;
+        }
+    }
+    ASSERT_EQ_U64(seen, count);
+    ct_dict_destroy(&d);
+}
+
+static void test_case_preservation(void) {
+    char out[64];
+
+    ct_apply_case("teh", 3, "the", 3, false, out, sizeof(out));
+    ASSERT_STREQ(out, "the");
+
+    ct_apply_case("Teh", 3, "the", 3, false, out, sizeof(out));
+    ASSERT_STREQ(out, "The");
+
+    ct_apply_case("TEH", 3, "the", 3, false, out, sizeof(out));
+    ASSERT_STREQ(out, "THE");
+
+    ct_apply_case("Recieved", 8, "received", 8, false, out, sizeof(out));
+    ASSERT_STREQ(out, "Received");
+
+    ct_apply_case("RECIEVED", 8, "received", 8, false, out, sizeof(out));
+    ASSERT_STREQ(out, "RECEIVED");
+
+    ct_apply_case("recieved", 8, "received", 8, false, out, sizeof(out));
+    ASSERT_STREQ(out, "received");
+}
+
+static void test_identifier_splitting(void) {
+    ct_config_t cfg;
+    ASSERT_TRUE(ct_config_init(&cfg));
+    ct_opts_t opts = {.format = CT_FMT_LONG};
+    ct_results_t res;
+    ct_results_init(&res);
+
+    const char *src =
+        "int getRecievedLength(void);\n"
+        "struct SeperateParamterHandler;\n"
+        "int my_occured_lenght = 0;\n"
+        "#define MAX_RECIEVED_BUFER 16\n"
+        "/* my-seperate-configuartion */\n"
+        "HTTPServerRecievedURL XMLParamterParser utf8_recieve2_paramter3\n";
+
+    ag_buf_t fixed;
+    ag_buf_init(&fixed);
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "sample.c", 8, src, strlen(src), &res, &fixed));
+
+    ASSERT_EQ_U64(res.len, 13);
+    ASSERT_STREQ(res.items[0].typo, "Recieved");
+    ASSERT_STREQ(res.items[0].correction, "Received");
+    ASSERT_EQ_U64(res.items[0].line_num, 1);
+    ASSERT_EQ_U64(res.items[0].col_num, 8);
+
+    ASSERT_STREQ(res.items[1].typo, "Seperate");
+    ASSERT_STREQ(res.items[1].correction, "Separate");
+    ASSERT_STREQ(res.items[2].typo, "Paramter");
+    ASSERT_STREQ(res.items[2].correction, "Parameter");
+
+    ASSERT_STREQ(res.items[3].typo, "occured");
+    ASSERT_STREQ(res.items[3].correction, "occurred");
+    ASSERT_STREQ(res.items[4].typo, "lenght");
+    ASSERT_STREQ(res.items[4].correction, "length");
+
+    ASSERT_STREQ(res.items[5].typo, "RECIEVED");
+    ASSERT_STREQ(res.items[5].correction, "RECEIVED");
+    ASSERT_STREQ(res.items[6].typo, "BUFER");
+    ASSERT_STREQ(res.items[6].correction, "BUFFER");
+
+    ASSERT_STREQ(res.items[7].typo, "seperate");
+    ASSERT_STREQ(res.items[7].correction, "separate");
+    ASSERT_STREQ(res.items[8].typo, "configuartion");
+    ASSERT_STREQ(res.items[8].correction, "configuration");
+
+    ASSERT_STREQ(res.items[9].typo, "Recieved");
+    ASSERT_STREQ(res.items[9].correction, "Received");
+    ASSERT_STREQ(res.items[10].typo, "Paramter");
+    ASSERT_STREQ(res.items[10].correction, "Parameter");
+    ASSERT_STREQ(res.items[11].typo, "recieve");
+    ASSERT_STREQ(res.items[11].correction, "receive");
+    ASSERT_STREQ(res.items[12].typo, "paramter");
+    ASSERT_STREQ(res.items[12].correction, "parameter");
+
+    const char *expected_fixed =
+        "int getReceivedLength(void);\n"
+        "struct SeparateParameterHandler;\n"
+        "int my_occurred_length = 0;\n"
+        "#define MAX_RECEIVED_BUFFER 16\n"
+        "/* my-separate-configuration */\n"
+        "HTTPServerReceivedURL XMLParameterParser utf8_receive2_parameter3\n";
+    ASSERT_STREQ(fixed.data, expected_fixed);
+
+    ag_buf_destroy(&fixed);
+    ct_results_destroy(&res);
+    ct_config_destroy(&cfg);
+}
+
+static void test_skip_binary_hex_url_uuid_base64_minified(void) {
+    ct_config_t cfg;
+    ASSERT_TRUE(ct_config_init(&cfg));
+    ct_opts_t opts = {.format = CT_FMT_LONG};
+    ct_results_t res;
+    ct_results_init(&res);
+
+    // Binary buffer with NUL
+    const char bin[] = "teh\0recieve seperate";
+    ASSERT_TRUE(ct_is_binary(bin, sizeof(bin) - 1));
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "bin.dat", 7, bin, sizeof(bin) - 1, &res,
+                               nullptr));
+    ASSERT_EQ_U64(res.len, 0);
+
+    // URLs, hex literals, UUID, SHA hash, base64, escape sequence
+    const char *clean =
+        "url = https://recieve.example.com/teh/seperate?paramter=1\n"
+        "mail = mailto:recieve@seperate.org\n"
+        "hex = 0xdeadbeef 0xCAFE_BABE\n"
+        "uuid = 550e8400-e29b-41d4-a716-446655440000\n"
+        "sha = d41d8cd98f00b204e9800998ecf8427e\n"
+        "b64 = SGVsbG8gd29ybGQhIHRlaCByZWNpZXZl==\n"
+        "jwt = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\n";
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "clean.txt", 9, clean, strlen(clean), &res,
+                               nullptr));
+    ASSERT_EQ_U64(res.len, 0);
+
+    // Minified line (> 2000 bytes) with a typo inside should be skipped
+    ag_buf_t minified;
+    ag_buf_init(&minified);
+    ASSERT_TRUE(ag_buf_append_str(&minified, "var a = 'teh'; "));
+    for (int i = 0; i < 2100; ++i) {
+        ASSERT_TRUE(ag_buf_append_ch(&minified, 'x'));
+    }
+    ASSERT_TRUE(ag_buf_append_str(&minified, "\nrecieve\n"));
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "min.js", 6, minified.data, minified.len, &res,
+                               nullptr));
+    ASSERT_EQ_U64(res.len, 1);
+    ASSERT_EQ_U64(res.items[0].line_num, 2);
+    ASSERT_STREQ(res.items[0].typo, "recieve");
+
+    ag_buf_destroy(&minified);
+    ct_results_destroy(&res);
+    ct_config_destroy(&cfg);
+}
+
+static void test_typos_toml_config(void) {
+    const char *toml =
+        "# Sample _typos.toml\n"
+        "[files]\n"
+        "extend-exclude = [\n"
+        "    \"vendor/**\",\n"
+        "    \"*.lock\", # lockfiles\n"
+        "]\n"
+        "\n"
+        "[default]\n"
+        "extend-ignore-re = [\n"
+        "    '-----BEGIN CERTIFICATE-----[\\s\\S]*?-----END CERTIFICATE-----',\n"
+        "    \"(?m)^// spell-ignore:.*$\",\n"
+        "]\n"
+        "\n"
+        "[default.extend-identifiers]\n"
+        "MyRecievedVar = \"MyRecievedVar\"\n"
+        "foo_teh = \"foo_the\"\n"
+        "\n"
+        "[default.extend-words]\n"
+        "seperate = \"seperate\"\n"
+        "florb = \"florbs\"\n";
+
+    ct_config_t cfg;
+    ASSERT_TRUE(ct_config_init(&cfg));
+    char err[256] = {0};
+    ASSERT_TRUE(ct_config_parse_buf(&cfg, toml, strlen(toml), err, sizeof(err)));
+
+    // Verify glob excludes
+    ASSERT_TRUE(ct_glob_list_is_excluded(&cfg.excludes, "vendor", 6, "vendor", 6, true));
+    ASSERT_TRUE(ct_glob_list_is_excluded(&cfg.excludes, "vendor/a/b.c", 12, "b.c", 3, false));
+    ASSERT_TRUE(ct_glob_list_is_excluded(&cfg.excludes, "Cargo.lock", 10, "Cargo.lock", 10, false));
+    ASSERT_TRUE(ct_glob_list_is_excluded(&cfg.excludes, "sub/Cargo.lock", 14, "Cargo.lock", 10, false));
+    ASSERT_TRUE(!ct_glob_list_is_excluded(&cfg.excludes, "src/main.c", 10, "main.c", 6, false));
+
+    // Verify scanning with config rules + extend-ignore-re PEM block
+    const char *src =
+        "let MyRecievedVar = 1;\n"
+        "let myrecievedvar = 2;\n"
+        "let foo_teh = 3;\n"
+        "let seperate = 4;\n"
+        "let Seperate = 5;\n"
+        "let florb = 6;\n"
+        "-----BEGIN CERTIFICATE-----\n"
+        "teh recieve paramter\n"
+        "-----END CERTIFICATE-----\n"
+        "// spell-ignore: occured funtion\n"
+        "let occured = 7;\n";
+
+    ct_opts_t opts = {.format = CT_FMT_LONG};
+    ct_regex_scratch_t *scratch = ct_regex_scratch_create(&cfg);
+    ct_results_t res;
+    ct_results_init(&res);
+
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, scratch, "cfg_test.rs", 11, src, strlen(src), &res,
+                               nullptr));
+
+    ASSERT_EQ_U64(res.len, 3);
+    ASSERT_STREQ(res.items[0].typo, "foo_teh");
+    ASSERT_STREQ(res.items[0].correction, "foo_the");
+    ASSERT_EQ_U64(res.items[0].line_num, 3);
+
+    ASSERT_STREQ(res.items[1].typo, "florb");
+    ASSERT_STREQ(res.items[1].correction, "florbs");
+    ASSERT_EQ_U64(res.items[1].line_num, 6);
+
+    ASSERT_STREQ(res.items[2].typo, "occured");
+    ASSERT_STREQ(res.items[2].correction, "occurred");
+    ASSERT_EQ_U64(res.items[2].line_num, 11);
+
+    ct_results_destroy(&res);
+    ct_regex_scratch_destroy(scratch);
+    ct_config_destroy(&cfg);
+}
+
+static void test_output_formats(void) {
+    ct_config_t cfg;
+    ASSERT_TRUE(ct_config_init(&cfg));
+    ct_opts_t opts = {.format = CT_FMT_LONG};
+    ct_results_t res;
+    ct_results_init(&res);
+
+    const char *src = "Teh Recieved\n";
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "a.c", 3, src, strlen(src), &res, nullptr));
+    ASSERT_EQ_U64(res.len, 2);
+
+    ag_buf_t out;
+    ag_buf_init(&out);
+
+    // long
+    opts.format = CT_FMT_LONG;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_STREQ(out.data,
+                 "error: `Teh` should be `The`\n"
+                 "  --> a.c:1:1\n"
+                 "error: `Recieved` should be `Received`\n"
+                 "  --> a.c:1:5\n");
+
+    // brief
+    out.len = 0;
+    opts.format = CT_FMT_BRIEF;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_STREQ(out.data,
+                 "a.c:1:1: error: `Teh` should be `The`\n"
+                 "a.c:1:5: error: `Recieved` should be `Received`\n");
+
+    // json
+    out.len = 0;
+    opts.format = CT_FMT_JSON;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_STREQ(out.data,
+                 "{\"type\":\"typo\",\"path\":\"a.c\",\"line_num\":1,\"byte_offset\":0,"
+                 "\"typo\":\"Teh\",\"corrections\":[\"The\"]}\n"
+                 "{\"type\":\"typo\",\"path\":\"a.c\",\"line_num\":1,\"byte_offset\":4,"
+                 "\"typo\":\"Recieved\",\"corrections\":[\"Received\"]}\n");
+
+    ag_buf_destroy(&out);
+    ct_results_destroy(&res);
+    ct_config_destroy(&cfg);
+}
+
+static void test_filesystem_walk_gitignore_write_and_cli_exit_codes(void) {
+    char tmpdir[] = "/tmp/ctypos_test_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tmpdir) != nullptr);
+
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/src", tmpdir);
+    ASSERT_TRUE(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/ignored_dir", tmpdir);
+    ASSERT_TRUE(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/target", tmpdir);
+    ASSERT_TRUE(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.git", tmpdir);
+    ASSERT_TRUE(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/.hidden_dir", tmpdir);
+    ASSERT_TRUE(mkdir(p, 0755) == 0);
+
+    // .gitignore skips ignored_dir/ and *.gen.c
+    snprintf(p, sizeof(p), "%s/.gitignore", tmpdir);
+    ASSERT_TRUE(write_str_file(p, "ignored_dir/\n*.gen.c\n"));
+
+    // _typos.toml ignores custom word "funtion"
+    snprintf(p, sizeof(p), "%s/_typos.toml", tmpdir);
+    ASSERT_TRUE(write_str_file(p, "[default.extend-words]\nfuntion = \"funtion\"\n"));
+
+    // Ignored files containing typos (must be skipped!)
+    snprintf(p, sizeof(p), "%s/ignored_dir/bad.c", tmpdir);
+    ASSERT_TRUE(write_str_file(p, "teh recieve\n"));
+    snprintf(p, sizeof(p), "%s/src/foo.gen.c", tmpdir);
+    ASSERT_TRUE(write_str_file(p, "teh recieve\n"));
+    snprintf(p, sizeof(p), "%s/target/out.c", tmpdir);
+    ASSERT_TRUE(write_str_file(p, "teh recieve\n"));
+    snprintf(p, sizeof(p), "%s/.git/HEAD", tmpdir);
+    ASSERT_TRUE(write_str_file(p, "teh recieve\n"));
+    snprintf(p, sizeof(p), "%s/.hidden_dir/secret.c", tmpdir);
+    ASSERT_TRUE(write_str_file(p, "teh recieve\n"));
+
+    // Active source file with typos + ignored word "funtion"
+    char src_file[PATH_MAX];
+    snprintf(src_file, sizeof(src_file), "%s/src/app.c", tmpdir);
+    ASSERT_TRUE(write_str_file(src_file, "int funtion(void) { /* Teh RECIEVED paramter */ return 0; }\n"));
+
+    ag_buf_t out;
+    ag_buf_init(&out);
+
+    // 1. Normal CLI run -> exit code 2, finds 3 typos (funtion ignored by _typos.toml, gitignore respected)
+    const char *argv_check[] = {CTYPOS_BIN_PATH, "--format", "brief", "-j", "4", tmpdir, nullptr};
+    int rc = run_cli(argv_check, &out);
+    ASSERT_EQ_U64(rc, 2);
+    ASSERT_TRUE(strstr(out.data, "`Teh` should be `The`") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "`RECIEVED` should be `RECEIVED`") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "`paramter` should be `parameter`") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "funtion") == nullptr);
+    ASSERT_TRUE(strstr(out.data, "ignored_dir") == nullptr);
+    ASSERT_TRUE(strstr(out.data, "foo.gen.c") == nullptr);
+    ASSERT_TRUE(strstr(out.data, "target") == nullptr);
+    ASSERT_TRUE(strstr(out.data, ".hidden_dir") == nullptr);
+
+    // 2. --isolated ignores _typos.toml -> now "funtion" IS reported!
+    const char *argv_iso[] = {CTYPOS_BIN_PATH, "--isolated", "--format", "brief", tmpdir, nullptr};
+    rc = run_cli(argv_iso, &out);
+    ASSERT_EQ_U64(rc, 2);
+    ASSERT_TRUE(strstr(out.data, "`funtion` should be `function`") != nullptr);
+
+    // 3. --diff prints unified diff and exits 2
+    const char *argv_diff[] = {CTYPOS_BIN_PATH, "--diff", tmpdir, nullptr};
+    rc = run_cli(argv_diff, &out);
+    ASSERT_EQ_U64(rc, 2);
+    ASSERT_TRUE(strstr(out.data, "-int funtion(void) { /* Teh RECIEVED paramter */ return 0; }") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "+int funtion(void) { /* The RECEIVED parameter */ return 0; }") != nullptr);
+
+    // 4. --write-changes fixes in-place atomically and exits 0
+    const char *argv_write[] = {CTYPOS_BIN_PATH, "-w", tmpdir, nullptr};
+    rc = run_cli(argv_write, &out);
+    ASSERT_EQ_U64(rc, 0);
+
+    // Verify file contents updated with preserved case
+    ag_buf_t content;
+    ag_buf_init(&content);
+    ASSERT_TRUE(ag_read_file(src_file, &content));
+    ASSERT_STREQ(content.data, "int funtion(void) { /* The RECEIVED parameter */ return 0; }\n");
+    ag_buf_destroy(&content);
+
+    // 5. Subsequent check is clean -> exit code 0!
+    rc = run_cli(argv_check, &out);
+    ASSERT_EQ_U64(rc, 0);
+    ASSERT_EQ_U64(out.len, 0);
+
+    // 6. --no-ignore + --hidden finds typos inside ignored_dir/target/.hidden_dir -> exit code 2
+    const char *argv_noig[] = {CTYPOS_BIN_PATH, "--no-ignore", "--hidden", "--format", "brief",
+                               tmpdir, nullptr};
+    rc = run_cli(argv_noig, &out);
+    ASSERT_EQ_U64(rc, 2);
+    ASSERT_TRUE(strstr(out.data, "ignored_dir/bad.c") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "target/out.c") != nullptr);
+    ASSERT_TRUE(strstr(out.data, ".hidden_dir/secret.c") != nullptr);
+
+    // 7. Invalid option / missing config -> exit code 1
+    const char *argv_bad[] = {CTYPOS_BIN_PATH, "-c", "/nonexistent/_typos.toml", tmpdir, nullptr};
+    rc = run_cli(argv_bad, &out);
+    ASSERT_EQ_U64(rc, 1);
+
+    ag_buf_destroy(&out);
+    rm_rf_tmp(tmpdir);
+}
+
+int main(void) {
+    RUN_TEST(test_builtin_dict_invariants);
+    RUN_TEST(test_case_preservation);
+    RUN_TEST(test_identifier_splitting);
+    RUN_TEST(test_skip_binary_hex_url_uuid_base64_minified);
+    RUN_TEST(test_typos_toml_config);
+    RUN_TEST(test_output_formats);
+    RUN_TEST(test_filesystem_walk_gitignore_write_and_cli_exit_codes);
+
+    printf("ctypos_tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

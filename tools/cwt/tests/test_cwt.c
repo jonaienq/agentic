@@ -1,0 +1,517 @@
+#include "cwt.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+#define ASSERT_TRUE(cond)                                                                          \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            fprintf(stderr, "FAIL %s:%d: expected true: %s\n", __FILE__, __LINE__, #cond);         \
+            g_failed++;                                                                            \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+#define ASSERT_EQ_U64(a, b)                                                                        \
+    do {                                                                                           \
+        uint64_t _a = (uint64_t)(a);                                                               \
+        uint64_t _b = (uint64_t)(b);                                                               \
+        if (_a != _b) {                                                                            \
+            fprintf(stderr, "FAIL %s:%d: %s (%llu) != %s (%llu)\n", __FILE__, __LINE__, #a,        \
+                    (unsigned long long)_a, #b, (unsigned long long)_b);                           \
+            g_failed++;                                                                            \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+#define ASSERT_STREQ(a, b)                                                                         \
+    do {                                                                                           \
+        const char *_a = (a);                                                                      \
+        const char *_b = (b);                                                                      \
+        if (_a == nullptr || _b == nullptr || strcmp(_a, _b) != 0) {                               \
+            fprintf(stderr, "FAIL %s:%d: '%s' != '%s'\n", __FILE__, __LINE__,                      \
+                    _a ? _a : "(null)", _b ? _b : "(null)");                                       \
+            g_failed++;                                                                            \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+static bool run_cmd(const char *cmd) {
+    int rc = system(cmd);
+    return rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
+}
+
+static bool run_cmd_capture(const char *cmd, char *out, size_t cap) {
+    FILE *fp = popen(cmd, "r");
+    if (fp == nullptr) {
+        return false;
+    }
+    size_t len = fread(out, 1, cap - 1, fp);
+    out[len] = '\0';
+    int rc = pclose(fp);
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) {
+        out[--len] = '\0';
+    }
+    return rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
+}
+
+static bool write_text_file(const char *path, const char *content) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    size_t len = strlen(content);
+    bool ok = ag_write_all_fd(fd, content, len);
+    close(fd);
+    return ok;
+}
+
+static bool write_sized_file(const char *path, size_t nbytes) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    char block[4096];
+    memset(block, 'A', sizeof(block));
+    size_t rem = nbytes;
+    while (rem > 0) {
+        size_t chunk = rem < sizeof(block) ? rem : sizeof(block);
+        if (!ag_write_all_fd(fd, block, chunk)) {
+            close(fd);
+            return false;
+        }
+        rem -= chunk;
+    }
+    close(fd);
+    return true;
+}
+
+static bool set_file_mtime(const char *path, int64_t sec) {
+    struct timeval tv[2];
+    tv[0].tv_sec = (time_t)sec;
+    tv[0].tv_usec = 0;
+    tv[1].tv_sec = (time_t)sec;
+    tv[1].tv_usec = 0;
+    return utimes(path, tv) == 0;
+}
+
+static void rm_rf(const char *dir) {
+    char cmd[CWT_MAX_PATH + 32];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    (void)run_cmd(cmd);
+}
+
+static cwt_config_t default_cfg(void) {
+    cwt_config_t cfg = {
+        .glob_pattern = nullptr,
+        .sort_by = CWT_SORT_NAME,
+        .threads = 4,
+        .worktrees_mode = false,
+        .check_untracked = false,
+        .check_ahead_behind = false,
+        .calc_target_size = false,
+        .calc_full_size = false,
+        .dirty_only = false,
+        .json_output = false,
+    };
+    return cfg;
+}
+
+static void test_path_normalize(void) {
+    char out[256];
+    ASSERT_TRUE(cwt_path_normalize("/a/b/../c/./d//", out, sizeof(out)));
+    ASSERT_STREQ(out, "/a/c/d");
+
+    ASSERT_TRUE(cwt_path_join_normalize("/repo/.git/worktrees/wt1", "../..", out, sizeof(out)));
+    ASSERT_STREQ(out, "/repo/.git");
+
+    ASSERT_TRUE(cwt_path_join_normalize("/base/dir", "/abs/path", out, sizeof(out)));
+    ASSERT_STREQ(out, "/abs/path");
+
+    g_passed++;
+}
+
+static void test_git_repo_worktrees_and_index_versions(const char *root) {
+    char main_repo[CWT_MAX_PATH];
+    char wt_feat[CWT_MAX_PATH];
+    char wt_detach[CWT_MAX_PATH];
+    char wt_v4[CWT_MAX_PATH];
+    snprintf(main_repo, sizeof(main_repo), "%s/repo.main", root);
+    snprintf(wt_feat, sizeof(wt_feat), "%s/repo.feat", root);
+    snprintf(wt_detach, sizeof(wt_detach), "%s/repo.detach", root);
+    snprintf(wt_v4, sizeof(wt_v4), "%s/repo.v4", root);
+
+    char cmd[CWT_MAX_PATH * 3];
+    snprintf(cmd, sizeof(cmd),
+             "git init -q -b main '%s' && "
+             "git -C '%s' config user.email test@example.com && "
+             "git -C '%s' config user.name Tester",
+             main_repo, main_repo, main_repo);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    // Create tracked files including nested directory & .gitignore
+    char fpath[CWT_MAX_PATH];
+    snprintf(fpath, sizeof(fpath), "%s/src", main_repo);
+    ASSERT_TRUE(mkdir(fpath, 0755) == 0);
+    snprintf(fpath, sizeof(fpath), "%s/src/alpha.c", main_repo);
+    ASSERT_TRUE(write_text_file(fpath, "int alpha(void) { return 1; }\n"));
+    snprintf(fpath, sizeof(fpath), "%s/src/alpha_beta.c", main_repo);
+    ASSERT_TRUE(write_text_file(fpath, "int beta(void) { return 2; }\n"));
+    snprintf(fpath, sizeof(fpath), "%s/README.md", main_repo);
+    ASSERT_TRUE(write_text_file(fpath, "# Repo\n"));
+    snprintf(fpath, sizeof(fpath), "%s/.gitignore", main_repo);
+    ASSERT_TRUE(write_text_file(fpath, "target/\n*.log\n"));
+
+    snprintf(cmd, sizeof(cmd),
+             "git -C '%s' add -A && git -C '%s' commit -q -m 'initial'",
+             main_repo, main_repo);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    char main_sha[128];
+    snprintf(cmd, sizeof(cmd), "git -C '%s' rev-parse HEAD", main_repo);
+    ASSERT_TRUE(run_cmd_capture(cmd, main_sha, sizeof(main_sha)));
+    ASSERT_EQ_U64(strlen(main_sha), 40);
+
+    // Create linked worktree on branch feat/fast
+    snprintf(cmd, sizeof(cmd), "git -C '%s' worktree add -q -b feat/fast '%s'", main_repo, wt_feat);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    // Commit a change on feat/fast so its SHA differs from main
+    snprintf(fpath, sizeof(fpath), "%s/src/alpha.c", wt_feat);
+    ASSERT_TRUE(write_text_file(fpath, "int alpha(void) { return 42; }\n"));
+    snprintf(cmd, sizeof(cmd),
+             "git -C '%s' add -A && git -C '%s' commit -q -m 'feat commit'",
+             wt_feat, wt_feat);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    char feat_sha[128];
+    snprintf(cmd, sizeof(cmd), "git -C '%s' rev-parse HEAD", wt_feat);
+    ASSERT_TRUE(run_cmd_capture(cmd, feat_sha, sizeof(feat_sha)));
+    ASSERT_TRUE(strcmp(feat_sha, main_sha) != 0);
+
+    // Create detached HEAD linked worktree
+    snprintf(cmd, sizeof(cmd), "git -C '%s' worktree add -q --detach '%s' HEAD", main_repo,
+             wt_detach);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    // Create linked worktree using Git index version 4 (prefix compression!)
+    snprintf(cmd, sizeof(cmd),
+             "git -C '%s' worktree add -q -b v4branch '%s' && "
+             "git -C '%s' update-index --index-version 4",
+             main_repo, wt_v4, wt_v4);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    // Pack all refs so refs/heads/* loose files are moved into packed-refs!
+    snprintf(cmd, sizeof(cmd), "git -C '%s' pack-refs --all", main_repo);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    // Verify loose ref is gone and packed-refs resolution works for both main & linked worktrees
+    cwt_config_t cfg = default_cfg();
+    cfg.check_untracked = true;
+
+    cwt_entry_t e_main;
+    memset(&e_main, 0, sizeof(e_main));
+    e_main.path = main_repo;
+    ASSERT_TRUE(cwt_git_inspect(main_repo, &cfg, &e_main, nullptr));
+    ASSERT_TRUE(e_main.ok);
+    ASSERT_TRUE(!e_main.is_linked);
+    ASSERT_TRUE(!e_main.is_detached);
+    ASSERT_STREQ(e_main.branch, "main");
+    ASSERT_STREQ(e_main.sha, main_sha);
+    ASSERT_TRUE(!e_main.dirty);
+    ASSERT_EQ_U64(e_main.modified_count, 0);
+    ASSERT_EQ_U64(e_main.deleted_count, 0);
+    ASSERT_EQ_U64(e_main.untracked_count, 0);
+
+    // Inspect linked worktree (packed-refs + commondir)
+    cwt_entry_t e_feat;
+    memset(&e_feat, 0, sizeof(e_feat));
+    e_feat.path = wt_feat;
+    ASSERT_TRUE(cwt_git_inspect(wt_feat, &cfg, &e_feat, nullptr));
+    ASSERT_TRUE(e_feat.ok);
+    ASSERT_TRUE(e_feat.is_linked);
+    ASSERT_TRUE(!e_feat.is_detached);
+    ASSERT_STREQ(e_feat.branch, "feat/fast");
+    ASSERT_STREQ(e_feat.sha, feat_sha);
+    ASSERT_TRUE(!e_feat.dirty);
+
+    // Inspect detached HEAD worktree
+    cwt_entry_t e_det;
+    memset(&e_det, 0, sizeof(e_det));
+    e_det.path = wt_detach;
+    ASSERT_TRUE(cwt_git_inspect(wt_detach, &cfg, &e_det, nullptr));
+    ASSERT_TRUE(e_det.ok);
+    ASSERT_TRUE(e_det.is_linked);
+    ASSERT_TRUE(e_det.is_detached);
+    ASSERT_STREQ(e_det.sha, main_sha);
+    ASSERT_EQ_U64(strlen(e_det.branch), 8);
+    ASSERT_TRUE(memcmp(e_det.branch, main_sha, 8) == 0);
+    ASSERT_TRUE(!e_det.dirty);
+
+    // Inspect index v4 worktree cleanly, then verify dirty detection on index v4!
+    cwt_entry_t e_v4;
+    memset(&e_v4, 0, sizeof(e_v4));
+    e_v4.path = wt_v4;
+    ASSERT_TRUE(cwt_git_inspect(wt_v4, &cfg, &e_v4, nullptr));
+    ASSERT_TRUE(e_v4.ok);
+    ASSERT_STREQ(e_v4.branch, "v4branch");
+    ASSERT_TRUE(!e_v4.dirty);
+
+    // Modify one tracked file and delete another in index v4 worktree
+    snprintf(fpath, sizeof(fpath), "%s/src/alpha_beta.c", wt_v4);
+    ASSERT_TRUE(write_text_file(fpath, "int beta(void) { return 99999; }\n"));
+    snprintf(fpath, sizeof(fpath), "%s/README.md", wt_v4);
+    ASSERT_TRUE(unlink(fpath) == 0);
+    // Add an ignored file + an untracked file
+    snprintf(fpath, sizeof(fpath), "%s/debug.log", wt_v4);
+    ASSERT_TRUE(write_text_file(fpath, "ignored\n"));
+    snprintf(fpath, sizeof(fpath), "%s/new_untracked.txt", wt_v4);
+    ASSERT_TRUE(write_text_file(fpath, "untracked!\n"));
+
+    ASSERT_TRUE(cwt_git_inspect(wt_v4, &cfg, &e_v4, nullptr));
+    ASSERT_TRUE(e_v4.dirty);
+    ASSERT_EQ_U64(e_v4.modified_count, 1);
+    ASSERT_EQ_U64(e_v4.deleted_count, 1);
+    ASSERT_EQ_U64(e_v4.untracked_count, 1); // debug.log was ignored!
+
+    // Also test index v3 (intent-to-add forces v3 extended flags!)
+    snprintf(fpath, sizeof(fpath), "%s/intent.txt", wt_feat);
+    ASSERT_TRUE(write_text_file(fpath, "staged intent\n"));
+    snprintf(cmd, sizeof(cmd), "git -C '%s' add -N intent.txt", wt_feat);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    ASSERT_TRUE(cwt_git_inspect(wt_feat, &cfg, &e_feat, nullptr));
+    ASSERT_TRUE(e_feat.dirty);
+    ASSERT_EQ_U64(e_feat.modified_count, 1);
+
+    // Test active git state detection (MERGE_HEAD & rebase-merge & CHERRY_PICK_HEAD)
+    char git_dir[CWT_MAX_PATH];
+    char common_dir[CWT_MAX_PATH];
+    bool is_linked = false;
+    ASSERT_TRUE(cwt_git_resolve_dirs(wt_detach, git_dir, sizeof(git_dir), common_dir,
+                                     sizeof(common_dir), &is_linked));
+    ASSERT_TRUE(is_linked);
+
+    snprintf(fpath, sizeof(fpath), "%s/MERGE_HEAD", git_dir);
+    ASSERT_TRUE(write_text_file(fpath, main_sha));
+    ASSERT_TRUE(cwt_git_inspect(wt_detach, &cfg, &e_det, nullptr));
+    ASSERT_EQ_U64(e_det.state, CWT_STATE_MERGE);
+    ASSERT_TRUE(e_det.dirty);
+    ASSERT_TRUE(unlink(fpath) == 0);
+
+    snprintf(fpath, sizeof(fpath), "%s/CHERRY_PICK_HEAD", git_dir);
+    ASSERT_TRUE(write_text_file(fpath, main_sha));
+    ASSERT_TRUE(cwt_git_inspect(wt_detach, &cfg, &e_det, nullptr));
+    ASSERT_EQ_U64(e_det.state, CWT_STATE_CHERRY_PICK);
+    ASSERT_TRUE(unlink(fpath) == 0);
+
+    snprintf(fpath, sizeof(fpath), "%s/rebase-merge", git_dir);
+    ASSERT_TRUE(mkdir(fpath, 0755) == 0);
+    ASSERT_TRUE(cwt_git_inspect(wt_detach, &cfg, &e_det, nullptr));
+    ASSERT_EQ_U64(e_det.state, CWT_STATE_REBASE);
+    ASSERT_TRUE(rmdir(fpath) == 0);
+
+    // Test upstream ahead-behind check (refs/remotes/origin/<branch>)
+    snprintf(fpath, sizeof(fpath), "%s/refs/remotes", common_dir);
+    (void)mkdir(fpath, 0755);
+    snprintf(fpath, sizeof(fpath), "%s/refs/remotes/origin", common_dir);
+    (void)mkdir(fpath, 0755);
+    snprintf(fpath, sizeof(fpath), "%s/refs/remotes/origin/main", common_dir);
+    ASSERT_TRUE(write_text_file(fpath, main_sha));
+    snprintf(fpath, sizeof(fpath), "%s/refs/remotes/origin/feat", common_dir);
+    (void)mkdir(fpath, 0755);
+    snprintf(fpath, sizeof(fpath), "%s/refs/remotes/origin/feat/fast", common_dir);
+    ASSERT_TRUE(write_text_file(fpath, main_sha)); // differs from feat_sha!
+
+    cfg.check_ahead_behind = true;
+    ASSERT_TRUE(cwt_git_inspect(main_repo, &cfg, &e_main, nullptr));
+    ASSERT_EQ_U64(e_main.upstream, CWT_UPSTREAM_SYNCED);
+    ASSERT_TRUE(cwt_git_inspect(wt_feat, &cfg, &e_feat, nullptr));
+    ASSERT_EQ_U64(e_feat.upstream, CWT_UPSTREAM_DIVERGED);
+    ASSERT_TRUE(cwt_git_inspect(wt_v4, &cfg, &e_v4, nullptr));
+    ASSERT_EQ_U64(e_v4.upstream, CWT_UPSTREAM_NONE);
+
+    g_passed++;
+}
+
+static void test_discovery_size_sort_and_format(const char *root) {
+    char main_repo[CWT_MAX_PATH];
+    char wt_feat[CWT_MAX_PATH];
+    char wt_v4[CWT_MAX_PATH];
+    char non_repo[CWT_MAX_PATH];
+    snprintf(main_repo, sizeof(main_repo), "%s/repo.main", root);
+    snprintf(wt_feat, sizeof(wt_feat), "%s/repo.feat", root);
+    snprintf(wt_v4, sizeof(wt_v4), "%s/repo.v4", root);
+    snprintf(non_repo, sizeof(non_repo), "%s/not_a_repo", root);
+    ASSERT_TRUE(mkdir(non_repo, 0755) == 0);
+
+    // Create target/ directories of distinct sizes to test --size and --sort size
+    char tpath[CWT_MAX_PATH];
+    snprintf(tpath, sizeof(tpath), "%s/target", main_repo);
+    ASSERT_TRUE(mkdir(tpath, 0755) == 0);
+    snprintf(tpath, sizeof(tpath), "%s/target/small.bin", main_repo);
+    ASSERT_TRUE(write_sized_file(tpath, 8192));
+
+    snprintf(tpath, sizeof(tpath), "%s/target", wt_feat);
+    ASSERT_TRUE(mkdir(tpath, 0755) == 0);
+    snprintf(tpath, sizeof(tpath), "%s/target/sub", wt_feat);
+    ASSERT_TRUE(mkdir(tpath, 0755) == 0);
+    snprintf(tpath, sizeof(tpath), "%s/target/sub/big.bin", wt_feat);
+    ASSERT_TRUE(write_sized_file(tpath, 131072));
+
+    // Set distinct mtimes on wt_v4/src/alpha_beta.c so mtime sorting is deterministic
+    snprintf(tpath, sizeof(tpath), "%s/src/alpha_beta.c", wt_v4);
+    ASSERT_TRUE(set_file_mtime(tpath, 1900000000));
+
+    // 1. Direct repo discovery via <common_dir>/worktrees/*/gitdir (zero git subprocess!)
+    {
+        cwt_config_t cfg = default_cfg();
+        cfg.calc_target_size = true;
+        cfg.sort_by = CWT_SORT_SIZE;
+
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {main_repo};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 4); // main + feat + detach + v4
+
+        cwt_scan_all(&list, &cfg);
+        cwt_sort_entries(&list, &cfg);
+
+        // Largest target/ must be repo.feat (>= 131072), then repo.main (>= 8192)
+        ASSERT_STREQ(list.items[0].name, "repo.feat");
+        ASSERT_TRUE(list.items[0].target_bytes >= 131072);
+        ASSERT_STREQ(list.items[1].name, "repo.main");
+        ASSERT_TRUE(list.items[1].target_bytes >= 8192);
+        ASSERT_TRUE(list.items[0].target_bytes > list.items[1].target_bytes);
+
+        // Test --json formatting
+        ag_buf_t json;
+        ag_buf_init(&json);
+        ASSERT_TRUE(cwt_format_json(&list, &cfg, &json));
+        ASSERT_TRUE(json.len > 2);
+        ASSERT_TRUE(json.data[0] == '[');
+        ASSERT_TRUE(json.data[json.len - 2] == ']');
+        ASSERT_TRUE(strstr(json.data, "\"is_linked\":true") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"is_linked\":false") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"target_bytes\":") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"size_bytes\":") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"modified_count\":") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"deleted_count\":") != nullptr);
+        ag_buf_destroy(&json);
+
+        // Test --dirty-only JSON formatting
+        cfg.dirty_only = true;
+        ag_buf_t dirty_json;
+        ag_buf_init(&dirty_json);
+        ASSERT_TRUE(cwt_format_json(&list, &cfg, &dirty_json));
+        ASSERT_TRUE(strstr(dirty_json.data, "\"repo.v4\"") != nullptr);
+        ASSERT_TRUE(strstr(dirty_json.data, "\"repo.feat\"") != nullptr);
+        ASSERT_TRUE(strstr(dirty_json.data, "\"repo.main\"") == nullptr);
+        ag_buf_destroy(&dirty_json);
+
+        // Test table formatting
+        cfg.dirty_only = false;
+        ag_buf_t tbl;
+        ag_buf_init(&tbl);
+        ASSERT_TRUE(cwt_format_table(&list, &cfg, 1900000100, &tbl));
+        ASSERT_TRUE(strstr(tbl.data, "NAME") != nullptr);
+        ASSERT_TRUE(strstr(tbl.data, "BRANCH") != nullptr);
+        ASSERT_TRUE(strstr(tbl.data, "SHA") != nullptr);
+        ASSERT_TRUE(strstr(tbl.data, "STATE") != nullptr);
+        ASSERT_TRUE(strstr(tbl.data, "DIRTY") != nullptr);
+        ASSERT_TRUE(strstr(tbl.data, "AGE") != nullptr);
+        ASSERT_TRUE(strstr(tbl.data, "SIZE") != nullptr);
+        ag_buf_destroy(&tbl);
+
+        cwt_list_destroy(&list);
+    }
+
+    // 2. Container directory discovery + --glob + --sort mtime + --full-size
+    {
+        cwt_config_t cfg = default_cfg();
+        cfg.glob_pattern = "repo.*";
+        cfg.sort_by = CWT_SORT_MTIME;
+        cfg.calc_full_size = true;
+
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {root};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 4); // skips not_a_repo!
+
+        cwt_scan_all(&list, &cfg);
+        cwt_sort_entries(&list, &cfg);
+
+        // repo.v4 has mtime 1900000000 so it must sort first!
+        ASSERT_STREQ(list.items[0].name, "repo.v4");
+        ASSERT_TRUE(list.items[0].size_bytes > 0);
+
+        // Verify full_size also accumulated target_bytes in a single pass
+        bool found_feat = false;
+        for (size_t i = 0; i < list.count; ++i) {
+            if (strcmp(list.items[i].name, "repo.feat") == 0) {
+                found_feat = true;
+                ASSERT_TRUE(list.items[i].target_bytes >= 131072);
+                ASSERT_TRUE(list.items[i].size_bytes >= list.items[i].target_bytes);
+            }
+        }
+        ASSERT_TRUE(found_feat);
+
+        // Sort by name
+        cfg.sort_by = CWT_SORT_NAME;
+        cwt_sort_entries(&list, &cfg);
+        ASSERT_STREQ(list.items[0].name, "repo.detach");
+        ASSERT_STREQ(list.items[1].name, "repo.feat");
+        ASSERT_STREQ(list.items[2].name, "repo.main");
+        ASSERT_STREQ(list.items[3].name, "repo.v4");
+
+        cwt_list_destroy(&list);
+    }
+
+    // 3. Explicit multi-path discovery
+    {
+        cwt_config_t cfg = default_cfg();
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[2] = {main_repo, wt_v4};
+        ASSERT_TRUE(cwt_discover(inputs, 2, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 2);
+        cwt_scan_all(&list, &cfg);
+        cwt_sort_entries(&list, &cfg);
+        ASSERT_STREQ(list.items[0].name, "repo.main");
+        ASSERT_STREQ(list.items[1].name, "repo.v4");
+        cwt_list_destroy(&list);
+    }
+
+    g_passed++;
+}
+
+int main(void) {
+    test_path_normalize();
+
+    char tmpl[] = "/tmp/cwt_test_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    if (root == nullptr) {
+        fprintf(stderr, "mkdtemp failed: %s\n", strerror(errno));
+        return 1;
+    }
+
+    test_git_repo_worktrees_and_index_versions(root);
+    test_discovery_size_sort_and_format(root);
+
+    rm_rf(root);
+
+    printf("cwt_tests: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

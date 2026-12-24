@@ -1,0 +1,761 @@
+#include "cjsonl.h"
+
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---------------------------------------------------------------------------
+// Contiguous double[] vector
+// ---------------------------------------------------------------------------
+
+void cjsonl_dvec_init(cjsonl_dvec_t *v) {
+    v->data = nullptr;
+    v->len = 0;
+    v->cap = 0;
+}
+
+void cjsonl_dvec_destroy(cjsonl_dvec_t *v) {
+    free(v->data);
+    v->data = nullptr;
+    v->len = 0;
+    v->cap = 0;
+}
+
+bool cjsonl_dvec_reserve(cjsonl_dvec_t *v, size_t extra) {
+    size_t need = 0;
+    if (ckd_add(&need, v->len, extra)) return false;
+    if (need <= v->cap) return true;
+    size_t ncap = (v->cap == 0) ? 256u : v->cap;
+    while (ncap < need) {
+        size_t doubled = 0;
+        if (ckd_mul(&doubled, ncap, 2u)) {
+            ncap = need;
+            break;
+        }
+        ncap = doubled;
+    }
+    size_t bytes = 0;
+    if (ckd_mul(&bytes, ncap, sizeof(double))) return false;
+    double *nd = (double *)realloc(v->data, bytes);
+    if (AG_UNLIKELY(nd == nullptr)) return false;
+    v->data = nd;
+    v->cap = ncap;
+    return true;
+}
+
+bool cjsonl_dvec_push(cjsonl_dvec_t *v, double val) {
+    if (AG_UNLIKELY(v->len == v->cap)) {
+        if (!cjsonl_dvec_reserve(v, 1u)) return false;
+    }
+    v->data[v->len++] = val;
+    return true;
+}
+
+bool cjsonl_dvec_append(cjsonl_dvec_t *dst, const cjsonl_dvec_t *src) {
+    if (src->len == 0) return true;
+    if (!cjsonl_dvec_reserve(dst, src->len)) return false;
+    memcpy(dst->data + dst->len, src->data, src->len * sizeof(double));
+    dst->len += src->len;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Exact Percentiles via 3-way Introselect (Quickselect + Heapsort fallback)
+// ---------------------------------------------------------------------------
+
+AG_INLINE void dswap(double *a, double *b) {
+    double t = *a;
+    *a = *b;
+    *b = t;
+}
+
+static void insertion_sort(double *a, size_t lo, size_t hi) {
+    for (size_t i = lo + 1u; i <= hi; ++i) {
+        double key = a[i];
+        size_t j = i;
+        while (j > lo && a[j - 1u] > key) {
+            a[j] = a[j - 1u];
+            j--;
+        }
+        a[j] = key;
+    }
+}
+
+static void sift_down(double *a, size_t root, size_t count) {
+    while (true) {
+        size_t child = root * 2u + 1u;
+        if (child >= count) break;
+        if (child + 1u < count && a[child] < a[child + 1u]) {
+            child++;
+        }
+        if (a[root] < a[child]) {
+            dswap(&a[root], &a[child]);
+            root = child;
+        } else {
+            break;
+        }
+    }
+}
+
+static void heapsort_range(double *a, size_t lo, size_t hi) {
+    size_t n = hi - lo + 1u;
+    if (n <= 1u) return;
+    double *base = a + lo;
+    for (size_t i = n / 2u; i > 0; --i) {
+        sift_down(base, i - 1u, n);
+    }
+    for (size_t end = n - 1u; end > 0; --end) {
+        dswap(&base[0], &base[end]);
+        sift_down(base, 0, end);
+    }
+}
+
+AG_INLINE double median3(double x, double y, double z) {
+    if (x < y) {
+        if (y < z) return y;
+        return (x < z) ? z : x;
+    }
+    if (x < z) return x;
+    return (y < z) ? z : y;
+}
+
+// Places the exact k-th smallest element of a[lo..hi] at a[k], with
+// a[lo..k-1] <= a[k] <= a[k+1..hi].
+static void introselect(double *a, size_t lo, size_t hi, size_t k) {
+    if (lo >= hi) return;
+    size_t len = hi - lo + 1u;
+    unsigned depth_limit = 2u * (64u - (unsigned)__builtin_clzll(len));
+
+    while (hi > lo) {
+        // Fast edge cases: min or max of active subrange
+        if (k == hi) {
+            size_t best = lo;
+            double best_v = a[lo];
+            for (size_t i = lo + 1u; i <= hi; ++i) {
+                if (a[i] > best_v) {
+                    best_v = a[i];
+                    best = i;
+                }
+            }
+            dswap(&a[best], &a[hi]);
+            return;
+        }
+        if (k == lo) {
+            size_t best = lo;
+            double best_v = a[lo];
+            for (size_t i = lo + 1u; i <= hi; ++i) {
+                if (a[i] < best_v) {
+                    best_v = a[i];
+                    best = i;
+                }
+            }
+            dswap(&a[best], &a[lo]);
+            return;
+        }
+
+        if (hi - lo <= 32u) {
+            insertion_sort(a, lo, hi);
+            return;
+        }
+        if (depth_limit == 0u) {
+            heapsort_range(a, lo, hi);
+            return;
+        }
+        depth_limit--;
+
+        // Median-of-3 pivot (ninther for large ranges)
+        size_t mid = lo + ((hi - lo) >> 1);
+        double pivot;
+        if (hi - lo >= 256u) {
+            size_t step = (hi - lo) >> 3;
+            double m1 = median3(a[lo], a[lo + step], a[lo + 2u * step]);
+            double m2 = median3(a[mid - step], a[mid], a[mid + step]);
+            double m3 = median3(a[hi - 2u * step], a[hi - step], a[hi]);
+            pivot = median3(m1, m2, m3);
+        } else {
+            pivot = median3(a[lo], a[mid], a[hi]);
+        }
+
+        // 3-way Dutch National Flag partition:
+        // a[lo..lt-1] < pivot, a[lt..gt] == pivot, a[gt+1..hi] > pivot
+        size_t lt = lo;
+        size_t i = lo;
+        size_t gt = hi;
+        while (i <= gt) {
+            double v = a[i];
+            if (v < pivot) {
+                dswap(&a[lt], &a[i]);
+                lt++;
+                i++;
+            } else if (v > pivot) {
+                dswap(&a[i], &a[gt]);
+                if (gt == 0) break;
+                gt--;
+            } else {
+                i++;
+            }
+        }
+
+        if (k < lt) {
+            if (lt == 0) return;
+            hi = lt - 1u;
+        } else if (k > gt) {
+            lo = gt + 1u;
+        } else {
+            // k lies inside the equal-to-pivot band!
+            return;
+        }
+    }
+}
+
+static double select_percentile_desc(double *vals, size_t n, double p, size_t *active_len) {
+    if (n == 0) return 0.0;
+    if (n == 1u) return vals[0];
+    double pos = p * (double)(n - 1u);
+    size_t lo_idx = (size_t)pos;
+    size_t hi_idx = (pos > (double)lo_idx && lo_idx + 1u < n) ? (lo_idx + 1u) : lo_idx;
+
+    if (hi_idx < *active_len) {
+        introselect(vals, 0, *active_len - 1u, hi_idx);
+        *active_len = hi_idx;
+    }
+    double v_hi = vals[hi_idx];
+    if (lo_idx == hi_idx) {
+        return v_hi;
+    }
+
+    if (lo_idx < *active_len) {
+        introselect(vals, 0, *active_len - 1u, lo_idx);
+        *active_len = lo_idx;
+    }
+    double v_lo = vals[lo_idx];
+    return v_lo + (pos - (double)lo_idx) * (v_hi - v_lo);
+}
+
+void cjsonl_compute_stats_with_bounds(double *vals, size_t n, double sum, double min_v,
+                                      double max_v, cjsonl_stats_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (n == 0) return;
+
+    double mean = sum / (double)n;
+    double sq_sum = 0.0;
+    const double *restrict ptr = vals;
+    for (size_t i = 0; i < n; ++i) {
+        double d = ptr[i] - mean;
+        sq_sum += d * d;
+    }
+    double stddev = sqrt(sq_sum / (double)n);
+
+    out->count = (uint64_t)n;
+    out->sum = sum;
+    out->min = min_v;
+    out->mean = mean;
+    out->stddev = stddev;
+    out->max = max_v;
+
+    if (n == 1u) {
+        out->p50 = out->p90 = out->p95 = out->p99 = out->p999 = vals[0];
+        return;
+    }
+
+    // Select percentiles in strictly descending order to shrink the active partition
+    size_t active_len = n;
+    out->p999 = select_percentile_desc(vals, n, 0.999, &active_len);
+    out->p99 = select_percentile_desc(vals, n, 0.99, &active_len);
+    out->p95 = select_percentile_desc(vals, n, 0.95, &active_len);
+    out->p90 = select_percentile_desc(vals, n, 0.90, &active_len);
+    out->p50 = select_percentile_desc(vals, n, 0.50, &active_len);
+}
+
+void cjsonl_compute_stats(double *vals, size_t n, cjsonl_stats_t *out) {
+    if (n == 0) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    double sum = 0.0;
+    double min_v = vals[0];
+    double max_v = vals[0];
+    const double *restrict ptr = vals;
+    for (size_t i = 0; i < n; ++i) {
+        double v = ptr[i];
+        sum += v;
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+    }
+    cjsonl_compute_stats_with_bounds(vals, n, sum, min_v, max_v, out);
+}
+
+// ---------------------------------------------------------------------------
+// Open-Addressed Robin-Hood Hash Table for --group-by
+// ---------------------------------------------------------------------------
+
+void cjsonl_ht_init(cjsonl_ht_t *ht, bool track_samples) {
+    ht->slots = nullptr;
+    ht->cap = 0;
+    ht->len = 0;
+    ht->track_samples = track_samples;
+    ag_arena_init(&ht->arena, 65536u);
+}
+
+void cjsonl_ht_destroy(cjsonl_ht_t *ht) {
+    if (ht->slots != nullptr) {
+        if (ht->track_samples) {
+            for (size_t i = 0; i < ht->cap; ++i) {
+                if (ht->slots[i].hash != 0) {
+                    cjsonl_dvec_destroy(&ht->slots[i].samples);
+                }
+            }
+        }
+        free(ht->slots);
+        ht->slots = nullptr;
+    }
+    ht->cap = 0;
+    ht->len = 0;
+    ag_arena_destroy(&ht->arena);
+}
+
+static void ht_insert_raw_slot(cjsonl_ht_slot_t *slots, size_t mask, cjsonl_ht_slot_t cur) {
+    size_t idx = (size_t)cur.hash & mask;
+    cur.psl = 0;
+    for (;;) {
+        if (slots[idx].hash == 0) {
+            slots[idx] = cur;
+            return;
+        }
+        if (slots[idx].psl < cur.psl) {
+            cjsonl_ht_slot_t tmp = slots[idx];
+            slots[idx] = cur;
+            cur = tmp;
+        }
+        idx = (idx + 1u) & mask;
+        cur.psl++;
+    }
+}
+
+static bool ht_grow(cjsonl_ht_t *ht, size_t new_cap) {
+    if (new_cap < 64u) new_cap = 64u;
+    cjsonl_ht_slot_t *nslots = (cjsonl_ht_slot_t *)calloc(new_cap, sizeof(cjsonl_ht_slot_t));
+    if (AG_UNLIKELY(nslots == nullptr)) return false;
+
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < ht->cap; ++i) {
+        if (ht->slots[i].hash != 0) {
+            ht_insert_raw_slot(nslots, mask, ht->slots[i]);
+        }
+    }
+    free(ht->slots);
+    ht->slots = nslots;
+    ht->cap = new_cap;
+    return true;
+}
+
+static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, size_t key_len,
+                                           bool *is_new) {
+    if (AG_UNLIKELY(ht->cap == 0 || (ht->len + 1u) * 4u >= ht->cap * 3u)) {
+        size_t ncap = (ht->cap == 0) ? 64u : (ht->cap * 2u);
+        if (!ht_grow(ht, ncap)) return nullptr;
+    }
+
+    uint64_t h = ag_hash_bytes(key, key_len);
+    if (h == 0) h = 1ULL;
+    size_t mask = ht->cap - 1u;
+    size_t idx = (size_t)h & mask;
+    uint32_t psl = 0;
+
+    for (;;) {
+        cjsonl_ht_slot_t *s = &ht->slots[idx];
+        if (s->hash == 0) {
+            // Empty slot -> insert brand-new key
+            char *kcopy = ag_arena_strndup(&ht->arena, key, key_len);
+            if (AG_UNLIKELY(kcopy == nullptr)) return nullptr;
+            *s = (cjsonl_ht_slot_t){
+                .hash = h,
+                .key = kcopy,
+                .key_len = (uint32_t)key_len,
+                .psl = psl,
+                .count = 0,
+                .samples = {nullptr, 0, 0},
+                .sum = 0.0,
+                .min = DBL_MAX,
+                .max = -DBL_MAX,
+            };
+            ht->len++;
+            *is_new = true;
+            return s;
+        }
+        if (s->hash == h && s->key_len == key_len &&
+            (key_len == 0 || memcmp(s->key, key, key_len) == 0)) {
+            *is_new = false;
+            return s;
+        }
+        if (s->psl < psl) {
+            // Robin-Hood invariant guarantees key is not present further down the chain
+            char *kcopy = ag_arena_strndup(&ht->arena, key, key_len);
+            if (AG_UNLIKELY(kcopy == nullptr)) return nullptr;
+            cjsonl_ht_slot_t incoming = {
+                .hash = h,
+                .key = kcopy,
+                .key_len = (uint32_t)key_len,
+                .psl = psl,
+                .count = 0,
+                .samples = {nullptr, 0, 0},
+                .sum = 0.0,
+                .min = DBL_MAX,
+                .max = -DBL_MAX,
+            };
+            size_t inserted_idx = idx;
+            cjsonl_ht_slot_t displaced = *s;
+            *s = incoming;
+            ht->len++;
+
+            // Re-insert displaced chain
+            for (;;) {
+                idx = (idx + 1u) & mask;
+                displaced.psl++;
+                if (ht->slots[idx].hash == 0) {
+                    ht->slots[idx] = displaced;
+                    break;
+                }
+                if (ht->slots[idx].psl < displaced.psl) {
+                    cjsonl_ht_slot_t tmp = ht->slots[idx];
+                    ht->slots[idx] = displaced;
+                    displaced = tmp;
+                }
+            }
+            *is_new = true;
+            return &ht->slots[inserted_idx];
+        }
+        idx = (idx + 1u) & mask;
+        psl++;
+    }
+}
+
+bool cjsonl_ht_add_count(cjsonl_ht_t *ht, const char *key, size_t key_len, uint64_t delta) {
+    bool is_new = false;
+    cjsonl_ht_slot_t *s = ht_find_or_insert(ht, key, key_len, &is_new);
+    if (AG_UNLIKELY(s == nullptr)) return false;
+    s->count += delta;
+    return true;
+}
+
+bool cjsonl_ht_add_sample(cjsonl_ht_t *ht, const char *key, size_t key_len, double val) {
+    bool is_new = false;
+    cjsonl_ht_slot_t *s = ht_find_or_insert(ht, key, key_len, &is_new);
+    if (AG_UNLIKELY(s == nullptr)) return false;
+    if (!cjsonl_dvec_push(&s->samples, val)) return false;
+    s->count++;
+    s->sum += val;
+    if (val < s->min) s->min = val;
+    if (val > s->max) s->max = val;
+    return true;
+}
+
+bool cjsonl_ht_merge(cjsonl_ht_t *dst, cjsonl_ht_t *src) {
+    if (src->len == 0) return true;
+    for (size_t i = 0; i < src->cap; ++i) {
+        cjsonl_ht_slot_t *ss = &src->slots[i];
+        if (ss->hash == 0) continue;
+        bool is_new = false;
+        cjsonl_ht_slot_t *ds = ht_find_or_insert(dst, ss->key, ss->key_len, &is_new);
+        if (AG_UNLIKELY(ds == nullptr)) return false;
+        ds->count += ss->count;
+        if (dst->track_samples && ss->samples.len > 0) {
+            if (is_new) {
+                // Transfer ownership of src's contiguous double[] buffer (zero copy!)
+                ds->samples = ss->samples;
+                ss->samples = (cjsonl_dvec_t){nullptr, 0, 0};
+                ds->sum = ss->sum;
+                ds->min = ss->min;
+                ds->max = ss->max;
+            } else {
+                if (!cjsonl_dvec_append(&ds->samples, &ss->samples)) return false;
+                ds->sum += ss->sum;
+                if (ss->min < ds->min) ds->min = ss->min;
+                if (ss->max > ds->max) ds->max = ss->max;
+            }
+        }
+    }
+    return true;
+}
+
+static int cmp_group_by_count(const void *pa, const void *pb) {
+    const cjsonl_group_result_t *a = (const cjsonl_group_result_t *)pa;
+    const cjsonl_group_result_t *b = (const cjsonl_group_result_t *)pb;
+    if (a->count != b->count) return (a->count > b->count) ? -1 : 1;
+    size_t min_len = (a->group_len < b->group_len) ? a->group_len : b->group_len;
+    int c = memcmp(a->group, b->group, min_len);
+    if (c != 0) return c;
+    if (a->group_len != b->group_len) return (a->group_len < b->group_len) ? -1 : 1;
+    return 0;
+}
+
+static int cmp_group_by_p99(const void *pa, const void *pb) {
+    const cjsonl_group_result_t *a = (const cjsonl_group_result_t *)pa;
+    const cjsonl_group_result_t *b = (const cjsonl_group_result_t *)pb;
+    if (a->stats.p99 != b->stats.p99) return (a->stats.p99 > b->stats.p99) ? -1 : 1;
+    return cmp_group_by_count(pa, pb);
+}
+
+cjsonl_group_result_t *cjsonl_ht_finalize(cjsonl_ht_t *ht, bool sort_by_p99, size_t *out_count) {
+    *out_count = ht->len;
+    if (ht->len == 0) return nullptr;
+    cjsonl_group_result_t *res =
+        (cjsonl_group_result_t *)malloc(ht->len * sizeof(cjsonl_group_result_t));
+    if (res == nullptr) return nullptr;
+
+    size_t j = 0;
+    for (size_t i = 0; i < ht->cap; ++i) {
+        cjsonl_ht_slot_t *s = &ht->slots[i];
+        if (s->hash == 0) continue;
+        res[j].group = s->key;
+        res[j].group_len = s->key_len;
+        res[j].count = s->count;
+        if (ht->track_samples) {
+            cjsonl_compute_stats_with_bounds(s->samples.data, s->samples.len, s->sum, s->min,
+                                             s->max, &res[j].stats);
+        } else {
+            memset(&res[j].stats, 0, sizeof(res[j].stats));
+        }
+        j++;
+    }
+
+    qsort(res, j, sizeof(cjsonl_group_result_t),
+          sort_by_p99 ? cmp_group_by_p99 : cmp_group_by_count);
+    *out_count = j;
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Formatting Helpers (Compact JSON & Crisp Aligned Tables)
+// ---------------------------------------------------------------------------
+
+size_t cjsonl_fmt_double(char *buf, size_t cap, double v) {
+    if (!isfinite(v) || v == 0.0) {
+        int n = snprintf(buf, cap, "0");
+        return (n > 0) ? (size_t)n : 0;
+    }
+    double av = fabs(v);
+    if (av >= 1e12 || av < 1e-4) {
+        int n = snprintf(buf, cap, "%.6g", v);
+        return (n > 0) ? (size_t)n : 0;
+    }
+    int n = snprintf(buf, cap, "%.6f", v);
+    if (n <= 0) return 0;
+    size_t len = (size_t)n;
+    if (len >= cap) len = cap - 1u;
+    // Trim trailing zeros after decimal point
+    char *dot = memchr(buf, '.', len);
+    if (dot != nullptr) {
+        while (len > 0 && buf[len - 1u] == '0') {
+            len--;
+        }
+        if (len > 0 && buf[len - 1u] == '.') {
+            len--;
+        }
+        buf[len] = '\0';
+    }
+    return len;
+}
+
+static bool append_spaces(ag_buf_t *out, size_t n) {
+    static const char k_sp[] = "                                ";
+    constexpr size_t k_sp_len = sizeof(k_sp) - 1u;
+    while (n > 0) {
+        size_t chunk = (n > k_sp_len) ? k_sp_len : n;
+        if (!ag_buf_append(out, k_sp, chunk)) return false;
+        n -= chunk;
+    }
+    return true;
+}
+
+static bool append_json_double(ag_buf_t *out, double v) {
+    char tmp[64];
+    size_t len = cjsonl_fmt_double(tmp, sizeof(tmp), v);
+    return ag_buf_append(out, tmp, len);
+}
+
+bool cjsonl_format_count(ag_buf_t *out, uint64_t count, bool json_mode) {
+    if (json_mode) {
+        return ag_buf_append_str(out, "{\"count\":") && ag_buf_append_u64(out, count) &&
+               ag_buf_append_str(out, "}\n");
+    }
+    return ag_buf_append_u64(out, count) && ag_buf_append_ch(out, '\n');
+}
+
+bool cjsonl_format_stats(ag_buf_t *out, const char *field, const cjsonl_stats_t *st,
+                         bool json_mode) {
+    if (json_mode) {
+        return ag_buf_append_str(out, "{\"field\":") &&
+               ag_buf_append_json_str(out, field, strlen(field)) &&
+               ag_buf_append_str(out, ",\"count\":") && ag_buf_append_u64(out, st->count) &&
+               ag_buf_append_str(out, ",\"sum\":") && append_json_double(out, st->sum) &&
+               ag_buf_append_str(out, ",\"min\":") && append_json_double(out, st->min) &&
+               ag_buf_append_str(out, ",\"mean\":") && append_json_double(out, st->mean) &&
+               ag_buf_append_str(out, ",\"stddev\":") && append_json_double(out, st->stddev) &&
+               ag_buf_append_str(out, ",\"p50\":") && append_json_double(out, st->p50) &&
+               ag_buf_append_str(out, ",\"p90\":") && append_json_double(out, st->p90) &&
+               ag_buf_append_str(out, ",\"p95\":") && append_json_double(out, st->p95) &&
+               ag_buf_append_str(out, ",\"p99\":") && append_json_double(out, st->p99) &&
+               ag_buf_append_str(out, ",\"p999\":") && append_json_double(out, st->p999) &&
+               ag_buf_append_str(out, ",\"max\":") && append_json_double(out, st->max) &&
+               ag_buf_append_str(out, "}\n");
+    }
+
+    char vals[11][64];
+    snprintf(vals[0], sizeof(vals[0]), "%llu", (unsigned long long)st->count);
+    cjsonl_fmt_double(vals[1], sizeof(vals[1]), st->sum);
+    cjsonl_fmt_double(vals[2], sizeof(vals[2]), st->min);
+    cjsonl_fmt_double(vals[3], sizeof(vals[3]), st->mean);
+    cjsonl_fmt_double(vals[4], sizeof(vals[4]), st->stddev);
+    cjsonl_fmt_double(vals[5], sizeof(vals[5]), st->p50);
+    cjsonl_fmt_double(vals[6], sizeof(vals[6]), st->p90);
+    cjsonl_fmt_double(vals[7], sizeof(vals[7]), st->p95);
+    cjsonl_fmt_double(vals[8], sizeof(vals[8]), st->p99);
+    cjsonl_fmt_double(vals[9], sizeof(vals[9]), st->p999);
+    cjsonl_fmt_double(vals[10], sizeof(vals[10]), st->max);
+
+    static const char *const k_labels[11] = {
+        "count", "sum", "min", "mean", "stddev", "p50", "p90", "p95", "p99", "p999", "max",
+    };
+
+    size_t max_w = 0;
+    for (size_t i = 0; i < 11u; ++i) {
+        size_t l = strlen(vals[i]);
+        if (l > max_w) max_w = l;
+    }
+
+    if (!ag_buf_append_str(out, "field   ") || !ag_buf_append_str(out, field) ||
+        !ag_buf_append_ch(out, '\n')) {
+        return false;
+    }
+    for (size_t i = 0; i < 11u; ++i) {
+        size_t ll = strlen(k_labels[i]);
+        size_t vl = strlen(vals[i]);
+        if (!ag_buf_append(out, k_labels[i], ll) || !append_spaces(out, 8u - ll + (max_w - vl)) ||
+            !ag_buf_append(out, vals[i], vl) || !ag_buf_append_ch(out, '\n')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cjsonl_format_groups(ag_buf_t *out, const char *group_field, const char *stats_field,
+                          const cjsonl_group_result_t *rows, size_t n, bool has_stats,
+                          bool json_mode) {
+    if (json_mode) {
+        if (!ag_buf_append_ch(out, '[')) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (i > 0 && !ag_buf_append_ch(out, ',')) return false;
+            const cjsonl_group_result_t *r = &rows[i];
+            if (!ag_buf_append_str(out, "{\"group\":") ||
+                !ag_buf_append_json_str(out, r->group, r->group_len) ||
+                !ag_buf_append_str(out, ",\"count\":") || !ag_buf_append_u64(out, r->count)) {
+                return false;
+            }
+            if (has_stats) {
+                const cjsonl_stats_t *st = &r->stats;
+                if (!ag_buf_append_str(out, ",\"sum\":") || !append_json_double(out, st->sum) ||
+                    !ag_buf_append_str(out, ",\"min\":") || !append_json_double(out, st->min) ||
+                    !ag_buf_append_str(out, ",\"mean\":") || !append_json_double(out, st->mean) ||
+                    !ag_buf_append_str(out, ",\"stddev\":") ||
+                    !append_json_double(out, st->stddev) || !ag_buf_append_str(out, ",\"p50\":") ||
+                    !append_json_double(out, st->p50) || !ag_buf_append_str(out, ",\"p90\":") ||
+                    !append_json_double(out, st->p90) || !ag_buf_append_str(out, ",\"p95\":") ||
+                    !append_json_double(out, st->p95) || !ag_buf_append_str(out, ",\"p99\":") ||
+                    !append_json_double(out, st->p99) || !ag_buf_append_str(out, ",\"p999\":") ||
+                    !append_json_double(out, st->p999) || !ag_buf_append_str(out, ",\"max\":") ||
+                    !append_json_double(out, st->max)) {
+                    return false;
+                }
+            }
+            if (!ag_buf_append_ch(out, '}')) return false;
+        }
+        return ag_buf_append_str(out, "]\n");
+    }
+
+    (void)stats_field;
+    const char *ghdr = (group_field != nullptr && *group_field != '\0') ? group_field : "group";
+    size_t gw = strlen(ghdr);
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i].group_len > gw) gw = rows[i].group_len;
+    }
+
+    if (!has_stats) {
+        size_t cw = 5u;  // "count"
+        for (size_t i = 0; i < n; ++i) {
+            char tmp[32];
+            int l = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)rows[i].count);
+            if (l > 0 && (size_t)l > cw) cw = (size_t)l;
+        }
+        if (!ag_buf_append_str(out, ghdr) || !append_spaces(out, gw - strlen(ghdr) + 2u) ||
+            !append_spaces(out, cw - 5u) || !ag_buf_append_str(out, "count\n")) {
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            char tmp[32];
+            int l = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)rows[i].count);
+            size_t cl = (l > 0) ? (size_t)l : 0;
+            if (!ag_buf_append(out, rows[i].group, rows[i].group_len) ||
+                !append_spaces(out, gw - rows[i].group_len + 2u + (cw - cl)) ||
+                !ag_buf_append(out, tmp, cl) || !ag_buf_append_ch(out, '\n')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Grouped stats table: group, count, min, mean, p50, p90, p95, p99, p999, max
+    static const char *const k_hdrs[9] = {
+        "count", "min", "mean", "p50", "p90", "p95", "p99", "p999", "max",
+    };
+    size_t w[9];
+    for (size_t c = 0; c < 9u; ++c) w[c] = strlen(k_hdrs[c]);
+
+    // Pre-format all cells to compute exact column widths
+    typedef struct {
+        char cell[9][40];
+        uint8_t len[9];
+    } fmt_row_t;
+
+    fmt_row_t *frows = (n > 0) ? (fmt_row_t *)malloc(n * sizeof(fmt_row_t)) : nullptr;
+    if (n > 0 && frows == nullptr) return false;
+
+    for (size_t i = 0; i < n; ++i) {
+        const cjsonl_stats_t *st = &rows[i].stats;
+        int l0 = snprintf(frows[i].cell[0], sizeof(frows[i].cell[0]), "%llu",
+                          (unsigned long long)rows[i].count);
+        frows[i].len[0] = (l0 > 0) ? (uint8_t)l0 : 0;
+        frows[i].len[1] = (uint8_t)cjsonl_fmt_double(frows[i].cell[1], sizeof(frows[i].cell[1]), st->min);
+        frows[i].len[2] = (uint8_t)cjsonl_fmt_double(frows[i].cell[2], sizeof(frows[i].cell[2]), st->mean);
+        frows[i].len[3] = (uint8_t)cjsonl_fmt_double(frows[i].cell[3], sizeof(frows[i].cell[3]), st->p50);
+        frows[i].len[4] = (uint8_t)cjsonl_fmt_double(frows[i].cell[4], sizeof(frows[i].cell[4]), st->p90);
+        frows[i].len[5] = (uint8_t)cjsonl_fmt_double(frows[i].cell[5], sizeof(frows[i].cell[5]), st->p95);
+        frows[i].len[6] = (uint8_t)cjsonl_fmt_double(frows[i].cell[6], sizeof(frows[i].cell[6]), st->p99);
+        frows[i].len[7] = (uint8_t)cjsonl_fmt_double(frows[i].cell[7], sizeof(frows[i].cell[7]), st->p999);
+        frows[i].len[8] = (uint8_t)cjsonl_fmt_double(frows[i].cell[8], sizeof(frows[i].cell[8]), st->max);
+        for (size_t c = 0; c < 9u; ++c) {
+            if (frows[i].len[c] > w[c]) w[c] = frows[i].len[c];
+        }
+    }
+
+    bool ok = ag_buf_append_str(out, ghdr) && append_spaces(out, gw - strlen(ghdr));
+    for (size_t c = 0; ok && c < 9u; ++c) {
+        ok = append_spaces(out, 2u + w[c] - strlen(k_hdrs[c])) && ag_buf_append_str(out, k_hdrs[c]);
+    }
+    if (ok) ok = ag_buf_append_ch(out, '\n');
+
+    for (size_t i = 0; ok && i < n; ++i) {
+        ok = ag_buf_append(out, rows[i].group, rows[i].group_len) &&
+             append_spaces(out, gw - rows[i].group_len);
+        for (size_t c = 0; ok && c < 9u; ++c) {
+            ok = append_spaces(out, 2u + w[c] - frows[i].len[c]) &&
+                 ag_buf_append(out, frows[i].cell[c], frows[i].len[c]);
+        }
+        if (ok) ok = ag_buf_append_ch(out, '\n');
+    }
+
+    free(frows);
+    return ok;
+}

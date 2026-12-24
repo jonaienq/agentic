@@ -1,0 +1,156 @@
+#pragma once
+
+#include "common.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+constexpr int CYQ_MAX_DEPTH = 512;
+
+typedef enum : uint8_t {
+    CYQ_NULL = 0,
+    CYQ_BOOL,
+    CYQ_INT,
+    CYQ_FLOAT,
+    CYQ_STR,
+    CYQ_DATETIME,
+    CYQ_ARRAY,
+    CYQ_MAP,
+} cyq_type_t;
+
+typedef enum : uint8_t {
+    CYQ_FMT_AUTO = 0,
+    CYQ_FMT_YAML,
+    CYQ_FMT_TOML,
+    CYQ_FMT_JSON,
+    CYQ_FMT_PROPS,
+} cyq_fmt_t;
+
+enum : uint8_t {
+    CYQ_FLAG_NONE = 0,
+    CYQ_FLAG_TOML_EXPLICIT = 1u << 0,
+    CYQ_FLAG_TOML_INLINE = 1u << 1,
+    CYQ_FLAG_TOML_AOT = 1u << 2,
+    CYQ_FLAG_TOML_DOTTED = 1u << 3,
+    CYQ_FLAG_STR_QUOTED = 1u << 4,
+};
+
+typedef struct cyq_val cyq_val_t;
+
+typedef struct {
+    const char *key;
+    size_t key_len;
+    uint64_t hash;
+    cyq_val_t *val;
+} cyq_kv_t;
+
+typedef struct {
+    cyq_kv_t *entries;
+    uint32_t *buckets;
+    size_t len;
+    size_t cap;
+    size_t bucket_cap;
+} cyq_map_t;
+
+typedef struct {
+    cyq_val_t **items;
+    size_t len;
+    size_t cap;
+} cyq_arr_t;
+
+struct cyq_val {
+    cyq_type_t type;
+    uint8_t flags;
+    union {
+        bool b;
+        int64_t i;
+        double f;
+        struct {
+            const char *ptr;
+            size_t len;
+        } s;
+        cyq_arr_t arr;
+        cyq_map_t map;
+    } u;
+};
+
+typedef struct {
+    cyq_val_t **items;
+    size_t len;
+    size_t cap;
+} cyq_val_list_t;
+
+typedef struct {
+    char msg[256];
+    size_t line;
+    size_t col;
+} cyq_err_t;
+
+typedef struct {
+    cyq_fmt_t format;
+    bool raw_output;
+    bool compact;
+    bool sort_keys;
+    int indent;
+} cyq_emit_opts_t;
+
+// Error helper
+void cyq_err_set(cyq_err_t *err, size_t line, size_t col, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+
+// Value constructors & operations (val.c)
+[[nodiscard]] cyq_val_t *cyq_val_null(ag_arena_t *a);
+[[nodiscard]] cyq_val_t *cyq_val_bool(ag_arena_t *a, bool b);
+[[nodiscard]] cyq_val_t *cyq_val_int(ag_arena_t *a, int64_t i);
+[[nodiscard]] cyq_val_t *cyq_val_float(ag_arena_t *a, double f);
+[[nodiscard]] cyq_val_t *cyq_val_str(ag_arena_t *a, const char *s, size_t len);
+[[nodiscard]] cyq_val_t *cyq_val_str_cstr(ag_arena_t *a, const char *s);
+[[nodiscard]] cyq_val_t *cyq_val_str_owned(ag_arena_t *a, const char *arena_s, size_t len);
+[[nodiscard]] cyq_val_t *cyq_val_datetime(ag_arena_t *a, const char *s, size_t len);
+[[nodiscard]] cyq_val_t *cyq_val_array(ag_arena_t *a);
+[[nodiscard]] cyq_val_t *cyq_val_map(ag_arena_t *a);
+
+bool cyq_arr_push(ag_arena_t *a, cyq_val_t *arr, cyq_val_t *item);
+bool cyq_arr_del(cyq_val_t *arr, size_t idx);
+
+cyq_kv_t *cyq_map_find(const cyq_val_t *map, const char *key, size_t key_len);
+cyq_val_t *cyq_map_get(const cyq_val_t *map, const char *key, size_t key_len);
+bool cyq_map_set(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len, cyq_val_t *val);
+bool cyq_map_del(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len);
+
+[[nodiscard]] cyq_val_t *cyq_val_clone(ag_arena_t *a, const cyq_val_t *v);
+bool cyq_val_equal(const cyq_val_t *a, const cyq_val_t *b);
+int cyq_val_compare(const cyq_val_t *a, const cyq_val_t *b);
+bool cyq_val_truthy(const cyq_val_t *v);
+bool cyq_val_contains(const cyq_val_t *hay, const cyq_val_t *needle);
+const char *cyq_type_name(cyq_type_t t);
+
+void cyq_list_init(cyq_val_list_t *list);
+void cyq_list_destroy(cyq_val_list_t *list);
+bool cyq_list_push(cyq_val_list_t *list, cyq_val_t *v);
+
+// UTF-8 helper
+size_t cyq_encode_utf8(uint32_t cp, char out[4]);
+
+// Parsers
+[[nodiscard]] cyq_val_t *cyq_parse_json(ag_arena_t *a, const char *src, size_t len, cyq_err_t *err);
+[[nodiscard]] cyq_val_t *cyq_parse_toml(ag_arena_t *a, const char *src, size_t len, cyq_err_t *err);
+bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
+                    cyq_err_t *err);
+
+// Format detection
+cyq_fmt_t cyq_detect_fmt_path(const char *path);
+cyq_fmt_t cyq_detect_fmt_content(const char *src, size_t len);
+
+// Emitters (emit.c)
+bool cyq_emit_val(const cyq_val_t *v, const cyq_emit_opts_t *opts, ag_buf_t *out, cyq_err_t *err);
+bool cyq_emit_docs(const cyq_val_list_t *docs, const cyq_emit_opts_t *opts, ag_buf_t *out,
+                   cyq_err_t *err);
+
+// Query & Update engine (query.c)
+typedef struct cyq_expr cyq_expr_t;
+
+[[nodiscard]] cyq_expr_t *cyq_query_compile(ag_arena_t *a, const char *src, size_t len,
+                                            cyq_err_t *err);
+bool cyq_query_eval(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input, cyq_val_list_t *out,
+                    cyq_err_t *err);

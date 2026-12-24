@@ -1,0 +1,8 @@
+build/
+ext_tests/
+*.profraw
+*.profdata
+*.fdata
+__pycache__/
+*.pyc
+.DS_Store

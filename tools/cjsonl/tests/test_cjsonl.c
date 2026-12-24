@@ -1,0 +1,545 @@
+#include "cjsonl.h"
+
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (cond) {                                                                                \
+            g_pass++;                                                                              \
+        } else {                                                                                   \
+            g_fail++;                                                                              \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                        \
+        }                                                                                          \
+    } while (0)
+
+#define CHECK_NEAR(a, b, eps) CHECK(fabs((double)(a) - (double)(b)) <= (double)(eps))
+
+static int cmp_double_ref(const void *pa, const void *pb) {
+    double a = *(const double *)pa;
+    double b = *(const double *)pb;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
+static double ref_percentile(const double *sorted, size_t n, double p) {
+    if (n == 0) return 0.0;
+    if (n == 1) return sorted[0];
+    double pos = p * (double)(n - 1u);
+    size_t lo = (size_t)pos;
+    size_t hi = (pos > (double)lo && lo + 1u < n) ? (lo + 1u) : lo;
+    return sorted[lo] + (pos - (double)lo) * (sorted[hi] - sorted[lo]);
+}
+
+// Helper: run cjsonl_run into a temporary file and read its full output into `out`
+static int run_capture(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_count,
+                       ag_buf_t *out) {
+    char tmpl[] = "/tmp/cjsonl_out_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return -1;
+    unlink(tmpl);
+
+    int rc = cjsonl_run(cfg, paths, path_count, fd);
+    lseek(fd, 0, SEEK_SET);
+    (void)ag_read_all_fd(fd, out);
+    close(fd);
+    return rc;
+}
+
+static void test_zero_dom_extract(void) {
+    cjsonl_plan_t plan;
+    cjsonl_plan_init(&plan);
+
+    uint16_t s_user = cjsonl_plan_add_path(&plan, "user.name", false);
+    uint16_t s_lat = cjsonl_plan_add_path(&plan, "metrics.latency_ms", false);
+    uint16_t s_ok = cjsonl_plan_add_path(&plan, "ok", false);
+    uint16_t s_nil = cjsonl_plan_add_path(&plan, "err", false);
+    uint16_t s_item = cjsonl_plan_add_path(&plan, "items.1.id", false);
+    uint16_t s_miss = cjsonl_plan_add_path(&plan, "nope.deep", false);
+    uint16_t s_metrics = cjsonl_plan_add_path(&plan, "metrics", false);
+
+    const char *line =
+        "{\"skip\":{\"nested\":\"a\\\"b\",\"arr\":[1,2,{\"x\":true}]},"
+        "\"user\":{\"id\":7,\"name\":\"alice \\\"A\\\"\"},"
+        "\"metrics\":{\"latency_ms\":42.75,\"status\":200},"
+        "\"ok\":true,\"err\":null,\"items\":[{\"id\":10},{\"id\":20}]}";
+
+    cjsonl_row_t row;
+    cjsonl_extract_line(&plan, line, strlen(line), &row);
+
+    CHECK(row.vals[s_user].kind == CJSONL_VAL_STRING);
+    CHECK(row.vals[s_user].has_escapes == true);
+    char ubuf[64];
+    size_t ulen = cjsonl_unescape_json_str(row.vals[s_user].raw + 1, row.vals[s_user].raw_len - 2u,
+                                           ubuf, sizeof(ubuf));
+    CHECK(ulen == 9u && memcmp(ubuf, "alice \"A\"", 9) == 0);
+
+    CHECK(row.vals[s_lat].kind == CJSONL_VAL_NUMBER);
+    double lat = 0.0;
+    CHECK(cjsonl_parse_double(row.vals[s_lat].raw, row.vals[s_lat].raw_len, &lat));
+    CHECK_NEAR(lat, 42.75, 1e-12);
+
+    CHECK(row.vals[s_ok].kind == CJSONL_VAL_BOOL);
+    CHECK(row.vals[s_ok].raw_len == 4u && memcmp(row.vals[s_ok].raw, "true", 4) == 0);
+
+    CHECK(row.vals[s_nil].kind == CJSONL_VAL_NULL);
+    CHECK(row.vals[s_item].kind == CJSONL_VAL_NUMBER);
+    CHECK(row.vals[s_item].raw_len == 2u && memcmp(row.vals[s_item].raw, "20", 2) == 0);
+    CHECK(row.vals[s_miss].kind == CJSONL_VAL_MISSING);
+    CHECK(row.vals[s_metrics].kind == CJSONL_VAL_OBJECT);
+    CHECK(row.vals[s_metrics].raw_len == strlen("{\"latency_ms\":42.75,\"status\":200}"));
+
+    // Unicode surrogate pair unescape test: \uD83D\uDE80 -> U+1F680 (F0 9F 9A 80)
+    const char *uni = "hi\\u00e9\\uD83D\\uDE80";
+    size_t unilen = cjsonl_unescape_json_str(uni, strlen(uni), ubuf, sizeof(ubuf));
+    CHECK(unilen == 8u);
+    CHECK((unsigned char)ubuf[2] == 0xC3u && (unsigned char)ubuf[3] == 0xA9u);
+    CHECK((unsigned char)ubuf[4] == 0xF0u && (unsigned char)ubuf[5] == 0x9Fu &&
+          (unsigned char)ubuf[6] == 0x9Au && (unsigned char)ubuf[7] == 0x80u);
+
+    cjsonl_plan_destroy(&plan);
+}
+
+static void test_predicates(void) {
+    cjsonl_cfg_t cfg;
+    cjsonl_cfg_init(&cfg);
+    char err[128];
+
+    CHECK(cjsonl_parse_pred(&cfg, "env=prod", err, sizeof(err)));
+    CHECK(cjsonl_parse_pred(&cfg, "status==200", err, sizeof(err)));
+    CHECK(cjsonl_parse_pred(&cfg, "level!=debug", err, sizeof(err)));
+    CHECK(cjsonl_parse_pred(&cfg, "metrics.latency_ms>10.5", err, sizeof(err)));
+    CHECK(cjsonl_parse_pred(&cfg, "metrics.latency_ms<=100", err, sizeof(err)));
+    CHECK(cjsonl_parse_pred(&cfg, "msg~timeout", err, sizeof(err)));
+    CHECK(cjsonl_parse_pred(&cfg, "msg!~healthcheck", err, sizeof(err)));
+    CHECK(cjsonl_parse_pred(&cfg, "user.id?", err, sizeof(err)));
+
+    const char *match_line =
+        "{\"env\":\"prod\",\"status\":200.0,\"level\":\"error\","
+        "\"metrics\":{\"latency_ms\":55.25},\"msg\":\"upstream timeout error\","
+        "\"user\":{\"id\":42}}";
+    const char *fail_num =
+        "{\"env\":\"prod\",\"status\":200,\"level\":\"error\","
+        "\"metrics\":{\"latency_ms\":10.5},\"msg\":\"upstream timeout\",\"user\":{\"id\":42}}";
+    const char *fail_not_contains =
+        "{\"env\":\"prod\",\"status\":200,\"level\":\"error\","
+        "\"metrics\":{\"latency_ms\":50},\"msg\":\"healthcheck timeout\",\"user\":{\"id\":42}}";
+    const char *fail_exists_null =
+        "{\"env\":\"prod\",\"status\":200,\"level\":\"error\","
+        "\"metrics\":{\"latency_ms\":50},\"msg\":\"timeout\",\"user\":{\"id\":null}}";
+    // Escaped unicode spelling "prod": \u0070rod
+    const char *escaped_match =
+        "{\"env\":\"\\u0070rod\",\"status\":200,\"level\":\"warn\","
+        "\"metrics\":{\"latency_ms\":20},\"msg\":\"timeout\",\"user\":{\"id\":1}}";
+
+    cjsonl_row_t row;
+
+    CHECK(cjsonl_line_prefilter(&cfg, match_line, strlen(match_line)));
+    cjsonl_extract_line(&cfg.plan, match_line, strlen(match_line), &row);
+    CHECK(cjsonl_eval_row(&cfg, &row));
+
+    cjsonl_extract_line(&cfg.plan, fail_num, strlen(fail_num), &row);
+    CHECK(!cjsonl_eval_row(&cfg, &row));
+
+    cjsonl_extract_line(&cfg.plan, fail_not_contains, strlen(fail_not_contains), &row);
+    CHECK(!cjsonl_eval_row(&cfg, &row));
+
+    cjsonl_extract_line(&cfg.plan, fail_exists_null, strlen(fail_exists_null), &row);
+    CHECK(!cjsonl_eval_row(&cfg, &row));
+
+    // Prefilter MUST NOT reject when line has backslash escapes
+    CHECK(cjsonl_line_prefilter(&cfg, escaped_match, strlen(escaped_match)));
+    cjsonl_extract_line(&cfg.plan, escaped_match, strlen(escaped_match), &row);
+    CHECK(cjsonl_eval_row(&cfg, &row));
+
+    // Invalid predicate expressions
+    CHECK(!cjsonl_parse_pred(&cfg, "nofieldop", err, sizeof(err)));
+    CHECK(!cjsonl_parse_pred(&cfg, "latency>notanumber", err, sizeof(err)));
+
+    cjsonl_cfg_destroy(&cfg);
+}
+
+static void test_timestamps(void) {
+    int64_t t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0;
+
+    // 2026-04-12T10:00:00Z == 1775988000s
+    CHECK(cjsonl_parse_ts_ns("2026-04-12T10:00:00Z", 20, &t1));
+    CHECK(cjsonl_parse_ts_ns("1775988000", 10, &t2));
+    CHECK(cjsonl_parse_ts_ns("1775988000000", 13, &t3));
+    CHECK(cjsonl_parse_ts_ns("2026-04-12T12:00:00+02:00", 25, &t4));
+    CHECK(cjsonl_parse_ts_ns("2026-04-12T10:00:00.500Z", 24, &t5));
+
+    CHECK(t1 == t2);
+    CHECK(t1 == t3);
+    CHECK(t1 == t4);
+    CHECK(t5 - t1 == 500000000LL);
+
+    // Auto-detect ts / timestamp / time / @timestamp
+    cjsonl_cfg_t cfg;
+    cjsonl_cfg_init(&cfg);
+    cfg.has_since = true;
+    cfg.has_until = true;
+    cfg.since_ns = t1;
+    cfg.until_ns = t1 + 60LL * 1000000000LL;
+    CHECK(cjsonl_plan_enable_auto_ts(&cfg.plan));
+
+    const char *l_ts = "{\"ts\":\"2026-04-12T10:00:30Z\",\"v\":1}";
+    const char *l_timestamp = "{\"timestamp\":1775988045000,\"v\":2}";
+    const char *l_at_ts = "{\"@timestamp\":\"2026-04-12T10:01:00Z\",\"v\":3}";
+    const char *l_early = "{\"time\":\"2026-04-12T09:59:59Z\",\"v\":4}";
+    const char *l_late = "{\"ts\":1775988061,\"v\":5}";
+
+    cjsonl_row_t row;
+    cjsonl_extract_line(&cfg.plan, l_ts, strlen(l_ts), &row);
+    CHECK(cjsonl_eval_row(&cfg, &row));
+    cjsonl_extract_line(&cfg.plan, l_timestamp, strlen(l_timestamp), &row);
+    CHECK(cjsonl_eval_row(&cfg, &row));
+    cjsonl_extract_line(&cfg.plan, l_at_ts, strlen(l_at_ts), &row);
+    CHECK(cjsonl_eval_row(&cfg, &row));
+    cjsonl_extract_line(&cfg.plan, l_early, strlen(l_early), &row);
+    CHECK(!cjsonl_eval_row(&cfg, &row));
+    cjsonl_extract_line(&cfg.plan, l_late, strlen(l_late), &row);
+    CHECK(!cjsonl_eval_row(&cfg, &row));
+
+    cjsonl_cfg_destroy(&cfg);
+}
+
+static void test_exact_percentiles(void) {
+    // 1..1000 exact R-7 linear interpolation
+    double a[1000];
+    for (size_t i = 0; i < 1000u; ++i) {
+        a[i] = (double)(1000u - i);  // reverse sorted
+    }
+    cjsonl_stats_t st;
+    cjsonl_compute_stats(a, 1000u, &st);
+    CHECK(st.count == 1000u);
+    CHECK_NEAR(st.min, 1.0, 1e-12);
+    CHECK_NEAR(st.max, 1000.0, 1e-12);
+    CHECK_NEAR(st.mean, 500.5, 1e-12);
+    CHECK_NEAR(st.p50, 500.5, 1e-9);
+    CHECK_NEAR(st.p90, 900.1, 1e-9);
+    CHECK_NEAR(st.p95, 950.05, 1e-9);
+    CHECK_NEAR(st.p99, 990.01, 1e-9);
+    CHECK_NEAR(st.p999, 999.001, 1e-9);
+
+    // All-equal adversarial input (tests 3-way partition)
+    double eq[5000];
+    for (size_t i = 0; i < 5000u; ++i) eq[i] = 7.25;
+    cjsonl_compute_stats(eq, 5000u, &st);
+    CHECK(st.count == 5000u);
+    CHECK_NEAR(st.stddev, 0.0, 1e-12);
+    CHECK_NEAR(st.p50, 7.25, 1e-12);
+    CHECK_NEAR(st.p999, 7.25, 1e-12);
+
+    // 50,000 pseudo-random samples vs full qsort reference
+    constexpr size_t N = 50000u;
+    double *r1 = (double *)malloc(N * sizeof(double));
+    double *r2 = (double *)malloc(N * sizeof(double));
+    CHECK(r1 != nullptr && r2 != nullptr);
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    for (size_t i = 0; i < N; ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        double v = (double)((rng * 0x2545F4914F6CDD1DULL) % 1000000ULL) / 100.0;
+        r1[i] = v;
+        r2[i] = v;
+    }
+
+    qsort(r2, N, sizeof(double), cmp_double_ref);
+    cjsonl_compute_stats(r1, N, &st);
+    CHECK(st.count == N);
+    CHECK_NEAR(st.min, r2[0], 1e-12);
+    CHECK_NEAR(st.max, r2[N - 1u], 1e-12);
+    CHECK_NEAR(st.p50, ref_percentile(r2, N, 0.50), 1e-9);
+    CHECK_NEAR(st.p90, ref_percentile(r2, N, 0.90), 1e-9);
+    CHECK_NEAR(st.p95, ref_percentile(r2, N, 0.95), 1e-9);
+    CHECK_NEAR(st.p99, ref_percentile(r2, N, 0.99), 1e-9);
+    CHECK_NEAR(st.p999, ref_percentile(r2, N, 0.999), 1e-9);
+
+    free(r1);
+    free(r2);
+}
+
+static void test_robin_hood_groupby(void) {
+    cjsonl_ht_t ht1, ht2;
+    cjsonl_ht_init(&ht1, true);
+    cjsonl_ht_init(&ht2, true);
+
+    for (int i = 1; i <= 100; ++i) {
+        CHECK(cjsonl_ht_add_sample(&ht1, "api", 3, (double)i));
+        CHECK(cjsonl_ht_add_sample(&ht2, "api", 3, (double)(i + 100)));
+        CHECK(cjsonl_ht_add_sample(&ht1, "db", 2, (double)i * 5.0));
+    }
+    for (int i = 0; i < 200; ++i) {
+        char key[32];
+        int klen = snprintf(key, sizeof(key), "svc-%03d", i);
+        CHECK(cjsonl_ht_add_sample(&ht2, key, (size_t)klen, (double)i * 0.5));
+    }
+
+    CHECK(cjsonl_ht_merge(&ht1, &ht2));
+    size_t n = 0;
+    cjsonl_group_result_t *rows = cjsonl_ht_finalize(&ht1, true, &n);
+    CHECK(n == 202u);
+    CHECK(rows != nullptr);
+    // "db" has highest p99 (~495.05), followed by "api" (~198.01)
+    CHECK(rows[0].group_len == 2u && memcmp(rows[0].group, "db", 2) == 0);
+    CHECK(rows[0].count == 100u);
+    CHECK_NEAR(rows[0].stats.p99, 495.05, 1e-6);
+    CHECK(rows[1].group_len == 3u && memcmp(rows[1].group, "api", 3) == 0);
+    CHECK(rows[1].count == 200u);
+    CHECK_NEAR(rows[1].stats.p50, 100.5, 1e-6);
+
+    free(rows);
+    cjsonl_ht_destroy(&ht1);
+    cjsonl_ht_destroy(&ht2);
+}
+
+static void test_cli_modes_and_slicing(void) {
+    char tmpl[] = "/tmp/cjsonl_small_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+
+    const char *sample =
+        "{\"ts\":\"2026-04-12T10:00:01Z\",\"svc\":\"auth\",\"metrics\":{\"lat\":10},\"msg\":\"ok\"}\n"
+        "{\"ts\":\"2026-04-12T10:00:02Z\",\"svc\":\"pay\",\"metrics\":{\"lat\":50},\"msg\":\"slow\"}\n"
+        "{\"ts\":\"2026-04-12T10:00:03Z\",\"svc\":\"auth\",\"metrics\":{\"lat\":20},\"msg\":\"ok\"}\n"
+        "{\"ts\":\"2026-04-12T10:00:04Z\",\"svc\":\"pay\",\"metrics\":{\"lat\":80},\"msg\":\"slow\"}\n"
+        "{\"ts\":\"2026-04-12T10:00:05Z\",\"svc\":\"auth\",\"metrics\":{\"lat\":30},\"msg\":\"ok\"}\n";
+    CHECK(ag_write_all_fd(fd, sample, strlen(sample)));
+    close(fd);
+
+    const char *paths[1] = {tmpl};
+    char err[128];
+
+    // 1. --fields JSON + --head 2
+    {
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        cfg.field_names[0] = "svc";
+        cfg.field_slots[0] = cjsonl_plan_add_path(&cfg.plan, "svc", false);
+        cfg.field_names[1] = "metrics.lat";
+        cfg.field_slots[1] = cjsonl_plan_add_path(&cfg.plan, "metrics.lat", false);
+        cfg.field_count = 2u;
+        cfg.has_head = true;
+        cfg.head_n = 2u;
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+        const char *exp = "{\"svc\":\"auth\",\"metrics.lat\":10}\n"
+                          "{\"svc\":\"pay\",\"metrics.lat\":50}\n";
+        CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+        ag_buf_destroy(&out);
+        cjsonl_cfg_destroy(&cfg);
+    }
+
+    // 2. --fields TSV + --tail 2
+    {
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        cfg.field_names[0] = "svc";
+        cfg.field_slots[0] = cjsonl_plan_add_path(&cfg.plan, "svc", false);
+        cfg.field_names[1] = "metrics.lat";
+        cfg.field_slots[1] = cjsonl_plan_add_path(&cfg.plan, "metrics.lat", false);
+        cfg.field_count = 2u;
+        cfg.out_fmt = CJSONL_OUT_TSV;
+        cfg.has_tail = true;
+        cfg.tail_n = 2u;
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+        const char *exp = "pay\t80\nauth\t30\n";
+        CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+        ag_buf_destroy(&out);
+        cjsonl_cfg_destroy(&cfg);
+    }
+
+    // 3. --count --json with --since & --where
+    {
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        cfg.mode = CJSONL_MODE_COUNT;
+        cfg.json_output = true;
+        CHECK(cjsonl_parse_pred(&cfg, "svc=auth", err, sizeof(err)));
+        CHECK(cjsonl_parse_ts_ns("2026-04-12T10:00:02Z", 20, &cfg.since_ns));
+        cfg.has_since = true;
+        CHECK(cjsonl_plan_enable_auto_ts(&cfg.plan));
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+        const char *exp = "{\"count\":2}\n";
+        CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+        ag_buf_destroy(&out);
+        cjsonl_cfg_destroy(&cfg);
+    }
+
+    // 4. --group-by svc --stats metrics.lat --json
+    {
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        cfg.mode = CJSONL_MODE_STATS;
+        cfg.json_output = true;
+        cfg.stats_field = "metrics.lat";
+        cfg.stats_slot = cjsonl_plan_add_path(&cfg.plan, "metrics.lat", false);
+        cfg.group_field = "svc";
+        cfg.group_slot = cjsonl_plan_add_path(&cfg.plan, "svc", false);
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+        CHECK(strstr(out.data, "\"group\":\"pay\",\"count\":2") != nullptr);
+        CHECK(strstr(out.data, "\"group\":\"auth\",\"count\":3") != nullptr);
+        // pay has higher p99 than auth, so pay must come first
+        CHECK(strstr(out.data, "\"pay\"") < strstr(out.data, "\"auth\""));
+        ag_buf_destroy(&out);
+        cjsonl_cfg_destroy(&cfg);
+    }
+
+    unlink(tmpl);
+}
+
+static void test_parallel_pread_large_file(void) {
+    // Generate > 5 MiB NDJSON file to exercise parallel pread() (>= 4 MiB threshold)
+    char tmpl[] = "/tmp/cjsonl_big_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+
+    static const char *const k_svcs[4] = {"api", "auth", "billing", "search"};
+    ag_buf_t gen;
+    ag_buf_init(&gen);
+    constexpr size_t NLINES = 55000u;  // ~5.5 MiB
+    char line[256];
+    for (size_t i = 0; i < NLINES; ++i) {
+        const char *svc = k_svcs[i & 3u];
+        int status = ((i % 10u) == 0u) ? 500 : 200;
+        double lat = (double)((i * 37u) % 1000u) + 0.5;
+        int n = snprintf(line, sizeof(line),
+                         "{\"id\":%zu,\"ts\":%llu,\"service\":\"%s\",\"status\":%d,"
+                         "\"metrics\":{\"latency_ms\":%.1f},\"msg\":\"req-%zu-payload-pad\"}\n",
+                         i, (unsigned long long)(1775988000ULL + i), svc, status, lat, i);
+        CHECK(n > 0);
+        CHECK(ag_buf_append(&gen, line, (size_t)n));
+    }
+    CHECK(gen.len >= CJSONL_PARALLEL_THRESHOLD);
+    CHECK(ag_write_all_fd(fd, gen.data, gen.len));
+    close(fd);
+    ag_buf_destroy(&gen);
+
+    const char *paths[1] = {tmpl};
+    char err[128];
+
+    // 1. Parallel --count vs serial --count
+    {
+        ag_buf_t out1, out4;
+        ag_buf_init(&out1);
+        ag_buf_init(&out4);
+        for (int pass = 0; pass < 2; ++pass) {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_COUNT;
+            cfg.threads = (pass == 0) ? 1u : 4u;
+            CHECK(cjsonl_parse_pred(&cfg, "status=500", err, sizeof(err)));
+            CHECK(cjsonl_parse_pred(&cfg, "metrics.latency_ms>=500", err, sizeof(err)));
+            CHECK(run_capture(&cfg, paths, 1, pass == 0 ? &out1 : &out4) == 0);
+            cjsonl_cfg_destroy(&cfg);
+        }
+        CHECK(out1.len > 0 && out1.len == out4.len && memcmp(out1.data, out4.data, out1.len) == 0);
+        ag_buf_destroy(&out1);
+        ag_buf_destroy(&out4);
+    }
+
+    // 2. Parallel --group-by + --stats --json vs serial
+    {
+        ag_buf_t out1, out4;
+        ag_buf_init(&out1);
+        ag_buf_init(&out4);
+        for (int pass = 0; pass < 2; ++pass) {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_STATS;
+            cfg.json_output = true;
+            cfg.threads = (pass == 0) ? 1u : 4u;
+            cfg.stats_field = "metrics.latency_ms";
+            cfg.stats_slot = cjsonl_plan_add_path(&cfg.plan, "metrics.latency_ms", false);
+            cfg.group_field = "service";
+            cfg.group_slot = cjsonl_plan_add_path(&cfg.plan, "service", false);
+            CHECK(run_capture(&cfg, paths, 1, pass == 0 ? &out1 : &out4) == 0);
+            cjsonl_cfg_destroy(&cfg);
+        }
+        CHECK(out1.len > 0 && out1.len == out4.len && memcmp(out1.data, out4.data, out1.len) == 0);
+        ag_buf_destroy(&out1);
+        ag_buf_destroy(&out4);
+    }
+
+    // 3. Parallel order-preserving slice + projection vs serial
+    {
+        ag_buf_t out1, out4;
+        ag_buf_init(&out1);
+        ag_buf_init(&out4);
+        for (int pass = 0; pass < 2; ++pass) {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_SLICE;
+            cfg.threads = (pass == 0) ? 1u : 4u;
+            CHECK(cjsonl_parse_pred(&cfg, "status=500", err, sizeof(err)));
+            cfg.field_names[0] = "id";
+            cfg.field_slots[0] = cjsonl_plan_add_path(&cfg.plan, "id", false);
+            cfg.field_names[1] = "service";
+            cfg.field_slots[1] = cjsonl_plan_add_path(&cfg.plan, "service", false);
+            cfg.field_count = 2u;
+            cfg.out_fmt = CJSONL_OUT_TSV;
+            CHECK(run_capture(&cfg, paths, 1, pass == 0 ? &out1 : &out4) == 0);
+            cjsonl_cfg_destroy(&cfg);
+        }
+        CHECK(out1.len > 0 && out1.len == out4.len && memcmp(out1.data, out4.data, out1.len) == 0);
+        ag_buf_destroy(&out1);
+        ag_buf_destroy(&out4);
+    }
+
+    // 4. Parallel --tail 25 vs serial --tail 25
+    {
+        ag_buf_t out1, out4;
+        ag_buf_init(&out1);
+        ag_buf_init(&out4);
+        for (int pass = 0; pass < 2; ++pass) {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_SLICE;
+            cfg.threads = (pass == 0) ? 1u : 4u;
+            CHECK(cjsonl_parse_pred(&cfg, "service=billing", err, sizeof(err)));
+            cfg.has_tail = true;
+            cfg.tail_n = 25u;
+            CHECK(run_capture(&cfg, paths, 1, pass == 0 ? &out1 : &out4) == 0);
+            cjsonl_cfg_destroy(&cfg);
+        }
+        CHECK(out1.len > 0 && out1.len == out4.len && memcmp(out1.data, out4.data, out1.len) == 0);
+        ag_buf_destroy(&out1);
+        ag_buf_destroy(&out4);
+    }
+
+    unlink(tmpl);
+}
+
+int main(void) {
+    test_zero_dom_extract();
+    test_predicates();
+    test_timestamps();
+    test_exact_percentiles();
+    test_robin_hood_groupby();
+    test_cli_modes_and_slicing();
+    test_parallel_pread_large_file();
+
+    printf("cjsonl_tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
