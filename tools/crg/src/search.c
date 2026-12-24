@@ -22,12 +22,13 @@
 #include <sys/sysctl.h>
 #endif
 
-constexpr size_t CRG_READ_INIT_CAP = 65536;                // 64 KiB zero-fstat fast read buffer
-constexpr size_t CRG_READ_MAX_PERSISTENT_CAP = 256 * 1024; // 256 KiB cap on persistent worker read_buf
-constexpr size_t CRG_MMAP_THRESHOLD = 256 * 1024;          // 256 KiB auto-mmap threshold
-constexpr size_t CRG_HUGE_FILE_THRESHOLD = 8 * 1024 * 1024; // 8 MiB parallel single-file threshold
+constexpr size_t CRG_READ_INIT_CAP = 65536;                 // 64 KiB zero-fstat fast read buffer
+constexpr size_t CRG_READ_MAX_PERSISTENT_CAP = 256 * 1024;  // 256 KiB cap on persistent worker read_buf
+constexpr size_t CRG_MMAP_THRESHOLD = 256 * 1024;           // 256 KiB auto-mmap threshold
+constexpr size_t CRG_HUGE_FILE_THRESHOLD = 4 * 1024 * 1024; // 4 MiB parallel single-file threshold
 constexpr size_t CRG_HUGE_CHUNK_TARGET = 2 * 1024 * 1024;   // 2 MiB target chunk size
-constexpr uint32_t CRG_HUGE_MAX_THREADS = 16;               // max threads for parallel single-file
+constexpr size_t CRG_HUGE_PREAD_BUF = 256 * 1024;           // 256 KiB per-thread L2-resident pread buffer
+constexpr uint32_t CRG_HUGE_MAX_THREADS = 12;               // max threads for parallel single-file (optimal BW/RSS)
 constexpr size_t CRG_BINARY_CHECK_LEN = 8192;              // 8 KiB SIMD NUL scan prefix (fast skip)
 constexpr size_t CRG_BINARY_CHUNK_SIZE = 65536;            // 64 KiB chunk matching ripgrep buffer
 constexpr size_t CRG_STREAM_FLUSH_SIZE = 4 * 1024 * 1024;  // 4 MiB streaming threshold for pipes
@@ -1874,18 +1875,23 @@ void crg_search_fd(const crg_config_t *cfg, const crg_pattern_t *pat, crg_output
 }
 
 // -----------------------------------------------------------------------------
-// Parallel single-huge-file search (>= 8 MiB explicit file)
+// Parallel single-huge-file pread() search (>= 4 MiB explicit regular file)
+// Zero mmap / zero page-table churn / <8 MiB RSS across worker threads!
 // -----------------------------------------------------------------------------
 
 typedef struct crg_huge_ctx crg_huge_ctx_t;
 
 typedef struct {
-    alignas(CRG_CACHE_LINE) size_t start;
-    size_t end;
+    alignas(CRG_CACHE_LINE) size_t raw_start;
+    size_t raw_end;
+    size_t eff_start;
+    size_t eff_end;
     uint64_t nl_count;
     uint64_t base_line_no;
     uint64_t matched_lines;
     uint64_t total_matches;
+    bool io_error;
+    int io_errno;
     crg_search_worker_t *sw;
     crg_search_worker_t own_sw;
     crg_huge_ctx_t *hctx;
@@ -1895,7 +1901,9 @@ typedef struct {
 struct crg_huge_ctx {
     const crg_config_t *cfg;
     const crg_pattern_t *pat;
-    const char *buf;
+    int fd;
+    size_t fsize;
+    size_t data_offset; // 3 if UTF-8 BOM skipped, else 0
     const char *display_path;
     size_t display_len;
     uint32_t num_chunks;
@@ -1918,7 +1926,7 @@ struct crg_huge_ctx {
 static bool can_parallel_huge_file(const crg_config_t *cfg, const crg_pattern_t *pat, size_t fsize,
                                    bool is_explicit) {
     return is_explicit && cfg->path_count == 1 && cfg->threads != 1 &&
-           fsize >= CRG_HUGE_FILE_THRESHOLD && cfg->mmap_mode != CRG_MMAP_NEVER &&
+           fsize >= CRG_HUGE_FILE_THRESHOLD && cfg->mmap_mode != CRG_MMAP_ALWAYS &&
            !cfg->multiline && !crg_pattern_is_multiline(pat) && !cfg->has_max_count &&
            cfg->max_count == 0 && !cfg->stop_on_nonmatch && !cfg->null_data && !cfg->json_output &&
            cfg->before_ctx == 0 && cfg->after_ctx == 0 && !cfg->files_without_match &&
@@ -1964,16 +1972,35 @@ static uint32_t huge_file_thread_count(const crg_config_t *cfg, size_t len) {
     return (uint32_t)by_size;
 }
 
-static void search_chunk_line_by_line(const crg_config_t *cfg, const crg_pattern_t *pat,
+static ssize_t pread_all_at(int fd, char *buf, size_t want, size_t off) {
+    size_t got = 0;
+    while (got < want) {
+        ssize_t n = pread(fd, buf + got, want - got, (off_t)(off + got));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    return (ssize_t)got;
+}
+
+static void search_block_line_by_line(const crg_config_t *cfg, const crg_pattern_t *pat,
                                       crg_search_worker_t *sw, const char *buf, size_t len,
                                       const char *display_path, size_t display_len,
-                                      uint64_t base_line_no, uint64_t base_byte_off,
+                                      uint64_t *cur_line_no_io, uint64_t base_byte_off,
                                       bool emit_lines, bool effective_count_matches,
                                       bool track_stats, _Atomic uint8_t *local_stop,
-                                      uint64_t *out_matched_lines, uint64_t *out_total_matches) {
+                                      uint64_t *io_matched_lines, uint64_t *io_total_matches) {
     const bool need_all_spans = !cfg->invert_match &&
                                 (cfg->use_color || cfg->only_matching || cfg->vimgrep ||
                                  effective_count_matches || track_stats);
+    uint64_t cur_line_no = *cur_line_no_io;
     crg_emit_state_t st = {
         .emit_lines = emit_lines,
         .emit_heading = false,
@@ -1982,7 +2009,7 @@ static void search_chunk_line_by_line(const crg_config_t *cfg, const crg_pattern
         .has_context = false,
         .last_emitted_end = 0,
         .after_pos = 0,
-        .after_line_no = base_line_no,
+        .after_line_no = cur_line_no,
         .pending_after = 0,
         .base_byte_off = base_byte_off,
         .display_path = display_path,
@@ -1991,10 +2018,8 @@ static void search_chunk_line_by_line(const crg_config_t *cfg, const crg_pattern
         .line_delim = '\n',
     };
 
-    crg_buf_reset(&sw->out_buf);
     uint64_t matched_lines = 0;
     uint64_t total_matches = 0;
-    uint64_t cur_line_no = base_line_no;
     size_t pos = 0;
 
     while (pos < len) {
@@ -2051,20 +2076,22 @@ static void search_chunk_line_by_line(const crg_config_t *cfg, const crg_pattern
         cur_line_no++;
     }
 
-    *out_matched_lines = matched_lines;
-    *out_total_matches = total_matches;
+    *cur_line_no_io = cur_line_no;
+    *io_matched_lines += matched_lines;
+    *io_total_matches += total_matches;
 }
 
-static void search_chunk_single_line(const crg_config_t *cfg, const crg_pattern_t *pat,
+static void search_block_single_line(const crg_config_t *cfg, const crg_pattern_t *pat,
                                      crg_search_worker_t *sw, const char *buf, size_t len,
                                      const char *display_path, size_t display_len,
-                                     uint64_t base_line_no, uint64_t base_byte_off,
+                                     uint64_t *cur_line_no_io, uint64_t base_byte_off,
                                      bool emit_lines, bool need_line_no,
                                      bool effective_count_matches, bool track_stats,
-                                     _Atomic uint8_t *local_stop, uint64_t *out_matched_lines,
-                                     uint64_t *out_total_matches) {
+                                     _Atomic uint8_t *local_stop, uint64_t *io_matched_lines,
+                                     uint64_t *io_total_matches) {
     const bool need_all_spans = cfg->use_color || cfg->only_matching || cfg->vimgrep ||
                                 effective_count_matches || track_stats;
+    uint64_t cur_line_no = *cur_line_no_io;
 
     crg_emit_state_t st = {
         .emit_lines = emit_lines,
@@ -2074,7 +2101,7 @@ static void search_chunk_single_line(const crg_config_t *cfg, const crg_pattern_
         .has_context = false,
         .last_emitted_end = 0,
         .after_pos = 0,
-        .after_line_no = base_line_no,
+        .after_line_no = cur_line_no,
         .pending_after = 0,
         .base_byte_off = base_byte_off,
         .display_path = display_path,
@@ -2083,11 +2110,8 @@ static void search_chunk_single_line(const crg_config_t *cfg, const crg_pattern_
         .line_delim = '\n',
     };
 
-    crg_buf_reset(&sw->out_buf);
-
     size_t pos = 0;
     size_t last_counted_pos = 0;
-    uint64_t cur_line_no = base_line_no;
     uint64_t matched_lines = 0;
     uint64_t total_matches = 0;
     crg_match_span_t sp;
@@ -2160,39 +2184,42 @@ static void search_chunk_single_line(const crg_config_t *cfg, const crg_pattern_
         pos = next_pos;
     }
 
-    *out_matched_lines = matched_lines;
-    *out_total_matches = total_matches;
+    if (need_line_no && last_counted_pos < len) {
+        cur_line_no += crg_simd_count_nl(buf + last_counted_pos, len - last_counted_pos);
+    }
+
+    *cur_line_no_io = cur_line_no;
+    *io_matched_lines += matched_lines;
+    *io_total_matches += total_matches;
 }
 
-static void huge_chunk_phase2(crg_huge_chunk_t *c) {
+static void huge_process_block(crg_huge_chunk_t *c, const char *block, size_t block_len,
+                               size_t block_file_off, uint64_t *cur_line_no_io) {
     crg_huge_ctx_t *hctx = c->hctx;
     const crg_config_t *cfg = hctx->cfg;
     const crg_pattern_t *pat = hctx->pat;
-    const char *cbuf = hctx->buf + c->start;
-    size_t clen = c->end - c->start;
 
-    if (CRG_UNLIKELY(atomic_load_explicit(&hctx->local_stop, memory_order_relaxed) != 0 ||
-                     atomic_load_explicit(hctx->ext_stop, memory_order_relaxed) != 0)) {
+    if (block_len == 0) {
         return;
     }
 
     if (hctx->stop_on_first_match) {
         if (cfg->invert_match) {
             size_t pos = 0;
-            while (pos < clen) {
+            while (pos < block_len) {
                 if (CRG_UNLIKELY(atomic_load_explicit(&hctx->local_stop, memory_order_relaxed) !=
                                  0)) {
                     return;
                 }
-                const char *nl = crg_simd_memchr(cbuf + pos, '\n', clen - pos);
-                size_t raw_end = (nl != nullptr) ? (size_t)(nl - cbuf) : clen;
-                size_t next_pos = (nl != nullptr) ? (raw_end + 1) : clen;
+                const char *nl = crg_simd_memchr(block + pos, '\n', block_len - pos);
+                size_t raw_end = (nl != nullptr) ? (size_t)(nl - block) : block_len;
+                size_t next_pos = (nl != nullptr) ? (raw_end + 1) : block_len;
                 size_t line_len = raw_end - pos;
-                if (line_len > 0 && cbuf[pos + line_len - 1] == '\r') {
+                if (line_len > 0 && block[pos + line_len - 1] == '\r') {
                     line_len--;
                 }
                 crg_match_span_t sp;
-                if (!crg_pattern_find_in_line_ex(pat, c->sw->pat_scratch, cbuf + pos, line_len, 0,
+                if (!crg_pattern_find_in_line_ex(pat, c->sw->pat_scratch, block + pos, line_len, 0,
                                                  cfg->crlf, false, &sp)) {
                     c->matched_lines = 1;
                     c->total_matches = 1;
@@ -2203,8 +2230,8 @@ static void huge_chunk_phase2(crg_huge_chunk_t *c) {
             }
         } else {
             crg_match_span_t sp;
-            if (crg_pattern_find_next_ex(pat, c->sw->pat_scratch, cbuf, clen, 0, cfg->crlf, false,
-                                         &sp)) {
+            if (crg_pattern_find_next_ex(pat, c->sw->pat_scratch, block, block_len, 0, cfg->crlf,
+                                         false, &sp)) {
                 c->matched_lines = 1;
                 c->total_matches = 1;
                 atomic_store_explicit(&hctx->local_stop, 1, memory_order_relaxed);
@@ -2217,33 +2244,339 @@ static void huge_chunk_phase2(crg_huge_chunk_t *c) {
         uint64_t count = 0;
         size_t pos = 0;
         crg_match_span_t sp;
-        while (pos < clen &&
-               crg_pattern_find_next_ex(pat, c->sw->pat_scratch, cbuf, clen, pos, cfg->crlf, false,
-                                        &sp)) {
+        while (pos < block_len &&
+               crg_pattern_find_next_ex(pat, c->sw->pat_scratch, block, block_len, pos, cfg->crlf,
+                                        false, &sp)) {
             count++;
-            const char *nl = crg_simd_memchr(cbuf + sp.end, '\n', clen - sp.end);
+            const char *nl = crg_simd_memchr(block + sp.end, '\n', block_len - sp.end);
             if (nl == nullptr) {
                 break;
             }
-            pos = (size_t)(nl - cbuf) + 1;
+            pos = (size_t)(nl - block) + 1;
         }
-        c->matched_lines = count;
-        c->total_matches = count;
+        c->matched_lines += count;
+        c->total_matches += count;
         return;
     }
 
+    uint64_t base_byte_off = (uint64_t)(block_file_off - hctx->data_offset);
+
     if (cfg->invert_match || cfg->passthru) {
-        search_chunk_line_by_line(cfg, pat, c->sw, cbuf, clen, hctx->display_path,
-                                  hctx->display_len, c->base_line_no, (uint64_t)c->start,
+        search_block_line_by_line(cfg, pat, c->sw, block, block_len, hctx->display_path,
+                                  hctx->display_len, cur_line_no_io, base_byte_off,
                                   hctx->emit_lines, hctx->effective_count_matches, cfg->stats,
                                   &hctx->local_stop, &c->matched_lines, &c->total_matches);
         return;
     }
 
-    search_chunk_single_line(cfg, pat, c->sw, cbuf, clen, hctx->display_path, hctx->display_len,
-                             c->base_line_no, (uint64_t)c->start, hctx->emit_lines,
+    search_block_single_line(cfg, pat, c->sw, block, block_len, hctx->display_path,
+                             hctx->display_len, cur_line_no_io, base_byte_off, hctx->emit_lines,
                              hctx->need_line_no, hctx->effective_count_matches, cfg->stats,
                              &hctx->local_stop, &c->matched_lines, &c->total_matches);
+}
+
+// Grow per-thread streaming buffer when a single line exceeds current capacity.
+static bool huge_grow_pbuf(char **buf_io, size_t *cap_io) {
+    size_t ncap = 0;
+    if (ckd_mul(&ncap, *cap_io, (size_t)2)) {
+        return false;
+    }
+    char *nb = (char *)realloc(*buf_io, ncap);
+    if (CRG_UNLIKELY(nb == nullptr)) {
+        return false;
+    }
+    *buf_io = nb;
+    *cap_io = ncap;
+    return true;
+}
+
+// Compute exact newline-aligned [eff_start, eff_end) for chunk `c` and optionally count newlines
+// (Phase 1 when need_line_no is true) using only bounded pread() reads.
+static void huge_chunk_phase1_count(crg_huge_chunk_t *c, char *pbuf, size_t pbuf_cap) {
+    crg_huge_ctx_t *hctx = c->hctx;
+    const int fd = hctx->fd;
+    const size_t fsize = hctx->fsize;
+
+    // 1. Determine eff_start
+    size_t eff_start = hctx->data_offset;
+    size_t carry = 0;
+    size_t file_pos = eff_start;
+    if (c->idx > 0) {
+        size_t scan = c->raw_start - 1u;
+        eff_start = fsize;
+        while (scan < fsize) {
+            size_t want = fsize - scan;
+            if (want > pbuf_cap) {
+                want = pbuf_cap;
+            }
+            ssize_t got = pread_all_at(fd, pbuf, want, scan);
+            if (got <= 0) {
+                if (got < 0) {
+                    c->io_error = true;
+                    c->io_errno = errno;
+                }
+                break;
+            }
+            const char *nl = crg_simd_memchr(pbuf, '\n', (size_t)got);
+            if (nl != nullptr) {
+                size_t nl_off = (size_t)(nl - pbuf);
+                eff_start = scan + nl_off + 1u;
+                carry = (size_t)got - (nl_off + 1u);
+                if (carry > 0) {
+                    memmove(pbuf, pbuf + nl_off + 1u, carry);
+                }
+                file_pos = scan + (size_t)got;
+                break;
+            }
+            scan += (size_t)got;
+        }
+    }
+
+    c->eff_start = eff_start;
+    if (eff_start >= c->raw_end || eff_start >= fsize) {
+        c->eff_end = eff_start;
+        c->nl_count = 0;
+        return;
+    }
+
+    // 2. Stream [eff_start, eff_end) counting newlines (only needed for chunks 0 .. N-2)
+    uint64_t nl_count = 0;
+    size_t block_off = eff_start;
+    size_t buf_len = carry;
+    const bool is_last = (c->idx + 1u >= hctx->num_chunks);
+
+    for (;;) {
+        if (buf_len == 0) {
+            if (file_pos >= fsize) {
+                c->eff_end = fsize;
+                break;
+            }
+            size_t want = fsize - file_pos;
+            if (want > pbuf_cap) {
+                want = pbuf_cap;
+            }
+            ssize_t got = pread_all_at(fd, pbuf, want, file_pos);
+            if (got <= 0) {
+                if (got < 0) {
+                    c->io_error = true;
+                    c->io_errno = errno;
+                }
+                c->eff_end = file_pos;
+                break;
+            }
+            buf_len = (size_t)got;
+            file_pos += (size_t)got;
+        }
+
+        if (!is_last && block_off + buf_len >= c->raw_end) {
+            size_t cut_min = (block_off < c->raw_end) ? ((c->raw_end - 1u) - block_off) : 0u;
+            const char *nl = crg_simd_memchr(pbuf + cut_min, '\n', buf_len - cut_min);
+            if (nl != nullptr) {
+                size_t proc_len = (size_t)(nl - pbuf) + 1u;
+                nl_count += crg_simd_count_nl(pbuf, proc_len);
+                c->eff_end = block_off + proc_len;
+                break;
+            }
+            // Crossing line continues past current buffer
+            nl_count += crg_simd_count_nl(pbuf, buf_len);
+            block_off += buf_len;
+            buf_len = 0;
+            continue;
+        }
+
+        nl_count += crg_simd_count_nl(pbuf, buf_len);
+        block_off += buf_len;
+        buf_len = 0;
+    }
+
+    c->nl_count = nl_count;
+}
+
+// Stream chunk `c` via pread() in 256 KiB newline-aligned blocks and search each block directly.
+static void huge_chunk_stream_search(crg_huge_chunk_t *c, char **pbuf_io, size_t *pbuf_cap_io,
+                                     bool have_eff_bounds) {
+    crg_huge_ctx_t *hctx = c->hctx;
+    const int fd = hctx->fd;
+    const size_t fsize = hctx->fsize;
+    const bool is_last = (c->idx + 1u >= hctx->num_chunks);
+
+    if (CRG_UNLIKELY(atomic_load_explicit(&hctx->local_stop, memory_order_relaxed) != 0 ||
+                     atomic_load_explicit(hctx->ext_stop, memory_order_relaxed) != 0)) {
+        return;
+    }
+
+    crg_buf_reset(&c->sw->out_buf);
+
+    size_t block_off = 0;
+    size_t file_pos = 0;
+    size_t buf_len = 0;
+
+    if (have_eff_bounds) {
+        if (c->eff_start >= c->eff_end) {
+            return;
+        }
+        block_off = c->eff_start;
+        file_pos = c->eff_start;
+    } else if (c->idx == 0) {
+        block_off = hctx->data_offset;
+        file_pos = hctx->data_offset;
+    } else {
+        // Find first '\n' at or after raw_start - 1 AND keep trailing bytes in pbuf (zero wasted pread!)
+        size_t scan = c->raw_start - 1u;
+        bool found = false;
+        while (scan < fsize) {
+            if (CRG_UNLIKELY(atomic_load_explicit(&hctx->local_stop, memory_order_relaxed) != 0 ||
+                             atomic_load_explicit(hctx->ext_stop, memory_order_relaxed) != 0)) {
+                return;
+            }
+            size_t want = fsize - scan;
+            if (want > *pbuf_cap_io) {
+                want = *pbuf_cap_io;
+            }
+            ssize_t got = pread_all_at(fd, *pbuf_io, want, scan);
+            if (got <= 0) {
+                if (got < 0) {
+                    c->io_error = true;
+                    c->io_errno = errno;
+                }
+                return;
+            }
+            const char *nl = crg_simd_memchr(*pbuf_io, '\n', (size_t)got);
+            if (nl != nullptr) {
+                size_t nl_off = (size_t)(nl - *pbuf_io);
+                block_off = scan + nl_off + 1u;
+                buf_len = (size_t)got - (nl_off + 1u);
+                if (buf_len > 0) {
+                    memmove(*pbuf_io, *pbuf_io + nl_off + 1u, buf_len);
+                }
+                file_pos = scan + (size_t)got;
+                found = true;
+                break;
+            }
+            scan += (size_t)got;
+        }
+        if (!found || block_off >= c->raw_end || block_off >= fsize) {
+            return;
+        }
+    }
+
+    const size_t hard_end = have_eff_bounds ? c->eff_end : fsize;
+    uint64_t cur_line_no = c->base_line_no;
+
+    for (;;) {
+        if (CRG_UNLIKELY(atomic_load_explicit(&hctx->local_stop, memory_order_relaxed) != 0 ||
+                         atomic_load_explicit(hctx->ext_stop, memory_order_relaxed) != 0)) {
+            return;
+        }
+
+        // Fill pbuf up to pbuf_cap (or hard_end)
+        if (file_pos < hard_end && buf_len < *pbuf_cap_io) {
+            size_t want = *pbuf_cap_io - buf_len;
+            if (want > hard_end - file_pos) {
+                want = hard_end - file_pos;
+            }
+            ssize_t got = pread_all_at(fd, *pbuf_io + buf_len, want, file_pos);
+            if (got < 0) {
+                c->io_error = true;
+                c->io_errno = errno;
+                return;
+            }
+            buf_len += (size_t)got;
+            file_pos += (size_t)got;
+            if (got == 0) {
+                file_pos = hard_end;
+            }
+        }
+
+        if (buf_len == 0) {
+            return;
+        }
+
+        // Case A: Exact eff_end already known from Phase 1
+        if (have_eff_bounds) {
+            if (file_pos >= hard_end) {
+                huge_process_block(c, *pbuf_io, buf_len, block_off, &cur_line_no);
+                return;
+            }
+            const char *last_nl = crg_simd_memrchr(*pbuf_io, '\n', buf_len);
+            if (last_nl != nullptr) {
+                size_t proc_len = (size_t)(last_nl - *pbuf_io) + 1u;
+                huge_process_block(c, *pbuf_io, proc_len, block_off, &cur_line_no);
+                size_t rem = buf_len - proc_len;
+                if (rem > 0) {
+                    memmove(*pbuf_io, *pbuf_io + proc_len, rem);
+                }
+                block_off += proc_len;
+                buf_len = rem;
+            } else {
+                if (CRG_UNLIKELY(!huge_grow_pbuf(pbuf_io, pbuf_cap_io))) {
+                    c->io_error = true;
+                    c->io_errno = ENOMEM;
+                    return;
+                }
+            }
+            continue;
+        }
+
+        // Case B: Single-pass streaming — check if buffer crosses raw_end for non-last chunk
+        if (!is_last && block_off + buf_len >= c->raw_end) {
+            size_t cut_min = (block_off < c->raw_end) ? ((c->raw_end - 1u) - block_off) : 0u;
+            const char *nl = crg_simd_memchr(*pbuf_io + cut_min, '\n', buf_len - cut_min);
+            if (nl != nullptr) {
+                size_t proc_len = (size_t)(nl - *pbuf_io) + 1u;
+                huge_process_block(c, *pbuf_io, proc_len, block_off, &cur_line_no);
+                return;
+            }
+            if (file_pos >= fsize) {
+                huge_process_block(c, *pbuf_io, buf_len, block_off, &cur_line_no);
+                return;
+            }
+            // The line crossing raw_end extends beyond current pbuf; flush any complete lines before it
+            const char *prev_nl =
+                (cut_min > 0) ? crg_simd_memrchr(*pbuf_io, '\n', cut_min) : nullptr;
+            if (prev_nl != nullptr) {
+                size_t proc_len = (size_t)(prev_nl - *pbuf_io) + 1u;
+                huge_process_block(c, *pbuf_io, proc_len, block_off, &cur_line_no);
+                size_t rem = buf_len - proc_len;
+                if (rem > 0) {
+                    memmove(*pbuf_io, *pbuf_io + proc_len, rem);
+                }
+                block_off += proc_len;
+                buf_len = rem;
+            } else if (buf_len >= *pbuf_cap_io) {
+                if (CRG_UNLIKELY(!huge_grow_pbuf(pbuf_io, pbuf_cap_io))) {
+                    c->io_error = true;
+                    c->io_errno = ENOMEM;
+                    return;
+                }
+            }
+            continue;
+        }
+
+        // Case C: Normal interior block or last chunk
+        if (file_pos >= fsize) {
+            huge_process_block(c, *pbuf_io, buf_len, block_off, &cur_line_no);
+            return;
+        }
+
+        const char *last_nl = crg_simd_memrchr(*pbuf_io, '\n', buf_len);
+        if (last_nl != nullptr) {
+            size_t proc_len = (size_t)(last_nl - *pbuf_io) + 1u;
+            huge_process_block(c, *pbuf_io, proc_len, block_off, &cur_line_no);
+            size_t rem = buf_len - proc_len;
+            if (rem > 0) {
+                memmove(*pbuf_io, *pbuf_io + proc_len, rem);
+            }
+            block_off += proc_len;
+            buf_len = rem;
+        } else {
+            if (CRG_UNLIKELY(!huge_grow_pbuf(pbuf_io, pbuf_cap_io))) {
+                c->io_error = true;
+                c->io_errno = ENOMEM;
+                return;
+            }
+        }
+    }
 }
 
 static void *huge_worker_thread(void *arg) {
@@ -2251,12 +2584,32 @@ static void *huge_worker_thread(void *arg) {
     crg_huge_ctx_t *hctx = c->hctx;
 
 #if defined(__APPLE__)
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
+
+    void *raw_pbuf = nullptr;
+    size_t pbuf_cap = CRG_HUGE_PREAD_BUF;
+    if (posix_memalign(&raw_pbuf, CRG_PAGE_SIZE, pbuf_cap) != 0 || raw_pbuf == nullptr) {
+        c->io_error = true;
+        c->io_errno = ENOMEM;
+        if (hctx->need_line_no) {
+            pthread_mutex_lock(&hctx->bar_mu);
+            hctx->phase1_done++;
+            if (hctx->phase1_done == hctx->num_chunks - 1u) {
+                pthread_cond_signal(&hctx->bar_main_cv);
+            }
+            while (!hctx->phase2_ready) {
+                pthread_cond_wait(&hctx->bar_workers_cv, &hctx->bar_mu);
+            }
+            pthread_mutex_unlock(&hctx->bar_mu);
+        }
+        return nullptr;
+    }
+    char *pbuf = (char *)raw_pbuf;
 
     if (hctx->need_line_no) {
         if (c->idx + 1u < hctx->num_chunks) {
-            c->nl_count = crg_simd_count_nl(hctx->buf + c->start, c->end - c->start);
+            huge_chunk_phase1_count(c, pbuf, pbuf_cap);
         }
         pthread_mutex_lock(&hctx->bar_mu);
         hctx->phase1_done++;
@@ -2267,109 +2620,68 @@ static void *huge_worker_thread(void *arg) {
             pthread_cond_wait(&hctx->bar_workers_cv, &hctx->bar_mu);
         }
         pthread_mutex_unlock(&hctx->bar_mu);
+
+        if (c->idx + 1u >= hctx->num_chunks) {
+            huge_chunk_stream_search(c, &pbuf, &pbuf_cap, false);
+        } else {
+            huge_chunk_stream_search(c, &pbuf, &pbuf_cap, true);
+        }
+    } else {
+        huge_chunk_stream_search(c, &pbuf, &pbuf_cap, false);
     }
 
-    huge_chunk_phase2(c);
+    free(pbuf);
     return nullptr;
 }
 
 static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern_t *pat,
                                       crg_output_t *out, crg_search_worker_t *sw, int fd,
-                                      size_t fsize, const char *display_path, size_t display_len,
-                                      bool is_explicit, _Atomic uint8_t *stop_flag) {
-    void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (CRG_UNLIKELY(mapped == MAP_FAILED)) {
+                                      size_t fsize, size_t already_read, const char *display_path,
+                                      size_t display_len, bool is_explicit,
+                                      _Atomic uint8_t *stop_flag) {
+    (void)is_explicit;
+    if (CRG_UNLIKELY(cfg->binary_mode != CRG_BINARY_TEXT && crg_pattern_may_match_nul(pat))) {
         return false;
     }
 
-#if defined(__APPLE__)
-    (void)madvise(mapped, fsize, MADV_WILLNEED);
-#elif defined(__linux__)
-    (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
-#ifdef MADV_HUGEPAGE
-    (void)madvise(mapped, fsize, MADV_HUGEPAGE);
-#endif
-#else
-    (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
-#endif
-    close(fd);
-
-    if (CRG_UNLIKELY(cfg->binary_mode != CRG_BINARY_TEXT && crg_pattern_may_match_nul(pat))) {
-        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
-                          is_explicit, stop_flag);
-        munmap(mapped, fsize);
-        return true;
+    // Reuse already_read prefix (or 1 small pread) for UTF-8 BOM + 8 KiB binary NUL check
+    char probe_stack[CRG_BINARY_CHECK_LEN];
+    const char *probe = nullptr;
+    size_t probe_len = (fsize < CRG_BINARY_CHECK_LEN) ? fsize : CRG_BINARY_CHECK_LEN;
+    if (already_read >= probe_len && sw->read_buf != nullptr) {
+        probe = sw->read_buf;
+    } else {
+        ssize_t n = pread_all_at(fd, probe_stack, probe_len, 0);
+        if (n < 0) {
+            return false;
+        }
+        probe = probe_stack;
+        probe_len = (size_t)n;
     }
 
-    const char *search_buf = (const char *)mapped;
-    size_t search_len = fsize;
-    if (search_len >= 3 && (unsigned char)search_buf[0] == 0xEFu &&
-        (unsigned char)search_buf[1] == 0xBBu && (unsigned char)search_buf[2] == 0xBFu) {
-        search_buf += 3;
-        search_len -= 3;
+    size_t data_offset = 0;
+    if (probe_len >= 3 && (unsigned char)probe[0] == 0xEFu &&
+        (unsigned char)probe[1] == 0xBBu && (unsigned char)probe[2] == 0xBFu) {
+        data_offset = 3;
     }
 
-    // 8 KiB binary NUL check (unless -a / --text)
-    if (cfg->binary_mode != CRG_BINARY_TEXT) {
-        size_t fast_chk = (search_len < CRG_BINARY_CHECK_LEN) ? search_len : CRG_BINARY_CHECK_LEN;
-        if (CRG_UNLIKELY(crg_simd_memchr(search_buf, 0, fast_chk) != nullptr)) {
-            crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path,
-                              display_len, is_explicit, stop_flag);
-            munmap(mapped, fsize);
-            return true;
+    if (cfg->binary_mode != CRG_BINARY_TEXT && probe_len > data_offset) {
+        if (CRG_UNLIKELY(crg_simd_memchr(probe + data_offset, 0, probe_len - data_offset) !=
+                         nullptr)) {
+            return false;
         }
     }
 
-    uint32_t want_n = huge_file_thread_count(cfg, search_len);
-    if (want_n < 2) {
-        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
-                          is_explicit, stop_flag);
-        munmap(mapped, fsize);
-        return true;
-    }
-
-    size_t starts[CRG_HUGE_MAX_THREADS];
-    size_t ends[CRG_HUGE_MAX_THREADS];
-    uint32_t actual_n = 0;
-    size_t cur_start = 0;
-
-    for (uint32_t i = 0; i < want_n && cur_start < search_len; ++i) {
-        size_t c_end = search_len;
-        if (i + 1u < want_n) {
-            size_t target =
-                (search_len / want_n) * (i + 1u) + ((search_len % want_n) * (i + 1u)) / want_n;
-            if (target < cur_start) {
-                target = cur_start;
-            }
-            if (target < search_len) {
-                const char *nl = crg_simd_memchr(search_buf + target, '\n', search_len - target);
-                c_end = (nl != nullptr) ? ((size_t)(nl - search_buf) + 1) : search_len;
-            } else {
-                c_end = search_len;
-            }
-        }
-        if (c_end > cur_start) {
-            starts[actual_n] = cur_start;
-            ends[actual_n] = c_end;
-            actual_n++;
-            cur_start = c_end;
-        }
-    }
-
+    size_t search_len = fsize - data_offset;
+    uint32_t actual_n = huge_file_thread_count(cfg, search_len);
     if (actual_n < 2) {
-        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
-                          is_explicit, stop_flag);
-        munmap(mapped, fsize);
-        return true;
+        return false;
     }
 
     crg_huge_ctx_t *hctx = nullptr;
     if (posix_memalign((void **)&hctx, CRG_CACHE_LINE, sizeof(crg_huge_ctx_t)) != 0 ||
         hctx == nullptr) {
-        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
-                          is_explicit, stop_flag);
-        munmap(mapped, fsize);
-        return true;
+        return false;
     }
     memset(hctx, 0, sizeof(*hctx));
 
@@ -2381,7 +2693,9 @@ static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern
 
     hctx->cfg = cfg;
     hctx->pat = pat;
-    hctx->buf = search_buf;
+    hctx->fd = fd;
+    hctx->fsize = fsize;
+    hctx->data_offset = data_offset;
     hctx->display_path = display_path;
     hctx->display_len = display_len;
     hctx->num_chunks = actual_n;
@@ -2395,21 +2709,24 @@ static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern
     pthread_cond_init(&hctx->bar_main_cv, nullptr);
     pthread_cond_init(&hctx->bar_workers_cv, nullptr);
 
-    hctx->chunks[0].start = starts[0];
-    hctx->chunks[0].end = ends[0];
-    hctx->chunks[0].base_line_no = 1;
-    hctx->chunks[0].sw = sw;
-    hctx->chunks[0].hctx = hctx;
-    hctx->chunks[0].idx = 0;
-
-    for (uint32_t i = 1; i < actual_n; ++i) {
-        hctx->chunks[i].start = starts[i];
-        hctx->chunks[i].end = ends[i];
+    for (uint32_t i = 0; i < actual_n; ++i) {
+        size_t rstart = data_offset + (search_len / actual_n) * i +
+                        ((search_len % actual_n) * i) / actual_n;
+        size_t rend = (i + 1u < actual_n)
+                          ? (data_offset + (search_len / actual_n) * (i + 1u) +
+                             ((search_len % actual_n) * (i + 1u)) / actual_n)
+                          : fsize;
+        hctx->chunks[i].raw_start = rstart;
+        hctx->chunks[i].raw_end = rend;
         hctx->chunks[i].base_line_no = 1;
-        (void)crg_search_worker_init(&hctx->chunks[i].own_sw, pat);
-        hctx->chunks[i].sw = &hctx->chunks[i].own_sw;
         hctx->chunks[i].hctx = hctx;
         hctx->chunks[i].idx = i;
+        if (i == 0) {
+            hctx->chunks[i].sw = sw;
+        } else {
+            (void)crg_search_worker_init(&hctx->chunks[i].own_sw, pat);
+            hctx->chunks[i].sw = &hctx->chunks[i].own_sw;
+        }
     }
 
     pthread_t tids[CRG_HUGE_MAX_THREADS];
@@ -2418,7 +2735,7 @@ static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern
     pthread_attr_t attr;
     bool has_attr = (pthread_attr_init(&attr) == 0);
     if (has_attr) {
-        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
     }
     const pthread_attr_t *attr_ptr = has_attr ? &attr : nullptr;
 #else
@@ -2438,7 +2755,6 @@ static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern
 #endif
 
     if (CRG_UNLIKELY(spawned < actual_n - 1u)) {
-        // Abort parallel run cleanly and fall back to single-threaded search
         atomic_store_explicit(&hctx->local_stop, 1, memory_order_relaxed);
         if (need_line_no) {
             pthread_mutex_lock(&hctx->bar_mu);
@@ -2456,35 +2772,74 @@ static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern
         pthread_cond_destroy(&hctx->bar_main_cv);
         pthread_mutex_destroy(&hctx->bar_mu);
         free(hctx);
-        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
-                          is_explicit, stop_flag);
-        munmap(mapped, fsize);
-        return true;
+        return false;
     }
 
-    // Main thread executes chunk 0 (Phase 1 newline count + prefix sum + Phase 2 search)
-    if (need_line_no) {
-        hctx->chunks[0].nl_count =
-            crg_simd_count_nl(search_buf + starts[0], ends[0] - starts[0]);
-        pthread_mutex_lock(&hctx->bar_mu);
-        while (hctx->phase1_done < actual_n - 1u) {
-            pthread_cond_wait(&hctx->bar_main_cv, &hctx->bar_mu);
+    // Main thread executes chunk 0 with its own 256 KiB page-aligned buffer
+    void *raw_pbuf0 = nullptr;
+    size_t pbuf0_cap = CRG_HUGE_PREAD_BUF;
+    if (posix_memalign(&raw_pbuf0, CRG_PAGE_SIZE, pbuf0_cap) == 0 && raw_pbuf0 != nullptr) {
+        char *pbuf0 = (char *)raw_pbuf0;
+        if (need_line_no) {
+            huge_chunk_phase1_count(&hctx->chunks[0], pbuf0, pbuf0_cap);
+            pthread_mutex_lock(&hctx->bar_mu);
+            while (hctx->phase1_done < actual_n - 1u) {
+                pthread_cond_wait(&hctx->bar_main_cv, &hctx->bar_mu);
+            }
+            uint64_t lno = 1;
+            for (uint32_t i = 0; i < actual_n; ++i) {
+                hctx->chunks[i].base_line_no = lno;
+                lno += hctx->chunks[i].nl_count;
+            }
+            hctx->phase2_ready = true;
+            pthread_cond_broadcast(&hctx->bar_workers_cv);
+            pthread_mutex_unlock(&hctx->bar_mu);
+            huge_chunk_stream_search(&hctx->chunks[0], &pbuf0, &pbuf0_cap, true);
+        } else {
+            huge_chunk_stream_search(&hctx->chunks[0], &pbuf0, &pbuf0_cap, false);
         }
-        uint64_t lno = 1;
-        for (uint32_t i = 0; i < actual_n; ++i) {
-            hctx->chunks[i].base_line_no = lno;
-            lno += hctx->chunks[i].nl_count;
+        free(pbuf0);
+    } else {
+        hctx->chunks[0].io_error = true;
+        hctx->chunks[0].io_errno = ENOMEM;
+        atomic_store_explicit(&hctx->local_stop, 1, memory_order_relaxed);
+        if (need_line_no) {
+            pthread_mutex_lock(&hctx->bar_mu);
+            hctx->phase2_ready = true;
+            pthread_cond_broadcast(&hctx->bar_workers_cv);
+            pthread_mutex_unlock(&hctx->bar_mu);
         }
-        hctx->phase2_ready = true;
-        pthread_cond_broadcast(&hctx->bar_workers_cv);
-        pthread_mutex_unlock(&hctx->bar_mu);
     }
-
-    huge_chunk_phase2(&hctx->chunks[0]);
 
     for (uint32_t i = 1; i < actual_n; ++i) {
         pthread_join(tids[i], nullptr);
     }
+
+    bool any_io_err = false;
+    int first_errno = 0;
+    for (uint32_t i = 0; i < actual_n; ++i) {
+        if (CRG_UNLIKELY(hctx->chunks[i].io_error)) {
+            any_io_err = true;
+            if (first_errno == 0) {
+                first_errno = hctx->chunks[i].io_errno;
+            }
+        }
+    }
+
+    if (CRG_UNLIKELY(any_io_err)) {
+        for (uint32_t i = 1; i < actual_n; ++i) {
+            crg_search_worker_destroy(&hctx->chunks[i].own_sw);
+        }
+        pthread_cond_destroy(&hctx->bar_workers_cv);
+        pthread_cond_destroy(&hctx->bar_main_cv);
+        pthread_mutex_destroy(&hctx->bar_mu);
+        free(hctx);
+        // Fall back to regular read path on transient pread error (or report EIO there)
+        (void)first_errno;
+        return false;
+    }
+
+    close(fd);
 
     // Aggregate results in exact sequential chunk order
     uint64_t total_matched_lines = 0;
@@ -2542,7 +2897,6 @@ static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern
     pthread_cond_destroy(&hctx->bar_main_cv);
     pthread_mutex_destroy(&hctx->bar_mu);
     free(hctx);
-    munmap(mapped, fsize);
     return true;
 }
 
@@ -2693,13 +3047,13 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
 
     size_t fsize = (size_t)fsize_u64;
 
-    // Parallel single-huge-file search (>= 8 MiB explicit single file)
+    // Parallel single-huge-file pread() search (>= 4 MiB explicit single file)
     if (CRG_UNLIKELY(can_parallel_huge_file(cfg, pat, fsize, is_explicit))) {
-        if (search_huge_file_parallel(cfg, pat, out, sw, fd, fsize, display_path, display_len,
-                                      is_explicit, stop_flag)) {
+        if (search_huge_file_parallel(cfg, pat, out, sw, fd, fsize, already_read, display_path,
+                                      display_len, is_explicit, stop_flag)) {
             return;
         }
-        // Fall through to read path on mmap failure
+        // Fall through to mmap/read path on binary file or pread fallback
     }
 
     bool want_mmap = (cfg->mmap_mode != CRG_MMAP_NEVER) &&

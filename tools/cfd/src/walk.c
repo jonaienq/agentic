@@ -100,7 +100,7 @@ constexpr size_t CFD_DIR_BUF_LARGE = 128 * 1024; // 128 KiB XNU cluster buffer f
 #endif
 constexpr size_t CFD_ARENA_BLOCK_SIZE = 16 * 1024;
 constexpr int32_t CFD_MAX_PINNED_FDS = 2048;
-constexpr uint64_t CFD_BOOST_DELAY_NS = 150ULL * 1000000ULL; // 150 ms adaptive boost threshold
+constexpr uint64_t CFD_BOOST_DELAY_NS = 190ULL * 1000000ULL; // 190 ms adaptive boost threshold (above idle P-core finish, catches loaded/mega trees)
 
 // Refcounted pinned parent directory FD so sibling subdirs open via openat(parent_fd, basename)
 // without re-traversing the VFS path from AT_FDCWD (heap-allocated, freed when refs hit 0)
@@ -2610,7 +2610,9 @@ CFD_COLD static void maybe_spawn_workers(cfd_walk_ctx_t *ctx, size_t pushed) {
                 pthread_attr_t attr;
                 bool has_attr = (pthread_attr_init(&attr) == 0);
                 if (has_attr) {
-                    (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+                    qos_class_t qos = (cur >= ctx->base_threads) ? QOS_CLASS_USER_INITIATED
+                                                                 : QOS_CLASS_USER_INTERACTIVE;
+                    (void)pthread_attr_set_qos_class_np(&attr, qos, 0);
                 }
                 const pthread_attr_t *attr_ptr = has_attr ? &attr : nullptr;
 #else
@@ -2861,10 +2863,10 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
                        has_nlink_subdirs);
 #endif
 
-        // Adaptive thread-cap boost on worker 0 for mega/cold trees that stay busy past 150 ms
+        // Adaptive thread-cap boost on worker 0 for loaded P-cores or mega/cold trees past 190 ms
         if (w->id == 0 && ctx->max_threads > ctx->base_threads) {
             w->dirs_scanned++;
-            if (CFD_UNLIKELY((w->dirs_scanned & 255u) == 0) &&
+            if (CFD_UNLIKELY((w->dirs_scanned & 127u) == 0) &&
                 atomic_load_explicit(&ctx->thread_cap, memory_order_relaxed) < ctx->max_threads &&
                 atomic_load_explicit(&ctx->active_jobs, memory_order_relaxed) >=
                     (int64_t)ctx->base_threads * 2) {
@@ -3062,7 +3064,9 @@ static void *worker_main(void *arg) {
     cfd_walk_ctx_t *ctx = w->ctx;
 
 #if defined(__APPLE__)
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    qos_class_t self_qos = (w->id >= ctx->base_threads) ? QOS_CLASS_USER_INITIATED
+                                                        : QOS_CLASS_USER_INTERACTIVE;
+    (void)pthread_set_qos_class_self_np(self_qos, 0);
 #elif defined(__linux__)
     if (ctx->linux_hybrid_affinity) {
         if (w->id < ctx->base_threads) {
@@ -3496,26 +3500,38 @@ static void choose_thread_counts(cfd_walk_ctx_t *ctx, uint32_t *base_out, uint32
     if (ncpu < 1) {
         ncpu = 1;
     }
-    // Start capped at P-core / Super-core count (clamped to [2, 6]) to avoid XNU APFS VFS
-    // vnode lock contention on warm/medium repos, with adaptive boost up to min(ncpu, 12)
-    // for mega/cold trees that stay busy past 150 ms.
+    if (ctx->use_getattrlistbulk) {
+        // getattrlistbulk unpacks rich APFS metadata per thread and scales across all cores (P + E)
+        uint32_t t = (ncpu > 24) ? 24u : (uint32_t)ncpu;
+        if (t < 2u && ncpu >= 2) {
+            t = 2u;
+        }
+        *base_out = t;
+        *max_out = t;
+        return;
+    }
+    // For __getdirentries64 on macOS APFS, start at 5 workers (QOS_CLASS_USER_INTERACTIVE on
+    // P-cores) where warm/idle scans peak with minimal XNU VFS vnode lock contention. If a run
+    // stays busy past 190 ms (contended P-cores or mega/cold tree), adaptively boost up to
+    // min(ncpu, 16) at QOS_CLASS_USER_INITIATED to utilize E-cores too.
     int32_t perf0 = 0;
     size_t sz = sizeof(perf0);
     uint32_t base = 0;
     if (sysctlbyname("hw.perflevel0.physicalcpu", &perf0, &sz, nullptr, 0) == 0 && perf0 > 0) {
-        if (perf0 < 2) {
-            perf0 = 2;
-        } else if (perf0 > 6) {
-            perf0 = 6;
+        if (perf0 >= 6) {
+            base = 5u;
+        } else if (perf0 < 2) {
+            base = 2u;
+        } else {
+            base = (uint32_t)perf0;
         }
-        base = (uint32_t)perf0;
     } else {
-        base = (ncpu > 6) ? 6u : (uint32_t)ncpu;
+        base = (ncpu > 5) ? 5u : (uint32_t)ncpu;
     }
     if ((long)base > ncpu) {
         base = (uint32_t)ncpu;
     }
-    uint32_t max_t = (ncpu > 12) ? 12u : (uint32_t)ncpu;
+    uint32_t max_t = (ncpu > 16) ? 16u : (uint32_t)ncpu;
     if (max_t < base) {
         max_t = base;
     }

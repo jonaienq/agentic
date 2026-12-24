@@ -771,15 +771,30 @@ static const char *capture_json_value(const char *p, const char *end, cjsonl_val
 
 typedef struct {
     const cjsonl_plan_t *plan;
+    const cjsonl_cfg_t *filter_cfg;
     cjsonl_row_t *row;
     uint16_t found_req;
     bool found_ts;
     bool done;
+    bool rejected;
 } scan_ctx_t;
+
+static bool eval_single_pred(const cjsonl_pred_t *pr, const cjsonl_val_t *v);
 
 AG_INLINE void record_slot(scan_ctx_t *ctx, uint16_t sid, const cjsonl_val_t *val) {
     bool was_missing = (ctx->row->vals[sid].kind == CJSONL_VAL_MISSING);
     ctx->row->vals[sid] = *val;
+    if (ctx->filter_cfg != nullptr &&
+        (ctx->filter_cfg->pred_slot_mask[sid >> 6] & (1ULL << (sid & 63u))) != 0) {
+        const cjsonl_cfg_t *fcfg = ctx->filter_cfg;
+        for (size_t i = 0; i < fcfg->pred_count; ++i) {
+            if (fcfg->preds[i].slot_id == sid && !eval_single_pred(&fcfg->preds[i], val)) {
+                ctx->rejected = true;
+                ctx->done = true;
+                return;
+            }
+        }
+    }
     if (was_missing && val->kind != CJSONL_VAL_MISSING) {
         if (ctx->plan->slot_is_required[sid]) {
             ctx->found_req++;
@@ -886,7 +901,7 @@ static const char *scan_object(scan_ctx_t *ctx, uint16_t node_id, const char *p,
                 p = skip_json_value(p, end);
             }
 
-            if (ctx->done && !need_end) return p;
+            if (ctx->rejected || (ctx->done && !need_end)) return p;
         }
     }
     return end;
@@ -947,7 +962,7 @@ static const char *scan_array(scan_ctx_t *ctx, uint16_t node_id, const char *p, 
                 p = skip_json_value(p, end);
             }
 
-            if (ctx->done && !need_end) return p;
+            if (ctx->rejected || (ctx->done && !need_end)) return p;
         }
         idx++;
     }
@@ -982,10 +997,12 @@ void cjsonl_extract_line(const cjsonl_plan_t *plan, const char *line, size_t len
 
     scan_ctx_t ctx = {
         .plan = plan,
+        .filter_cfg = nullptr,
         .row = row,
         .found_req = 0,
         .found_ts = !plan->auto_ts,
         .done = false,
+        .rejected = false,
     };
     (void)scan_container(&ctx, 0, p, end, false, 0);
 }
@@ -1112,6 +1129,9 @@ bool cjsonl_parse_pred(cjsonl_cfg_t *cfg, const char *expr, char *err_buf, size_
         .rhs_is_null = ris_null,
         .can_prefilter = prefilter,
     };
+    if (sid < CJSONL_MAX_SLOTS) {
+        cfg->pred_slot_mask[sid >> 6] |= (1ULL << (sid & 63u));
+    }
     return true;
 }
 
@@ -1205,41 +1225,40 @@ static bool val_contains_pred(const cjsonl_val_t *v, const cjsonl_pred_t *pr) {
     return ag_simd_find_lit(v->raw, v->raw_len, pr->rhs, pr->rhs_len) != nullptr;
 }
 
+static bool eval_single_pred(const cjsonl_pred_t *pr, const cjsonl_val_t *v) {
+    switch (pr->op) {
+        case CJSONL_OP_EQ:
+            return val_equals_pred(v, pr);
+        case CJSONL_OP_NE:
+            if (v->kind == CJSONL_VAL_MISSING && pr->rhs_is_null) return false;
+            return !val_equals_pred(v, pr);
+        case CJSONL_OP_GT:
+        case CJSONL_OP_GE:
+        case CJSONL_OP_LT:
+        case CJSONL_OP_LE: {
+            if (v->kind != CJSONL_VAL_NUMBER) return false;
+            double dv = 0.0;
+            if (!cjsonl_parse_double(v->raw, v->raw_len, &dv)) return false;
+            if (pr->op == CJSONL_OP_GT) return dv > pr->rhs_num;
+            if (pr->op == CJSONL_OP_GE) return dv >= pr->rhs_num;
+            if (pr->op == CJSONL_OP_LT) return dv < pr->rhs_num;
+            return dv <= pr->rhs_num;
+        }
+        case CJSONL_OP_CONTAINS:
+            return val_contains_pred(v, pr);
+        case CJSONL_OP_NOT_CONTAINS:
+            return !val_contains_pred(v, pr);
+        case CJSONL_OP_EXISTS:
+            return v->kind != CJSONL_VAL_MISSING && v->kind != CJSONL_VAL_NULL;
+    }
+    return false;
+}
+
 bool cjsonl_eval_row(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row) {
     for (size_t i = 0; i < cfg->pred_count; ++i) {
         const cjsonl_pred_t *pr = &cfg->preds[i];
         const cjsonl_val_t *v = &row->vals[pr->slot_id];
-        switch (pr->op) {
-            case CJSONL_OP_EQ:
-                if (!val_equals_pred(v, pr)) return false;
-                break;
-            case CJSONL_OP_NE:
-                if (v->kind == CJSONL_VAL_MISSING && pr->rhs_is_null) return false;
-                if (val_equals_pred(v, pr)) return false;
-                break;
-            case CJSONL_OP_GT:
-            case CJSONL_OP_GE:
-            case CJSONL_OP_LT:
-            case CJSONL_OP_LE: {
-                if (v->kind != CJSONL_VAL_NUMBER) return false;
-                double dv = 0.0;
-                if (!cjsonl_parse_double(v->raw, v->raw_len, &dv)) return false;
-                if (pr->op == CJSONL_OP_GT && !(dv > pr->rhs_num)) return false;
-                if (pr->op == CJSONL_OP_GE && !(dv >= pr->rhs_num)) return false;
-                if (pr->op == CJSONL_OP_LT && !(dv < pr->rhs_num)) return false;
-                if (pr->op == CJSONL_OP_LE && !(dv <= pr->rhs_num)) return false;
-                break;
-            }
-            case CJSONL_OP_CONTAINS:
-                if (!val_contains_pred(v, pr)) return false;
-                break;
-            case CJSONL_OP_NOT_CONTAINS:
-                if (val_contains_pred(v, pr)) return false;
-                break;
-            case CJSONL_OP_EXISTS:
-                if (v->kind == CJSONL_VAL_MISSING || v->kind == CJSONL_VAL_NULL) return false;
-                break;
-        }
+        if (!eval_single_pred(pr, v)) return false;
     }
 
     if (cfg->has_since || cfg->has_until) {
@@ -1249,5 +1268,37 @@ bool cjsonl_eval_row(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row) {
         if (cfg->has_until && ts_ns > cfg->until_ns) return false;
     }
 
+    return true;
+}
+
+bool cjsonl_extract_and_filter(const cjsonl_cfg_t *cfg, const char *line, size_t len,
+                               cjsonl_row_t *row) {
+    const cjsonl_plan_t *plan = &cfg->plan;
+    for (uint16_t i = 0; i < plan->slot_count; ++i) {
+        row->vals[i].kind = CJSONL_VAL_MISSING;
+        row->vals[i].raw = nullptr;
+        row->vals[i].raw_len = 0;
+        row->vals[i].has_escapes = false;
+    }
+
+    const char *end = line + len;
+    const char *p = skip_ws(line, end);
+    if (p < end && (*p == '{' || *p == '[')) {
+        scan_ctx_t ctx = {
+            .plan = plan,
+            .filter_cfg = (cfg->pred_count > 0) ? cfg : nullptr,
+            .row = row,
+            .found_req = 0,
+            .found_ts = !plan->auto_ts,
+            .done = false,
+            .rejected = false,
+        };
+        (void)scan_container(&ctx, 0, p, end, false, 0);
+        if (ctx.rejected) return false;
+    }
+
+    if (cfg->pred_count > 0 || cfg->has_since || cfg->has_until) {
+        return cjsonl_eval_row(cfg, row);
+    }
     return true;
 }

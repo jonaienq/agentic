@@ -2,6 +2,12 @@
 
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
+
 // Curated high-precision built-in programming & English typo dictionary.
 // Strict invariants (verified by unit tests):
 //   - Every typo key is strictly lowercase ASCII [a-z]+, length >= 3
@@ -2130,16 +2136,36 @@ static inline bool bloom_maybe_contains(const uint64_t bloom[CT_BLOOM_WORDS], ui
            ((bloom[b2 >> 6] >> (b2 & 63U)) & 1ULL) != 0;
 }
 
+constexpr uint8_t CT_CTRL_EMPTY = 0x80U;
+constexpr size_t CT_GROUP_WIDTH = 16U;
+
+AG_INLINE uint8_t ct_h2(uint64_t hash) {
+    return (uint8_t)(hash >> 57); // 7-bit fingerprint in [0x00, 0x7F]
+}
+
+AG_INLINE void ctrl_set(uint8_t *ctrl, size_t cap, size_t idx, uint8_t tag) {
+    ctrl[idx] = tag;
+    if (idx < CT_GROUP_WIDTH) {
+        ctrl[cap + idx] = tag;
+    }
+}
+
 static bool htab_init(ct_htab_t *t, size_t cap) {
     memset(t, 0, sizeof(*t));
     size_t p = 64;
     while (p < cap) {
         p <<= 1;
     }
+    t->ctrl = (uint8_t *)malloc(p + CT_GROUP_WIDTH);
     t->slots = (ct_dict_slot_t *)calloc(p, sizeof(ct_dict_slot_t));
-    if (AG_UNLIKELY(t->slots == nullptr)) {
+    if (AG_UNLIKELY(t->ctrl == nullptr || t->slots == nullptr)) {
+        free(t->ctrl);
+        free(t->slots);
+        t->ctrl = nullptr;
+        t->slots = nullptr;
         return false;
     }
+    memset(t->ctrl, CT_CTRL_EMPTY, p + CT_GROUP_WIDTH);
     t->cap = p;
     t->mask = p - 1;
     t->count = 0;
@@ -2147,27 +2173,37 @@ static bool htab_init(ct_htab_t *t, size_t cap) {
 }
 
 static void htab_destroy(ct_htab_t *t) {
+    free(t->ctrl);
     free(t->slots);
     memset(t, 0, sizeof(*t));
 }
 
 static bool htab_grow(ct_htab_t *t) {
     size_t new_cap = t->cap == 0 ? 64 : t->cap * 2;
+    uint8_t *nc = (uint8_t *)malloc(new_cap + CT_GROUP_WIDTH);
     ct_dict_slot_t *ns = (ct_dict_slot_t *)calloc(new_cap, sizeof(ct_dict_slot_t));
-    if (AG_UNLIKELY(ns == nullptr)) {
+    if (AG_UNLIKELY(nc == nullptr || ns == nullptr)) {
+        free(nc);
+        free(ns);
         return false;
     }
+    memset(nc, CT_CTRL_EMPTY, new_cap + CT_GROUP_WIDTH);
     size_t new_mask = new_cap - 1;
     for (size_t i = 0; i < t->cap; ++i) {
         if (t->slots[i].hash != 0) {
-            size_t idx = (size_t)(t->slots[i].hash & new_mask);
-            while (ns[idx].hash != 0) {
+            uint64_t h = t->slots[i].hash;
+            uint8_t h2 = ct_h2(h);
+            size_t idx = (size_t)(h & new_mask);
+            while (nc[idx] != CT_CTRL_EMPTY) {
                 idx = (idx + 1) & new_mask;
             }
+            ctrl_set(nc, new_cap, idx, h2);
             ns[idx] = t->slots[i];
         }
     }
+    free(t->ctrl);
     free(t->slots);
+    t->ctrl = nc;
     t->slots = ns;
     t->cap = new_cap;
     t->mask = new_mask;
@@ -2176,16 +2212,19 @@ static bool htab_grow(ct_htab_t *t) {
 
 static bool htab_put(ct_htab_t *t, uint64_t hash, const char *key, uint16_t key_len,
                      const char *val, uint16_t val_len, uint32_t flags) {
-    if (t->cap == 0 || (t->count + 1) * 4 >= t->cap * 3) {
+    if (t->cap == 0 || (t->count + 1) * 8 >= t->cap * 7) {
         if (!htab_grow(t)) {
             return false;
         }
     }
     bloom_set(t->bloom, hash);
+    uint8_t h2 = ct_h2(hash);
     size_t idx = (size_t)(hash & t->mask);
     for (;;) {
-        ct_dict_slot_t *s = &t->slots[idx];
-        if (s->hash == 0) {
+        uint8_t c = t->ctrl[idx];
+        if (c == CT_CTRL_EMPTY) {
+            ctrl_set(t->ctrl, t->cap, idx, h2);
+            ct_dict_slot_t *s = &t->slots[idx];
             s->hash = hash;
             s->key = key;
             s->val = val;
@@ -2195,11 +2234,14 @@ static bool htab_put(ct_htab_t *t, uint64_t hash, const char *key, uint16_t key_
             t->count++;
             return true;
         }
-        if (s->hash == hash && s->key_len == key_len && memcmp(s->key, key, key_len) == 0) {
-            s->val = val;
-            s->val_len = val_len;
-            s->flags = flags;
-            return true;
+        if (c == h2) {
+            ct_dict_slot_t *s = &t->slots[idx];
+            if (s->hash == hash && s->key_len == key_len && memcmp(s->key, key, key_len) == 0) {
+                s->val = val;
+                s->val_len = val_len;
+                s->flags = flags;
+                return true;
+            }
         }
         idx = (idx + 1) & t->mask;
     }
@@ -2213,30 +2255,95 @@ const ct_dict_slot_t *ct_htab_find(const ct_htab_t *t, const char *lower,
     if (AG_LIKELY(!bloom_maybe_contains(t->bloom, hash))) {
         return nullptr;
     }
-    size_t idx = (size_t)(hash & t->mask);
+    uint8_t h2 = ct_h2(hash);
+    size_t mask = t->mask;
+    size_t g = (size_t)(hash & mask);
+
+#if defined(__aarch64__)
+    const uint8x16_t vh2 = vdupq_n_u8(h2);
+    const uint8x16_t vempty = vdupq_n_u8(CT_CTRL_EMPTY);
     for (;;) {
-        const ct_dict_slot_t *s = &t->slots[idx];
-        if (s->hash == 0) {
+        uint8x16_t ctrl_v = vld1q_u8(t->ctrl + g);
+        uint8x16_t match_v = vceqq_u8(ctrl_v, vh2);
+        uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(match_v), 4);
+        uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0) & 0x8888888888888888ULL;
+        while (bits != 0) {
+            unsigned lane = (unsigned)__builtin_ctzll(bits) >> 2;
+            const ct_dict_slot_t *s = &t->slots[(g + lane) & mask];
+            if (s->hash == hash && s->key_len == len && memcmp(s->key, lower, len) == 0) {
+                return s;
+            }
+            bits &= bits - 1;
+        }
+        if (AG_LIKELY(vmaxvq_u8(vceqq_u8(ctrl_v, vempty)) != 0)) {
             return nullptr;
         }
-        if (s->hash == hash && s->key_len == len && memcmp(s->key, lower, len) == 0) {
-            return s;
-        }
-        idx = (idx + 1) & t->mask;
+        g = (g + CT_GROUP_WIDTH) & mask;
     }
+#elif defined(__SSE2__)
+    const __m128i vh2 = _mm_set1_epi8((char)h2);
+    const __m128i vempty = _mm_set1_epi8((char)CT_CTRL_EMPTY);
+    for (;;) {
+        __m128i ctrl_v = _mm_loadu_si128((const __m128i *)(t->ctrl + g));
+        uint32_t match_mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(ctrl_v, vh2));
+        while (match_mask != 0) {
+            unsigned lane = (unsigned)__builtin_ctz(match_mask);
+            const ct_dict_slot_t *s = &t->slots[(g + lane) & mask];
+            if (s->hash == hash && s->key_len == len && memcmp(s->key, lower, len) == 0) {
+                return s;
+            }
+            match_mask &= match_mask - 1;
+        }
+        if (AG_LIKELY(_mm_movemask_epi8(_mm_cmpeq_epi8(ctrl_v, vempty)) != 0)) {
+            return nullptr;
+        }
+        g = (g + CT_GROUP_WIDTH) & mask;
+    }
+#else
+    // Portable SWAR 16-byte SwissTable group probe (zero UB)
+    const uint64_t h2_rep = (uint64_t)h2 * 0x0101010101010101ULL;
+    for (;;) {
+        uint64_t w0 = 0, w1 = 0;
+        memcpy(&w0, t->ctrl + g, 8);
+        memcpy(&w1, t->ctrl + g + 8, 8);
+        uint64_t x0 = w0 ^ h2_rep;
+        uint64_t m0 = (x0 - 0x0101010101010101ULL) & ~x0 & 0x8080808080808080ULL;
+        while (m0 != 0) {
+            unsigned lane = (unsigned)__builtin_ctzll(m0) >> 3;
+            const ct_dict_slot_t *s = &t->slots[(g + lane) & mask];
+            if (s->hash == hash && s->key_len == len && memcmp(s->key, lower, len) == 0) {
+                return s;
+            }
+            m0 &= m0 - 1;
+        }
+        uint64_t x1 = w1 ^ h2_rep;
+        uint64_t m1 = (x1 - 0x0101010101010101ULL) & ~x1 & 0x8080808080808080ULL;
+        while (m1 != 0) {
+            unsigned lane = 8U + ((unsigned)__builtin_ctzll(m1) >> 3);
+            const ct_dict_slot_t *s = &t->slots[(g + lane) & mask];
+            if (s->hash == hash && s->key_len == len && memcmp(s->key, lower, len) == 0) {
+                return s;
+            }
+            m1 &= m1 - 1;
+        }
+        if (AG_LIKELY(((w0 | w1) & 0x8080808080808080ULL) != 0)) {
+            return nullptr;
+        }
+        g = (g + CT_GROUP_WIDTH) & mask;
+    }
+#endif
 }
 
 bool ct_dict_init(ct_dict_t *d) {
     memset(d, 0, sizeof(*d));
     ag_arena_init(&d->arena, 16384);
-    // 8192 slots for ~2059 entries -> ~25% load factor -> ~1.1 probes on bloom hit!
-    if (!htab_init(&d->words, 8192)) {
+    // 4096 slots for ~2059 entries -> ~50% load factor, 4 KiB L1-resident SwissTable ctrl array!
+    if (!htab_init(&d->words, 4096)) {
         ag_arena_destroy(&d->arena);
         return false;
     }
     size_t nchunks = 0;
     const ct_dict_chunk_t *chunks = ct_builtin_dict_chunks(&nchunks, nullptr);
-    char tmp[CT_MAX_WORD_LEN + 1];
     for (size_t ci = 0; ci < nchunks; ++ci) {
         const char *blob = chunks[ci].data;
         size_t blob_len = chunks[ci].len;
@@ -2248,7 +2355,7 @@ bool ct_dict_init(ct_dict_t *d) {
             const char *v = blob + pos;
             size_t vlen = strlen(v);
             pos += vlen + 1;
-            uint64_t h = ct_lower_and_hash(k, klen, tmp);
+            uint64_t h = ct_hash_lower(k, klen);
             if (!htab_put(&d->words, h, k, (uint16_t)klen, v, (uint16_t)vlen, 0)) {
                 ct_dict_destroy(d);
                 return false;

@@ -5,8 +5,62 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+typedef struct {
+    const char *data;
+    size_t len;
+    ag_buf_t heap_buf;
+    bool is_mmap;
+} cyq_input_t;
+
+static bool cyq_input_load(const char *fpath, bool is_stdin, cyq_input_t *in) {
+    memset(in, 0, sizeof(*in));
+    ag_buf_init(&in->heap_buf);
+    if (!is_stdin) {
+        int fd = open(fpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4096) {
+            void *p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+            close(fd);
+            if (p != MAP_FAILED) {
+                (void)madvise(p, (size_t)st.st_size, MADV_SEQUENTIAL);
+                in->data = (const char *)p;
+                in->len = (size_t)st.st_size;
+                in->is_mmap = true;
+                return true;
+            }
+            // Fall through to normal file read if mmap fails
+            if (!ag_read_file(fpath, &in->heap_buf)) return false;
+            in->data = in->heap_buf.data != nullptr ? in->heap_buf.data : "";
+            in->len = in->heap_buf.len;
+            return true;
+        }
+        bool ok = ag_read_all_fd(fd, &in->heap_buf);
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        if (!ok) return false;
+        in->data = in->heap_buf.data != nullptr ? in->heap_buf.data : "";
+        in->len = in->heap_buf.len;
+        return true;
+    }
+    if (!ag_read_all_fd(STDIN_FILENO, &in->heap_buf)) return false;
+    in->data = in->heap_buf.data != nullptr ? in->heap_buf.data : "";
+    in->len = in->heap_buf.len;
+    return true;
+}
+
+static void cyq_input_destroy(cyq_input_t *in) {
+    if (in->is_mmap && in->data != nullptr && in->len > 0) {
+        (void)munmap((void *)in->data, in->len);
+    }
+    ag_buf_destroy(&in->heap_buf);
+    memset(in, 0, sizeof(*in));
+}
 
 static void print_help(void) {
     static const char usage[] =
@@ -319,7 +373,7 @@ int main(int argc, char **argv) {
     }
 
     ag_arena_t arena;
-    ag_arena_init(&arena, 65536);
+    ag_arena_init(&arena, 4096);
 
     cyq_err_t err = {};
     cyq_expr_t *expr = cyq_query_compile(&arena, expr_str, strlen(expr_str), &err);
@@ -331,8 +385,12 @@ int main(int argc, char **argv) {
     }
 
     int exit_code = 0;
-    cyq_val_t *last_emitted = nullptr;
+    bool last_truthy = false;
     bool any_emitted = false;
+
+    cyq_path_seg_t fp_segs[16];
+    size_t fp_nsegs = 0;
+    bool is_dotted_path = cyq_query_extract_dotted_path(expr, fp_segs, 16, &fp_nsegs);
 
     if (null_input) {
         cyq_val_list_t results;
@@ -366,7 +424,7 @@ int main(int argc, char **argv) {
         }
         if (results.len > 0) {
             any_emitted = true;
-            last_emitted = results.items[results.len - 1];
+            last_truthy = cyq_val_truthy(results.items[results.len - 1]);
         }
         ag_buf_destroy(&out);
         cyq_list_destroy(&results);
@@ -379,30 +437,28 @@ int main(int argc, char **argv) {
         for (int fi = 0; fi < loop_n; ++fi) {
             const char *fpath = nfiles > 0 ? files[fi] : "-";
             bool is_stdin = strcmp(fpath, "-") == 0;
-            ag_buf_t raw;
-            ag_buf_init(&raw);
-            bool rok = is_stdin ? ag_read_all_fd(STDIN_FILENO, &raw) : ag_read_file(fpath, &raw);
-            if (!rok) {
+            cyq_input_t inp;
+            if (!cyq_input_load(fpath, is_stdin, &inp)) {
                 fprintf(stderr, "cyq: cannot read '%s': %s\n", is_stdin ? "<stdin>" : fpath,
                         strerror(errno));
-                ag_buf_destroy(&raw);
+                cyq_input_destroy(&inp);
                 ag_arena_destroy(&arena);
                 free(pos_args);
                 return 2;
             }
             cyq_fmt_t f = in_fmt;
             if (f == CYQ_FMT_AUTO && !is_stdin) f = cyq_detect_fmt_path(fpath);
-            if (f == CYQ_FMT_AUTO) f = cyq_detect_fmt_content(raw.data, raw.len);
+            if (f == CYQ_FMT_AUTO) f = cyq_detect_fmt_content(inp.data, inp.len);
             if (!have_fmt) {
                 detected_fmt = f;
                 have_fmt = true;
             }
             cyq_val_list_t docs;
             cyq_list_init(&docs);
-            if (!parse_input_docs(&arena, raw.data, raw.len, f, &docs, &err)) {
+            if (!parse_input_docs(&arena, inp.data, inp.len, f, &docs, &err)) {
                 print_err(is_stdin ? "<stdin>" : fpath, &err);
                 cyq_list_destroy(&docs);
-                ag_buf_destroy(&raw);
+                cyq_input_destroy(&inp);
                 ag_arena_destroy(&arena);
                 free(pos_args);
                 return 2;
@@ -412,7 +468,7 @@ int main(int argc, char **argv) {
                 (void)cyq_arr_push(&arena, slurp_arr, docs.items[di]);
             }
             cyq_list_destroy(&docs);
-            ag_buf_destroy(&raw);
+            cyq_input_destroy(&inp);
         }
 
         cyq_val_list_t results;
@@ -446,7 +502,7 @@ int main(int argc, char **argv) {
         }
         if (results.len > 0) {
             any_emitted = true;
-            last_emitted = results.items[results.len - 1];
+            last_truthy = cyq_val_truthy(results.items[results.len - 1]);
         }
         ag_buf_destroy(&out);
         cyq_list_destroy(&results);
@@ -465,13 +521,11 @@ int main(int argc, char **argv) {
                 free(pos_args);
                 return 2;
             }
-            ag_buf_t raw;
-            ag_buf_init(&raw);
-            bool rok = is_stdin ? ag_read_all_fd(STDIN_FILENO, &raw) : ag_read_file(fpath, &raw);
-            if (!rok) {
+            cyq_input_t inp;
+            if (!cyq_input_load(fpath, is_stdin, &inp)) {
                 fprintf(stderr, "cyq: cannot read '%s': %s\n", is_stdin ? "<stdin>" : fpath,
                         strerror(errno));
-                ag_buf_destroy(&raw);
+                cyq_input_destroy(&inp);
                 ag_buf_destroy(&stdout_buf);
                 ag_arena_destroy(&arena);
                 free(pos_args);
@@ -479,20 +533,88 @@ int main(int argc, char **argv) {
             }
             cyq_fmt_t f = in_fmt;
             if (f == CYQ_FMT_AUTO && !is_stdin) f = cyq_detect_fmt_path(fpath);
-            if (f == CYQ_FMT_AUTO) f = cyq_detect_fmt_content(raw.data, raw.len);
+            if (f == CYQ_FMT_AUTO) f = cyq_detect_fmt_content(inp.data, inp.len);
+
+            cyq_emit_opts_t eo = {
+                .format = out_fmt != CYQ_FMT_AUTO ? out_fmt : f,
+                .raw_output = raw_output,
+                .compact = compact,
+                .sort_keys = sort_keys,
+                .indent = 2,
+            };
+
+            // Zero-DOM streaming fast path for pure dotted-key path reads on YAML & TOML
+            if (!inplace && is_dotted_path && (f == CYQ_FMT_YAML || f == CYQ_FMT_TOML)) {
+                if (fi > 0 && stdout_buf.len > 0 &&
+                    (eo.format == CYQ_FMT_YAML || eo.format == CYQ_FMT_AUTO) && !raw_output) {
+                    (void)ag_buf_append(&stdout_buf, "---\n", 4);
+                }
+                size_t saved_len = stdout_buf.len;
+                bool fp_any = false;
+                bool fp_truthy = false;
+                cyq_fp_status_t st =
+                    (f == CYQ_FMT_YAML)
+                        ? cyq_fast_path_yaml(inp.data, inp.len, expr, fp_segs, fp_nsegs, doc_idx,
+                                             &eo, &stdout_buf, &fp_any, &fp_truthy, &err)
+                        : cyq_fast_path_toml(inp.data, inp.len, fp_segs, fp_nsegs, &eo,
+                                             &stdout_buf, &fp_any, &fp_truthy, &err);
+                if (st == CYQ_FP_HANDLED) {
+                    if (fp_any) {
+                        any_emitted = true;
+                        last_truthy = fp_truthy;
+                    }
+                    cyq_input_destroy(&inp);
+                    continue;
+                }
+                if (st == CYQ_FP_ERROR) {
+                    print_err(is_stdin ? "<stdin>" : fpath, &err);
+                    cyq_input_destroy(&inp);
+                    ag_buf_destroy(&stdout_buf);
+                    ag_arena_destroy(&arena);
+                    free(pos_args);
+                    return 2;
+                }
+                // CYQ_FP_FALLBACK: roll back any partial output and run standard path
+                stdout_buf.len = saved_len;
+            }
+
+            // Streaming doc-by-doc full-DOM YAML evaluation for non-inplace multi-doc files (low RSS)
+            if (!inplace && f == CYQ_FMT_YAML && inp.len >= 32768) {
+                if (fi > 0 && stdout_buf.len > 0 &&
+                    (eo.format == CYQ_FMT_YAML || eo.format == CYQ_FMT_AUTO) && !raw_output) {
+                    (void)ag_buf_append(&stdout_buf, "---\n", 4);
+                }
+                bool st_any = false;
+                bool st_truthy = false;
+                if (!cyq_stream_yaml_eval(inp.data, inp.len, expr, doc_idx, &eo, &stdout_buf,
+                                          &st_any, &st_truthy, &err)) {
+                    print_err(is_stdin ? "<stdin>" : fpath, &err);
+                    cyq_input_destroy(&inp);
+                    ag_buf_destroy(&stdout_buf);
+                    ag_arena_destroy(&arena);
+                    free(pos_args);
+                    return 2;
+                }
+                if (st_any) {
+                    any_emitted = true;
+                    last_truthy = st_truthy;
+                }
+                cyq_input_destroy(&inp);
+                continue;
+            }
 
             cyq_val_list_t docs;
             cyq_list_init(&docs);
-            if (!parse_input_docs(&arena, raw.data, raw.len, f, &docs, &err)) {
+            if (!parse_input_docs(&arena, inp.data, inp.len, f, &docs, &err)) {
                 print_err(is_stdin ? "<stdin>" : fpath, &err);
                 cyq_list_destroy(&docs);
-                ag_buf_destroy(&raw);
+                cyq_input_destroy(&inp);
                 ag_buf_destroy(&stdout_buf);
                 ag_arena_destroy(&arena);
                 free(pos_args);
                 return 2;
             }
-            ag_buf_destroy(&raw);
+            cyq_input_destroy(&inp);
 
             cyq_val_list_t results;
             cyq_list_init(&results);
@@ -517,16 +639,8 @@ int main(int argc, char **argv) {
 
             if (results.len > 0) {
                 any_emitted = true;
-                last_emitted = results.items[results.len - 1];
+                last_truthy = cyq_val_truthy(results.items[results.len - 1]);
             }
-
-            cyq_emit_opts_t eo = {
-                .format = out_fmt != CYQ_FMT_AUTO ? out_fmt : f,
-                .raw_output = raw_output,
-                .compact = compact,
-                .sort_keys = sort_keys,
-                .indent = 2,
-            };
 
             if (inplace) {
                 ag_buf_t fbuf;
@@ -569,7 +683,7 @@ int main(int argc, char **argv) {
     }
 
     if (exit_code == 0 && exit_status) {
-        if (!any_emitted || !cyq_val_truthy(last_emitted)) {
+        if (!any_emitted || !last_truthy) {
             exit_code = 1;
         }
     }

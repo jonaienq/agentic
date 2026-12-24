@@ -7,7 +7,7 @@
 // Streaming and parallelism constants
 constexpr size_t CJSONL_STREAM_BUF_SIZE = 256u * 1024u;
 constexpr size_t CJSONL_PARALLEL_THRESHOLD = 4u * 1024u * 1024u;
-constexpr size_t CJSONL_WAVE_CHUNK_SIZE = 1024u * 1024u;
+constexpr size_t CJSONL_WAVE_CHUNK_SIZE = 2u * 1024u * 1024u;
 constexpr uint16_t CJSONL_INVALID_SLOT = 0xFFFFu;
 constexpr uint16_t CJSONL_INVALID_NODE = 0xFFFFu;
 constexpr size_t CJSONL_MAX_SLOTS = 128u;
@@ -113,6 +113,7 @@ typedef struct {
 
     cjsonl_pred_t preds[CJSONL_MAX_PREDS];
     size_t pred_count;
+    uint64_t pred_slot_mask[2];  // 128-bit bitset of slots referenced by preds
 
     // Timestamp filtering
     bool has_since;
@@ -169,12 +170,14 @@ typedef struct {
     double max;
 } cjsonl_stats_t;
 
-// Open-addressed Robin-Hood hash table for --group-by
+// SwissTable 16-byte SIMD control-byte hash table for --group-by
+constexpr uint8_t CJSONL_HT_CTRL_EMPTY = 0x80u;
+
 typedef struct {
-    uint64_t hash;  // 0 = empty slot
+    uint64_t hash;
     const char *key;
     uint32_t key_len;
-    uint32_t psl;
+    uint32_t _pad;
     uint64_t count;
     cjsonl_dvec_t samples;
     double sum;
@@ -183,8 +186,9 @@ typedef struct {
 } cjsonl_ht_slot_t;
 
 typedef struct {
+    uint8_t *ctrl;  // cap + 16 control bytes (0x80 = empty, 0x00..0x7F = H2)
     cjsonl_ht_slot_t *slots;
-    size_t cap;  // Always power of 2
+    size_t cap;  // Always power of 2 (>= 32)
     size_t len;
     bool track_samples;
     ag_arena_t arena;
@@ -213,6 +217,8 @@ size_t cjsonl_unescape_json_str(const char *src, size_t len, char *dst, size_t d
 bool cjsonl_parse_pred(cjsonl_cfg_t *cfg, const char *expr, char *err_buf, size_t err_cap);
 bool cjsonl_line_prefilter(const cjsonl_cfg_t *cfg, const char *line, size_t len);
 bool cjsonl_eval_row(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row);
+bool cjsonl_extract_and_filter(const cjsonl_cfg_t *cfg, const char *line, size_t len,
+                               cjsonl_row_t *row);
 
 // --- stats.c ---
 void cjsonl_dvec_init(cjsonl_dvec_t *v);
@@ -227,6 +233,7 @@ void cjsonl_compute_stats_with_bounds(double *vals, size_t n, double sum, double
 
 void cjsonl_ht_init(cjsonl_ht_t *ht, bool track_samples);
 void cjsonl_ht_destroy(cjsonl_ht_t *ht);
+bool cjsonl_ht_reserve(cjsonl_ht_t *ht, size_t expected_items);
 bool cjsonl_ht_add_count(cjsonl_ht_t *ht, const char *key, size_t key_len, uint64_t delta);
 bool cjsonl_ht_add_sample(cjsonl_ht_t *ht, const char *key, size_t key_len, double val);
 bool cjsonl_ht_merge(cjsonl_ht_t *dst, cjsonl_ht_t *src);

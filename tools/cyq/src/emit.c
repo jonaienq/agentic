@@ -176,25 +176,50 @@ static bool yaml_looks_like_keyword_or_num(const char *s, size_t len) {
                       memcmp(s, "On", 2) == 0 || memcmp(s, "ON", 2) == 0))) {
         return true;
     }
-    // Check if it looks like a number (decimal, hex, octal, float)
-    if (len >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o' || s[1] == 'b')) return true;
-    size_t i = 0;
-    if (s[i] == '+' || s[i] == '-') i++;
-    if (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) {
-        bool all_num = true;
-        bool has_digit = false;
-        for (; i < len; ++i) {
-            char c = s[i];
-            if (c >= '0' && c <= '9') {
-                has_digit = true;
-            } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' || c == '_') {
-                // ok
-            } else {
-                all_num = false;
+    // Check if it looks like a valid YAML number (decimal int, hex, octal, binary, or float)
+    if (len >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o' || s[1] == 'b')) {
+        bool valid_base = true;
+        for (size_t j = 2; j < len; ++j) {
+            char c = s[j];
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+                      c == '_';
+            if (!ok) {
+                valid_base = false;
                 break;
             }
         }
-        if (all_num && has_digit) return true;
+        if (valid_base) return true;
+    }
+    size_t i = 0;
+    if (s[i] == '+' || s[i] == '-') i++;
+    if (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) {
+        size_t int_d = 0;
+        while (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '_')) {
+            if (s[i] != '_') int_d++;
+            i++;
+        }
+        size_t frac_d = 0;
+        if (i < len && s[i] == '.') {
+            i++;
+            while (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '_')) {
+                if (s[i] != '_') frac_d++;
+                i++;
+            }
+        }
+        bool has_exp = false;
+        size_t exp_d = 0;
+        if (i < len && (s[i] == 'e' || s[i] == 'E') && (int_d > 0 || frac_d > 0)) {
+            has_exp = true;
+            i++;
+            if (i < len && (s[i] == '+' || s[i] == '-')) i++;
+            while (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '_')) {
+                if (s[i] != '_') exp_d++;
+                i++;
+            }
+        }
+        if (i == len && (int_d > 0 || frac_d > 0) && (!has_exp || exp_d > 0)) {
+            return true;
+        }
     }
     return false;
 }
@@ -636,8 +661,9 @@ bool cyq_emit_val(const cyq_val_t *v, const cyq_emit_opts_t *opts, ag_buf_t *out
         return emit_yaml_rec(v, opts, out, 0, true) && ag_buf_append_ch(out, '\n');
     case CYQ_FMT_TOML: {
         if (v == nullptr || v->type != CYQ_MAP) {
-            cyq_err_set(err, 0, 0, "toml: cannot emit non-object root value as TOML");
-            return false;
+            // Match yq v4 behavior: scalar/array query results from TOML emit cleanly as YAML/raw
+            (void)err;
+            return emit_yaml_rec(v, opts, out, 0, true) && ag_buf_append_ch(out, '\n');
         }
         bool any = false;
         return emit_toml_table(v, "", 0, opts, out, &any);

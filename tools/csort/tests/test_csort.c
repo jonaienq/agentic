@@ -157,12 +157,17 @@ static void test_comparators(void) {
     CHECK(csort_cmp_human("1024K", 5, "1M", 2) < 0);
     CHECK(csort_cmp_human("2M", 2, "1G", 2) < 0);
 
-    // Version sort (-V)
+    // Version sort (-V, GNU filenvercmp semantics)
     CHECK(csort_cmp_version("v1.2", 4, "v1.10", 5) < 0);
-    CHECK(csort_cmp_version("v1.02", 5, "v1.2", 4) < 0);
+    CHECK(csort_cmp_version("v1.02", 5, "v1.2", 4) == 0);
     CHECK(csort_cmp_version("1.0~rc1", 7, "1.0", 3) < 0);
     CHECK(csort_cmp_version("v1.2a", 5, "v1.2-", 5) < 0);
     CHECK(csort_cmp_version("v1.2-", 5, "v1.2.1", 6) < 0);
+    CHECK(csort_cmp_version(".", 1, "..", 2) < 0);
+    CHECK(csort_cmp_version("..", 2, ".a", 2) < 0);
+    CHECK(csort_cmp_version(".a", 2, "a", 1) < 0);
+    CHECK(csort_cmp_version("foo-1.0.tar.gz", 14, "foo-1.0.1.tar.gz", 16) < 0);
+    CHECK(csort_cmp_version("foo.txt", 7, "foo-1.txt", 9) < 0);
 
     // Text (-f, -d)
     CHECK(csort_cmp_text("a", 1, "Z", 1, CSORT_OPT_FOLD) < 0);

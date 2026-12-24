@@ -176,6 +176,168 @@ AG_INLINE size_t cwc_decode_utf8_width(const uint8_t *p, const uint8_t *end, uin
     return 1u;
 }
 
+// Scalar exact UTF-8 character counter (matches GNU wc -m: counts valid UTF-8
+// codepoints only; skips invalid bytes and truncated trailing sequences).
+static uint64_t count_chars_utf8_scalar(const uint8_t *buf, size_t len) {
+    uint64_t count = 0;
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = buf[i];
+        if (AG_LIKELY(b0 < 0x80u)) {
+            count++;
+            i++;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            if (i + 1u < len && b0 >= 0xC2u && (buf[i + 1u] & 0xC0u) == 0x80u) {
+                count++;
+                i += 2u;
+            } else {
+                i++;
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            if (i + 2u < len && (buf[i + 1u] & 0xC0u) == 0x80u && (buf[i + 2u] & 0xC0u) == 0x80u &&
+                !(b0 == 0xE0u && buf[i + 1u] < 0xA0u) && !(b0 == 0xEDu && buf[i + 1u] >= 0xA0u)) {
+                count++;
+                i += 3u;
+            } else {
+                i++;
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            if (i + 3u < len && b0 <= 0xF4u && (buf[i + 1u] & 0xC0u) == 0x80u &&
+                (buf[i + 2u] & 0xC0u) == 0x80u && (buf[i + 3u] & 0xC0u) == 0x80u &&
+                !(b0 == 0xF0u && buf[i + 1u] < 0x90u) && !(b0 == 0xF4u && buf[i + 1u] >= 0x90u)) {
+                count++;
+                i += 4u;
+            } else {
+                i++;
+            }
+        } else {
+            i++;
+        }
+    }
+    return count;
+}
+
+// Determine trailing incomplete valid UTF-8 sequence length (0..3) at end of slice.
+static size_t simd_utf8_trailing_incomplete(const uint8_t *buf, size_t len) {
+    if (len == 0u) {
+        return 0u;
+    }
+    size_t back = (len < 3u) ? len : 3u;
+    for (size_t k = 1u; k <= back; ++k) {
+        uint8_t b = buf[len - k];
+        if ((b & 0x80u) == 0u) {
+            return 0u;
+        }
+        if ((b & 0xC0u) != 0x80u) {
+            size_t need = 0u;
+            if ((b & 0xE0u) == 0xC0u && b >= 0xC2u) {
+                need = 2u;
+            } else if ((b & 0xF0u) == 0xE0u) {
+                need = 3u;
+            } else if ((b & 0xF8u) == 0xF0u && b <= 0xF4u) {
+                need = 4u;
+            }
+            return (need > k) ? k : 0u;
+        }
+    }
+    return 0u;
+}
+
+#if defined(CWC_USE_NEON)
+// Keiser-Lemire branchless NEON UTF-8 validator + non-continuation counter.
+// Returns true and sets *out_chars if buf[0..len) is 100% valid UTF-8.
+static bool neon_validate_and_count_utf8(const uint8_t *buf, size_t len, uint64_t *out_chars) {
+    static const uint8_t k_tbl1_hi[16] = {
+        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+        0x80, 0x80, 0x80, 0x80, 0x21, 0x01, 0x15, 0x49,
+    };
+    static const uint8_t k_tbl1_lo[16] = {
+        0xE7, 0xA3, 0x83, 0x83, 0x8B, 0xCB, 0xCB, 0xCB,
+        0xCB, 0xCB, 0xCB, 0xCB, 0xCB, 0xDB, 0xCB, 0xCB,
+    };
+    static const uint8_t k_tbl2_hi[16] = {
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0xE6, 0xAE, 0xBA, 0xBA, 0x01, 0x01, 0x01, 0x01,
+    };
+
+    const uint8x16_t t1_hi = vld1q_u8(k_tbl1_hi);
+    const uint8x16_t t1_lo = vld1q_u8(k_tbl1_lo);
+    const uint8x16_t t2_hi = vld1q_u8(k_tbl2_hi);
+    const uint8x16_t v_0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t v_80 = vdupq_n_u8(0x80u);
+    const uint8x16_t v_e0 = vdupq_n_u8(0xE0u);
+    const uint8x16_t v_f0 = vdupq_n_u8(0xF0u);
+    const int8x16_t v_m65 = vdupq_n_s8(-65);
+
+    uint8x16_t prev = vdupq_n_u8(0);
+    uint8x16_t err = vdupq_n_u8(0);
+    uint64_t total = 0;
+    size_t i = 0;
+
+    while (i + 16u <= len) {
+        size_t iters = (len - i) / 16u;
+        if (iters > 255u) {
+            iters = 255u;
+        }
+        uint8x16_t acc = vdupq_n_u8(0);
+        for (size_t k = 0; k < iters; ++k) {
+            uint8x16_t curr = vld1q_u8(buf + i);
+            uint8x16_t p1 = vextq_u8(prev, curr, 15);
+            uint8x16_t p2 = vextq_u8(prev, curr, 14);
+            uint8x16_t p3 = vextq_u8(prev, curr, 13);
+
+            uint8x16_t sc = vandq_u8(
+                vandq_u8(vqtbl1q_u8(t1_hi, vshrq_n_u8(p1, 4)),
+                         vqtbl1q_u8(t1_lo, vandq_u8(p1, v_0f))),
+                vqtbl1q_u8(t2_hi, vshrq_n_u8(curr, 4)));
+            uint8x16_t is23 = vandq_u8(vorrq_u8(vcgeq_u8(p2, v_e0), vcgeq_u8(p3, v_f0)), v_80);
+            err = vorrq_u8(err, veorq_u8(sc, is23));
+
+            acc = vsubq_u8(acc, vcgtq_s8(vreinterpretq_s8_u8(curr), v_m65));
+            prev = curr;
+            i += 16u;
+        }
+        total += (uint64_t)vaddlvq_u8(acc);
+    }
+
+    if (AG_UNLIKELY(vmaxvq_u8(err) != 0u)) {
+        return false;
+    }
+
+    // Validate the final boundary between the SIMD prefix and the tail (or end of buffer).
+    if (i > 0u) {
+        size_t tail_back = simd_utf8_trailing_incomplete(buf, i);
+        if (tail_back > 0u) {
+            // Rewind past the incomplete sequence so scalar validates & counts the tail cleanly
+            uint64_t rewind_non_cont = 0;
+            for (size_t j = i - tail_back; j < i; ++j) {
+                rewind_non_cont += (uint64_t)((int8_t)buf[j] > -65);
+            }
+            total -= rewind_non_cont;
+            i -= tail_back;
+        } else {
+            // Also reject lone invalid lead bytes at end of prev (e.g. C0, C1, F5..FF)
+            uint8_t last = buf[i - 1u];
+            if (last >= 0xC0u) {
+                return false;
+            }
+            if (i >= 2u && buf[i - 2u] >= 0xE0u) {
+                return false;
+            }
+            if (i >= 3u && buf[i - 3u] >= 0xF0u) {
+                return false;
+            }
+        }
+    }
+
+    if (i < len) {
+        total += count_chars_utf8_scalar(buf + i, len - i);
+    }
+    *out_chars = total;
+    return true;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Portable scalar / SWAR reference helpers
 // ---------------------------------------------------------------------------
@@ -211,31 +373,38 @@ static uint64_t count_lines_swar(const uint8_t *buf, size_t len) {
 }
 
 static uint64_t count_chars_swar(const uint8_t *buf, size_t len) {
-    // Count UTF-8 continuation bytes: (b & 0xC0) == 0x80  <=>  (b & ~(b << 1)) & 0x80
-    uint64_t cont = 0;
+    uint64_t total = 0;
     size_t i = 0;
-    constexpr uint64_t LO_BITS = 0x0101010101010101ULL;
     constexpr uint64_t HI_BITS = 0x8080808080808080ULL;
 
-    while (i + 8u <= len) {
-        size_t iters = (len - i) / 8u;
-        if (iters > 255u) {
-            iters = 255u;
+    while (i + 64u <= len) {
+        size_t blk = len - i;
+        if (blk > 4096u) {
+            blk = 4096u;
         }
-        uint64_t acc = 0;
-        for (size_t k = 0; k < iters; ++k) {
+        blk &= ~(size_t)7u;
+        uint64_t or_all = 0;
+        for (size_t k = 0; k < blk; k += 8u) {
             uint64_t w;
-            memcpy(&w, buf + i, sizeof(w));
-            uint64_t m = ((w & ~(w << 1)) & HI_BITS) >> 7;
-            acc += m;
-            i += 8u;
+            memcpy(&w, buf + i + k, sizeof(w));
+            or_all |= w;
         }
-        cont += (acc * LO_BITS) >> 56;
+        if ((or_all & HI_BITS) == 0u) {
+            total += (uint64_t)blk;
+            i += blk;
+        } else {
+            size_t back = simd_utf8_trailing_incomplete(buf + i, blk);
+            if (back > 0u && back < blk && i + blk < len) {
+                blk -= back;
+            }
+            total += count_chars_utf8_scalar(buf + i, blk);
+            i += blk;
+        }
     }
-    for (; i < len; ++i) {
-        cont += (uint64_t)((buf[i] & 0xC0u) == 0x80u);
+    if (i < len) {
+        total += count_chars_utf8_scalar(buf + i, len - i);
     }
-    return (uint64_t)len - cont;
+    return total;
 }
 #endif
 
@@ -392,150 +561,135 @@ uint64_t cwc_count_lines(const uint8_t *buf, size_t len) {
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 2: cwc_count_chars (-m) — branchless UTF-8 non-continuation count
+// Kernel 2: cwc_count_chars (-m) — ASCII fast-path + exact UTF-8 SIMD counter
 // ---------------------------------------------------------------------------
 
 uint64_t cwc_count_chars(const uint8_t *buf, size_t len) {
 #if defined(CWC_USE_NEON)
     uint64_t total = 0;
     size_t i = 0;
-    const int8x16_t v_m65 = vdupq_n_s8(-65);
 
     while (i + 64u <= len) {
-        size_t iters = (len - i) / 64u;
-        if (iters > 255u) {
-            iters = 255u;
+        size_t blk = len - i;
+        if (blk > 4096u) {
+            blk = 4096u;
         }
-        uint8x16_t acc0 = vdupq_n_u8(0);
-        uint8x16_t acc1 = vdupq_n_u8(0);
-        uint8x16_t acc2 = vdupq_n_u8(0);
-        uint8x16_t acc3 = vdupq_n_u8(0);
-        for (size_t k = 0; k < iters; ++k) {
-            int8x16_t v0 = vld1q_s8((const int8_t *)(buf + i));
-            int8x16_t v1 = vld1q_s8((const int8_t *)(buf + i + 16u));
-            int8x16_t v2 = vld1q_s8((const int8_t *)(buf + i + 32u));
-            int8x16_t v3 = vld1q_s8((const int8_t *)(buf + i + 48u));
-            acc0 = vsubq_u8(acc0, vcgtq_s8(v0, v_m65));
-            acc1 = vsubq_u8(acc1, vcgtq_s8(v1, v_m65));
-            acc2 = vsubq_u8(acc2, vcgtq_s8(v2, v_m65));
-            acc3 = vsubq_u8(acc3, vcgtq_s8(v3, v_m65));
-            i += 64u;
+        blk &= ~(size_t)63u;
+
+        uint8x16_t or0 = vdupq_n_u8(0);
+        uint8x16_t or1 = vdupq_n_u8(0);
+        for (size_t k = 0; k < blk; k += 64u) {
+            uint8x16_t v0 = vld1q_u8(buf + i + k);
+            uint8x16_t v1 = vld1q_u8(buf + i + k + 16u);
+            uint8x16_t v2 = vld1q_u8(buf + i + k + 32u);
+            uint8x16_t v3 = vld1q_u8(buf + i + k + 48u);
+            or0 = vorrq_u8(or0, vorrq_u8(v0, v1));
+            or1 = vorrq_u8(or1, vorrq_u8(v2, v3));
         }
-        uint16x8_t s16 = vpaddlq_u8(acc0);
-        s16 = vpadalq_u8(s16, acc1);
-        s16 = vpadalq_u8(s16, acc2);
-        s16 = vpadalq_u8(s16, acc3);
-        total += (uint64_t)vaddlvq_u16(s16);
+        if (AG_LIKELY(vmaxvq_u8(vorrq_u8(or0, or1)) < 0x80u)) {
+            total += (uint64_t)blk;
+            i += blk;
+        } else {
+            size_t sub = blk;
+            if (i + sub < len) {
+                size_t back = simd_utf8_trailing_incomplete(buf + i, sub);
+                if (back > 0u && back < sub) {
+                    sub -= back;
+                }
+            }
+            uint64_t sub_chars = 0;
+            if (AG_LIKELY(neon_validate_and_count_utf8(buf + i, sub, &sub_chars))) {
+                total += sub_chars;
+            } else {
+                total += count_chars_utf8_scalar(buf + i, sub);
+            }
+            i += sub;
+        }
     }
-    if (i + 16u <= len) {
-        uint8x16_t acc = vdupq_n_u8(0);
-        while (i + 16u <= len) {
-            int8x16_t v = vld1q_s8((const int8_t *)(buf + i));
-            acc = vsubq_u8(acc, vcgtq_s8(v, v_m65));
-            i += 16u;
-        }
-        total += (uint64_t)vaddlvq_u8(acc);
-    }
-    for (; i < len; ++i) {
-        total += (uint64_t)((int8_t)buf[i] > -65);
+    if (i < len) {
+        total += count_chars_utf8_scalar(buf + i, len - i);
     }
     return total;
 
 #elif defined(CWC_USE_AVX2)
     uint64_t total = 0;
     size_t i = 0;
-    const __m256i v_m65 = _mm256_set1_epi8(-65);
-    const __m256i zero = _mm256_setzero_si256();
-    __m256i sum64 = zero;
 
     while (i + 128u <= len) {
-        size_t iters = (len - i) / 128u;
-        if (iters > 255u) {
-            iters = 255u;
+        size_t blk = len - i;
+        if (blk > 4096u) {
+            blk = 4096u;
         }
-        __m256i acc0 = zero;
-        __m256i acc1 = zero;
-        __m256i acc2 = zero;
-        __m256i acc3 = zero;
-        for (size_t k = 0; k < iters; ++k) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i *)(buf + i));
-            __m256i v1 = _mm256_loadu_si256((const __m256i *)(buf + i + 32u));
-            __m256i v2 = _mm256_loadu_si256((const __m256i *)(buf + i + 64u));
-            __m256i v3 = _mm256_loadu_si256((const __m256i *)(buf + i + 96u));
-            acc0 = _mm256_sub_epi8(acc0, _mm256_cmpgt_epi8(v0, v_m65));
-            acc1 = _mm256_sub_epi8(acc1, _mm256_cmpgt_epi8(v1, v_m65));
-            acc2 = _mm256_sub_epi8(acc2, _mm256_cmpgt_epi8(v2, v_m65));
-            acc3 = _mm256_sub_epi8(acc3, _mm256_cmpgt_epi8(v3, v_m65));
-            i += 128u;
+        blk &= ~(size_t)127u;
+
+        __m256i or0 = _mm256_setzero_si256();
+        __m256i or1 = _mm256_setzero_si256();
+        for (size_t k = 0; k < blk; k += 128u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + k));
+            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + k + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + k + 64u));
+            __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + k + 96u));
+            or0 = _mm256_or_si256(or0, _mm256_or_si256(v0, v1));
+            or1 = _mm256_or_si256(or1, _mm256_or_si256(v2, v3));
         }
-        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(acc0, zero));
-        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(acc1, zero));
-        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(acc2, zero));
-        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(acc3, zero));
+        if (AG_LIKELY(_mm256_movemask_epi8(_mm256_or_si256(or0, or1)) == 0)) {
+            total += (uint64_t)blk;
+            i += blk;
+        } else {
+            size_t sub = blk;
+            if (i + sub < len) {
+                size_t back = simd_utf8_trailing_incomplete(buf + i, sub);
+                if (back > 0u && back < sub) {
+                    sub -= back;
+                }
+            }
+            total += count_chars_utf8_scalar(buf + i, sub);
+            i += sub;
+        }
     }
-    if (i + 32u <= len) {
-        __m256i acc = zero;
-        while (i + 32u <= len) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)(buf + i));
-            acc = _mm256_sub_epi8(acc, _mm256_cmpgt_epi8(v, v_m65));
-            i += 32u;
-        }
-        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(acc, zero));
-    }
-    uint64_t lanes[4];
-    _mm256_storeu_si256((__m256i *)lanes, sum64);
-    total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-    for (; i < len; ++i) {
-        total += (uint64_t)((int8_t)buf[i] > -65);
+    if (i < len) {
+        total += count_chars_utf8_scalar(buf + i, len - i);
     }
     return total;
 
 #elif defined(CWC_USE_SSE2)
     uint64_t total = 0;
     size_t i = 0;
-    const __m128i v_m65 = _mm_set1_epi8(-65);
-    const __m128i zero = _mm_setzero_si128();
-    __m128i sum64 = zero;
 
     while (i + 64u <= len) {
-        size_t iters = (len - i) / 64u;
-        if (iters > 255u) {
-            iters = 255u;
+        size_t blk = len - i;
+        if (blk > 4096u) {
+            blk = 4096u;
         }
-        __m128i acc0 = zero;
-        __m128i acc1 = zero;
-        __m128i acc2 = zero;
-        __m128i acc3 = zero;
-        for (size_t k = 0; k < iters; ++k) {
-            __m128i v0 = _mm_loadu_si128((const __m128i *)(buf + i));
-            __m128i v1 = _mm_loadu_si128((const __m128i *)(buf + i + 16u));
-            __m128i v2 = _mm_loadu_si128((const __m128i *)(buf + i + 32u));
-            __m128i v3 = _mm_loadu_si128((const __m128i *)(buf + i + 48u));
-            acc0 = _mm_sub_epi8(acc0, _mm_cmpgt_epi8(v0, v_m65));
-            acc1 = _mm_sub_epi8(acc1, _mm_cmpgt_epi8(v1, v_m65));
-            acc2 = _mm_sub_epi8(acc2, _mm_cmpgt_epi8(v2, v_m65));
-            acc3 = _mm_sub_epi8(acc3, _mm_cmpgt_epi8(v3, v_m65));
-            i += 64u;
+        blk &= ~(size_t)63u;
+
+        __m128i or0 = _mm_setzero_si128();
+        __m128i or1 = _mm_setzero_si128();
+        for (size_t k = 0; k < blk; k += 64u) {
+            __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)(buf + i + k));
+            __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(buf + i + k + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(buf + i + k + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(buf + i + k + 48u));
+            or0 = _mm_or_si128(or0, _mm_or_si128(v0, v1));
+            or1 = _mm_or_si128(or1, _mm_or_si128(v2, v3));
         }
-        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(acc0, zero));
-        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(acc1, zero));
-        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(acc2, zero));
-        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(acc3, zero));
+        if (AG_LIKELY(_mm_movemask_epi8(_mm_or_si128(or0, or1)) == 0)) {
+            total += (uint64_t)blk;
+            i += blk;
+        } else {
+            size_t sub = blk;
+            if (i + sub < len) {
+                size_t back = simd_utf8_trailing_incomplete(buf + i, sub);
+                if (back > 0u && back < sub) {
+                    sub -= back;
+                }
+            }
+            total += count_chars_utf8_scalar(buf + i, sub);
+            i += sub;
+        }
     }
-    if (i + 16u <= len) {
-        __m128i acc = zero;
-        while (i + 16u <= len) {
-            __m128i v = _mm_loadu_si128((const __m128i *)(buf + i));
-            acc = _mm_sub_epi8(acc, _mm_cmpgt_epi8(v, v_m65));
-            i += 16u;
-        }
-        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(acc, zero));
-    }
-    uint64_t lanes[2];
-    _mm_storeu_si128((__m128i *)lanes, sum64);
-    total = lanes[0] + lanes[1];
-    for (; i < len; ++i) {
-        total += (uint64_t)((int8_t)buf[i] > -65);
+    if (i < len) {
+        total += count_chars_utf8_scalar(buf + i, len - i);
     }
     return total;
 
@@ -555,85 +709,55 @@ void cwc_count_lines_chars(const uint8_t *buf, size_t len, uint64_t *out_lines,
     uint64_t chars = 0;
     size_t i = 0;
     const uint8x16_t v_nl = vdupq_n_u8('\n');
-    const int8x16_t v_m65 = vdupq_n_s8(-65);
 
     while (i + 64u <= len) {
-        size_t iters = (len - i) / 64u;
-        if (iters > 127u) {
-            iters = 127u;
+        size_t blk = len - i;
+        if (blk > 4096u) {
+            blk = 4096u;
         }
+        blk &= ~(size_t)63u;
+
         uint8x16_t lacc0 = vdupq_n_u8(0);
         uint8x16_t lacc1 = vdupq_n_u8(0);
-        uint8x16_t cacc0 = vdupq_n_u8(0);
-        uint8x16_t cacc1 = vdupq_n_u8(0);
-        for (size_t k = 0; k < iters; ++k) {
-            uint8x16_t v0 = vld1q_u8(buf + i);
-            uint8x16_t v1 = vld1q_u8(buf + i + 16u);
-            uint8x16_t v2 = vld1q_u8(buf + i + 32u);
-            uint8x16_t v3 = vld1q_u8(buf + i + 48u);
+        uint8x16_t or_all = vdupq_n_u8(0);
+        for (size_t k = 0; k < blk; k += 64u) {
+            uint8x16_t v0 = vld1q_u8(buf + i + k);
+            uint8x16_t v1 = vld1q_u8(buf + i + k + 16u);
+            uint8x16_t v2 = vld1q_u8(buf + i + k + 32u);
+            uint8x16_t v3 = vld1q_u8(buf + i + k + 48u);
             lacc0 = vsubq_u8(lacc0, vceqq_u8(v0, v_nl));
             lacc1 = vsubq_u8(lacc1, vceqq_u8(v1, v_nl));
             lacc0 = vsubq_u8(lacc0, vceqq_u8(v2, v_nl));
             lacc1 = vsubq_u8(lacc1, vceqq_u8(v3, v_nl));
-
-            cacc0 = vsubq_u8(cacc0, vcgtq_s8(vreinterpretq_s8_u8(v0), v_m65));
-            cacc1 = vsubq_u8(cacc1, vcgtq_s8(vreinterpretq_s8_u8(v1), v_m65));
-            cacc0 = vsubq_u8(cacc0, vcgtq_s8(vreinterpretq_s8_u8(v2), v_m65));
-            cacc1 = vsubq_u8(cacc1, vcgtq_s8(vreinterpretq_s8_u8(v3), v_m65));
-            i += 64u;
+            or_all = vorrq_u8(or_all, vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
         }
-        lines += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(lacc0), lacc1));
-        chars += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(cacc0), cacc1));
-    }
-    for (; i < len; ++i) {
-        lines += (uint64_t)(buf[i] == '\n');
-        chars += (uint64_t)((int8_t)buf[i] > -65);
-    }
-    *out_lines = lines;
-    *out_chars = chars;
-
-#elif defined(CWC_USE_AVX2)
-    uint64_t lines = 0;
-    uint64_t chars = 0;
-    size_t i = 0;
-    const __m256i v_nl = _mm256_set1_epi8('\n');
-    const __m256i v_m65 = _mm256_set1_epi8(-65);
-    const __m256i zero = _mm256_setzero_si256();
-    __m256i lsum = zero;
-    __m256i csum = zero;
-
-    while (i + 64u <= len) {
-        size_t iters = (len - i) / 64u;
-        if (iters > 255u) {
-            iters = 255u;
+        if (AG_LIKELY(vmaxvq_u8(or_all) < 0x80u)) {
+            lines += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(lacc0), lacc1));
+            chars += (uint64_t)blk;
+            i += blk;
+        } else {
+            size_t sub = blk;
+            if (i + sub < len) {
+                size_t back = simd_utf8_trailing_incomplete(buf + i, sub);
+                if (back > 0u && back < sub) {
+                    sub -= back;
+                }
+            }
+            lines += cwc_count_lines(buf + i, sub);
+            uint64_t sub_chars = 0;
+            if (AG_LIKELY(neon_validate_and_count_utf8(buf + i, sub, &sub_chars))) {
+                chars += sub_chars;
+            } else {
+                chars += count_chars_utf8_scalar(buf + i, sub);
+            }
+            i += sub;
         }
-        __m256i lacc0 = zero;
-        __m256i lacc1 = zero;
-        __m256i cacc0 = zero;
-        __m256i cacc1 = zero;
-        for (size_t k = 0; k < iters; ++k) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i *)(buf + i));
-            __m256i v1 = _mm256_loadu_si256((const __m256i *)(buf + i + 32u));
-            lacc0 = _mm256_sub_epi8(lacc0, _mm256_cmpeq_epi8(v0, v_nl));
-            lacc1 = _mm256_sub_epi8(lacc1, _mm256_cmpeq_epi8(v1, v_nl));
-            cacc0 = _mm256_sub_epi8(cacc0, _mm256_cmpgt_epi8(v0, v_m65));
-            cacc1 = _mm256_sub_epi8(cacc1, _mm256_cmpgt_epi8(v1, v_m65));
-            i += 64u;
-        }
-        lsum = _mm256_add_epi64(lsum, _mm256_sad_epu8(lacc0, zero));
-        lsum = _mm256_add_epi64(lsum, _mm256_sad_epu8(lacc1, zero));
-        csum = _mm256_add_epi64(csum, _mm256_sad_epu8(cacc0, zero));
-        csum = _mm256_add_epi64(csum, _mm256_sad_epu8(cacc1, zero));
     }
-    uint64_t l_lanes[4];
-    uint64_t c_lanes[4];
-    _mm256_storeu_si256((__m256i *)l_lanes, lsum);
-    _mm256_storeu_si256((__m256i *)c_lanes, csum);
-    lines = l_lanes[0] + l_lanes[1] + l_lanes[2] + l_lanes[3];
-    chars = c_lanes[0] + c_lanes[1] + c_lanes[2] + c_lanes[3];
-    for (; i < len; ++i) {
-        lines += (uint64_t)(buf[i] == '\n');
-        chars += (uint64_t)((int8_t)buf[i] > -65);
+    if (i < len) {
+        for (size_t k = i; k < len; ++k) {
+            lines += (uint64_t)(buf[k] == '\n');
+        }
+        chars += count_chars_utf8_scalar(buf + i, len - i);
     }
     *out_lines = lines;
     *out_chars = chars;
@@ -641,6 +765,140 @@ void cwc_count_lines_chars(const uint8_t *buf, size_t len, uint64_t *out_lines,
     *out_lines = cwc_count_lines(buf, len);
     *out_chars = cwc_count_chars(buf, len);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3b: cwc_count_words_only (-w alone, skips newline comparison)
+// ---------------------------------------------------------------------------
+
+void cwc_count_words_only(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
+    out->bytes = (uint64_t)len;
+    if (len == 0u) {
+        out->words = 0u;
+        out->first_is_ws = true;
+        out->last_is_ws = true;
+        return;
+    }
+
+    out->first_is_ws = cwc_is_ws_byte(buf[0]);
+    out->last_is_ws = cwc_is_ws_byte(buf[len - 1u]);
+
+    uint64_t words = 0;
+    size_t i = 0;
+    uint8_t prev_ws_scalar = 1u;
+
+#if defined(CWC_USE_NEON)
+    const uint8x16_t v_space = vdupq_n_u8(' ');
+    const uint8x16_t v_nine = vdupq_n_u8(9u);
+    const uint8x16_t v_four = vdupq_n_u8(4u);
+    uint8x16_t prev_ws = vdupq_n_u8(0xFFu);
+
+    while (i + 64u <= len) {
+        size_t iters = (len - i) / 64u;
+        if (iters > 255u) {
+            iters = 255u;
+        }
+        uint8x16_t wacc0 = vdupq_n_u8(0);
+        uint8x16_t wacc1 = vdupq_n_u8(0);
+        uint8x16_t wacc2 = vdupq_n_u8(0);
+        uint8x16_t wacc3 = vdupq_n_u8(0);
+
+        for (size_t k = 0; k < iters; ++k) {
+            uint8x16_t v0 = vld1q_u8(buf + i);
+            uint8x16_t v1 = vld1q_u8(buf + i + 16u);
+            uint8x16_t v2 = vld1q_u8(buf + i + 32u);
+            uint8x16_t v3 = vld1q_u8(buf + i + 48u);
+
+            uint8x16_t ws0 =
+                vorrq_u8(vceqq_u8(v0, v_space), vcleq_u8(vsubq_u8(v0, v_nine), v_four));
+            uint8x16_t ws1 =
+                vorrq_u8(vceqq_u8(v1, v_space), vcleq_u8(vsubq_u8(v1, v_nine), v_four));
+            uint8x16_t ws2 =
+                vorrq_u8(vceqq_u8(v2, v_space), vcleq_u8(vsubq_u8(v2, v_nine), v_four));
+            uint8x16_t ws3 =
+                vorrq_u8(vceqq_u8(v3, v_space), vcleq_u8(vsubq_u8(v3, v_nine), v_four));
+
+            uint8x16_t p0 = vextq_u8(prev_ws, ws0, 15);
+            uint8x16_t p1 = vextq_u8(ws0, ws1, 15);
+            uint8x16_t p2 = vextq_u8(ws1, ws2, 15);
+            uint8x16_t p3 = vextq_u8(ws2, ws3, 15);
+            prev_ws = ws3;
+
+            wacc0 = vsubq_u8(wacc0, vbicq_u8(p0, ws0));
+            wacc1 = vsubq_u8(wacc1, vbicq_u8(p1, ws1));
+            wacc2 = vsubq_u8(wacc2, vbicq_u8(p2, ws2));
+            wacc3 = vsubq_u8(wacc3, vbicq_u8(p3, ws3));
+
+            i += 64u;
+        }
+        uint16x8_t s16 = vpaddlq_u8(wacc0);
+        s16 = vpadalq_u8(s16, wacc1);
+        s16 = vpadalq_u8(s16, wacc2);
+        s16 = vpadalq_u8(s16, wacc3);
+        words += (uint64_t)vaddlvq_u16(s16);
+    }
+    if (i + 16u <= len) {
+        uint8x16_t wacc = vdupq_n_u8(0);
+        while (i + 16u <= len) {
+            uint8x16_t v = vld1q_u8(buf + i);
+            uint8x16_t ws = vorrq_u8(vceqq_u8(v, v_space), vcleq_u8(vsubq_u8(v, v_nine), v_four));
+            uint8x16_t p = vextq_u8(prev_ws, ws, 15);
+            prev_ws = ws;
+            wacc = vsubq_u8(wacc, vbicq_u8(p, ws));
+            i += 16u;
+        }
+        words += (uint64_t)vaddlvq_u8(wacc);
+    }
+    prev_ws_scalar = (uint8_t)(vgetq_lane_u8(prev_ws, 15) & 1u);
+
+#elif defined(CWC_USE_AVX2)
+    const __m256i v_space = _mm256_set1_epi8(' ');
+    const __m256i v_sub137 = _mm256_set1_epi8((char)(9u + 128u));
+    const __m256i v_m123 = _mm256_set1_epi8(-123);
+    uint64_t prev_bit = 1ULL;
+
+    while (i + 64u <= len) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 32u));
+        __m256i ws0 = _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_space),
+                                      _mm256_cmpgt_epi8(v_m123, _mm256_sub_epi8(v0, v_sub137)));
+        __m256i ws1 = _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_space),
+                                      _mm256_cmpgt_epi8(v_m123, _mm256_sub_epi8(v1, v_sub137)));
+        uint64_t m0 = (uint64_t)(uint32_t)_mm256_movemask_epi8(ws0);
+        uint64_t m1 = (uint64_t)(uint32_t)_mm256_movemask_epi8(ws1);
+        uint64_t m = m0 | (m1 << 32);
+        uint64_t prev_m = (m << 1) | prev_bit;
+        prev_bit = m >> 63;
+        words += (uint64_t)__builtin_popcountll(prev_m & ~m);
+        i += 64u;
+    }
+    prev_ws_scalar = (uint8_t)prev_bit;
+
+#elif defined(CWC_USE_SSE2)
+    const __m128i v_space = _mm_set1_epi8(' ');
+    const __m128i v_sub137 = _mm_set1_epi8((char)(9u + 128u));
+    const __m128i v_m123 = _mm_set1_epi8(-123);
+    uint32_t prev_bit = 1u;
+
+    while (i + 16u <= len) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(buf + i));
+        __m128i ws = _mm_or_si128(_mm_cmpeq_epi8(v, v_space),
+                                  _mm_cmpgt_epi8(v_m123, _mm_sub_epi8(v, v_sub137)));
+        uint32_t m = (uint32_t)_mm_movemask_epi8(ws);
+        uint32_t prev_m = ((m << 1) | prev_bit) & 0xFFFFu;
+        prev_bit = (m >> 15) & 1u;
+        words += (uint64_t)__builtin_popcount(prev_m & ~m & 0xFFFFu);
+        i += 16u;
+    }
+    prev_ws_scalar = (uint8_t)prev_bit;
+#endif
+
+    for (; i < len; ++i) {
+        uint8_t w = CWC_WS_LUT[buf[i]];
+        words += (uint64_t)(prev_ws_scalar & (w ^ 1u));
+        prev_ws_scalar = w;
+    }
+    out->words = words;
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +1077,7 @@ void cwc_count_words_lines(const uint8_t *buf, size_t len, cwc_chunk_res_t *out)
 
 void cwc_count_words_lines_chars(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
     out->bytes = (uint64_t)len;
-    if (len == 0) {
+    if (len == 0u) {
         out->lines = 0;
         out->words = 0;
         out->chars = 0;
@@ -842,26 +1100,27 @@ void cwc_count_words_lines_chars(const uint8_t *buf, size_t len, cwc_chunk_res_t
     const uint8x16_t v_nine = vdupq_n_u8(9u);
     const uint8x16_t v_four = vdupq_n_u8(4u);
     const uint8x16_t v_nl = vdupq_n_u8('\n');
-    const int8x16_t v_m65 = vdupq_n_s8(-65);
     uint8x16_t prev_ws = vdupq_n_u8(0xFFu);
 
     while (i + 64u <= len) {
-        size_t iters = (len - i) / 64u;
-        if (iters > 127u) {
-            iters = 127u;
+        size_t blk = len - i;
+        if (blk > 4096u) {
+            blk = 4096u;
         }
+        blk &= ~(size_t)63u;
+
         uint8x16_t wacc0 = vdupq_n_u8(0);
         uint8x16_t wacc1 = vdupq_n_u8(0);
         uint8x16_t lacc0 = vdupq_n_u8(0);
         uint8x16_t lacc1 = vdupq_n_u8(0);
-        uint8x16_t cacc0 = vdupq_n_u8(0);
-        uint8x16_t cacc1 = vdupq_n_u8(0);
+        uint8x16_t or_all = vdupq_n_u8(0);
+        uint8x16_t saved_prev_ws = prev_ws;
 
-        for (size_t k = 0; k < iters; ++k) {
-            uint8x16_t v0 = vld1q_u8(buf + i);
-            uint8x16_t v1 = vld1q_u8(buf + i + 16u);
-            uint8x16_t v2 = vld1q_u8(buf + i + 32u);
-            uint8x16_t v3 = vld1q_u8(buf + i + 48u);
+        for (size_t k = 0; k < blk; k += 64u) {
+            uint8x16_t v0 = vld1q_u8(buf + i + k);
+            uint8x16_t v1 = vld1q_u8(buf + i + k + 16u);
+            uint8x16_t v2 = vld1q_u8(buf + i + k + 32u);
+            uint8x16_t v3 = vld1q_u8(buf + i + k + 48u);
 
             uint8x16_t ws0 =
                 vorrq_u8(vceqq_u8(v0, v_space), vcleq_u8(vsubq_u8(v0, v_nine), v_four));
@@ -888,67 +1147,71 @@ void cwc_count_words_lines_chars(const uint8_t *buf, size_t len, cwc_chunk_res_t
             lacc0 = vsubq_u8(lacc0, vceqq_u8(v2, v_nl));
             lacc1 = vsubq_u8(lacc1, vceqq_u8(v3, v_nl));
 
-            cacc0 = vsubq_u8(cacc0, vcgtq_s8(vreinterpretq_s8_u8(v0), v_m65));
-            cacc1 = vsubq_u8(cacc1, vcgtq_s8(vreinterpretq_s8_u8(v1), v_m65));
-            cacc0 = vsubq_u8(cacc0, vcgtq_s8(vreinterpretq_s8_u8(v2), v_m65));
-            cacc1 = vsubq_u8(cacc1, vcgtq_s8(vreinterpretq_s8_u8(v3), v_m65));
-
-            i += 64u;
+            or_all = vorrq_u8(or_all, vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
         }
-        words += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(wacc0), wacc1));
-        lines += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(lacc0), lacc1));
-        chars += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(cacc0), cacc1));
+
+        if (AG_LIKELY(vmaxvq_u8(or_all) < 0x80u)) {
+            words += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(wacc0), wacc1));
+            lines += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(lacc0), lacc1));
+            chars += (uint64_t)blk;
+            i += blk;
+        } else {
+            size_t sub = blk;
+            if (i + sub < len) {
+                size_t back = simd_utf8_trailing_incomplete(buf + i, sub);
+                if (back > 0u && back < sub) {
+                    sub -= back;
+                }
+            }
+            if (sub == blk) {
+                words += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(wacc0), wacc1));
+                lines += (uint64_t)vaddlvq_u16(vpadalq_u8(vpaddlq_u8(lacc0), lacc1));
+            } else {
+                // Recompute words/lines for shortened sub-block to keep exact boundary state
+                uint8_t pws = (uint8_t)(vgetq_lane_u8(saved_prev_ws, 15) & 1u);
+                cwc_chunk_res_t tmp;
+                cwc_count_words_lines(buf + i, sub, &tmp);
+                words += tmp.words;
+                if (pws == 0u && !tmp.first_is_ws) {
+                    words -= 1u;
+                }
+                lines += tmp.lines;
+                prev_ws = vdupq_n_u8(tmp.last_is_ws ? 0xFFu : 0u);
+            }
+            uint64_t sub_chars = 0;
+            if (AG_LIKELY(neon_validate_and_count_utf8(buf + i, sub, &sub_chars))) {
+                chars += sub_chars;
+            } else {
+                chars += count_chars_utf8_scalar(buf + i, sub);
+            }
+            i += sub;
+        }
     }
     prev_ws_scalar = (uint8_t)(vgetq_lane_u8(prev_ws, 15) & 1u);
 
-#elif defined(CWC_USE_AVX2)
-    const __m256i v_space = _mm256_set1_epi8(' ');
-    const __m256i v_sub137 = _mm256_set1_epi8((char)(9u + 128u));
-    const __m256i v_m123 = _mm256_set1_epi8(-123);
-    const __m256i v_nl = _mm256_set1_epi8('\n');
-    const __m256i v_m65 = _mm256_set1_epi8(-65);
-    uint64_t prev_bit = 1ULL;
-
-    while (i + 64u <= len) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i *)(buf + i));
-        __m256i v1 = _mm256_loadu_si256((const __m256i *)(buf + i + 32u));
-
-        __m256i ws0 = _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_space),
-                                      _mm256_cmpgt_epi8(v_m123, _mm256_sub_epi8(v0, v_sub137)));
-        __m256i ws1 = _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_space),
-                                      _mm256_cmpgt_epi8(v_m123, _mm256_sub_epi8(v1, v_sub137)));
-
-        uint64_t m0 = (uint64_t)(uint32_t)_mm256_movemask_epi8(ws0);
-        uint64_t m1 = (uint64_t)(uint32_t)_mm256_movemask_epi8(ws1);
-        uint64_t m = m0 | (m1 << 32);
-        uint64_t prev_m = (m << 1) | prev_bit;
-        prev_bit = m >> 63;
-        words += (uint64_t)__builtin_popcountll(prev_m & ~m);
-
-        uint64_t nl0 = (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, v_nl));
-        uint64_t nl1 = (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, v_nl));
-        lines += (uint64_t)__builtin_popcountll(nl0 | (nl1 << 32));
-
-        uint64_t ch0 = (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(v0, v_m65));
-        uint64_t ch1 = (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(v1, v_m65));
-        chars += (uint64_t)__builtin_popcountll(ch0 | (ch1 << 32));
-        i += 64u;
-    }
-    prev_ws_scalar = (uint8_t)prev_bit;
-#endif
-
-    for (; i < len; ++i) {
-        uint8_t b = buf[i];
-        uint8_t w = CWC_WS_LUT[b];
-        words += (uint64_t)(prev_ws_scalar & (w ^ 1u));
-        lines += (uint64_t)(b == '\n');
-        chars += (uint64_t)((int8_t)b > -65);
-        prev_ws_scalar = w;
+    if (i < len) {
+        for (size_t k = i; k < len; ++k) {
+            uint8_t b = buf[k];
+            uint8_t w = CWC_WS_LUT[b];
+            words += (uint64_t)(prev_ws_scalar & (w ^ 1u));
+            lines += (uint64_t)(b == '\n');
+            prev_ws_scalar = w;
+        }
+        chars += count_chars_utf8_scalar(buf + i, len - i);
     }
 
     out->lines = lines;
     out->words = words;
     out->chars = chars;
+#else
+    cwc_count_words_lines(buf, len, out);
+    out->chars = cwc_count_chars(buf, len);
+    (void)lines;
+    (void)words;
+    (void)chars;
+    (void)i;
+    (void)prev_ws_scalar;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -989,7 +1252,8 @@ AG_INLINE void ml_on_tab(cwc_ml_state_t *st) {
 }
 
 static const uint8_t *ml_scan_scalar_range(cwc_ml_state_t *st, const uint8_t *p,
-                                           const uint8_t *stop, const uint8_t *end) {
+                                           const uint8_t *stop, const uint8_t *end,
+                                           bool c_locale) {
     while (p < stop) {
         uint8_t b = *p;
         if (AG_LIKELY(b >= 0x20u && b <= 0x7Eu)) {
@@ -1001,8 +1265,8 @@ static const uint8_t *ml_scan_scalar_range(cwc_ml_state_t *st, const uint8_t *p,
         } else if (b == '\t') {
             ml_on_tab(st);
             p++;
-        } else if (b < 0x80u) {
-            // Non-printable ASCII control char (width 0)
+        } else if (b < 0x80u || c_locale) {
+            // Non-printable ASCII control char (or non-ASCII byte in C locale): width 0
             p++;
         } else {
             uint32_t w = 0;
@@ -1014,7 +1278,7 @@ static const uint8_t *ml_scan_scalar_range(cwc_ml_state_t *st, const uint8_t *p,
     return p;
 }
 
-void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
+void cwc_scan_max_line_ex(const uint8_t *buf, size_t len, bool c_locale, cwc_chunk_res_t *out) {
     cwc_ml_state_t st = {
         .has_reset = false,
         .prefix_has_tab = false,
@@ -1028,29 +1292,57 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
     const uint8_t *end = buf + len;
 
 #if defined(CWC_USE_NEON)
+    static const uint8_t k_bitmask[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
     const uint8x16_t v_0x20 = vdupq_n_u8(0x20u);
     const uint8x16_t v_0x5E = vdupq_n_u8(0x5Eu);
     const uint8x16_t v_nl = vdupq_n_u8('\n');
+    const uint8x16_t v_bits = vld1q_u8(k_bitmask);
+
+    // 64-byte NEON movemask fast path for printable ASCII + '\n'
+    while (p + 64u <= end) {
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + 16u);
+        uint8x16_t v2 = vld1q_u8(p + 32u);
+        uint8x16_t v3 = vld1q_u8(p + 48u);
+
+        uint8x16_t s0 = vcgtq_u8(vsubq_u8(v0, v_0x20), v_0x5E);
+        uint8x16_t s1 = vcgtq_u8(vsubq_u8(v1, v_0x20), v_0x5E);
+        uint8x16_t s2 = vcgtq_u8(vsubq_u8(v2, v_0x20), v_0x5E);
+        uint8x16_t s3 = vcgtq_u8(vsubq_u8(v3, v_0x20), v_0x5E);
+
+        uint8x16_t nl0 = vceqq_u8(v0, v_nl);
+        uint8x16_t nl1 = vceqq_u8(v1, v_nl);
+        uint8x16_t nl2 = vceqq_u8(v2, v_nl);
+        uint8x16_t nl3 = vceqq_u8(v3, v_nl);
+
+        uint8x16_t non_nl = vorrq_u8(vorrq_u8(vbicq_u8(s0, nl0), vbicq_u8(s1, nl1)),
+                                     vorrq_u8(vbicq_u8(s2, nl2), vbicq_u8(s3, nl3)));
+        if (AG_LIKELY(vmaxvq_u8(non_nl) == 0u)) {
+            uint8x16_t p0 = vpaddq_u8(vandq_u8(nl0, v_bits), vandq_u8(nl1, v_bits));
+            uint8x16_t p1 = vpaddq_u8(vandq_u8(nl2, v_bits), vandq_u8(nl3, v_bits));
+            uint8x16_t q0 = vpaddq_u8(p0, p1);
+            uint8x8_t r0 = vpadd_u8(vget_low_u8(q0), vget_high_u8(q0));
+            uint64_t nl_mask = vget_lane_u64(vreinterpret_u64_u8(r0), 0);
+            if (nl_mask == 0ULL) {
+                st.cur_col += 64u;
+            } else {
+                uint32_t prev_pos = 0;
+                do {
+                    uint32_t pos = (uint32_t)__builtin_ctzll(nl_mask);
+                    st.cur_col += (uint64_t)(pos - prev_pos);
+                    ml_on_reset(&st);
+                    prev_pos = pos + 1u;
+                    nl_mask &= nl_mask - 1ULL;
+                } while (nl_mask != 0ULL);
+                st.cur_col += (uint64_t)(64u - prev_pos);
+            }
+            p += 64u;
+        } else {
+            p = ml_scan_scalar_range(&st, p, p + 64u, end, c_locale);
+        }
+    }
 
     while (p + 16u <= end) {
-        // Fast 64-byte burst check for long printable ASCII lines
-        if (p + 64u <= end) {
-            uint8x16_t v0 = vld1q_u8(p);
-            uint8x16_t v1 = vld1q_u8(p + 16u);
-            uint8x16_t v2 = vld1q_u8(p + 32u);
-            uint8x16_t v3 = vld1q_u8(p + 48u);
-            uint8x16_t s0 = vcgtq_u8(vsubq_u8(v0, v_0x20), v_0x5E);
-            uint8x16_t s1 = vcgtq_u8(vsubq_u8(v1, v_0x20), v_0x5E);
-            uint8x16_t s2 = vcgtq_u8(vsubq_u8(v2, v_0x20), v_0x5E);
-            uint8x16_t s3 = vcgtq_u8(vsubq_u8(v3, v_0x20), v_0x5E);
-            uint8x16_t any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
-            if (vmaxvq_u8(any) == 0u) {
-                st.cur_col += 64u;
-                p += 64u;
-                continue;
-            }
-        }
-
         uint8x16_t v = vld1q_u8(p);
         uint8x16_t is_spec = vcgtq_u8(vsubq_u8(v, v_0x20), v_0x5E);
         if (vmaxvq_u8(is_spec) == 0u) {
@@ -1062,7 +1354,6 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
         uint8x16_t is_nl = vceqq_u8(v, v_nl);
         uint8x16_t non_nl_spec = vbicq_u8(is_spec, is_nl);
         if (AG_LIKELY(vmaxvq_u8(non_nl_spec) == 0u)) {
-            // Pure printable ASCII + '\n' only! Process all '\n' positions via bitmask.
             uint8x8_t nib = vshrn_n_u16(vreinterpretq_u16_u8(is_nl), 4);
             uint64_t nl_bits = vget_lane_u64(vreinterpret_u64_u8(nib), 0);
             uint32_t prev_pos = 0;
@@ -1076,7 +1367,7 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
             st.cur_col += (uint64_t)(16u - prev_pos);
             p += 16u;
         } else {
-            p = ml_scan_scalar_range(&st, p, p + 16u, end);
+            p = ml_scan_scalar_range(&st, p, p + 16u, end, c_locale);
         }
     }
 
@@ -1086,7 +1377,7 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
     const __m256i v_nl = _mm256_set1_epi8('\n');
 
     while (p + 32u <= end) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)p);
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
         __m256i is_spec = _mm256_cmpgt_epi8(_mm256_sub_epi8(v, v_sub_a0), v_m34);
         uint32_t spec_mask = (uint32_t)_mm256_movemask_epi8(is_spec);
         if (spec_mask == 0u) {
@@ -1107,7 +1398,7 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
             st.cur_col += (uint64_t)(32u - prev_pos);
             p += 32u;
         } else {
-            p = ml_scan_scalar_range(&st, p, p + 32u, end);
+            p = ml_scan_scalar_range(&st, p, p + 32u, end, c_locale);
         }
     }
 
@@ -1117,7 +1408,7 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
     const __m128i v_nl = _mm_set1_epi8('\n');
 
     while (p + 16u <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)p);
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
         __m128i is_spec = _mm_cmpgt_epi8(_mm_sub_epi8(v, v_sub_a0), v_m34);
         uint32_t spec_mask = (uint32_t)_mm_movemask_epi8(is_spec);
         if (spec_mask == 0u) {
@@ -1138,12 +1429,12 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
             st.cur_col += (uint64_t)(16u - prev_pos);
             p += 16u;
         } else {
-            p = ml_scan_scalar_range(&st, p, p + 16u, end);
+            p = ml_scan_scalar_range(&st, p, p + 16u, end, c_locale);
         }
     }
 #endif
 
-    (void)ml_scan_scalar_range(&st, p, end, end);
+    (void)ml_scan_scalar_range(&st, p, end, end, c_locale);
 
     out->has_reset = st.has_reset;
     out->prefix_has_tab = st.prefix_has_tab;
@@ -1164,6 +1455,10 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
     out->inner_max = st.inner_max;
 }
 
+void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
+    cwc_scan_max_line_ex(buf, len, false, out);
+}
+
 // ---------------------------------------------------------------------------
 // Unified chunk dispatcher (picks fastest single-pass kernel combination)
 // ---------------------------------------------------------------------------
@@ -1171,22 +1466,30 @@ void cwc_scan_max_line(const uint8_t *buf, size_t len, cwc_chunk_res_t *out) {
 void cwc_scan_chunk(const uint8_t *buf, size_t len, uint32_t flags, cwc_chunk_res_t *out) {
     memset(out, 0, sizeof(*out));
     out->bytes = (uint64_t)len;
-    if (len == 0) {
+    if (len == 0u) {
         out->first_is_ws = true;
         out->last_is_ws = true;
         return;
     }
 
-    bool need_l = (flags & CWC_FLAG_LINES) != 0;
-    bool need_w = (flags & CWC_FLAG_WORDS) != 0;
-    bool need_m = (flags & CWC_FLAG_CHARS) != 0;
-    bool need_L = (flags & CWC_FLAG_MAX_LINE) != 0;
+    bool c_locale = (flags & CWC_FLAG_C_LOCALE) != 0u;
+    bool need_l = (flags & CWC_FLAG_LINES) != 0u;
+    bool need_w = (flags & CWC_FLAG_WORDS) != 0u;
+    bool need_m = (flags & CWC_FLAG_CHARS) != 0u;
+    bool need_L = (flags & CWC_FLAG_MAX_LINE) != 0u;
+
+    if (c_locale && need_m) {
+        out->chars = (uint64_t)len;
+        need_m = false;
+    }
 
     if (need_w) {
         if (need_m) {
             cwc_count_words_lines_chars(buf, len, out);
-        } else {
+        } else if (need_l) {
             cwc_count_words_lines(buf, len, out);
+        } else {
+            cwc_count_words_only(buf, len, out);
         }
     } else if (need_l && need_m) {
         cwc_count_lines_chars(buf, len, &out->lines, &out->chars);
@@ -1197,7 +1500,7 @@ void cwc_scan_chunk(const uint8_t *buf, size_t len, uint32_t flags, cwc_chunk_re
     }
 
     if (need_L) {
-        cwc_scan_max_line(buf, len, out);
+        cwc_scan_max_line_ex(buf, len, c_locale, out);
     }
 }
 
@@ -1208,7 +1511,7 @@ void cwc_scan_chunk(const uint8_t *buf, size_t len, uint32_t flags, cwc_chunk_re
 void cwc_scan_chunk_scalar(const uint8_t *buf, size_t len, uint32_t flags, cwc_chunk_res_t *out) {
     memset(out, 0, sizeof(*out));
     out->bytes = (uint64_t)len;
-    if (len == 0) {
+    if (len == 0u) {
         out->first_is_ws = true;
         out->last_is_ws = true;
         return;
@@ -1217,9 +1520,9 @@ void cwc_scan_chunk_scalar(const uint8_t *buf, size_t len, uint32_t flags, cwc_c
     out->first_is_ws = cwc_is_ws_byte(buf[0]);
     out->last_is_ws = cwc_is_ws_byte(buf[len - 1u]);
 
+    bool c_locale = (flags & CWC_FLAG_C_LOCALE) != 0u;
     uint64_t lines = 0;
     uint64_t words = 0;
-    uint64_t chars = 0;
     uint8_t prev_ws = 1u;
 
     for (size_t i = 0; i < len; ++i) {
@@ -1228,22 +1531,21 @@ void cwc_scan_chunk_scalar(const uint8_t *buf, size_t len, uint32_t flags, cwc_c
         uint8_t w = CWC_WS_LUT[b];
         words += (uint64_t)(prev_ws & (w ^ 1u));
         prev_ws = w;
-        chars += (uint64_t)((int8_t)b > -65);
     }
 
-    if ((flags & CWC_FLAG_LINES) != 0) {
+    if ((flags & CWC_FLAG_LINES) != 0u) {
         out->lines = lines;
     }
-    if ((flags & CWC_FLAG_WORDS) != 0) {
+    if ((flags & CWC_FLAG_WORDS) != 0u) {
         out->words = words;
     }
-    if ((flags & CWC_FLAG_CHARS) != 0) {
-        out->chars = chars;
+    if ((flags & CWC_FLAG_CHARS) != 0u) {
+        out->chars = c_locale ? (uint64_t)len : count_chars_utf8_scalar(buf, len);
     }
 
-    if ((flags & CWC_FLAG_MAX_LINE) != 0) {
+    if ((flags & CWC_FLAG_MAX_LINE) != 0u) {
         cwc_ml_state_t st = {0};
-        (void)ml_scan_scalar_range(&st, buf, buf + len, buf + len);
+        (void)ml_scan_scalar_range(&st, buf, buf + len, buf + len, c_locale);
         out->has_reset = st.has_reset;
         out->prefix_has_tab = st.prefix_has_tab;
         if (!st.has_reset) {

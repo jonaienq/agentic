@@ -104,9 +104,20 @@ void csort_extract_key(const csort_cfg_t *cfg, const csort_key_t *k, const char 
 // Inline 8-byte key packing for radix sort (primary key and multi-key cascade)
 csort_fast_mode_t csort_key_fast_mode(const csort_plan_t *plan, size_t key_idx);
 uint64_t csort_pack_key0(const csort_plan_t *plan, const char *line, size_t len);
+uint64_t csort_pack_key0_ex(const csort_plan_t *plan, const char *line, size_t len,
+                            bool *exact_out);
 uint64_t csort_pack_key_n(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len);
+uint64_t csort_pack_key_n_ex(const csort_plan_t *plan, size_t key_idx, const char *line,
+                             size_t len, bool *exact_out);
 uint64_t csort_pack_lex_at(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len,
                            size_t depth, bool *has_more);
+uint64_t csort_pack_whole_lex_at(const char *line, size_t len, size_t depth, bool rev);
+// Combined verify-equal-on-cur-key + pack-next-key in a single cache-line pass.
+// Returns true if cur_key_idx matches ref (klen == ref_len, valid when ref_len <= cur_depth + 8
+// and all prior bytes already matched via radix sort). Writes next key into *next_key_out.
+bool csort_check_lex_and_pack_next(const csort_plan_t *plan, size_t cur_key_idx, size_t ref_len,
+                                   const char *line, size_t len, uint64_t *next_key_out,
+                                   bool *next_exact_out);
 int csort_cmp_key_n(const csort_plan_t *plan, size_t key_idx, const char *a, size_t alen,
                     const char *b, size_t blen);
 
@@ -124,15 +135,32 @@ int csort_cmp_keys(const csort_plan_t *plan, const char *a, size_t alen, const c
 // csort_cmp_lines: compares keys, plus last-resort whole-line compare unless plan->no_last_resort.
 int csort_cmp_lines(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
                     size_t blen);
-// csort_cmp_lines_tie: optimized tie comparator after `depth` identical key0 prefix bytes.
+// csort_cmp_lines_tie: optimized tie comparator after `depth` identical key prefix bytes
+// starting from `key_idx` (keys 0..key_idx-1 already known equal; if `cur_key_exact` is true,
+// `key_idx` itself is also known equal).
 int csort_cmp_lines_tie(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
-                        size_t blen, size_t depth);
+                        size_t blen, size_t depth, size_t key_idx, bool cur_key_exact);
+
+// ---- Persistent Worker Pool (radix.c) ----
+typedef struct csort_pool csort_pool_t;
+typedef void (*csort_task_fn)(void *arg);
+
+[[nodiscard]] csort_pool_t *csort_pool_create(size_t num_threads);
+void csort_pool_destroy(csort_pool_t *pool);
+// Executes fn(args_base + t * arg_stride) for t in 0..count-1 (t=0 runs on caller thread).
+void csort_pool_run(csort_pool_t *pool, csort_task_fn fn, void *args_base, size_t arg_stride,
+                    size_t count);
 
 // ---- SIMD Indexing & Parallel Radix/Introsort Engine (radix.c) ----
 size_t csort_simd_count_delim(const char *buf, size_t len, unsigned char delim);
 
 // Indexes `buf[0..len)` into newly allocated `recs_out` (32-bit offsets, requires len <= UINT32_MAX)
-// and sorts them in parallel according to `plan`. Caller frees `*recs_out`.
+// and sorts them in parallel using optional `pool` (may be nullptr). Caller frees `*recs_out`.
+[[nodiscard]] bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool,
+                                               const char *buf, size_t len,
+                                               csort_rec32_t **recs_out, size_t *count_out);
+
+// Convenience wrapper that creates/destroys its own pool.
 [[nodiscard]] bool csort_index_and_sort32(const csort_plan_t *plan, const char *buf, size_t len,
                                           csort_rec32_t **recs_out, size_t *count_out);
 

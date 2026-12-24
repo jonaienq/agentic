@@ -599,7 +599,12 @@ uint64_t cwt_dir_disk_usage(const char *dir_path, uint64_t *target_bytes_out,
     uint64_t total_bytes = 0;
     uint64_t target_bytes = 0;
 
-    alignas(16) uint8_t io_buf[65536];
+    constexpr size_t k_io_buf_sz = 131072u;
+    uint8_t *io_buf = (uint8_t *)malloc(k_io_buf_sz);
+    if (io_buf == nullptr) {
+        du_stack_destroy(&stack);
+        return 0;
+    }
     char cur_path[CWT_MAX_PATH];
 
 #if defined(__APPLE__)
@@ -634,12 +639,12 @@ uint64_t cwt_dir_disk_usage(const char *dir_path, uint64_t *target_bytes_out,
 
 #if defined(__APPLE__)
         for (;;) {
-            int count = getattrlistbulk(fd, &al, io_buf, sizeof(io_buf), 0);
+            int count = getattrlistbulk(fd, &al, io_buf, k_io_buf_sz, 0);
             if (count <= 0) {
                 break;
             }
             const uint8_t *p = io_buf;
-            const uint8_t *buf_end = io_buf + sizeof(io_buf);
+            const uint8_t *buf_end = io_buf + k_io_buf_sz;
             for (int i = 0; i < count; ++i) {
                 if (p + sizeof(uint32_t) > buf_end) {
                     break;
@@ -658,26 +663,14 @@ uint64_t cwt_dir_disk_usage(const char *dir_path, uint64_t *target_bytes_out,
                 memcpy(&returned, field, sizeof(returned));
                 field += sizeof(returned);
 
-                const char *ename = nullptr;
-                size_t elen = 0;
+                // Defer decoding ATTR_CMN_NAME until we know obj_type == VDIR (skips 95%+ VREGs)
+                const uint8_t *name_field = nullptr;
                 if ((returned.commonattr & ATTR_CMN_NAME) != 0) {
                     if (field + sizeof(attrreference_t) > entry_end) {
                         p = entry_end;
                         continue;
                     }
-                    attrreference_t nref;
-                    memcpy(&nref, field, sizeof(nref));
-                    if (nref.attr_dataoffset >= 0) {
-                        const uint8_t *nptr = field + (size_t)nref.attr_dataoffset;
-                        if (nptr >= entry_start && nptr < entry_end &&
-                            nref.attr_length <= (uint32_t)(entry_end - nptr)) {
-                            ename = (const char *)nptr;
-                            elen = (size_t)nref.attr_length;
-                            while (elen > 0 && ename[elen - 1] == '\0') {
-                                elen--;
-                            }
-                        }
-                    }
+                    name_field = field;
                     field += sizeof(attrreference_t);
                 }
 
@@ -689,23 +682,20 @@ uint64_t cwt_dir_disk_usage(const char *dir_path, uint64_t *target_bytes_out,
                     field += sizeof(fsobj_type_t);
                 }
 
-                off_t alloc_size = 0;
-                if ((returned.fileattr & ATTR_FILE_ALLOCSIZE) != 0) {
-                    if (field + sizeof(off_t) <= entry_end) {
-                        memcpy(&alloc_size, field, sizeof(alloc_size));
+                if (AG_LIKELY(obj_type == VREG)) {
+                    off_t alloc_size = 0;
+                    if ((returned.fileattr & ATTR_FILE_ALLOCSIZE) != 0) {
+                        if (field + sizeof(off_t) <= entry_end) {
+                            memcpy(&alloc_size, field, sizeof(alloc_size));
+                        }
+                        field += sizeof(off_t);
                     }
-                    field += sizeof(off_t);
-                }
-
-                off_t data_len = 0;
-                if ((returned.fileattr & ATTR_FILE_DATALENGTH) != 0) {
-                    if (field + sizeof(off_t) <= entry_end) {
-                        memcpy(&data_len, field, sizeof(data_len));
+                    off_t data_len = 0;
+                    if (alloc_size <= 0 && (returned.fileattr & ATTR_FILE_DATALENGTH) != 0) {
+                        if (field + sizeof(off_t) <= entry_end) {
+                            memcpy(&data_len, field, sizeof(data_len));
+                        }
                     }
-                    field += sizeof(off_t);
-                }
-
-                if (obj_type == VREG) {
                     uint64_t fbytes = alloc_size > 0
                                           ? (uint64_t)alloc_size
                                           : (data_len > 0 ? (uint64_t)data_len : 0ULL);
@@ -713,14 +703,28 @@ uint64_t cwt_dir_disk_usage(const char *dir_path, uint64_t *target_bytes_out,
                     if (cur_under_target) {
                         target_bytes += fbytes;
                     }
-                } else if (obj_type == VDIR && ename != nullptr && elen > 0) {
-                    if (!(elen == 1 && ename[0] == '.') &&
-                        !(elen == 2 && ename[0] == '.' && ename[1] == '.')) {
-                        bool child_target =
-                            cur_under_target ||
-                            (check_target_here && elen == target_name_len &&
-                             memcmp(ename, target_subdir_name, elen) == 0);
-                        (void)du_stack_push(&stack, cur_path, cur_len, ename, elen, child_target);
+                } else if (obj_type == VDIR && name_field != nullptr) {
+                    attrreference_t nref;
+                    memcpy(&nref, name_field, sizeof(nref));
+                    if (nref.attr_dataoffset >= 0) {
+                        const uint8_t *nptr = name_field + (size_t)nref.attr_dataoffset;
+                        if (nptr >= entry_start && nptr < entry_end &&
+                            nref.attr_length <= (uint32_t)(entry_end - nptr)) {
+                            const char *ename = (const char *)nptr;
+                            size_t elen = (size_t)nref.attr_length;
+                            while (elen > 0 && ename[elen - 1] == '\0') {
+                                elen--;
+                            }
+                            if (elen > 0 && !(elen == 1 && ename[0] == '.') &&
+                                !(elen == 2 && ename[0] == '.' && ename[1] == '.')) {
+                                bool child_target =
+                                    cur_under_target ||
+                                    (check_target_here && elen == target_name_len &&
+                                     memcmp(ename, target_subdir_name, elen) == 0);
+                                (void)du_stack_push(&stack, cur_path, cur_len, ename, elen,
+                                                    child_target);
+                            }
+                        }
                     }
                 }
 
@@ -729,7 +733,7 @@ uint64_t cwt_dir_disk_usage(const char *dir_path, uint64_t *target_bytes_out,
         }
 #elif defined(__linux__)
         for (;;) {
-            long nread = syscall(SYS_getdents64, fd, io_buf, sizeof(io_buf));
+            long nread = syscall(SYS_getdents64, fd, io_buf, k_io_buf_sz);
             if (nread <= 0) {
                 break;
             }
@@ -819,6 +823,7 @@ uint64_t cwt_dir_disk_usage(const char *dir_path, uint64_t *target_bytes_out,
         }
     }
 
+    free(io_buf);
     du_stack_destroy(&stack);
     if (target_bytes_out != nullptr) {
         *target_bytes_out = target_bytes;
@@ -906,12 +911,24 @@ void cwt_scan_all(cwt_list_t *list, const cwt_config_t *cfg) {
         return;
     }
 
+    pthread_attr_t attr;
+    bool has_attr = (pthread_attr_init(&attr) == 0);
+#if defined(__APPLE__)
+    if (has_attr) {
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    }
+#endif
+
     pthread_t tids[64];
     int spawned = 0;
     for (int i = 0; i < nt - 1; ++i) {
-        if (pthread_create(&tids[spawned], nullptr, scan_worker_fn, &pool) == 0) {
+        if (pthread_create(&tids[spawned], has_attr ? &attr : nullptr, scan_worker_fn, &pool) ==
+            0) {
             spawned++;
         }
+    }
+    if (has_attr) {
+        pthread_attr_destroy(&attr);
     }
     // Main thread also participates in scanning
     (void)scan_worker_fn(&pool);
@@ -1018,6 +1035,8 @@ bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *
             !ag_buf_append_json_str(out, cwt_state_str(e->state), strlen(cwt_state_str(e->state))) ||
             !ag_buf_append_str(out, ",\"dirty\":") ||
             !ag_buf_append_str(out, e->dirty ? "true" : "false") ||
+            !ag_buf_append_str(out, ",\"staged_count\":") ||
+            !ag_buf_append_u64(out, e->staged_count) ||
             !ag_buf_append_str(out, ",\"modified_count\":") ||
             !ag_buf_append_u64(out, e->modified_count) ||
             !ag_buf_append_str(out, ",\"deleted_count\":") ||
@@ -1052,8 +1071,15 @@ static void fmt_dirty_col(const cwt_entry_t *e, char *buf, size_t cap) {
     char parts[64];
     size_t pos = 0;
     parts[0] = '\0';
-    if (e->modified_count > 0) {
-        int n = snprintf(parts + pos, sizeof(parts) - pos, "M%llu",
+    if (e->staged_count > 0) {
+        int n = snprintf(parts + pos, sizeof(parts) - pos, "S%llu",
+                         (unsigned long long)e->staged_count);
+        if (n > 0) {
+            pos += (size_t)n;
+        }
+    }
+    if (e->modified_count > 0 && pos < sizeof(parts)) {
+        int n = snprintf(parts + pos, sizeof(parts) - pos, "%sM%llu", pos > 0 ? "," : "",
                          (unsigned long long)e->modified_count);
         if (n > 0) {
             pos += (size_t)n;

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Comprehensive GNU sed + POSIX sed conformance & differential parity suite for csed."""
+
+import argparse
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def run_cmd(cmd, stdin_bytes=None):
+    p = subprocess.run(cmd, input=stdin_bytes, capture_output=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def detect_gnu_sed(explicit_path):
+    if explicit_path:
+        return explicit_path
+    for cand in ("gsed", "sed"):
+        p = shutil.which(cand)
+        if not p:
+            continue
+        rc, out, _ = run_cmd([p, "--version"])
+        if rc == 0 and b"(GNU sed)" in out and b"not GNU sed" not in out:
+            return p
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--csed", required=True, help="Path to csed binary")
+    ap.add_argument("--gsed", default=None, help="Optional path to GNU sed binary")
+    args = ap.parse_args()
+
+    csed_bin = args.csed
+    gsed_bin = detect_gnu_sed(args.gsed)
+
+    passed = 0
+    failed = 0
+
+    def check(name, cond, detail=""):
+        nonlocal passed, failed
+        if cond:
+            passed += 1
+        else:
+            failed += 1
+            sys.stderr.write(f"FAIL [{name}]: {detail}\n")
+
+    def check_sed(name, sed_args, inp, expected, exp_rc=0, compare_gsed=True):
+        inp_b = inp.encode("utf-8") if isinstance(inp, str) else inp
+        exp_b = expected.encode("utf-8") if isinstance(expected, str) else expected
+
+        rc, out, err = run_cmd([csed_bin] + sed_args, stdin_bytes=inp_b)
+        check(
+            f"{name}:csed",
+            rc == exp_rc and out == exp_b,
+            f"rc={rc} (want {exp_rc}) got={out!r} want={exp_b!r} err={err!r}",
+        )
+
+        if compare_gsed and gsed_bin:
+            g_rc, g_out, g_err = run_cmd([gsed_bin] + sed_args, stdin_bytes=inp_b)
+            check(
+                f"{name}:diff_gsed",
+                g_rc == rc and g_out == out,
+                f"csed=({rc}, {out!r}) vs gsed=({g_rc}, {g_out!r}) gerr={g_err!r}",
+            )
+
+    five = "1\n2\n3\n4\n5\n"
+    six = "1\n2\n3\n4\n5\n6\n"
+
+    # 1. BRE vs ERE (-E / -r)
+    check_sed("bre_groups", [r"s/\([a-z]*\)-\([0-9]*\)/\2:\1/"], "abc-123\n", "123:abc\n")
+    check_sed("bre_lit_parens", ["s/(a+b)?/OK/"], "(a+b)?\n", "OK\n")
+    check_sed("bre_quant", [r"s/a\{2,3\}/X/g"], "a aa aaa aaaa\n", "a X X Xa\n")
+    check_sed("bre_gnu_plus_alt", [r"s/\(foo\|bar\)\+/X/g"], "foobar baz foo\n", "X baz X\n")
+    check_sed("bre_word_bounds", [r"s/\<cat\>/dog/g"], "cat scatter _cat cat!\n", "dog scatter _cat dog!\n")
+    check_sed("ere_E", ["-E", r"s/([a-z]+)=([0-9]+)/\2:\1/g"], "a=1 b=22\n", "1:a 22:b\n")
+    check_sed("ere_r", ["-r", r"s/(cat|dog)/pet/g"], "cat and dog\n", "pet and pet\n")
+    check_sed("ere_prefilter", ["-E", r"s/status=([0-9]+)/code=\1/g"], "ok status=200 status=abc status=404\n", "ok code=200 status=abc code=404\n")
+
+    # 2. Empty regex s//repl/ reusing last regex
+    check_sed("empty_re_after_addr", ["/foo/s//bar/g"], "foo foo\nbaz\n", "bar bar\nbaz\n")
+    check_sed("empty_re_after_sub", ["s/foo/X/;s//Y/"], "foo foo\n", "X Y\n")
+    check_sed("empty_re_in_addr", ["/foo/{s/o/0/;//p}"], "foo\nbar\n", "f0o\nf0o\nbar\n")
+
+    # 3. s///N, s///Ng, s///p, s///i, s///I, custom delim, escaped delim
+    check_sed("s_nth", ["s/a/X/2"], "ababa\n", "abXba\n")
+    check_sed("s_nth_g", ["s/a/X/2g"], "ababa\n", "abXbX\n")
+    check_sed("s_nth_p", ["-n", "s/a/X/2p"], "ababa\nbbb\n", "abXba\n")
+    check_sed("s_flag_p", ["-n", "s/foo/bar/p"], "foo\nbaz\nfoo\n", "bar\nbar\n")
+    check_sed("s_flag_i", ["s/foo/bar/gi"], "FoO FOO foo\n", "bar bar bar\n")
+    check_sed("s_flag_I", ["s/foo/bar/gI"], "FoO\n", "bar\n")
+    check_sed("s_custom_delim", ["s|a/b|c/d|g"], "a/b a/b\n", "c/d c/d\n")
+    check_sed("s_bracket_delim", ["s/[a/b]/X/g"], "a/b/c\n", "XXXXc\n")
+
+    # 4. Replacement specials: &, \0-\9, \u, \l, \U, \L, \E
+    check_sed("repl_amp_and_0", ["-E", r"s/([a-z]+)([0-9]+)/[&|\0|\1|\2]/g"], "a1 bb22\n", "[a1|a1|a|1] [bb22|bb22|bb|22]\n")
+    check_sed("repl_escaped_amp", [r"s/x/\&\\/g"], "x\n", "&\\\n")
+    check_sed("repl_u_one", ["-E", r"s/([a-z]+)/\u\1/g"], "hello world\n", "Hello World\n")
+    check_sed("repl_l_one", ["-E", r"s/([A-Z]+)/\l\1/g"], "HELLO WORLD\n", "hELLO wORLD\n")
+    check_sed("repl_U_E", ["-E", r"s/([a-z]+) ([a-z]+)/\U\1\E \2/"], "hello world\n", "HELLO world\n")
+    check_sed("repl_L_E", ["-E", r"s/([A-Z]+) ([A-Z]+)/\L\1\E \2/"], "HELLO WORLD\n", "hello WORLD\n")
+    check_sed("repl_L_then_u", ["-E", r"s/([A-Z]+)/\L\u\1/"], "HELLO\n", "Hello\n")
+    check_sed("repl_u_then_L", ["-E", r"s/([A-Z]+)/\u\L\1/"], "HELLO\n", "hello\n")
+    check_sed("repl_U_then_l", ["-E", r"s/([a-z]+)/\U\l\1/"], "hello\n", "hELLO\n")
+    check_sed("repl_zero_len_star", ["s/a*/X/g"], "ab\n", "XbX\n")
+    check_sed("repl_zero_len_xstar", ["s/x*/X/g"], "ab\n", "XaXbX\n")
+
+    # 5. Addresses: 0,/re/, first~step, addr,+N, addr,~N, $, ! negation
+    check_sed("addr_0_re_first", ["-n", "0,/1/p"], five, "1\n")
+    check_sed("addr_0_re_mid", ["-n", "0,/3/p"], "1\n2\n3\n4\n3\n", "1\n2\n3\n")
+    check_sed("addr_1_re_skip_first", ["-n", "1,/a/p"], "a\nb\na\nd\n", "a\nb\na\n")
+    check_sed("addr_step_1_2", ["-n", "1~2p"], five, "1\n3\n5\n")
+    check_sed("addr_step_2_2", ["-n", "2~2p"], five, "2\n4\n")
+    check_sed("addr_step_0_2", ["-n", "0~2p"], five, "2\n4\n")
+    check_sed("addr_rel_plus", ["-n", "2,+2p"], five, "2\n3\n4\n")
+    check_sed("addr_rel_plus_0", ["-n", "2,+0p"], five, "2\n")
+    check_sed("addr_rel_tilde", ["-n", "2,~3p"], six, "2\n3\n")
+    check_sed("addr_rel_tilde_mult", ["-n", "3,~3p"], six, "3\n4\n5\n6\n")
+    check_sed("addr_rel_tilde_1", ["-n", "3,~1p"], five, "3\n4\n")
+    check_sed("addr_last", ["-n", "$p"], five, "5\n")
+    check_sed("addr_neg_range", ["-n", "2,4!p"], five, "1\n5\n")
+    check_sed("addr_neg_regex", ["/3/!d"], five, "3\n")
+    check_sed("addr_regex_I", ["-n", "/FOO/Ip"], "foo\nbar\nFOO\n", "foo\nFOO\n")
+    check_sed("addr_custom_delim", ["-n", r"\|a/b|p"], "x\na/b\ny\n", "a/b\n")
+
+    # 6. Nested { ... } blocks
+    check_sed("nested_blocks", ["2,4{ /3/!{ s/^/[/; s/$/]/; } }"], five, "1\n[2]\n3\n[4]\n5\n")
+
+    # 7. Hold space: h, H, g, G, x
+    check_sed("hold_tac", ["1!G;h;$!d"], "a\nb\nc\n", "c\nb\na\n")
+    check_sed("hold_exchange", ["h;s/a/A/;x;G;s/\\n/:/"], "a\n", "a:A\n")
+    check_sed("hold_H_g", ["H;$g;$s/^\\n//;$!d"], "a\nb\nc\n", "a\nb\nc\n")
+
+    # 8. Multiline pattern space: n, N, D, P
+    check_sed("cmd_n", ["n;s/^/>/"], "a\nb\nc\nd\n", "a\n>b\nc\n>d\n")
+    check_sed("cmd_N_pair", ["N;s/\\n/ /"], "a\nb\nc\nd\n", "a b\nc d\n")
+    check_sed("cmd_N_odd_eof", ["N;s/\\n/ /"], "a\nb\nc\n", "a b\nc\n")
+    check_sed("cmd_N_odd_eof_quiet", ["-n", "N;p"], "a\nb\nc\n", "a\nb\n")
+    check_sed("cmd_D_dedup", [r"N;/^\(.*\)\n\1$/!P;D"], "a\na\nb\nc\nc\nc\n", "a\nb\nc\n")
+    check_sed("cmd_P", ["-n", "N;P"], "a\nb\nc\nd\n", "a\nc\n")
+
+    # 9. Labels & branching: :label, b, t, T
+    check_sed("branch_join", [":a;N;$!ba;s/\\n/,/g"], "a\nb\nc\n", "a,b,c\n")
+    check_sed("test_t_loop", [":loop;s/aa/a/;t loop"], "aaaaa\n", "a\n")
+    check_sed("test_T_skip", ["s/foo/bar/;T skip;s/$/!/;:skip"], "foo\nbaz\n", "bar!\nbaz\n")
+    check_sed("branch_to_end", ["/2/b;s/$/!/"], "1\n2\n3\n", "1!\n2\n3!\n")
+
+    # 10. Text commands: a, i, c
+    check_sed("cmd_a_gnu", ["2a after2"], "1\n2\n3\n", "1\n2\nafter2\n3\n")
+    check_sed("cmd_a_posix_multi", ["1a\\\nL1\\\nL2"], "a\nb\n", "a\nL1\nL2\nb\n")
+    check_sed("cmd_i_gnu", ["2i before2"], "1\n2\n3\n", "1\nbefore2\n2\n3\n")
+    check_sed("cmd_c_single", ["2c REPL"], "1\n2\n3\n", "1\nREPL\n3\n")
+    check_sed("cmd_c_range", ["2,4c REPL"], five, "1\nREPL\n5\n")
+    check_sed("cmd_c_dollar", ["4,$c REPL"], five, "1\n2\n3\nREPL\n")
+    check_sed("cmd_c_open_eof_posix", ["4,99c REPL"], five, "1\n2\n3\nREPL\n", compare_gsed=False)
+
+    # 11. =, l, y///, q, Q with exit codes, #n
+    check_sed("cmd_eq", ["-n", "/b/="], "a\nb\nc\nb\n", "2\n4\n")
+    check_sed("cmd_list", ["-n", "l"], "a\tb\\c\n", "a\\tb\\\\c$\n")
+    check_sed("cmd_translit", ["y/aeiou/AEIOU/"], "hello world\n", "hEllO wOrld\n")
+    check_sed("cmd_q_exit", ["2q 7"], five, "1\n2\n", exp_rc=7)
+    check_sed("cmd_Q_exit", ["3Q 9"], five, "1\n2\n", exp_rc=9)
+    check_sed("cmd_q_unreached", ["99q 7"], five, five, exp_rc=0)
+    check_sed("cmd_hash_n", ["#n\n2p\n"], "a\nb\nc\n", "b\n")
+
+    # 12. -z (NUL-separated records)
+    check_sed("null_data_subst", ["-z", "s/foo/bar/g"], b"foo\0baz\0foo\0", b"bar\0baz\0bar\0")
+    check_sed("null_data_del", ["-z", "/foo/d"], b"foo\0baz\0foo\0", b"baz\0")
+    check_sed("null_data_range", ["-z", "-n", "2p"], b"a\0b\0c\0", b"b\0")
+
+    # 13. Missing trailing newline parity
+    check_sed("no_nl_subst", ["s/a/A/g"], "a\nb", "A\nb")
+    check_sed("no_nl_subst_p", ["-n", "s/foo/bar/p"], "foo", "bar")
+    check_sed("no_nl_print", ["-n", "p"], "abc", "abc")
+    check_sed("no_nl_del", ["/b/d"], "a\nb", "a\n")
+    check_sed("no_nl_regex_filter", ["-n", "-E", "/status=[0-9]+/p"], "x\nstatus=200", "status=200")
+    check_sed("empty_input", ["s/^/X/"], "", "")
+
+    # 14. Multi-expression -e and script file -f, r/w/s///w, -i, -i.bak, parallel > 4 MiB file
+    with tempfile.TemporaryDirectory(prefix="csed_parity_") as td:
+        inc_path = os.path.join(td, "inc.txt")
+        w_path = os.path.join(td, "w.txt")
+        sw_path = os.path.join(td, "sw.txt")
+        scr_path = os.path.join(td, "script.sed")
+        in_path = os.path.join(td, "in.txt")
+
+        with open(inc_path, "w", encoding="utf-8") as f:
+            f.write("INC_LINE\n")
+        with open(in_path, "w", encoding="utf-8") as f:
+            f.write("one\ntwo\nthree\n")
+        with open(scr_path, "w", encoding="utf-8") as f:
+            f.write("s/one/1/\ns/three/3/\n")
+
+        # -f script file
+        rc, out, err = run_cmd([csed_bin, "-f", scr_path, in_path])
+        check("flag_f_script", rc == 0 and out == b"1\ntwo\n3\n", f"rc={rc} out={out!r} err={err!r}")
+
+        # r and w commands + s///w
+        script_rw = f"2r {inc_path}\n/t/w {w_path}\ns/two/TWO/w {sw_path}\n"
+        rc, out, err = run_cmd([csed_bin, script_rw, in_path])
+        check("cmd_rw_stdout", rc == 0 and out == b"one\nTWO\nINC_LINE\nthree\n", f"rc={rc} out={out!r} err={err!r}")
+        with open(w_path, "rb") as f:
+            check("cmd_w_file", f.read() == b"two\nthree\n", "w file mismatch")
+        with open(sw_path, "rb") as f:
+            check("cmd_sw_file", f.read() == b"TWO\n", "s///w file mismatch")
+
+        # s///w missing trailing newline parity
+        sw_nonl = os.path.join(td, "sw_nonl.txt")
+        rc, out, err = run_cmd([csed_bin, f"s/foo/bar/w {sw_nonl}"], stdin_bytes=b"foo")
+        with open(sw_nonl, "rb") as f:
+            got_sw = f.read()
+        check("cmd_sw_nonl", rc == 0 and out == b"bar" and got_sw == b"bar", f"out={out!r} sw={got_sw!r}")
+
+        # -i (no backup) preserving permissions
+        ip_path = os.path.join(td, "edit.sh")
+        with open(ip_path, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho foo\n")
+        os.chmod(ip_path, 0o755)
+        rc, out, err = run_cmd([csed_bin, "-i", "s/foo/bar/g", ip_path])
+        check("inplace_rc", rc == 0 and out == b"", f"rc={rc} err={err!r}")
+        check("inplace_perms", stat.S_IMODE(os.stat(ip_path).st_mode) == 0o755, "mode not preserved")
+        with open(ip_path, "rb") as f:
+            check("inplace_content", f.read() == b"#!/bin/sh\necho bar\n", "content mismatch")
+
+        # -i.bak creating exact backup
+        ip2_path = os.path.join(td, "edit2.txt")
+        with open(ip2_path, "w", encoding="utf-8") as f:
+            f.write("alpha\nbeta\n")
+        rc, out, err = run_cmd([csed_bin, "-i.bak", "s/alpha/ALPHA/", ip2_path])
+        check("inplace_bak_rc", rc == 0, f"rc={rc} err={err!r}")
+        with open(ip2_path, "rb") as f:
+            check("inplace_bak_new", f.read() == b"ALPHA\nbeta\n", "new content mismatch")
+        with open(ip2_path + ".bak", "rb") as f:
+            check("inplace_bak_old", f.read() == b"alpha\nbeta\n", "backup content mismatch")
+
+        # Large > 4 MiB file parallel chunking parity against gsed (or exact Python reference)
+        big_path = os.path.join(td, "big.log")
+        big_text = "".join(
+            f"id={i:06d} foo status={200 + (i % 5)} {'NEEDLE' if i % 40 == 0 else 'ok'}\n"
+            for i in range(160000)
+        )
+        with open(big_path, "w", encoding="utf-8") as f:
+            f.write(big_text)
+
+        par_cases = [
+            ("par_lit_s", ["s/foo/BAR/g"], big_text.replace("foo", "BAR")),
+            ("par_re_s", ["-E", r"s/status=([0-9]+)/code=\1/g"], big_text.replace("status=", "code=")),
+            (
+                "par_del",
+                ["/NEEDLE/d"],
+                "".join(l for l in big_text.splitlines(True) if "NEEDLE" not in l),
+            ),
+            (
+                "par_re_p",
+                ["-n", "-E", "/status=20[23]/p"],
+                "".join(l for l in big_text.splitlines(True) if ("status=202" in l or "status=203" in l)),
+            ),
+        ]
+        for pname, pargs, pexp in par_cases:
+            rc, out, err = run_cmd([csed_bin] + pargs + [big_path])
+            pexp_b = pexp.encode("utf-8")
+            check(f"{pname}:csed", rc == 0 and out == pexp_b, f"rc={rc} len={len(out)} vs {len(pexp_b)} err={err!r}")
+            if gsed_bin:
+                g_rc, g_out, _ = run_cmd([gsed_bin] + pargs + [big_path])
+                check(f"{pname}:diff_gsed", g_rc == 0 and g_out == out, f"len={len(out)} vs gsed={len(g_out)}")
+
+    gsed_note = f" (diff vs {gsed_bin})" if gsed_bin else " (standalone)"
+    print(f"csed_parity_tests{gsed_note}: {passed} passed, {failed} failed")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

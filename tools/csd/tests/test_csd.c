@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -475,6 +476,239 @@ static void test_multithreaded_shared_engine(void) {
     csd_engine_destroy(&eng);
 }
 
+static void test_regex_prefilter_analysis_and_correctness(void) {
+    csd_engine_t eng;
+    char err[256] = {};
+    ag_buf_t out;
+    ag_buf_init(&out);
+    size_t count = 0;
+
+    // 1. Prefix prefilter: status=([0-9]+)
+    EXPECT(csd_engine_compile(&eng, "status=([0-9]+)", 15, "code=$1", 7, (csd_compile_opts_t){},
+                              err, sizeof(err)),
+           "compile prefix prefilter regex");
+    EXPECT(eng.prefilter != nullptr && strcmp(eng.prefilter, "status=") == 0,
+           "extracted prefix prefilter 'status='");
+    EXPECT(eng.prefilter_is_prefix, "status= is prefix prefilter");
+    EXPECT(eng.can_stream_lines && eng.can_parallel_chunks, "status= stream & parallel safe");
+    const char *s1 = "foo status=abc status=200 bar\nstatus=404\nno match\n";
+    EXPECT(csd_engine_replace(&eng, nullptr, s1, strlen(s1), &out, &count), "replace status=");
+    EXPECT(count == 2, "status= count == 2");
+    EXPECT_STREQ(out.data, "foo status=abc code=200 bar\ncode=404\nno match\n", "status= output");
+    csd_engine_destroy(&eng);
+
+    // 2. Interior prefilter: [a-z]+_KEY_[0-9]+
+    EXPECT(csd_engine_compile(&eng, "([a-z]+)_KEY_([0-9]+)", 21, "$2:$1", 5, (csd_compile_opts_t){},
+                              err, sizeof(err)),
+           "compile interior prefilter regex");
+    EXPECT(eng.prefilter != nullptr && strcmp(eng.prefilter, "_KEY_") == 0,
+           "extracted interior prefilter '_KEY_'");
+    EXPECT(!eng.prefilter_is_prefix, "_KEY_ is interior prefilter");
+    const char *s2 = "skip line\nabc_KEY_42 and xyz_KEY_99\n_KEY_bad\n";
+    EXPECT(csd_engine_replace(&eng, nullptr, s2, strlen(s2), &out, &count), "replace _KEY_");
+    EXPECT(count == 2, "_KEY_ count == 2");
+    EXPECT_STREQ(out.data, "skip line\n42:abc and 99:xyz\n_KEY_bad\n", "_KEY_ output");
+    csd_engine_destroy(&eng);
+
+    // 3. Optional prefix atom: a?bc -> prefilter must be "bc", NOT "abc"
+    EXPECT(csd_engine_compile(&eng, "a?bc", 4, "X", 1, (csd_compile_opts_t){}, err, sizeof(err)),
+           "compile a?bc");
+    EXPECT(eng.prefilter != nullptr && strcmp(eng.prefilter, "bc") == 0,
+           "a?bc prefilter is 'bc'");
+    EXPECT(csd_engine_replace(&eng, nullptr, "bc abc aabc", 11, &out, &count), "replace a?bc");
+    EXPECT(count == 3, "a?bc count == 3");
+    EXPECT_STREQ(out.data, "X X aX", "a?bc output");
+    csd_engine_destroy(&eng);
+
+    // 4. Alternation: foo|bar -> must NOT extract bogus prefilter
+    EXPECT(csd_engine_compile(&eng, "foo|bar", 7, "Z", 1, (csd_compile_opts_t){}, err, sizeof(err)),
+           "compile foo|bar");
+    EXPECT(eng.prefilter == nullptr, "top-level alternation has no prefilter");
+    EXPECT(csd_engine_replace(&eng, nullptr, "foo baz bar", 11, &out, &count), "replace foo|bar");
+    EXPECT(count == 2, "foo|bar count == 2");
+    EXPECT_STREQ(out.data, "Z baz Z", "foo|bar output");
+    csd_engine_destroy(&eng);
+
+    // 5. Case-insensitive prefilter (-f i)
+    EXPECT(csd_engine_compile(&eng, "ERROR:([0-9]+)", 14, "ERR[$1]", 7,
+                              (csd_compile_opts_t){.flags = CSD_FLAG_ICASE}, err, sizeof(err)),
+           "compile icase prefilter");
+    EXPECT(eng.prefilter != nullptr && eng.prefilter_ci && strcmp(eng.prefilter_lower, "error:") == 0,
+           "icase prefilter 'error:'");
+    EXPECT(csd_engine_replace(&eng, nullptr, "error:1 Error:2 ERROR:3", 23, &out, &count),
+           "replace icase prefilter");
+    EXPECT(count == 3, "icase prefilter count == 3");
+    EXPECT_STREQ(out.data, "ERR[1] ERR[2] ERR[3]", "icase prefilter output");
+    csd_engine_destroy(&eng);
+
+    ag_buf_destroy(&out);
+}
+
+static bool run_stream_pipe(const csd_engine_t *eng, const char *data, size_t len, ag_buf_t *out,
+                            size_t *count_out) {
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        return false;
+    }
+    pid_t writer = fork();
+    if (writer == 0) {
+        close(in_p[0]);
+        close(out_p[0]);
+        close(out_p[1]);
+        (void)ag_write_all_fd(in_p[1], data, len);
+        close(in_p[1]);
+        _exit(0);
+    }
+    close(in_p[1]);
+
+    pid_t worker = fork();
+    if (worker == 0) {
+        close(out_p[0]);
+        size_t cnt = 0;
+        char err[128] = {};
+        bool ok = csd_engine_stream_fd(eng, in_p[0], out_p[1], &cnt, err, sizeof(err));
+        close(in_p[0]);
+        close(out_p[1]);
+        _exit(ok ? 0 : 1);
+    }
+    close(in_p[0]);
+    close(out_p[1]);
+
+    out->len = 0;
+    bool rok = ag_read_all_fd(out_p[0], out);
+    close(out_p[0]);
+
+    int st1 = 0, st2 = 0;
+    (void)waitpid(writer, &st1, 0);
+    (void)waitpid(worker, &st2, 0);
+    if (count_out != nullptr) *count_out = 0;
+    return rok && WIFEXITED(st2) && WEXITSTATUS(st2) == 0;
+}
+
+static void test_streaming_chunk_boundaries(void) {
+    // Construct a > 600 KiB buffer with matches straddling 256 KiB boundaries!
+    ag_buf_t big;
+    ag_buf_init(&big);
+    for (int i = 0; i < 20000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "row=%05d status=%d word=cat scatter\n", i, 200 + (i % 5));
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+
+    struct {
+        const char *name;
+        const char *find;
+        const char *repl;
+        csd_compile_opts_t opts;
+    } cases[] = {
+        {"stream_lit_cs", "status=202", "ST=OK", {.fixed_strings = true}},
+        {"stream_lit_ci", "STATUS=203", "ST=CI", {.fixed_strings = true, .flags = CSD_FLAG_ICASE}},
+        {"stream_lit_word", "cat", "dog", {.fixed_strings = true, .flags = CSD_FLAG_WORD}},
+        {"stream_lit_limit", "status=200", "HIT", {.fixed_strings = true, .max_replacements = 5}},
+        {"stream_regex_pref", "status=([0-9]+)", "code=$1", {}},
+        {"stream_regex_limit", "status=([0-9]+)", "code=$1", {.max_replacements = 7}},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, cases[i].find, strlen(cases[i].find), cases[i].repl,
+                                  strlen(cases[i].repl), cases[i].opts, err, sizeof(err)),
+               cases[i].name);
+
+        ag_buf_t expected;
+        ag_buf_init(&expected);
+        size_t exp_cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, big.data, big.len, &expected, &exp_cnt),
+               "serial reference");
+
+        ag_buf_t streamed;
+        ag_buf_init(&streamed);
+        EXPECT(run_stream_pipe(&eng, big.data, big.len, &streamed, nullptr), "stream pipe");
+        EXPECT(streamed.len == expected.len && memcmp(streamed.data, expected.data, expected.len) == 0,
+               "streamed output matches serial byte-for-byte");
+
+        ag_buf_destroy(&expected);
+        ag_buf_destroy(&streamed);
+        csd_engine_destroy(&eng);
+    }
+    ag_buf_destroy(&big);
+}
+
+static void test_parallel_large_file(void) {
+    char dir_tmpl[] = "/tmp/csd_par_XXXXXX";
+    char *tmpdir = mkdtemp(dir_tmpl);
+    EXPECT(tmpdir != nullptr, "mkdtemp parallel");
+    if (tmpdir == nullptr) return;
+
+    char path[512];
+    (void)snprintf(path, sizeof(path), "%s/big.log", tmpdir);
+
+    // Build a ~5 MiB file (> 4 MiB threshold) to exercise multi-threaded parallel chunking
+    ag_buf_t big;
+    ag_buf_init(&big);
+    for (int i = 0; i < 160000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "idx=%06d foo status=%d bar\n", i, 100 + (i % 900));
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+    EXPECT(big.len > 4u * 1024u * 1024u, "big file > 4 MiB");
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0640);
+    EXPECT(fd >= 0 && ag_write_all_fd(fd, big.data, big.len), "write 5 MiB file");
+    if (fd >= 0) close(fd);
+
+    // 1. Parallel regex replacement to stdout pipe/file vs serial
+    csd_engine_t eng;
+    char err[256] = {};
+    EXPECT(csd_engine_compile(&eng, "status=([0-9]+)", 15, "code=$1", 7, (csd_compile_opts_t){},
+                              err, sizeof(err)),
+           "compile parallel regex");
+
+    ag_buf_t exp;
+    ag_buf_init(&exp);
+    size_t exp_cnt = 0;
+    EXPECT(csd_engine_replace(&eng, nullptr, big.data, big.len, &exp, &exp_cnt), "serial ref");
+
+    char out_path[512];
+    (void)snprintf(out_path, sizeof(out_path), "%s/out.log", tmpdir);
+    int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    size_t par_cnt = 0;
+    bool skipped = false;
+    EXPECT(ofd >= 0 && csd_process_file_fast(&eng, path, CSD_FAST_STDOUT, false, ofd, 4, &par_cnt,
+                                             &skipped, err, sizeof(err)),
+           "parallel stdout fast");
+    if (ofd >= 0) close(ofd);
+    EXPECT(par_cnt == exp_cnt, "parallel count == serial count");
+
+    ag_buf_t got;
+    ag_buf_init(&got);
+    EXPECT(ag_read_file(out_path, &got), "read parallel stdout");
+    EXPECT(got.len == exp.len && memcmp(got.data, exp.data, exp.len) == 0,
+           "parallel stdout matches serial byte-for-byte");
+
+    // 2. Parallel in-place replacement preserves mode 0640 and exact content
+    EXPECT(csd_process_file_fast(&eng, path, CSD_FAST_IN_PLACE, true, -1, 4, &par_cnt, &skipped,
+                                 err, sizeof(err)),
+           "parallel in-place");
+    EXPECT(par_cnt == exp_cnt, "parallel in-place count");
+    struct stat st;
+    EXPECT(stat(path, &st) == 0 && (st.st_mode & 0777) == 0640, "parallel in-place preserves perms");
+
+    got.len = 0;
+    EXPECT(ag_read_file(path, &got), "read modified 5 MiB file");
+    EXPECT(got.len == exp.len && memcmp(got.data, exp.data, exp.len) == 0,
+           "parallel in-place matches serial byte-for-byte");
+
+    ag_buf_destroy(&got);
+    ag_buf_destroy(&exp);
+    ag_buf_destroy(&big);
+    csd_engine_destroy(&eng);
+    unlink(out_path);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
 int main(void) {
     test_simd_literal_and_autodetect();
     test_regex_captures_and_escapes();
@@ -483,6 +717,9 @@ int main(void) {
     test_atomic_write_permissions_and_binary_skip();
     test_pipe_stream_roundtrip();
     test_multithreaded_shared_engine();
+    test_regex_prefilter_analysis_and_correctness();
+    test_streaming_chunk_boundaries();
+    test_parallel_large_file();
 
     printf("csd_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

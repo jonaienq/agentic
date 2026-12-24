@@ -25,3 +25,11 @@ target_link_libraries(csort_tests PRIVATE agentic_common)
 agentic_configure_target(csort_tests NEEDS_MATH)
 
 add_test(NAME csort_unit_tests COMMAND csort_tests)
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME csort_parity_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parity.py
+            --csort $<TARGET_FILE:csort>
+    )
+endif()

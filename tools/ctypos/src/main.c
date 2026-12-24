@@ -296,9 +296,13 @@ int main(int argc, char **argv) {
         }
     }
 
+#if AG_FAST_EXIT_ALLOWED
+    _exit(exit_code);
+#else
     ct_results_destroy(&res);
     ct_config_destroy(&cfg);
     free(cli_excludes);
     free(paths);
     return exit_code;
+#endif
 }

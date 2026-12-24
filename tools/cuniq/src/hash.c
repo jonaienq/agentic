@@ -240,6 +240,34 @@ const char *cuniq_find_delim(const char *buf, const char *end, uint8_t delim) {
     const char *p = buf;
 #if defined(__aarch64__)
     uint8x16_t vdelim = vdupq_n_u8(delim);
+    while ((size_t)(end - p) >= 64u) {
+        uint8x16_t eq0 = vceqq_u8(vld1q_u8((const uint8_t *)p), vdelim);
+        uint8x16_t eq1 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 16)), vdelim);
+        uint8x16_t eq2 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 32)), vdelim);
+        uint8x16_t eq3 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 48)), vdelim);
+        uint8x16_t any = vorrq_u8(vorrq_u8(eq0, eq1), vorrq_u8(eq2, eq3));
+        if (vmaxvq_u8(any) != 0u) {
+            uint64_t m0 =
+                vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq0), 4)), 0);
+            if (m0 != 0u) {
+                return p + ((size_t)__builtin_ctzll(m0) >> 2);
+            }
+            uint64_t m1 =
+                vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq1), 4)), 0);
+            if (m1 != 0u) {
+                return p + 16u + ((size_t)__builtin_ctzll(m1) >> 2);
+            }
+            uint64_t m2 =
+                vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq2), 4)), 0);
+            if (m2 != 0u) {
+                return p + 32u + ((size_t)__builtin_ctzll(m2) >> 2);
+            }
+            uint64_t m3 =
+                vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq3), 4)), 0);
+            return p + 48u + ((size_t)__builtin_ctzll(m3) >> 2);
+        }
+        p += 64;
+    }
     while ((size_t)(end - p) >= 16u) {
         uint8x16_t v = vld1q_u8((const uint8_t *)p);
         uint8x16_t eq = vceqq_u8(v, vdelim);
@@ -278,15 +306,19 @@ const char *cuniq_find_delim(const char *buf, const char *end, uint8_t delim) {
     return ag_simd_memchr(p, delim, rem);
 }
 
+AG_INLINE bool is_field_sep(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n';
+}
+
 void cuniq_extract_key(const cuniq_cfg_t *cfg, const char *line, size_t len, const char **key_out,
                        size_t *klen_out) {
     size_t off = 0;
     if (cfg->skip_fields > 0u) {
         for (size_t f = 0; f < cfg->skip_fields && off < len; ++f) {
-            while (off < len && (line[off] == ' ' || line[off] == '\t')) {
+            while (off < len && is_field_sep(line[off])) {
                 off++;
             }
-            while (off < len && line[off] != ' ' && line[off] != '\t') {
+            while (off < len && !is_field_sep(line[off])) {
                 off++;
             }
         }
@@ -321,6 +353,17 @@ static size_t next_pow2(size_t n) {
     return p;
 }
 
+AG_INLINE uint8_t swiss_h2(uint64_t h) {
+    return (uint8_t)(h >> 57); // 7-bit fingerprint in [0x00, 0x7F]
+}
+
+AG_INLINE void swiss_set_ctrl(uint8_t *ctrl, size_t cap, size_t pos, uint8_t h2) {
+    ctrl[pos] = h2;
+    if (AG_UNLIKELY(pos < 16u)) {
+        ctrl[cap + pos] = h2;
+    }
+}
+
 bool cuniq_table_init(cuniq_table_t *t, size_t initial_cap, bool ignore_case, bool copy_lines,
                       bool track_all_dups) {
     memset(t, 0, sizeof(*t));
@@ -328,33 +371,40 @@ bool cuniq_table_init(cuniq_table_t *t, size_t initial_cap, bool ignore_case, bo
     if (scap == 0u) {
         return false;
     }
-    size_t slot_bytes = 0;
-    if (ckd_mul(&slot_bytes, scap, sizeof(cuniq_slot_t))) {
+    size_t ctrl_bytes = 0;
+    size_t idx_bytes = 0;
+    if (ckd_add(&ctrl_bytes, scap, 16u) || ckd_mul(&idx_bytes, scap, sizeof(uint32_t))) {
         return false;
     }
-    t->slots = (cuniq_slot_t *)malloc(slot_bytes);
-    if (t->slots == nullptr) {
+    t->ctrl = (uint8_t *)malloc(ctrl_bytes);
+    t->slot_idx = (uint32_t *)malloc(idx_bytes);
+    if (t->ctrl == nullptr || t->slot_idx == nullptr) {
+        free(t->ctrl);
+        free(t->slot_idx);
+        t->ctrl = nullptr;
+        t->slot_idx = nullptr;
         return false;
     }
-    for (size_t i = 0; i < scap; ++i) {
-        t->slots[i].entry_idx = CUNIQ_EMPTY_SLOT;
-        t->slots[i].tag = 0;
-    }
+    memset(t->ctrl, CUNIQ_CTRL_EMPTY, ctrl_bytes);
 
-    size_t ecap = scap / 2u;
+    size_t ecap = (scap * 7u) / 8u;
     if (ecap < 64u) {
         ecap = 64u;
     }
     size_t entry_bytes = 0;
     if (ckd_mul(&entry_bytes, ecap, sizeof(cuniq_entry_t))) {
-        free(t->slots);
-        t->slots = nullptr;
+        free(t->ctrl);
+        free(t->slot_idx);
+        t->ctrl = nullptr;
+        t->slot_idx = nullptr;
         return false;
     }
     t->entries = (cuniq_entry_t *)malloc(entry_bytes);
     if (t->entries == nullptr) {
-        free(t->slots);
-        t->slots = nullptr;
+        free(t->ctrl);
+        free(t->slot_idx);
+        t->ctrl = nullptr;
+        t->slot_idx = nullptr;
         return false;
     }
 
@@ -369,41 +419,83 @@ bool cuniq_table_init(cuniq_table_t *t, size_t initial_cap, bool ignore_case, bo
 }
 
 void cuniq_table_destroy(cuniq_table_t *t) {
-    free(t->slots);
+    free(t->ctrl);
+    free(t->slot_idx);
     free(t->entries);
     free(t->occs);
     ag_arena_destroy(&t->arena);
     memset(t, 0, sizeof(*t));
 }
 
+static size_t swiss_find_empty(const uint8_t *ctrl, size_t mask, uint64_t h) {
+    size_t pos = (size_t)(h & (uint64_t)mask);
+    size_t step = 0;
+#if defined(__aarch64__)
+    const uint8x16_t v_empty = vdupq_n_u8(CUNIQ_CTRL_EMPTY);
+    for (;;) {
+        uint8x16_t g = vld1q_u8(ctrl + pos);
+        uint8x16_t eq = vceqq_u8(g, v_empty);
+        uint64_t m =
+            vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+        if (AG_LIKELY(m != 0ULL)) {
+            size_t bit = (size_t)__builtin_ctzll(m) >> 2;
+            return (pos + bit) & mask;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#elif defined(__x86_64__) && (defined(__AVX2__) || defined(__SSE2__))
+    const __m128i v_empty = _mm_set1_epi8((char)CUNIQ_CTRL_EMPTY);
+    for (;;) {
+        __m128i g = _mm_loadu_si128((const __m128i *)(const void *)(ctrl + pos));
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, v_empty));
+        if (AG_LIKELY(m != 0u)) {
+            return (pos + (size_t)__builtin_ctz(m)) & mask;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#else
+    for (;;) {
+        for (size_t k = 0; k < 16u; ++k) {
+            if (ctrl[pos + k] == CUNIQ_CTRL_EMPTY) {
+                return (pos + k) & mask;
+            }
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#endif
+}
+
 static bool table_rehash(cuniq_table_t *t, size_t new_cap) {
-    size_t bytes = 0;
-    if (ckd_mul(&bytes, new_cap, sizeof(cuniq_slot_t))) {
+    size_t ctrl_bytes = 0;
+    size_t idx_bytes = 0;
+    if (ckd_add(&ctrl_bytes, new_cap, 16u) || ckd_mul(&idx_bytes, new_cap, sizeof(uint32_t))) {
         return false;
     }
-    cuniq_slot_t *ns = (cuniq_slot_t *)malloc(bytes);
-    if (ns == nullptr) {
+    uint8_t *nctrl = (uint8_t *)malloc(ctrl_bytes);
+    uint32_t *nidx = (uint32_t *)malloc(idx_bytes);
+    if (nctrl == nullptr || nidx == nullptr) {
+        free(nctrl);
+        free(nidx);
         return false;
     }
-    for (size_t i = 0; i < new_cap; ++i) {
-        ns[i].entry_idx = CUNIQ_EMPTY_SLOT;
-        ns[i].tag = 0;
-    }
+    memset(nctrl, CUNIQ_CTRL_EMPTY, ctrl_bytes);
 
     size_t mask = new_cap - 1u;
+    const cuniq_entry_t *entries = t->entries;
     for (size_t i = 0; i < t->entry_len; ++i) {
-        uint64_t h = t->entries[i].hash;
-        uint32_t tag = (uint32_t)(h >> 32);
-        size_t pos = (size_t)(h & (uint64_t)mask);
-        while (ns[pos].entry_idx != CUNIQ_EMPTY_SLOT) {
-            pos = (pos + 1u) & mask;
-        }
-        ns[pos].entry_idx = (uint32_t)i;
-        ns[pos].tag = tag;
+        uint64_t h = entries[i].hash;
+        size_t s = swiss_find_empty(nctrl, mask, h);
+        swiss_set_ctrl(nctrl, new_cap, s, swiss_h2(h));
+        nidx[s] = (uint32_t)i;
     }
 
-    free(t->slots);
-    t->slots = ns;
+    free(t->ctrl);
+    free(t->slot_idx);
+    t->ctrl = nctrl;
+    t->slot_idx = nidx;
     t->slot_cap = new_cap;
     return true;
 }
@@ -458,15 +550,27 @@ static const char *table_store_line(cuniq_table_t *t, const char *line, size_t l
     return dst;
 }
 
+AG_INLINE bool swiss_entry_matches(const cuniq_table_t *t, cuniq_entry_t *e, uint64_t h,
+                                   const char *key, size_t key_len) {
+    if (AG_UNLIKELY(e->hash != h || e->key_len != key_len)) {
+        return false;
+    }
+    if (key_len == 0u) {
+        return true;
+    }
+    const char *ekey = e->line + e->key_off;
+    return t->ignore_case ? cuniq_eq_icase(ekey, key, key_len) : (memcmp(ekey, key, key_len) == 0);
+}
+
 bool cuniq_table_insert(cuniq_table_t *t, const char *line, size_t line_len, size_t key_off,
                         size_t key_len, bool *is_new_out) {
     const char *key = line + key_off;
     uint64_t h = t->ignore_case ? cuniq_hash_bytes_icase(key, key_len)
                                 : cuniq_hash_bytes(key, key_len);
-    uint32_t tag = (uint32_t)(h >> 32);
+    uint8_t h2 = swiss_h2(h);
 
-    // Keep load factor <= 60%
-    if (AG_UNLIKELY((t->entry_len + 1u) * 10u >= t->slot_cap * 6u)) {
+    // Keep SwissTable load factor <= 87.5% (7/8)
+    if (AG_UNLIKELY((t->entry_len + 1u) * 8u >= t->slot_cap * 7u)) {
         size_t ncap = 0;
         if (ckd_mul(&ncap, t->slot_cap, 2u) || !table_rehash(t, ncap)) {
             return false;
@@ -475,27 +579,97 @@ bool cuniq_table_insert(cuniq_table_t *t, const char *line, size_t line_len, siz
 
     size_t mask = t->slot_cap - 1u;
     size_t pos = (size_t)(h & (uint64_t)mask);
+    size_t step = 0;
+    size_t insert_pos = 0;
+    const uint8_t *ctrl = t->ctrl;
+    const uint32_t *slot_idx = t->slot_idx;
 
+#if defined(__aarch64__)
+    const uint8x16_t vh2 = vdupq_n_u8(h2);
+    const uint8x16_t vempty = vdupq_n_u8(CUNIQ_CTRL_EMPTY);
     for (;;) {
-        cuniq_slot_t slot = t->slots[pos];
-        if (slot.entry_idx == CUNIQ_EMPTY_SLOT) {
+        uint8x16_t g = vld1q_u8(ctrl + pos);
+        uint8x16_t mh2_v = vceqq_u8(g, vh2);
+        uint64_t mh2 =
+            vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mh2_v), 4)), 0);
+        while (mh2 != 0ULL) {
+            size_t bit = (size_t)__builtin_ctzll(mh2) >> 2;
+            size_t s = (pos + bit) & mask;
+            cuniq_entry_t *e = &t->entries[slot_idx[s]];
+            if (AG_LIKELY(swiss_entry_matches(t, e, h, key, key_len))) {
+                e->count++;
+                if (t->track_all_dups) {
+                    const char *stored = table_store_line(t, line, line_len);
+                    if (stored == nullptr || !table_append_occ(t, e, stored, line_len)) {
+                        return false;
+                    }
+                }
+                if (is_new_out != nullptr) {
+                    *is_new_out = false;
+                }
+                return true;
+            }
+            mh2 &= ~(0xFULL << (bit << 2));
+        }
+
+        uint8x16_t me_v = vceqq_u8(g, vempty);
+        uint64_t me =
+            vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(me_v), 4)), 0);
+        if (AG_LIKELY(me != 0ULL)) {
+            size_t bit = (size_t)__builtin_ctzll(me) >> 2;
+            insert_pos = (pos + bit) & mask;
             break;
         }
-        if (slot.tag == tag) {
-            cuniq_entry_t *e = &t->entries[slot.entry_idx];
-            if (e->key_len == key_len) {
-                const char *ekey = e->line + e->key_off;
-                bool eq = t->ignore_case
-                              ? cuniq_eq_icase(ekey, key, key_len)
-                              : (key_len == 0u || memcmp(ekey, key, key_len) == 0);
-                if (eq) {
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#elif defined(__x86_64__) && (defined(__AVX2__) || defined(__SSE2__))
+    const __m128i vh2 = _mm_set1_epi8((char)h2);
+    const __m128i vempty = _mm_set1_epi8((char)CUNIQ_CTRL_EMPTY);
+    for (;;) {
+        __m128i g = _mm_loadu_si128((const __m128i *)(const void *)(ctrl + pos));
+        uint32_t mh2 = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vh2));
+        while (mh2 != 0u) {
+            size_t bit = (size_t)__builtin_ctz(mh2);
+            size_t s = (pos + bit) & mask;
+            cuniq_entry_t *e = &t->entries[slot_idx[s]];
+            if (AG_LIKELY(swiss_entry_matches(t, e, h, key, key_len))) {
+                e->count++;
+                if (t->track_all_dups) {
+                    const char *stored = table_store_line(t, line, line_len);
+                    if (stored == nullptr || !table_append_occ(t, e, stored, line_len)) {
+                        return false;
+                    }
+                }
+                if (is_new_out != nullptr) {
+                    *is_new_out = false;
+                }
+                return true;
+            }
+            mh2 &= mh2 - 1u;
+        }
+
+        uint32_t me = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vempty));
+        if (AG_LIKELY(me != 0u)) {
+            insert_pos = (pos + (size_t)__builtin_ctz(me)) & mask;
+            break;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#else
+    for (;;) {
+        size_t first_empty = SIZE_MAX;
+        for (size_t k = 0; k < 16u; ++k) {
+            uint8_t c = ctrl[pos + k];
+            if (c == h2) {
+                size_t s = (pos + k) & mask;
+                cuniq_entry_t *e = &t->entries[slot_idx[s]];
+                if (swiss_entry_matches(t, e, h, key, key_len)) {
                     e->count++;
                     if (t->track_all_dups) {
                         const char *stored = table_store_line(t, line, line_len);
-                        if (stored == nullptr) {
-                            return false;
-                        }
-                        if (!table_append_occ(t, e, stored, line_len)) {
+                        if (stored == nullptr || !table_append_occ(t, e, stored, line_len)) {
                             return false;
                         }
                     }
@@ -504,10 +678,18 @@ bool cuniq_table_insert(cuniq_table_t *t, const char *line, size_t line_len, siz
                     }
                     return true;
                 }
+            } else if (c == CUNIQ_CTRL_EMPTY && first_empty == SIZE_MAX) {
+                first_empty = (pos + k) & mask;
             }
         }
-        pos = (pos + 1u) & mask;
+        if (first_empty != SIZE_MAX) {
+            insert_pos = first_empty;
+            break;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
     }
+#endif
 
     if (AG_UNLIKELY(t->entry_len >= (size_t)(UINT32_MAX - 1u))) {
         return false;
@@ -549,8 +731,8 @@ bool cuniq_table_insert(cuniq_table_t *t, const char *line, size_t line_len, siz
         }
     }
 
-    t->slots[pos].entry_idx = idx;
-    t->slots[pos].tag = tag;
+    swiss_set_ctrl(t->ctrl, t->slot_cap, insert_pos, h2);
+    t->slot_idx[insert_pos] = idx;
 
     if (is_new_out != nullptr) {
         *is_new_out = true;

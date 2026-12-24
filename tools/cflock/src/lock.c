@@ -887,9 +887,11 @@ bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta, bo
         return false;
     }
 
-    struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && opened_rw) {
-        *out_can_meta = true;
+    if (opened_rw) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            *out_can_meta = true;
+        }
     }
     *out_fd = fd;
     return true;
@@ -898,7 +900,7 @@ bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta, bo
 cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonblock,
                                           int64_t timeout_ns, cflock_contended_cb on_contended,
                                           void *cb_ctx, int *out_term_sig, int64_t *out_waited_ns) {
-    int64_t start_ns = cflock_now_monotonic_ns();
+    int64_t start_ns = (out_waited_ns != nullptr) ? cflock_now_monotonic_ns() : 0;
     if (out_term_sig != nullptr) *out_term_sig = 0;
     if (out_waited_ns != nullptr) *out_waited_ns = 0;
 
@@ -916,7 +918,7 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
         }
     }
 
-    // Fast path: nonblocking probe first (zero signal/timer overhead when uncontended).
+    // Fast path: nonblocking probe first (zero signal/timer/clock overhead when uncontended).
     for (;;) {
         if (flock(fd, op | LOCK_NB) == 0) {
             if (out_waited_ns != nullptr) {
@@ -945,6 +947,9 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
     bool timed = (timeout_ns > 0);
     int64_t deadline_ns = INT64_MAX;
     if (timed) {
+        if (start_ns == 0) {
+            start_ns = cflock_now_monotonic_ns();
+        }
         if (ckd_add(&deadline_ns, start_ns, timeout_ns)) {
             deadline_ns = INT64_MAX;
         }

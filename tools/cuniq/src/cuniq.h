@@ -50,11 +50,9 @@ void cuniq_extract_key(const cuniq_cfg_t *cfg, const char *line, size_t len, con
 // Fast custom "%7llu " count formatter (returns byte count written into dst)
 size_t cuniq_fmt_count(char dst[static 24], uint64_t count);
 
-// Open-addressed order-preserving hash table for --unsorted and --top N
-typedef struct {
-    uint32_t entry_idx;
-    uint32_t tag;
-} cuniq_slot_t;
+// SwissTable 16-byte SIMD control-byte open-addressed order-preserving hash table
+// for --unsorted and --top N
+#define CUNIQ_CTRL_EMPTY 0x80u
 
 typedef struct {
     const char *line;
@@ -74,7 +72,8 @@ typedef struct {
 } cuniq_entry_t;
 
 typedef struct {
-    cuniq_slot_t *slots;
+    uint8_t *ctrl;       // slot_cap + 16 mirrored control bytes (0x80 = empty, 0x00..0x7F = h2)
+    uint32_t *slot_idx;  // slot_cap indices into entries[]
     size_t slot_cap;
     cuniq_entry_t *entries;
     size_t entry_len;

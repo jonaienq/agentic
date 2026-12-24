@@ -5,8 +5,13 @@
 #include <pthread.h>
 #include <regex.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -509,6 +514,557 @@ oom:
 }
 
 // ============================================================================
+// Regex Structural Analyzer & Mandatory Literal Prefilter Extractor
+// ============================================================================
+
+typedef struct {
+    char best_lit[64];
+    size_t best_len;
+    bool best_is_prefix;
+    bool can_match_newline;
+    bool has_bol_anchor;
+    bool has_eol_anchor;
+    bool has_subject_anchor;
+    bool ascii_only;
+    bool bail_prefilter;
+} regex_analysis_t;
+
+static void analysis_consider(regex_analysis_t *a, const char *cur, size_t cur_len,
+                              bool cur_is_prefix) {
+    if (cur_len == 0) {
+        return;
+    }
+    if (a->best_len == 0 || cur_len > a->best_len ||
+        (cur_is_prefix && !a->best_is_prefix && cur_len >= 2 && cur_len + 2 > a->best_len)) {
+        size_t n = cur_len > sizeof(a->best_lit) ? sizeof(a->best_lit) : cur_len;
+        memcpy(a->best_lit, cur, n);
+        a->best_len = n;
+        a->best_is_prefix = cur_is_prefix;
+    }
+}
+
+static size_t skip_bracket_expr(const char *pat, size_t len, size_t start, regex_analysis_t *a) {
+    size_t i = start + 1;
+    bool negated = false;
+    if (i < len && pat[i] == '^') {
+        negated = true;
+        a->can_match_newline = true;
+        a->ascii_only = false;
+        i++;
+    }
+    if (i < len && pat[i] == ']') {
+        i++;
+    }
+    while (i < len) {
+        char c = pat[i];
+        if (c == ']') {
+            return i + 1;
+        }
+        if ((unsigned char)c >= 0x80u) {
+            a->ascii_only = false;
+        }
+        if (c == '\n') {
+            a->can_match_newline = true;
+        }
+        if (c == '[' && i + 1 < len &&
+            (pat[i + 1] == ':' || pat[i + 1] == '.' || pat[i + 1] == '=')) {
+            char kind = pat[i + 1];
+            size_t j = i + 2;
+            while (j + 1 < len && !(pat[j] == kind && pat[j + 1] == ']')) {
+                j++;
+            }
+            if (j + 1 < len) {
+                if (kind == ':' && j - (i + 2) == 5 && memcmp(pat + i + 2, "space", 5) == 0) {
+                    a->can_match_newline = true;
+                }
+                a->ascii_only = false;
+                i = j + 2;
+                continue;
+            }
+        }
+        if (c == '\\' && i + 1 < len) {
+            char nx = pat[i + 1];
+            if (nx == 'n' || nx == 'r' || nx == 's' || nx == 'v' || nx == 'D' || nx == 'W' ||
+                nx == 'x' || nx == 'u' || nx == 'p' || nx == 'P' || (nx >= '0' && nx <= '7')) {
+                a->can_match_newline = true;
+            }
+            if (nx == 'D' || nx == 'W' || nx == 'S' || nx == 'p' || nx == 'P' || nx == 'x' ||
+                nx == 'u' || (unsigned char)nx >= 0x80u) {
+                a->ascii_only = false;
+            }
+            i += 2;
+            continue;
+        }
+        i++;
+    }
+    (void)negated;
+    return len;
+}
+
+static size_t find_matching_rparen(const char *pat, size_t len, size_t open_pos,
+                                   bool *has_top_alt) {
+    int depth = 0;
+    *has_top_alt = false;
+    for (size_t i = open_pos; i < len; ++i) {
+        char c = pat[i];
+        if (c == '\\' && i + 1 < len) {
+            i++;
+            continue;
+        }
+        if (c == '[') {
+            regex_analysis_t dummy = {};
+            size_t end = skip_bracket_expr(pat, len, i, &dummy);
+            i = end > 0 ? end - 1 : i;
+            continue;
+        }
+        if (c == '(') {
+            depth++;
+        } else if (c == ')') {
+            depth--;
+            if (depth == 0) {
+                return i;
+            }
+        } else if (c == '|' && depth == 1) {
+            *has_top_alt = true;
+        }
+    }
+    return len;
+}
+
+static size_t parse_quantifier(const char *pat, size_t len, size_t pos, bool *is_optional,
+                               bool *is_repeat) {
+    *is_optional = false;
+    *is_repeat = false;
+    if (pos >= len) {
+        return pos;
+    }
+    char q = pat[pos];
+    if (q == '?' || q == '*') {
+        *is_optional = true;
+        *is_repeat = true;
+        pos++;
+        if (pos < len && (pat[pos] == '?' || pat[pos] == '+')) {
+            pos++;
+        }
+        return pos;
+    }
+    if (q == '+') {
+        *is_optional = false;
+        *is_repeat = true;
+        pos++;
+        if (pos < len && (pat[pos] == '?' || pat[pos] == '+')) {
+            pos++;
+        }
+        return pos;
+    }
+    if (q == '{') {
+        size_t j = pos + 1;
+        if (j < len && pat[j] >= '0' && pat[j] <= '9') {
+            uint64_t min_v = 0;
+            while (j < len && pat[j] >= '0' && pat[j] <= '9') {
+                if (min_v < 1000000ULL) {
+                    min_v = min_v * 10ULL + (uint64_t)(pat[j] - '0');
+                }
+                j++;
+            }
+            bool has_comma = false;
+            uint64_t max_v = min_v;
+            bool has_max = true;
+            if (j < len && pat[j] == ',') {
+                has_comma = true;
+                j++;
+                if (j < len && pat[j] >= '0' && pat[j] <= '9') {
+                    max_v = 0;
+                    while (j < len && pat[j] >= '0' && pat[j] <= '9') {
+                        if (max_v < 1000000ULL) {
+                            max_v = max_v * 10ULL + (uint64_t)(pat[j] - '0');
+                        }
+                        j++;
+                    }
+                } else {
+                    has_max = false;
+                }
+            }
+            if (j < len && pat[j] == '}') {
+                *is_optional = (min_v == 0);
+                *is_repeat = has_comma ? (!has_max || max_v != 1 || min_v != 1) : (min_v != 1);
+                j++;
+                if (j < len && (pat[j] == '?' || pat[j] == '+')) {
+                    j++;
+                }
+                return j;
+            }
+        }
+    }
+    return pos;
+}
+
+// First pass: scan entire pattern for structural safety properties (newline, anchors, ascii, flags)
+static void scan_regex_properties(const char *pat, size_t len, uint32_t flags,
+                                  regex_analysis_t *a) {
+    bool want_icase = (flags & CSD_FLAG_ICASE) != 0;
+    bool want_word = (flags & CSD_FLAG_WORD) != 0;
+    bool want_dotall = (flags & CSD_FLAG_DOTALL) != 0;
+
+    a->can_match_newline = want_dotall;
+    a->ascii_only = !want_icase && !want_word && !want_dotall;
+    if (want_word) {
+        a->has_bol_anchor = true;
+        a->has_eol_anchor = true;
+    }
+
+    for (size_t i = 0; i < len;) {
+        char c = pat[i];
+        if ((unsigned char)c >= 0x80u) {
+            a->ascii_only = false;
+        }
+        if (c == '\n') {
+            a->can_match_newline = true;
+        }
+        if (c == '[') {
+            i = skip_bracket_expr(pat, len, i, a);
+            continue;
+        }
+        if (c == '\\' && i + 1 < len) {
+            char nx = pat[i + 1];
+            switch (nx) {
+            case 'n':
+            case 'r':
+            case 's':
+            case 'v':
+            case 'V':
+            case 'R':
+            case 'X':
+                a->can_match_newline = true;
+                a->ascii_only = false;
+                break;
+            case 'D':
+            case 'W':
+                a->can_match_newline = true;
+                a->ascii_only = false;
+                break;
+            case 'S':
+            case 'H':
+            case 'N':
+            case 'p':
+            case 'P':
+            case 'x':
+            case 'u':
+            case 'c':
+            case 'C':
+            case 'K':
+            case 'Q':
+                a->can_match_newline = true;
+                a->ascii_only = false;
+                break;
+            case 'b':
+            case 'B':
+                a->has_bol_anchor = true;
+                a->has_eol_anchor = true;
+                a->ascii_only = false;
+                break;
+            case 'A':
+            case 'G':
+                a->has_subject_anchor = true;
+                a->has_bol_anchor = true;
+                break;
+            case 'Z':
+            case 'z':
+                a->has_subject_anchor = true;
+                a->has_eol_anchor = true;
+                break;
+            case '0':
+            case '1':
+            case '2':
+            case '3':
+            case '4':
+            case '5':
+            case '6':
+            case '7':
+            case '8':
+            case '9':
+                if (nx == '0') {
+                    a->can_match_newline = true;
+                }
+                break;
+            default:
+                if ((unsigned char)nx >= 0x80u) {
+                    a->ascii_only = false;
+                }
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        if (c == '.') {
+            a->ascii_only = false;
+            i++;
+            continue;
+        }
+        if (c == '^') {
+            a->has_bol_anchor = true;
+            i++;
+            continue;
+        }
+        if (c == '$') {
+            a->has_eol_anchor = true;
+            i++;
+            continue;
+        }
+        if (c == '(' && i + 1 < len && pat[i + 1] == '?') {
+            if (i + 2 < len) {
+                char q = pat[i + 2];
+                if (q == ':') {
+                    i += 3;
+                    continue;
+                }
+                if (q == '<' && i + 3 < len && pat[i + 3] != '=' && pat[i + 3] != '!') {
+                    // Named capture (?<name>...)
+                    size_t j = i + 3;
+                    while (j < len && pat[j] != '>') j++;
+                    i = (j < len) ? j + 1 : len;
+                    continue;
+                }
+                if (q == 'P' && i + 3 < len && pat[i + 3] == '<') {
+                    // Python-style named capture (?P<name>...)
+                    size_t j = i + 4;
+                    while (j < len && pat[j] != '>') j++;
+                    i = (j < len) ? j + 1 : len;
+                    continue;
+                }
+                if (q == '=' || q == '!') {
+                    a->has_eol_anchor = true;
+                    a->ascii_only = false;
+                    i += 3;
+                    continue;
+                }
+                if (q == '<' && i + 3 < len && (pat[i + 3] == '=' || pat[i + 3] == '!')) {
+                    a->has_bol_anchor = true;
+                    a->ascii_only = false;
+                    i += 4;
+                    continue;
+                }
+                // Inline modifiers (?i), (?s), (?m), (?x), etc. — bail out conservatively!
+                a->can_match_newline = true;
+                a->has_bol_anchor = true;
+                a->has_eol_anchor = true;
+                a->has_subject_anchor = true;
+                a->ascii_only = false;
+                a->bail_prefilter = true;
+                return;
+            }
+        }
+        i++;
+    }
+}
+
+static bool has_top_level_alt(const char *pat, size_t len) {
+    int depth = 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = pat[i];
+        if (c == '\\' && i + 1 < len) {
+            i++;
+            continue;
+        }
+        if (c == '[') {
+            regex_analysis_t dummy = {};
+            size_t end = skip_bracket_expr(pat, len, i, &dummy);
+            i = end > 0 ? end - 1 : i;
+            continue;
+        }
+        if (c == '(') {
+            depth++;
+        } else if (c == ')') {
+            if (depth > 0) depth--;
+        } else if (c == '|' && depth == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void extract_prefilter_seq(const char *pat, size_t start, size_t end, bool want_icase,
+                                  regex_analysis_t *a, char *cur, size_t *cur_len,
+                                  bool *cur_is_prefix, bool *at_start, int depth) {
+    if (depth > 8 || a->bail_prefilter) {
+        return;
+    }
+
+    size_t i = start;
+    while (i < end) {
+        char c = pat[i];
+
+        // Anchors
+        if (c == '^' || c == '$') {
+            analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+            *cur_len = 0;
+            *at_start = false;
+            i++;
+            continue;
+        }
+
+        // Bracket expression [...]
+        if (c == '[') {
+            analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+            *cur_len = 0;
+            *at_start = false;
+            regex_analysis_t dummy = {};
+            size_t b_end = skip_bracket_expr(pat, end, i, &dummy);
+            bool opt = false, rep = false;
+            i = parse_quantifier(pat, end, b_end, &opt, &rep);
+            continue;
+        }
+
+        // Group (...)
+        if (c == '(') {
+            bool grp_has_alt = false;
+            size_t rparen = find_matching_rparen(pat, end, i, &grp_has_alt);
+            if (rparen >= end) {
+                analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+                *cur_len = 0;
+                return;
+            }
+            bool opt = false, rep = false;
+            size_t after_q = parse_quantifier(pat, end, rparen + 1, &opt, &rep);
+
+            size_t body_start = i + 1;
+            bool can_recurse = !opt && !grp_has_alt;
+            if (body_start < rparen && pat[body_start] == '?') {
+                if (body_start + 1 < rparen && pat[body_start + 1] == ':') {
+                    body_start += 2;
+                } else if (body_start + 2 < rparen && pat[body_start + 1] == '<' &&
+                           pat[body_start + 2] != '=' && pat[body_start + 2] != '!') {
+                    size_t j = body_start + 2;
+                    while (j < rparen && pat[j] != '>') j++;
+                    if (j < rparen) {
+                        body_start = j + 1;
+                    } else {
+                        can_recurse = false;
+                    }
+                } else if (body_start + 2 < rparen && pat[body_start + 1] == 'P' &&
+                           pat[body_start + 2] == '<') {
+                    size_t j = body_start + 3;
+                    while (j < rparen && pat[j] != '>') j++;
+                    if (j < rparen) {
+                        body_start = j + 1;
+                    } else {
+                        can_recurse = false;
+                    }
+                } else {
+                    // Lookaround or special group
+                    can_recurse = false;
+                }
+            }
+
+            if (can_recurse) {
+                extract_prefilter_seq(pat, body_start, rparen, want_icase, a, cur, cur_len,
+                                      cur_is_prefix, at_start, depth + 1);
+                if (rep) {
+                    analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+                    *cur_len = 0;
+                    *at_start = false;
+                }
+            } else {
+                analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+                *cur_len = 0;
+                *at_start = false;
+            }
+            i = after_q;
+            continue;
+        }
+
+        // Wildcard '.'
+        if (c == '.') {
+            analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+            *cur_len = 0;
+            *at_start = false;
+            bool opt = false, rep = false;
+            i = parse_quantifier(pat, end, i + 1, &opt, &rep);
+            continue;
+        }
+
+        // Escape sequence
+        bool is_lit = false;
+        char lit_ch = '\0';
+        size_t atom_end = i + 1;
+
+        if (c == '\\') {
+            if (i + 1 >= end) {
+                break;
+            }
+            char nx = pat[i + 1];
+            atom_end = i + 2;
+            if (nx == 't') {
+                is_lit = true;
+                lit_ch = '\t';
+            } else if (nx == 'r') {
+                is_lit = true;
+                lit_ch = '\r';
+            } else if (nx == 'n') {
+                is_lit = true;
+                lit_ch = '\n';
+            } else if (is_regex_metachar(nx) || nx == '/' || nx == '-' || nx == '_' || nx == '=' ||
+                       nx == ':' || nx == ';') {
+                is_lit = true;
+                lit_ch = nx;
+            } else {
+                // Class/assertion/backref: not a literal
+                is_lit = false;
+            }
+        } else if (!is_regex_metachar(c)) {
+            is_lit = true;
+            lit_ch = c;
+            atom_end = i + 1;
+        }
+
+        bool opt = false, rep = false;
+        size_t after_q = parse_quantifier(pat, end, atom_end, &opt, &rep);
+
+        if (is_lit && !opt && (!want_icase || (unsigned char)lit_ch < 0x80u)) {
+            if (*cur_len == 0) {
+                *cur_is_prefix = (*at_start && !a->has_bol_anchor);
+            }
+            if (*cur_len < sizeof(a->best_lit)) {
+                cur[(*cur_len)++] = lit_ch;
+            }
+            if (rep) {
+                analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+                *cur_len = 0;
+                *at_start = false;
+            }
+        } else {
+            analysis_consider(a, cur, *cur_len, *cur_is_prefix);
+            *cur_len = 0;
+            *at_start = false;
+        }
+        i = after_q;
+    }
+}
+
+static void analyze_regex_pattern(const char *pat, size_t len, uint32_t flags,
+                                  regex_analysis_t *a) {
+    memset(a, 0, sizeof(*a));
+    if (len == 0) {
+        a->ascii_only = false;
+        return;
+    }
+    scan_regex_properties(pat, len, flags, a);
+    if (a->bail_prefilter || has_top_level_alt(pat, len)) {
+        return;
+    }
+    bool want_icase = (flags & CSD_FLAG_ICASE) != 0;
+    char cur[64];
+    size_t cur_len = 0;
+    bool cur_is_prefix = false;
+    bool at_start = true;
+    extract_prefilter_seq(pat, 0, len, want_icase, a, cur, &cur_len, &cur_is_prefix, &at_start, 0);
+    analysis_consider(a, cur, cur_len, cur_is_prefix);
+    if ((flags & CSD_FLAG_WORD) != 0) {
+        a->best_is_prefix = false;
+    }
+}
+
+// ============================================================================
 // Engine Compile / Destroy / Worker Context
 // ============================================================================
 
@@ -517,6 +1073,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
     memset(eng, 0, sizeof(*eng));
     eng->flags = opts.flags;
     eng->max_replacements = opts.max_replacements;
+    eng->across = opts.across;
 
     bool want_icase = (opts.flags & CSD_FLAG_ICASE) != 0;
     bool want_word = (opts.flags & CSD_FLAG_WORD) != 0;
@@ -563,12 +1120,56 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
             eng->lit_find_lower[find_len] = '\0';
         }
 
+        bool has_nl = (find_len > 0 && memchr(find, '\n', find_len) != nullptr);
+        eng->can_match_newline = has_nl;
+        eng->can_stream_lines = (find_len > 0 && find_len < 65536u && !opts.across);
+        eng->can_parallel_chunks = (find_len > 0 && !has_nl && opts.max_replacements == 0);
+
         if (!compile_replacement(eng, repl, repl_len, opts.fixed_strings)) {
             csd_engine_destroy(eng);
             set_err(err_buf, err_cap, "out of memory");
             return false;
         }
         return true;
+    }
+
+    // Analyze regex structure for prefilter, streaming, and parallel chunking
+    regex_analysis_t analysis;
+    analyze_regex_pattern(find, find_len, opts.flags, &analysis);
+    eng->can_match_newline = analysis.can_match_newline;
+    eng->has_bol_anchor = analysis.has_bol_anchor;
+    eng->has_eol_anchor = analysis.has_eol_anchor;
+    eng->has_subject_anchor = analysis.has_subject_anchor;
+
+    bool multiline = (opts.flags & CSD_FLAG_MULTILINE) != 0;
+    bool line_safe = !analysis.can_match_newline && !analysis.has_subject_anchor &&
+                     (multiline || (!analysis.has_bol_anchor && !analysis.has_eol_anchor));
+    eng->can_stream_lines = line_safe && !opts.across;
+    eng->can_parallel_chunks = line_safe && (opts.max_replacements == 0);
+
+    if (analysis.best_len > 0) {
+        eng->prefilter = (char *)malloc(analysis.best_len + 1);
+        if (eng->prefilter == nullptr) {
+            set_err(err_buf, err_cap, "out of memory");
+            return false;
+        }
+        memcpy(eng->prefilter, analysis.best_lit, analysis.best_len);
+        eng->prefilter[analysis.best_len] = '\0';
+        eng->prefilter_len = analysis.best_len;
+        eng->prefilter_is_prefix = analysis.best_is_prefix;
+        eng->prefilter_ci = want_icase;
+        if (want_icase) {
+            eng->prefilter_lower = (char *)malloc(analysis.best_len + 1);
+            if (eng->prefilter_lower == nullptr) {
+                csd_engine_destroy(eng);
+                set_err(err_buf, err_cap, "out of memory");
+                return false;
+            }
+            for (size_t i = 0; i < analysis.best_len; ++i) {
+                eng->prefilter_lower[i] = (char)ascii_lower((unsigned char)analysis.best_lit[i]);
+            }
+            eng->prefilter_lower[analysis.best_len] = '\0';
+        }
     }
 
     // Build effective regex pattern (wrapping with \b(?:...)\b for -f w)
@@ -584,6 +1185,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
                 !ag_buf_append(&pat_buf, find, find_len) ||
                 !ag_buf_append_str(&pat_buf, ")\\b")) {
                 ag_buf_destroy(&pat_buf);
+                csd_engine_destroy(eng);
                 set_err(err_buf, err_cap, "out of memory");
                 return false;
             }
@@ -591,14 +1193,19 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
             eff_len = pat_buf.len;
         }
 
-        uint32_t pcre_opts = PCRE2_UTF;
+        uint32_t pcre_opts = 0;
+        bool used_utf = false;
+        if (!analysis.ascii_only) {
+            pcre_opts |= PCRE2_UTF;
 #ifdef PCRE2_MATCH_INVALID_UTF
-        pcre_opts |= PCRE2_MATCH_INVALID_UTF;
+            pcre_opts |= PCRE2_MATCH_INVALID_UTF;
 #endif
+            used_utf = true;
+        }
         if (want_icase) {
             pcre_opts |= PCRE2_CASELESS;
         }
-        if ((opts.flags & CSD_FLAG_MULTILINE) != 0) {
+        if (multiline) {
             pcre_opts |= PCRE2_MULTILINE;
         }
         if ((opts.flags & CSD_FLAG_DOTALL) != 0) {
@@ -609,8 +1216,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
         PCRE2_SIZE err_off = 0;
         pcre2_code *code =
             P2_COMPILE((PCRE2_SPTR)eff_pat, eff_len, pcre_opts, &err_code, &err_off, nullptr);
-        bool used_utf = true;
-        if (code == nullptr) {
+        if (code == nullptr && used_utf) {
             // Retry without UTF flags in case pattern has raw non-UTF bytes
             uint32_t raw_opts = pcre_opts & ~(uint32_t)PCRE2_UTF;
 #ifdef PCRE2_MATCH_INVALID_UTF
@@ -635,6 +1241,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
                 (void)snprintf(err_buf, err_cap, "regex error at offset %zu: %s", (size_t)err_off,
                                (const char *)msg);
             }
+            csd_engine_destroy(eng);
             return false;
         }
 
@@ -681,6 +1288,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
         if (!ag_buf_append_str(&pat_buf, wb_l) || !ag_buf_append(&pat_buf, find, find_len) ||
             !ag_buf_append_str(&pat_buf, wb_r)) {
             ag_buf_destroy(&pat_buf);
+            csd_engine_destroy(eng);
             set_err(err_buf, err_cap, "out of memory");
             return false;
         }
@@ -689,11 +1297,13 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
     } else {
         if (!ag_buf_append(&pat_buf, find, find_len)) {
             ag_buf_destroy(&pat_buf);
+            csd_engine_destroy(eng);
             set_err(err_buf, err_cap, "out of memory");
             return false;
         }
         if (pat_buf.data == nullptr) {
             if (!ag_buf_reserve(&pat_buf, 1)) {
+                csd_engine_destroy(eng);
                 set_err(err_buf, err_cap, "out of memory");
                 return false;
             }
@@ -707,6 +1317,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
     regex_t *re = (regex_t *)malloc(sizeof(regex_t));
     if (re == nullptr) {
         ag_buf_destroy(&pat_buf);
+        csd_engine_destroy(eng);
         set_err(err_buf, err_cap, "out of memory");
         return false;
     }
@@ -723,6 +1334,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
         char msg[256];
         (void)regerror(rc, re, msg, sizeof(msg));
         free(re);
+        csd_engine_destroy(eng);
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "regex error: %s", msg);
         }
@@ -747,6 +1359,8 @@ void csd_engine_destroy(csd_engine_t *eng) {
     }
     free(eng->lit_find);
     free(eng->lit_find_lower);
+    free(eng->prefilter);
+    free(eng->prefilter_lower);
     free(eng->repl_lit_buf);
     free(eng->repl_segs);
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
@@ -905,13 +1519,30 @@ static bool has_word_boundaries(const char *hay, size_t hlen, size_t moff, size_
 // Replacement Execution Paths
 // ============================================================================
 
+AG_INLINE const char *prefilter_find(const csd_engine_t *eng, const char *hay, size_t hlen) {
+    if (eng->prefilter_ci) {
+        return find_lit_ci(hay, hlen, eng->prefilter_lower, eng->prefilter_len);
+    }
+    return ag_simd_find_lit(hay, hlen, eng->prefilter, eng->prefilter_len);
+}
+
+AG_INLINE size_t find_prev_nl(const char *data, size_t floor_off, size_t pos) {
+    size_t i = pos;
+    while (i > floor_off) {
+        i--;
+        if (data[i] == '\n') {
+            return i + 1;
+        }
+    }
+    return floor_off;
+}
+
 static bool replace_literal(const csd_engine_t *eng, const char *input, size_t input_len,
-                            ag_buf_t *out, size_t *out_replacements) {
+                            size_t max_r, ag_buf_t *out, size_t *out_replacements) {
     const char *needle = eng->lit_find;
     size_t nlen = eng->lit_find_len;
     const char *repl = eng->repl_lit_buf;
     size_t rlen = eng->repl_lit_len;
-    size_t max_r = eng->max_replacements;
     bool ci = (eng->flags & CSD_FLAG_ICASE) != 0;
     bool word = (eng->mode == CSD_MODE_LITERAL_WORD);
 
@@ -1049,8 +1680,20 @@ static bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
     return true;
 }
 
+AG_INLINE int exec_pcre2(const csd_engine_t *eng, const pcre2_code *code, PCRE2_SPTR subj,
+                         size_t subj_len, size_t pos, uint32_t match_opts, pcre2_match_data *md) {
+    if (eng->pcre2_jit) {
+        int rc = P2_JIT_MATCH(code, subj, subj_len, pos, match_opts, md, nullptr);
+        if (AG_UNLIKELY(rc == PCRE2_ERROR_JIT_STACKLIMIT)) {
+            rc = P2_MATCH(code, subj, subj_len, pos, match_opts, md, nullptr);
+        }
+        return rc;
+    }
+    return P2_MATCH(code, subj, subj_len, pos, match_opts, md, nullptr);
+}
+
 static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *input,
-                          size_t input_len, ag_buf_t *out, size_t *out_replacements) {
+                          size_t input_len, size_t max_r, ag_buf_t *out, size_t *out_replacements) {
     const pcre2_code *code = (const pcre2_code *)eng->re_pcre2;
     pcre2_match_data *md = nullptr;
     bool owned_md = false;
@@ -1064,7 +1707,6 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
         owned_md = true;
     }
 
-    size_t max_r = eng->max_replacements;
     size_t pos = 0;
     size_t copy_from = 0;
     size_t count = 0;
@@ -1072,16 +1714,158 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
     bool ok = true;
     PCRE2_SPTR subj = (PCRE2_SPTR)(input != nullptr ? input : "");
 
-    for (;;) {
-        int rc;
-        if (eng->pcre2_jit) {
-            rc = P2_JIT_MATCH(code, subj, input_len, pos, 0, md, nullptr);
-            if (AG_UNLIKELY(rc == PCRE2_ERROR_JIT_STACKLIMIT)) {
-                rc = P2_MATCH(code, subj, input_len, pos, 0, md, nullptr);
+    // Fast path 1: Mandatory literal PREFIX prefilter (e.g. "status=" from "status=([0-9]+)")
+    // SIMD jumps straight to candidate prefix offsets before invoking PCRE2 JIT!
+    if (eng->prefilter_len > 0 && eng->prefilter_is_prefix && !eng->has_bol_anchor) {
+        bool bound_to_line = !eng->can_match_newline && !eng->has_eol_anchor;
+        while (pos < input_len) {
+            const char *hit = prefilter_find(eng, input + pos, input_len - pos);
+            if (hit == nullptr) {
+                break;
             }
-        } else {
-            rc = P2_MATCH(code, subj, input_len, pos, 0, md, nullptr);
+            size_t cand = (size_t)(hit - input);
+            size_t subj_end = input_len;
+            if (bound_to_line) {
+                size_t after_lit = cand + eng->prefilter_len;
+                const char *nl =
+                    ag_simd_memchr(input + after_lit, '\n', input_len - after_lit);
+                subj_end = nl != nullptr ? (size_t)(nl - input) : input_len;
+            }
+
+            int rc = exec_pcre2(eng, code, subj, subj_end, cand, 0, md);
+            if (rc == PCRE2_ERROR_NOMATCH) {
+                if (bound_to_line) {
+                    pos = subj_end < input_len ? subj_end + 1 : input_len;
+                    continue;
+                }
+                break;
+            }
+            if (AG_UNLIKELY(rc < 0)) {
+                break;
+            }
+
+            const PCRE2_SIZE *ov = P2_GET_OVECTOR(md);
+            size_t mstart = ov[0];
+            size_t mend = ov[1];
+
+            if (!started_out) {
+                out->len = 0;
+                if (!ag_buf_reserve(out, input_len + 64)) {
+                    ok = false;
+                    break;
+                }
+                started_out = true;
+            }
+            if (mstart > copy_from) {
+                if (!ag_buf_append(out, input + copy_from, mstart - copy_from)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!append_pcre2_repl(eng, input, ov, rc, out)) {
+                ok = false;
+                break;
+            }
+
+            count++;
+            copy_from = mend;
+            if (max_r > 0 && count >= max_r) {
+                break;
+            }
+            pos = (mend > mstart) ? mend : (mend + 1);
         }
+        goto finalize;
+    }
+
+    // Fast path 2: Mandatory interior literal prefilter on line-safe regexes
+    // SIMD skips non-matching lines at memory bandwidth; PCRE2 JIT only runs on candidate lines!
+    if (eng->prefilter_len > 0 && !eng->can_match_newline && !eng->has_subject_anchor &&
+        ((eng->flags & CSD_FLAG_MULTILINE) != 0 ||
+         (!eng->has_bol_anchor && !eng->has_eol_anchor))) {
+        size_t floor_off = 0;
+        while (pos < input_len) {
+            const char *hit = prefilter_find(eng, input + pos, input_len - pos);
+            if (hit == nullptr) {
+                break;
+            }
+            size_t hit_off = (size_t)(hit - input);
+            size_t line_start = find_prev_nl(input, floor_off, hit_off);
+            size_t after_lit = hit_off + eng->prefilter_len;
+            const char *nl = ag_simd_memchr(input + after_lit, '\n', input_len - after_lit);
+            size_t line_end = nl != nullptr ? (size_t)(nl - input) : input_len;
+            size_t line_len = line_end - line_start;
+            PCRE2_SPTR lsubj = (PCRE2_SPTR)(input + line_start);
+
+            size_t lpos = 0;
+            bool lprev_nonempty = false;
+            while (lpos <= line_len) {
+                uint32_t mopts = lprev_nonempty ? PCRE2_NOTEMPTY_ATSTART : 0u;
+                int rc = exec_pcre2(eng, code, lsubj, line_len, lpos, mopts, md);
+                if (rc == PCRE2_ERROR_NOMATCH || AG_UNLIKELY(rc < 0)) {
+                    break;
+                }
+                const PCRE2_SIZE *ov = P2_GET_OVECTOR(md);
+                size_t mstart = line_start + ov[0];
+                size_t mend = line_start + ov[1];
+
+                if (!started_out) {
+                    out->len = 0;
+                    if (!ag_buf_reserve(out, input_len + 64)) {
+                        ok = false;
+                        break;
+                    }
+                    started_out = true;
+                }
+                if (mstart > copy_from) {
+                    if (!ag_buf_append(out, input + copy_from, mstart - copy_from)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!append_pcre2_repl(eng, input + line_start, ov, rc, out)) {
+                    ok = false;
+                    break;
+                }
+                count++;
+                copy_from = mend;
+                if (max_r > 0 && count >= max_r) {
+                    goto finalize;
+                }
+                if (ov[1] > ov[0]) {
+                    lpos = ov[1];
+                    lprev_nonempty = true;
+                } else {
+                    lprev_nonempty = false;
+                    if (ov[1] >= line_len) {
+                        break;
+                    }
+                    lpos = ov[1] + 1;
+                    if (eng->pcre2_utf) {
+                        while (lpos < line_len &&
+                               (((unsigned char)input[line_start + lpos] & 0xC0u) == 0x80u)) {
+                            lpos++;
+                        }
+                    }
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            pos = line_end < input_len ? line_end + 1 : input_len;
+            floor_off = pos;
+        }
+        goto finalize;
+    }
+
+    // Upfront whole-buffer prefilter check for multiline/anchored patterns
+    if (eng->prefilter_len > 0 && prefilter_find(eng, input, input_len) == nullptr) {
+        goto finalize;
+    }
+
+    bool prev_nonempty = false;
+    for (;;) {
+        uint32_t mopts = prev_nonempty ? PCRE2_NOTEMPTY_ATSTART : 0u;
+        int rc = exec_pcre2(eng, code, subj, input_len, pos, mopts, md);
 
         if (rc == PCRE2_ERROR_NOMATCH) {
             break;
@@ -1123,7 +1907,9 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
 
         if (mend > mstart) {
             pos = mend;
+            prev_nonempty = true;
         } else {
+            prev_nonempty = false;
             // Zero-length match: advance by one character so we never loop infinitely
             if (mend >= input_len) {
                 break;
@@ -1140,6 +1926,7 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
         }
     }
 
+finalize:
     if (ok && started_out) {
         if (copy_from < input_len) {
             if (!ag_buf_append(out, input + copy_from, input_len - copy_from)) {
@@ -1190,9 +1977,13 @@ static bool append_posix_repl(const csd_engine_t *eng, const char *base, const r
 }
 
 static bool replace_posix(const csd_engine_t *eng, const char *input, size_t input_len,
-                          ag_buf_t *out, size_t *out_replacements) {
+                          size_t max_r, ag_buf_t *out, size_t *out_replacements) {
+    if (eng->prefilter_len > 0 && prefilter_find(eng, input, input_len) == nullptr) {
+        *out_replacements = 0;
+        return true;
+    }
+
     const regex_t *re = (const regex_t *)eng->posix_re;
-    size_t max_r = eng->max_replacements;
 
     // Ensure NUL-terminated buffer for POSIX regexec
     char *owned_copy = nullptr;
@@ -1220,6 +2011,7 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
     size_t copy_from = 0;
     size_t count = 0;
     bool started_out = false;
+    bool prev_nonempty = false;
     bool ok = true;
 
     for (;;) {
@@ -1235,6 +2027,14 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
         size_t mend = pos + (size_t)pmatch[0].rm_eo;
         if (mstart > input_len) {
             break;
+        }
+        if (mstart == mend && mstart == pos && prev_nonempty) {
+            prev_nonempty = false;
+            if (pos >= input_len) {
+                break;
+            }
+            pos++;
+            continue;
         }
 
         if (!started_out) {
@@ -1265,7 +2065,9 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
 
         if (mend > mstart) {
             pos = mend;
+            prev_nonempty = true;
         } else {
+            prev_nonempty = false;
             if (mend >= input_len) {
                 break;
             }
@@ -1298,50 +2100,551 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
     return ok;
 }
 
-bool csd_engine_replace(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *input,
-                        size_t input_len, ag_buf_t *out, size_t *out_replacements) {
+bool csd_engine_replace_limit(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *input,
+                              size_t input_len, size_t max_repl, ag_buf_t *out,
+                              size_t *out_replacements) {
     *out_replacements = 0;
     switch (eng->mode) {
     case CSD_MODE_LITERAL_CS:
     case CSD_MODE_LITERAL_CI:
     case CSD_MODE_LITERAL_WORD:
-        return replace_literal(eng, input, input_len, out, out_replacements);
+        return replace_literal(eng, input, input_len, max_repl, out, out_replacements);
     case CSD_MODE_PCRE2:
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
-        return replace_pcre2(eng, wctx, input, input_len, out, out_replacements);
+        return replace_pcre2(eng, wctx, input, input_len, max_repl, out, out_replacements);
 #else
         return false;
 #endif
     case CSD_MODE_POSIX:
         (void)wctx;
-        return replace_posix(eng, input, input_len, out, out_replacements);
+        return replace_posix(eng, input, input_len, max_repl, out, out_replacements);
     }
     return false;
 }
 
+bool csd_engine_replace(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *input,
+                        size_t input_len, ag_buf_t *out, size_t *out_replacements) {
+    return csd_engine_replace_limit(eng, wctx, input, input_len, eng->max_replacements, out,
+                                    out_replacements);
+}
+
 // ============================================================================
-// Atomic File Write & In-Place Processing
+// Streaming 256 KiB Chunked fd -> fd Replacement (O(1) RSS for Stdin / Pipes)
 // ============================================================================
 
-bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_t mode,
-                           char *err_buf, size_t err_cap) {
+constexpr size_t CSD_STREAM_CHUNK = 256u * 1024u;
+
+typedef struct {
+    int fd;
+    char *buf;
+    size_t len;
+    size_t cap;
+    bool err;
+} stream_writer_t;
+
+static bool sw_init(stream_writer_t *sw, int fd) {
+    sw->fd = fd;
+    sw->buf = (char *)malloc(CSD_STREAM_CHUNK);
+    sw->len = 0;
+    sw->cap = sw->buf != nullptr ? CSD_STREAM_CHUNK : 0;
+    sw->err = false;
+    return sw->buf != nullptr;
+}
+
+static bool sw_flush(stream_writer_t *sw) {
+    if (sw->len == 0) {
+        return true;
+    }
+    if (!ag_write_all_fd(sw->fd, sw->buf, sw->len)) {
+        sw->err = true;
+        return false;
+    }
+    sw->len = 0;
+    return true;
+}
+
+static bool sw_write(stream_writer_t *sw, const char *data, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (sw->len == 0 && len >= sw->cap) {
+        if (!ag_write_all_fd(sw->fd, data, len)) {
+            sw->err = true;
+            return false;
+        }
+        return true;
+    }
+    if (sw->len + len > sw->cap) {
+        if (!sw_flush(sw)) {
+            return false;
+        }
+        if (len >= sw->cap) {
+            if (!ag_write_all_fd(sw->fd, data, len)) {
+                sw->err = true;
+                return false;
+            }
+            return true;
+        }
+    }
+    memcpy(sw->buf + sw->len, data, len);
+    sw->len += len;
+    return true;
+}
+
+static void sw_destroy(stream_writer_t *sw) {
+    free(sw->buf);
+    sw->buf = nullptr;
+    sw->len = 0;
+    sw->cap = 0;
+}
+
+static bool stream_passthrough_rest(int in_fd, stream_writer_t *sw, char *buf, size_t buf_cap,
+                                    char *err_buf, size_t err_cap) {
+    for (;;) {
+        ssize_t n = read(in_fd, buf, buf_cap);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+            }
+            return false;
+        }
+        if (n == 0) {
+            return true;
+        }
+        if (!sw_write(sw, buf, (size_t)n)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+            }
+            return false;
+        }
+    }
+}
+
+static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
+                              size_t *out_replacements, char *err_buf, size_t err_cap) {
+    size_t nlen = eng->lit_find_len;
+    const char *needle = eng->lit_find;
+    const char *repl = eng->repl_lit_buf;
+    size_t rlen = eng->repl_lit_len;
+    size_t max_r = eng->max_replacements;
+    bool ci = (eng->flags & CSD_FLAG_ICASE) != 0;
+    bool word = (eng->mode == CSD_MODE_LITERAL_WORD);
+
+    size_t overlap = word ? (nlen + 1) : (nlen - 1);
+    size_t buf_cap = CSD_STREAM_CHUNK + overlap + 16;
+    char *buf = (char *)malloc(buf_cap);
+    if (buf == nullptr) {
+        set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+
+    // Ultra-fast in-place streaming path when rlen == nlen (zero output buffer copy!)
+    if (!word && !ci && max_r == 0 && rlen == nlen) {
+        size_t carry = 0;
+        size_t count = 0;
+        bool ok = true;
+        for (;;) {
+            ssize_t n = read(in_fd, buf + carry, buf_cap - carry);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+                }
+                ok = false;
+                break;
+            }
+            bool is_eof = (n == 0);
+            size_t total = carry + (size_t)n;
+            if (!is_eof && total <= overlap) {
+                carry = total;
+                continue;
+            }
+            size_t safe_end = is_eof ? total : (total - overlap);
+            size_t pos = 0;
+            while (pos < safe_end) {
+                const char *hit = ag_simd_find_lit(buf + pos, total - pos, needle, nlen);
+                if (hit == nullptr) {
+                    pos = safe_end;
+                    break;
+                }
+                size_t moff = (size_t)(hit - buf);
+                if (moff >= safe_end) {
+                    pos = safe_end;
+                    break;
+                }
+                memcpy(buf + moff, repl, rlen);
+                count++;
+                pos = moff + nlen;
+            }
+            if (pos > 0 && !ag_write_all_fd(out_fd, buf, pos)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                }
+                ok = false;
+                break;
+            }
+            if (is_eof) {
+                break;
+            }
+            carry = total - pos;
+            if (carry > 0) {
+                memmove(buf, buf + pos, carry);
+            }
+        }
+        free(buf);
+        if (ok) {
+            *out_replacements = count;
+        }
+        return ok;
+    }
+
+    stream_writer_t sw;
+    if (!sw_init(&sw, out_fd)) {
+        free(buf);
+        set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+
+    size_t carry = 0;
+    size_t count = 0;
+    bool have_prev_byte = false;
+    unsigned char prev_byte = 0;
+    bool ok = true;
+
+    for (;;) {
+        ssize_t n = read(in_fd, buf + carry, buf_cap - carry);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+            }
+            ok = false;
+            break;
+        }
+        bool is_eof = (n == 0);
+        size_t total = carry + (size_t)n;
+
+        if (!is_eof && total <= overlap) {
+            carry = total;
+            continue;
+        }
+
+        size_t pos = 0;
+        size_t safe_end = is_eof ? total : (total - overlap);
+
+        while (pos < safe_end) {
+            if (pos + nlen > total) {
+                if (!sw_write(&sw, buf + pos, safe_end - pos)) {
+                    ok = false;
+                    break;
+                }
+                pos = safe_end;
+                break;
+            }
+            const char *hit =
+                ci ? find_lit_ci(buf + pos, total - pos, eng->lit_find_lower, nlen)
+                   : ag_simd_find_lit(buf + pos, total - pos, needle, nlen);
+            if (hit == nullptr) {
+                if (!sw_write(&sw, buf + pos, safe_end - pos)) {
+                    ok = false;
+                    break;
+                }
+                pos = safe_end;
+                break;
+            }
+            size_t moff = (size_t)(hit - buf);
+            if (moff >= safe_end) {
+                if (!sw_write(&sw, buf + pos, safe_end - pos)) {
+                    ok = false;
+                    break;
+                }
+                pos = safe_end;
+                break;
+            }
+
+            if (word) {
+                bool start_is_word = is_word_byte((unsigned char)buf[moff]);
+                bool end_is_word = is_word_byte((unsigned char)buf[moff + nlen - 1]);
+                bool left_ok;
+                if (moff > 0) {
+                    left_ok = (is_word_byte((unsigned char)buf[moff - 1]) != start_is_word);
+                } else if (have_prev_byte) {
+                    left_ok = (is_word_byte(prev_byte) != start_is_word);
+                } else {
+                    left_ok = start_is_word;
+                }
+                bool right_ok;
+                if (moff + nlen < total) {
+                    right_ok = (is_word_byte((unsigned char)buf[moff + nlen]) != end_is_word);
+                } else {
+                    right_ok = end_is_word; // only possible when is_eof
+                }
+                if (!left_ok || !right_ok) {
+                    size_t adv = moff + 1;
+                    if (!sw_write(&sw, buf + pos, adv - pos)) {
+                        ok = false;
+                        break;
+                    }
+                    pos = adv;
+                    continue;
+                }
+            }
+
+            if (moff > pos && !sw_write(&sw, buf + pos, moff - pos)) {
+                ok = false;
+                break;
+            }
+            if (rlen > 0 && !sw_write(&sw, repl, rlen)) {
+                ok = false;
+                break;
+            }
+            count++;
+            pos = moff + nlen;
+            if (max_r > 0 && count >= max_r) {
+                if (pos < total && !sw_write(&sw, buf + pos, total - pos)) {
+                    ok = false;
+                    break;
+                }
+                if (!is_eof && !stream_passthrough_rest(in_fd, &sw, buf, buf_cap, err_buf,
+                                                        err_cap)) {
+                    ok = false;
+                }
+                goto done;
+            }
+        }
+
+        if (!ok) {
+            if (sw.err && err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+                (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+            }
+            break;
+        }
+        if (is_eof) {
+            break;
+        }
+        if (pos > 0) {
+            have_prev_byte = true;
+            prev_byte = (unsigned char)buf[pos - 1];
+        }
+        carry = total - pos;
+        if (carry > 0) {
+            memmove(buf, buf + pos, carry);
+        }
+    }
+
+done:
+    if (ok && !sw_flush(&sw)) {
+        ok = false;
+        if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+            (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+        }
+    }
+    sw_destroy(&sw);
+    free(buf);
+    if (ok) {
+        *out_replacements = count;
+    }
+    return ok;
+}
+
+static bool stream_regex_lines_fd(const csd_engine_t *eng, int in_fd, int out_fd,
+                                  size_t *out_replacements, char *err_buf, size_t err_cap) {
+    ag_buf_t in_buf;
+    ag_buf_t out_buf;
+    ag_buf_init(&in_buf);
+    ag_buf_init(&out_buf);
+    stream_writer_t sw;
+    csd_worker_ctx_t wctx;
+    csd_worker_ctx_init(&wctx, eng);
+
+    if (!ag_buf_reserve(&in_buf, CSD_STREAM_CHUNK) || !sw_init(&sw, out_fd)) {
+        ag_buf_destroy(&in_buf);
+        ag_buf_destroy(&out_buf);
+        sw_destroy(&sw);
+        csd_worker_ctx_destroy(&wctx);
+        set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+
+    size_t max_r = eng->max_replacements;
+    size_t total_count = 0;
+    bool ok = true;
+
+    for (;;) {
+        if (in_buf.cap - in_buf.len < 65536u) {
+            if (!ag_buf_reserve(&in_buf, CSD_STREAM_CHUNK)) {
+                set_err(err_buf, err_cap, "out of memory");
+                ok = false;
+                break;
+            }
+        }
+        ssize_t n = read(in_fd, in_buf.data + in_buf.len, in_buf.cap - in_buf.len - 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+            }
+            ok = false;
+            break;
+        }
+        bool is_eof = (n == 0);
+        in_buf.len += (size_t)n;
+        in_buf.data[in_buf.len] = '\0';
+
+        size_t cut = in_buf.len;
+        if (!is_eof) {
+            while (cut > 0 && in_buf.data[cut - 1] != '\n') {
+                cut--;
+            }
+        }
+        if (cut > 0) {
+            bool strip_tail_nl = (!is_eof && in_buf.data[cut - 1] == '\n');
+            size_t proc_len = strip_tail_nl ? (cut - 1) : cut;
+            size_t rem_budget = (max_r > 0) ? (max_r - total_count) : 0;
+            size_t chunk_count = 0;
+            if (!csd_engine_replace_limit(eng, &wctx, in_buf.data, proc_len, rem_budget, &out_buf,
+                                          &chunk_count)) {
+                set_err(err_buf, err_cap, "out of memory");
+                ok = false;
+                break;
+            }
+            const char *src = chunk_count > 0 ? out_buf.data : in_buf.data;
+            size_t slen = chunk_count > 0 ? out_buf.len : proc_len;
+            if (strip_tail_nl && chunk_count > 0) {
+                if (!ag_buf_append_ch(&out_buf, '\n')) {
+                    set_err(err_buf, err_cap, "out of memory");
+                    ok = false;
+                    break;
+                }
+                src = out_buf.data;
+                slen = out_buf.len;
+            } else if (strip_tail_nl) {
+                // chunk_count == 0: original in_buf already has '\n' at in_buf.data[cut - 1]
+                slen = cut;
+            }
+            if (slen >= 65536u) {
+                if (!sw_flush(&sw) || !ag_write_all_fd(out_fd, src, slen)) {
+                    if (err_buf != nullptr && err_cap > 0) {
+                        (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                    }
+                    ok = false;
+                    break;
+                }
+            } else if (slen > 0 && !sw_write(&sw, src, slen)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                }
+                ok = false;
+                break;
+            }
+            total_count += chunk_count;
+
+            size_t rem = in_buf.len - cut;
+            if (rem > 0) {
+                memmove(in_buf.data, in_buf.data + cut, rem);
+            }
+            in_buf.len = rem;
+            in_buf.data[rem] = '\0';
+
+            if (max_r > 0 && total_count >= max_r) {
+                if (in_buf.len > 0 && !sw_write(&sw, in_buf.data, in_buf.len)) {
+                    ok = false;
+                    break;
+                }
+                if (!is_eof && !stream_passthrough_rest(in_fd, &sw, in_buf.data,
+                                                        in_buf.cap > 1 ? in_buf.cap - 1 : 65536u,
+                                                        err_buf, err_cap)) {
+                    ok = false;
+                }
+                break;
+            }
+        }
+        if (is_eof) {
+            break;
+        }
+    }
+
+    if (ok && !sw_flush(&sw)) {
+        ok = false;
+        if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+            (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+        }
+    }
+
+    csd_worker_ctx_destroy(&wctx);
+    sw_destroy(&sw);
+    ag_buf_destroy(&in_buf);
+    ag_buf_destroy(&out_buf);
+    if (ok) {
+        *out_replacements = total_count;
+    }
+    return ok;
+}
+
+bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
+                          size_t *out_replacements, char *err_buf, size_t err_cap) {
+    *out_replacements = 0;
+
+    if (eng->can_stream_lines) {
+        if (eng->mode == CSD_MODE_LITERAL_CS || eng->mode == CSD_MODE_LITERAL_CI ||
+            eng->mode == CSD_MODE_LITERAL_WORD) {
+            return stream_literal_fd(eng, in_fd, out_fd, out_replacements, err_buf, err_cap);
+        }
+        return stream_regex_lines_fd(eng, in_fd, out_fd, out_replacements, err_buf, err_cap);
+    }
+
+    // Whole-buffer fallback (multiline/dotall regex, empty needle, or --across)
+    ag_buf_t in_buf;
+    ag_buf_t out_buf;
+    ag_buf_init(&in_buf);
+    ag_buf_init(&out_buf);
+    if (!ag_read_all_fd(in_fd, &in_buf)) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+        }
+        ag_buf_destroy(&in_buf);
+        return false;
+    }
+
+    size_t count = 0;
+    bool ok = csd_engine_replace(eng, nullptr, in_buf.data, in_buf.len, &out_buf, &count);
+    if (!ok) {
+        set_err(err_buf, err_cap, "replacement failed (out of memory)");
+    } else {
+        const char *src = count > 0 ? out_buf.data : in_buf.data;
+        size_t slen = count > 0 ? out_buf.len : in_buf.len;
+        if (slen > 0 && !ag_write_all_fd(out_fd, src, slen)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+            }
+            ok = false;
+        }
+    }
+    ag_buf_destroy(&in_buf);
+    ag_buf_destroy(&out_buf);
+    if (ok) {
+        *out_replacements = count;
+    }
+    return ok;
+}
+
+// ============================================================================
+// Atomic File Write, Mmap In-Place, & Parallel Chunked Single-File Engine
+// ============================================================================
+
+static int open_atomic_tmp(const char *path, mode_t mode, char **tmpl_out, char *err_buf,
+                           size_t err_cap) {
     const char *slash = strrchr(path, '/');
     size_t dir_len = slash != nullptr ? (size_t)(slash - path + 1) : 0;
     static const char suffix[] = ".csd.XXXXXX";
     size_t tmpl_len = dir_len + sizeof(suffix);
 
-    char stack_tmpl[4096];
-    char *tmpl = stack_tmpl;
-    bool heap_tmpl = false;
-    if (tmpl_len > sizeof(stack_tmpl)) {
-        tmpl = (char *)malloc(tmpl_len);
-        if (tmpl == nullptr) {
-            set_err(err_buf, err_cap, "out of memory");
-            return false;
-        }
-        heap_tmpl = true;
+    char *tmpl = (char *)malloc(tmpl_len);
+    if (tmpl == nullptr) {
+        set_err(err_buf, err_cap, "out of memory");
+        return -1;
     }
-
     if (dir_len > 0) {
         memcpy(tmpl, path, dir_len);
     }
@@ -1352,18 +2655,28 @@ bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "mkstemp failed for %s: %s", path, strerror(errno));
         }
-        if (heap_tmpl) free(tmpl);
-        return false;
+        free(tmpl);
+        return -1;
     }
-
     if (fchmod(fd, mode & (mode_t)07777) != 0) {
         int saved = errno;
         close(fd);
         unlink(tmpl);
+        free(tmpl);
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "fchmod failed for %s: %s", path, strerror(saved));
         }
-        if (heap_tmpl) free(tmpl);
+        return -1;
+    }
+    *tmpl_out = tmpl;
+    return fd;
+}
+
+bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_t mode,
+                           char *err_buf, size_t err_cap) {
+    char *tmpl = nullptr;
+    int fd = open_atomic_tmp(path, mode, &tmpl, err_buf, err_cap);
+    if (fd < 0) {
         return false;
     }
 
@@ -1371,34 +2684,34 @@ bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_
         int saved = errno;
         close(fd);
         unlink(tmpl);
+        free(tmpl);
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path, strerror(saved));
         }
-        if (heap_tmpl) free(tmpl);
         return false;
     }
 
     if (close(fd) != 0) {
         int saved = errno;
         unlink(tmpl);
+        free(tmpl);
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "close failed for %s: %s", path, strerror(saved));
         }
-        if (heap_tmpl) free(tmpl);
         return false;
     }
 
     if (rename(tmpl, path) != 0) {
         int saved = errno;
         unlink(tmpl);
+        free(tmpl);
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "rename failed for %s: %s", path, strerror(saved));
         }
-        if (heap_tmpl) free(tmpl);
         return false;
     }
 
-    if (heap_tmpl) free(tmpl);
+    free(tmpl);
     return true;
 }
 
@@ -1429,18 +2742,43 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
         return false;
     }
 
-    in_buf->len = 0;
-    bool read_ok = ag_read_all_fd(fd, in_buf);
-    int read_err = errno;
-    close(fd);
-    if (!read_ok) {
-        if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "read failed for %s: %s", path, strerror(read_err));
+    const char *src = nullptr;
+    size_t src_len = 0;
+    void *mapped = nullptr;
+    size_t mapped_len = 0;
+
+    if (S_ISREG(st.st_mode) && st.st_size > 0) {
+        mapped = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) {
+#ifdef MADV_SEQUENTIAL
+            (void)madvise(mapped, (size_t)st.st_size, MADV_SEQUENTIAL);
+#endif
+            src = (const char *)mapped;
+            src_len = (size_t)st.st_size;
+            mapped_len = (size_t)st.st_size;
+            close(fd);
+        } else {
+            mapped = nullptr;
         }
-        return false;
     }
 
-    if (skip_binary && csd_is_binary(in_buf->data, in_buf->len)) {
+    if (mapped == nullptr) {
+        in_buf->len = 0;
+        bool read_ok = ag_read_all_fd(fd, in_buf);
+        int read_err = errno;
+        close(fd);
+        if (!read_ok) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed for %s: %s", path, strerror(read_err));
+            }
+            return false;
+        }
+        src = in_buf->data;
+        src_len = in_buf->len;
+    }
+
+    if (skip_binary && csd_is_binary(src, src_len)) {
+        if (mapped != nullptr) (void)munmap(mapped, mapped_len);
         if (out_skipped_binary != nullptr) {
             *out_skipped_binary = true;
         }
@@ -1448,7 +2786,11 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
     }
 
     size_t count = 0;
-    if (!csd_engine_replace(eng, wctx, in_buf->data, in_buf->len, out_buf, &count)) {
+    bool rep_ok = csd_engine_replace(eng, wctx, src, src_len, out_buf, &count);
+    if (mapped != nullptr) {
+        (void)munmap(mapped, mapped_len);
+    }
+    if (!rep_ok) {
         set_err(err_buf, err_cap, "replacement failed (out of memory)");
         return false;
     }
@@ -1460,4 +2802,471 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
     }
 
     return csd_atomic_write_file(path, out_buf->data, out_buf->len, st.st_mode, err_buf, err_cap);
+}
+
+// ============================================================================
+// Bounded-Ring Multi-Threaded Parallel Single-File Engine (>= 4 MiB)
+// ============================================================================
+
+constexpr size_t CSD_PARALLEL_MIN_SIZE = 4u * 1024u * 1024u;
+constexpr size_t CSD_PARALLEL_CHUNK_SIZE = 1024u * 1024u;
+
+typedef struct {
+    size_t start;
+    size_t end;
+} csd_span_t;
+
+typedef struct {
+    ag_buf_t out;
+    size_t replacements;
+    bool passthrough;
+    bool ready;
+    bool ok;
+} csd_ring_slot_t;
+
+typedef struct {
+    const csd_engine_t *eng;
+    const char *data;
+    const csd_span_t *spans;
+    size_t num_chunks;
+    csd_ring_slot_t *slots;
+    size_t ring_size;
+    bool count_only;
+
+    pthread_mutex_t mu;
+    pthread_cond_t cv_space;
+    pthread_cond_t cv_ready;
+    size_t next_chunk;
+    size_t written_chunk;
+    bool abort_flag;
+} csd_parallel_ctx_t;
+
+static void *csd_parallel_worker(void *arg) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    csd_parallel_ctx_t *ctx = (csd_parallel_ctx_t *)arg;
+    csd_worker_ctx_t wctx;
+    csd_worker_ctx_init(&wctx, ctx->eng);
+
+    for (;;) {
+        (void)pthread_mutex_lock(&ctx->mu);
+        if (ctx->abort_flag || ctx->next_chunk >= ctx->num_chunks) {
+            (void)pthread_mutex_unlock(&ctx->mu);
+            break;
+        }
+        size_t cid = ctx->next_chunk++;
+        while (!ctx->abort_flag && cid >= ctx->written_chunk + ctx->ring_size) {
+            (void)pthread_cond_wait(&ctx->cv_space, &ctx->mu);
+        }
+        bool aborted = ctx->abort_flag;
+        (void)pthread_mutex_unlock(&ctx->mu);
+        if (aborted) {
+            break;
+        }
+
+        csd_ring_slot_t *slot = &ctx->slots[cid % ctx->ring_size];
+        csd_span_t sp = ctx->spans[cid];
+        size_t chunk_len = sp.end - sp.start;
+        bool strip_tail_nl =
+            (cid + 1 < ctx->num_chunks && chunk_len > 0 && ctx->data[sp.end - 1] == '\n');
+        size_t proc_len = strip_tail_nl ? (chunk_len - 1) : chunk_len;
+
+        size_t cnt = 0;
+        slot->out.len = 0;
+        bool ok = csd_engine_replace_limit(ctx->eng, &wctx, ctx->data + sp.start, proc_len, 0,
+                                           &slot->out, &cnt);
+        if (ok && cnt > 0 && strip_tail_nl) {
+            ok = ag_buf_append_ch(&slot->out, '\n');
+        }
+        slot->replacements = cnt;
+        slot->passthrough = (cnt == 0);
+        if (ctx->count_only) {
+            slot->out.len = 0;
+        }
+        slot->ok = ok;
+
+        (void)pthread_mutex_lock(&ctx->mu);
+        slot->ready = true;
+        if (!ok) {
+            ctx->abort_flag = true;
+            (void)pthread_cond_broadcast(&ctx->cv_space);
+        }
+        (void)pthread_cond_signal(&ctx->cv_ready);
+        (void)pthread_mutex_unlock(&ctx->mu);
+    }
+
+    csd_worker_ctx_destroy(&wctx);
+    return nullptr;
+}
+
+static size_t build_line_chunks(const char *data, size_t len, size_t target_chunk,
+                                csd_span_t **spans_out) {
+    size_t max_chunks = (len / target_chunk) + 2;
+    csd_span_t *spans = (csd_span_t *)malloc(max_chunks * sizeof(csd_span_t));
+    if (spans == nullptr) {
+        return 0;
+    }
+    size_t count = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t end = pos + target_chunk;
+        if (end >= len) {
+            end = len;
+        } else {
+            const char *nl = ag_simd_memchr(data + end, '\n', len - end);
+            end = nl != nullptr ? (size_t)(nl - data) + 1 : len;
+        }
+        spans[count].start = pos;
+        spans[count].end = end;
+        count++;
+        pos = end;
+    }
+    *spans_out = spans;
+    return count;
+}
+
+static bool run_parallel_mapped(const csd_engine_t *eng, const char *path, mode_t file_mode,
+                                const char *mapped, size_t fsize, csd_fast_mode_t mode, int out_fd,
+                                size_t nthreads, size_t *out_replacements, char *err_buf,
+                                size_t err_cap) {
+    csd_span_t *spans = nullptr;
+    size_t num_chunks = build_line_chunks(mapped, fsize, CSD_PARALLEL_CHUNK_SIZE, &spans);
+    if (num_chunks <= 1) {
+        free(spans);
+        // Single giant line without newlines: fall back to serial
+        ag_buf_t out_buf;
+        ag_buf_init(&out_buf);
+        size_t cnt = 0;
+        bool ok = csd_engine_replace(eng, nullptr, mapped, fsize, &out_buf, &cnt);
+        if (!ok) {
+            set_err(err_buf, err_cap, "out of memory");
+            ag_buf_destroy(&out_buf);
+            return false;
+        }
+        *out_replacements = cnt;
+        if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
+            ok = csd_atomic_write_file(path, out_buf.data, out_buf.len, file_mode, err_buf,
+                                       err_cap);
+        } else if (mode == CSD_FAST_STDOUT) {
+            const char *src = cnt > 0 ? out_buf.data : mapped;
+            size_t slen = cnt > 0 ? out_buf.len : fsize;
+            if (slen > 0 && !ag_write_all_fd(out_fd, src, slen)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                }
+                ok = false;
+            }
+        }
+        ag_buf_destroy(&out_buf);
+        return ok;
+    }
+
+    if (nthreads > num_chunks) {
+        nthreads = num_chunks;
+    }
+    if (nthreads > 16) {
+        nthreads = 16;
+    }
+    size_t ring_size = nthreads * 2;
+    if (ring_size > num_chunks) {
+        ring_size = num_chunks;
+    }
+
+    csd_ring_slot_t *slots = (csd_ring_slot_t *)calloc(ring_size, sizeof(csd_ring_slot_t));
+    pthread_t *tids = (pthread_t *)malloc(nthreads * sizeof(pthread_t));
+    if (slots == nullptr || tids == nullptr) {
+        free(slots);
+        free(tids);
+        free(spans);
+        set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+
+    csd_parallel_ctx_t ctx = {
+        .eng = eng,
+        .data = mapped,
+        .spans = spans,
+        .num_chunks = num_chunks,
+        .slots = slots,
+        .ring_size = ring_size,
+        .count_only = (mode == CSD_FAST_CHECK),
+    };
+    (void)pthread_mutex_init(&ctx.mu, nullptr);
+    (void)pthread_cond_init(&ctx.cv_space, nullptr);
+    (void)pthread_cond_init(&ctx.cv_ready, nullptr);
+
+    size_t spawned = 0;
+    for (size_t t = 0; t < nthreads; ++t) {
+        if (pthread_create(&tids[t], nullptr, csd_parallel_worker, &ctx) != 0) {
+            break;
+        }
+        spawned++;
+    }
+    if (spawned == 0) {
+        (void)pthread_cond_destroy(&ctx.cv_ready);
+        (void)pthread_cond_destroy(&ctx.cv_space);
+        (void)pthread_mutex_destroy(&ctx.mu);
+        free(slots);
+        free(tids);
+        free(spans);
+        set_err(err_buf, err_cap, "pthread_create failed");
+        return false;
+    }
+
+    int tmp_fd = -1;
+    char *tmp_path = nullptr;
+    size_t total_repl = 0;
+    bool ok = true;
+
+    for (size_t w = 0; w < num_chunks; ++w) {
+        csd_ring_slot_t *slot = &slots[w % ring_size];
+        (void)pthread_mutex_lock(&ctx.mu);
+        while (!slot->ready && !ctx.abort_flag) {
+            (void)pthread_cond_wait(&ctx.cv_ready, &ctx.mu);
+        }
+        bool ready = slot->ready;
+        (void)pthread_mutex_unlock(&ctx.mu);
+
+        if (!ready || !slot->ok) {
+            ok = false;
+            set_err(err_buf, err_cap, "out of memory");
+            (void)pthread_mutex_lock(&ctx.mu);
+            ctx.abort_flag = true;
+            (void)pthread_cond_broadcast(&ctx.cv_space);
+            (void)pthread_mutex_unlock(&ctx.mu);
+            break;
+        }
+
+        total_repl += slot->replacements;
+        csd_span_t sp = spans[w];
+        const char *wdata = slot->passthrough ? (mapped + sp.start) : slot->out.data;
+        size_t wlen = slot->passthrough ? (sp.end - sp.start) : slot->out.len;
+
+        if (mode == CSD_FAST_IN_PLACE) {
+            if (tmp_fd < 0 && slot->replacements > 0) {
+                tmp_fd = open_atomic_tmp(path, file_mode, &tmp_path, err_buf, err_cap);
+                if (tmp_fd < 0) {
+                    ok = false;
+                } else if (sp.start > 0 && !ag_write_all_fd(tmp_fd, mapped, sp.start)) {
+                    if (err_buf != nullptr && err_cap > 0) {
+                        (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path,
+                                       strerror(errno));
+                    }
+                    ok = false;
+                }
+            }
+            if (ok && tmp_fd >= 0 && wlen > 0 && !ag_write_all_fd(tmp_fd, wdata, wlen)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path,
+                                   strerror(errno));
+                }
+                ok = false;
+            }
+        } else if (mode == CSD_FAST_STDOUT) {
+            if (wlen > 0 && !ag_write_all_fd(out_fd, wdata, wlen)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                }
+                ok = false;
+            }
+        }
+
+        slot->ready = false;
+        slot->out.len = 0;
+
+        (void)pthread_mutex_lock(&ctx.mu);
+        ctx.written_chunk = w + 1;
+        if (!ok) {
+            ctx.abort_flag = true;
+        }
+        (void)pthread_cond_broadcast(&ctx.cv_space);
+        (void)pthread_mutex_unlock(&ctx.mu);
+
+        if (!ok) {
+            break;
+        }
+    }
+
+    for (size_t t = 0; t < spawned; ++t) {
+        (void)pthread_join(tids[t], nullptr);
+    }
+
+    for (size_t s = 0; s < ring_size; ++s) {
+        ag_buf_destroy(&slots[s].out);
+    }
+    (void)pthread_cond_destroy(&ctx.cv_ready);
+    (void)pthread_cond_destroy(&ctx.cv_space);
+    (void)pthread_mutex_destroy(&ctx.mu);
+    free(slots);
+    free(tids);
+    free(spans);
+
+    if (tmp_fd >= 0) {
+        if (ok) {
+            if (close(tmp_fd) != 0) {
+                int saved = errno;
+                unlink(tmp_path);
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "close failed for %s: %s", path,
+                                   strerror(saved));
+                }
+                ok = false;
+            } else if (rename(tmp_path, path) != 0) {
+                int saved = errno;
+                unlink(tmp_path);
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "rename failed for %s: %s", path,
+                                   strerror(saved));
+                }
+                ok = false;
+            }
+        } else {
+            close(tmp_fd);
+            unlink(tmp_path);
+        }
+        free(tmp_path);
+    }
+
+    if (ok) {
+        *out_replacements = total_repl;
+    }
+    return ok;
+}
+
+bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_mode_t mode,
+                           bool skip_binary, int out_fd, size_t threads, size_t *out_replacements,
+                           bool *out_skipped_binary, char *err_buf, size_t err_cap) {
+    *out_replacements = 0;
+    if (out_skipped_binary != nullptr) {
+        *out_skipped_binary = false;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "open failed for %s: %s", path, strerror(errno));
+        }
+        return false;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int saved = errno;
+        close(fd);
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "fstat failed for %s: %s", path, strerror(saved));
+        }
+        return false;
+    }
+
+    if (S_ISREG(st.st_mode) && st.st_size > 0) {
+        size_t fsize = (size_t)st.st_size;
+        void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) {
+            close(fd);
+#ifdef MADV_SEQUENTIAL
+            (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
+#endif
+            if (skip_binary && csd_is_binary((const char *)mapped, fsize)) {
+                (void)munmap(mapped, fsize);
+                if (out_skipped_binary != nullptr) {
+                    *out_skipped_binary = true;
+                }
+                return true;
+            }
+
+            size_t nt = threads;
+            if (nt == 0) {
+                long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+                nt = cpus > 0 ? (size_t)cpus : 4;
+                if (nt > 16) nt = 16;
+            }
+
+            if (fsize >= CSD_PARALLEL_MIN_SIZE && nt >= 2 && eng->can_parallel_chunks &&
+                eng->max_replacements == 0) {
+                bool ok = run_parallel_mapped(eng, path, st.st_mode, (const char *)mapped, fsize,
+                                              mode, out_fd, nt, out_replacements, err_buf, err_cap);
+                (void)munmap(mapped, fsize);
+                return ok;
+            }
+
+            // Serial mmap path (zero input copy)
+            ag_buf_t out_buf;
+            ag_buf_init(&out_buf);
+            size_t cnt = 0;
+            bool ok = csd_engine_replace(eng, nullptr, (const char *)mapped, fsize, &out_buf, &cnt);
+            if (!ok) {
+                (void)munmap(mapped, fsize);
+                ag_buf_destroy(&out_buf);
+                set_err(err_buf, err_cap, "replacement failed (out of memory)");
+                return false;
+            }
+            *out_replacements = cnt;
+            if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
+                ok = csd_atomic_write_file(path, out_buf.data, out_buf.len, st.st_mode, err_buf,
+                                           err_cap);
+            } else if (mode == CSD_FAST_STDOUT) {
+                const char *src = cnt > 0 ? out_buf.data : (const char *)mapped;
+                size_t slen = cnt > 0 ? out_buf.len : fsize;
+                if (slen > 0 && !ag_write_all_fd(out_fd, src, slen)) {
+                    if (err_buf != nullptr && err_cap > 0) {
+                        (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                    }
+                    ok = false;
+                }
+            }
+            (void)munmap(mapped, fsize);
+            ag_buf_destroy(&out_buf);
+            return ok;
+        }
+    }
+
+    // Fallback for empty files, pipes/FIFOs, or mmap failure
+    ag_buf_t in_buf;
+    ag_buf_t out_buf;
+    ag_buf_init(&in_buf);
+    ag_buf_init(&out_buf);
+    bool read_ok = ag_read_all_fd(fd, &in_buf);
+    int read_err = errno;
+    close(fd);
+    if (!read_ok) {
+        ag_buf_destroy(&in_buf);
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "read failed for %s: %s", path, strerror(read_err));
+        }
+        return false;
+    }
+
+    if (skip_binary && csd_is_binary(in_buf.data, in_buf.len)) {
+        ag_buf_destroy(&in_buf);
+        if (out_skipped_binary != nullptr) {
+            *out_skipped_binary = true;
+        }
+        return true;
+    }
+
+    size_t cnt = 0;
+    bool ok = csd_engine_replace(eng, nullptr, in_buf.data, in_buf.len, &out_buf, &cnt);
+    if (!ok) {
+        set_err(err_buf, err_cap, "replacement failed (out of memory)");
+    } else {
+        *out_replacements = cnt;
+        if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
+            ok = csd_atomic_write_file(path, out_buf.data, out_buf.len, st.st_mode, err_buf,
+                                       err_cap);
+        } else if (mode == CSD_FAST_STDOUT) {
+            const char *src = cnt > 0 ? out_buf.data : in_buf.data;
+            size_t slen = cnt > 0 ? out_buf.len : in_buf.len;
+            if (slen > 0 && !ag_write_all_fd(out_fd, src, slen)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                }
+                ok = false;
+            }
+        }
+    }
+    ag_buf_destroy(&in_buf);
+    ag_buf_destroy(&out_buf);
+    return ok;
 }

@@ -335,6 +335,14 @@ static void test_fields_chars_zero(void) {
     static const char zd_in[] = "a\0a\0b\0c\0c\0";
     static const char zd_exp[] = "a\0a\0\0c\0c\0";
     check_both(&cfg, zd_in, sizeof(zd_in) - 1u, zd_exp, sizeof(zd_exp) - 1u);
+
+    // -z -f 1 treats embedded '\n' as blank separator (GNU uniq parity)
+    cuniq_cfg_init(&cfg);
+    cfg.zero_terminated = true;
+    cfg.skip_fields = 1u;
+    static const char zf_in[] = "a\nx\0b\ny\0c\ny\0";
+    static const char zf_exp[] = "a\nx\0b\ny\0";
+    check_both(&cfg, zf_in, sizeof(zf_in) - 1u, zf_exp, sizeof(zf_exp) - 1u);
 }
 
 static void test_unsorted_and_top(void) {
@@ -530,6 +538,108 @@ static void test_same_file_inplace(void) {
     unlink(tmpl);
 }
 
+static void test_parallel_chunk_stitching(void) {
+    // 1. 5 MiB all-identical lines (single run straddling every worker chunk boundary!)
+    {
+        const char *unit = "2026-01-15T12:00:00Z INFO identical line across all chunks\n";
+        size_t ulen = strlen(unit);
+        size_t reps = (5u * 1024u * 1024u) / ulen + 10u;
+        size_t total = reps * ulen;
+        char *buf = (char *)malloc(total);
+        CHECK(buf != nullptr);
+        if (buf != nullptr) {
+            for (size_t i = 0; i < reps; ++i) {
+                memcpy(buf + i * ulen, unit, ulen);
+            }
+            cuniq_cfg_t cfg;
+            cuniq_cfg_init(&cfg);
+            cfg.count = true;
+
+            ag_buf_t out_m;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+
+            char exp[128];
+            int elen = snprintf(exp, sizeof(exp), "%7llu %s", (unsigned long long)reps, unit);
+            CHECK(elen > 0 && out_m.len == (size_t)elen && memcmp(out_m.data, exp, (size_t)elen) == 0);
+            ag_buf_destroy(&out_m);
+
+            // -D=separate on single giant group should emit the entire file with no extra blank line
+            cuniq_cfg_init(&cfg);
+            cfg.all_repeated = true;
+            cfg.all_dup_mode = CUNIQ_ALL_DUP_SEPARATE;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == total && memcmp(out_m.data, buf, total) == 0);
+            ag_buf_destroy(&out_m);
+
+            // -D -u omits only the very first line of the giant group
+            cfg.unique = true;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == total - ulen && memcmp(out_m.data, buf + ulen, total - ulen) == 0);
+            ag_buf_destroy(&out_m);
+
+            free(buf);
+        }
+    }
+
+    // 2. 5 MiB mixed unique + dup runs + missing trailing newline -> compare mmap (parallel) vs pipe (serial)!
+    {
+        ag_buf_t data;
+        ag_buf_init(&data);
+        for (int i = 0; i < 160000; ++i) {
+            char line[96];
+            int n = snprintf(line, sizeof(line), "grp%05d field2 val_%05d\n", i / 2, i / 2);
+            (void)ag_buf_append(&data, line, (size_t)n);
+            if ((i % 7) == 0) {
+                // Inject extra mixed-case duplicate
+                n = snprintf(line, sizeof(line), "GRP%05d FIELD2 VAL_%05d\n", i / 2, i / 2);
+                (void)ag_buf_append(&data, line, (size_t)n);
+            }
+            if ((i % 13) == 0) {
+                n = snprintf(line, sizeof(line), "unique_%05d solo_%05d\n", i, i);
+                (void)ag_buf_append(&data, line, (size_t)n);
+            }
+        }
+        // Strip final newline to test EOF boundary without trailing delimiter
+        if (data.len > 0u && data.data[data.len - 1u] == '\n') {
+            data.len--;
+        }
+        CHECK(data.len >= 4u * 1024u * 1024u);
+
+        const cuniq_cfg_t cfgs[] = {
+            {.count = false},
+            {.count = true},
+            {.repeated = true},
+            {.unique = true},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_NONE},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_PREPEND},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE, .unique = true},
+            {.ignore_case = true, .count = true},
+            {.skip_fields = 1u, .count = true},
+            {.skip_chars = 3u, .has_check_chars = true, .check_chars = 6u, .count = true},
+        };
+
+        for (size_t k = 0; k < sizeof(cfgs) / sizeof(cfgs[0]); ++k) {
+            ag_buf_t out_m, out_p;
+            ag_buf_init(&out_m);
+            ag_buf_init(&out_p);
+            int rc_m = run_mmap(&cfgs[k], data.data, data.len, &out_m);
+            int rc_p = run_pipe(&cfgs[k], data.data, data.len, &out_p);
+            CHECK(rc_m == 0 && rc_p == 0);
+            CHECK(out_m.len == out_p.len);
+            if (out_m.len == out_p.len && out_m.len > 0u) {
+                CHECK(memcmp(out_m.data, out_p.data, out_m.len) == 0);
+            }
+            ag_buf_destroy(&out_m);
+            ag_buf_destroy(&out_p);
+        }
+        ag_buf_destroy(&data);
+    }
+}
+
 int main(void) {
     test_simd_icase_and_hash();
     test_fmt_count();
@@ -539,6 +649,7 @@ int main(void) {
     test_unsorted_and_top();
     test_long_lines_and_rehash();
     test_same_file_inplace();
+    test_parallel_chunk_stitching();
 
     printf("cuniq_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

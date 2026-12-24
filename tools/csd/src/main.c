@@ -6,8 +6,13 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 typedef enum {
     CSD_OUT_IN_PLACE = 0,
@@ -259,8 +264,13 @@ static void process_one_file(const work_pool_t *pool, csd_worker_ctx_t *wctx, si
     }
 
     // Preview / diff / --stdout / --check mode: read-only, never modifies file
-    in_buf->len = 0;
-    if (!ag_read_file(path, in_buf)) {
+    const char *src_data = nullptr;
+    size_t src_len = 0;
+    void *mapped = nullptr;
+    size_t mapped_len = 0;
+
+    int rfd = open(path, O_RDONLY | O_CLOEXEC);
+    if (rfd < 0) {
         (void)snprintf(err_buf, sizeof(err_buf), "open/read failed for %s: %s", path,
                        strerror(errno));
         res->had_error = true;
@@ -268,14 +278,47 @@ static void process_one_file(const work_pool_t *pool, csd_worker_ctx_t *wctx, si
         stats->error_count++;
         return;
     }
+    struct stat st;
+    if (fstat(rfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        mapped = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, rfd, 0);
+        if (mapped != MAP_FAILED) {
+#ifdef MADV_SEQUENTIAL
+            (void)madvise(mapped, (size_t)st.st_size, MADV_SEQUENTIAL);
+#endif
+            src_data = (const char *)mapped;
+            src_len = (size_t)st.st_size;
+            mapped_len = (size_t)st.st_size;
+            close(rfd);
+        } else {
+            mapped = nullptr;
+        }
+    }
+    if (mapped == nullptr) {
+        in_buf->len = 0;
+        bool ok_r = ag_read_all_fd(rfd, in_buf);
+        int saved = errno;
+        close(rfd);
+        if (!ok_r) {
+            (void)snprintf(err_buf, sizeof(err_buf), "open/read failed for %s: %s", path,
+                           strerror(saved));
+            res->had_error = true;
+            res->err_msg = strdup(err_buf);
+            stats->error_count++;
+            return;
+        }
+        src_data = in_buf->data;
+        src_len = in_buf->len;
+    }
 
-    if (pool->opts->out_mode != CSD_OUT_STDOUT && csd_is_binary(in_buf->data, in_buf->len)) {
+    if (pool->opts->out_mode != CSD_OUT_STDOUT && csd_is_binary(src_data, src_len)) {
+        if (mapped != nullptr) (void)munmap(mapped, mapped_len);
         res->skipped_binary = true;
         return;
     }
 
     size_t count = 0;
-    if (!csd_engine_replace(pool->eng, wctx, in_buf->data, in_buf->len, out_buf, &count)) {
+    if (!csd_engine_replace(pool->eng, wctx, src_data, src_len, out_buf, &count)) {
+        if (mapped != nullptr) (void)munmap(mapped, mapped_len);
         res->had_error = true;
         res->err_msg = strdup("out of memory");
         stats->error_count++;
@@ -292,21 +335,33 @@ static void process_one_file(const work_pool_t *pool, csd_worker_ctx_t *wctx, si
         if (count > 0) {
             res->out = *out_buf;
             ag_buf_init(out_buf);
+        } else if (mapped != nullptr) {
+            if (src_len > 0 && !ag_buf_append(&res->out, src_data, src_len)) {
+                res->had_error = true;
+                res->err_msg = strdup("out of memory");
+                stats->error_count++;
+            }
         } else {
             res->out = *in_buf;
             ag_buf_init(in_buf);
         }
     } else if (pool->opts->preview && !pool->opts->quiet && count > 0) {
-        if (!csd_unified_diff(path, in_buf->data, in_buf->len, out_buf->data, out_buf->len, 3,
+        if (!csd_unified_diff(path, src_data, src_len, out_buf->data, out_buf->len, 3,
                               pool->use_color, &res->out)) {
             res->had_error = true;
             res->err_msg = strdup("out of memory");
             stats->error_count++;
         }
     }
+    if (mapped != nullptr) {
+        (void)munmap(mapped, mapped_len);
+    }
 }
 
 static void *worker_main(void *arg) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     worker_arg_t *wa = (worker_arg_t *)arg;
     work_pool_t *pool = wa->pool;
 
@@ -351,7 +406,8 @@ static void print_help(void) {
         "        --check             Do not modify files; exit 1 if any changes would be made\n"
         "    -F, --fixed-strings     Treat FIND and REPLACE as literal strings (SIMD fast path)\n"
         "    -f, --flags <FLAGS>     Regex/match flags: i (icase), m (multiline), s (dotall),\n"
-        "                            w (whole-word), c (case-sensitive)\n"
+        "                            w (whole-word), c (case-sensitive), e (no multiline)\n"
+        "    -A, --across            Process input as a whole (allow cross-line matches)\n"
         "    -n, --max-replacements <N>\n"
         "                            Replace at most N matches per file (0 = unlimited)\n"
         "    -j, --threads <N>       Worker threads for multi-file processing (0 = auto)\n"
@@ -426,6 +482,17 @@ static size_t detect_threads(size_t requested, size_t file_count) {
 }
 
 static int run_stdin(const csd_engine_t *eng, const csd_cli_opts_t *opts, bool use_color) {
+    if (!opts->preview && !opts->check) {
+        size_t count = 0;
+        char err_buf[256] = {};
+        if (!csd_engine_stream_fd(eng, STDIN_FILENO, STDOUT_FILENO, &count, err_buf,
+                                  sizeof(err_buf))) {
+            fprintf(stderr, "csd: %s\n", err_buf[0] != '\0' ? err_buf : "stream failed");
+            return 2;
+        }
+        return 0;
+    }
+
     ag_buf_t in_buf;
     ag_buf_t out_buf;
     ag_buf_init(&in_buf);
@@ -544,6 +611,10 @@ int main(int argc, char **argv) {
                 opts.compile.fixed_strings = true;
                 continue;
             }
+            if (strcmp(arg, "--across") == 0) {
+                opts.compile.across = true;
+                continue;
+            }
             if (strcmp(arg, "--recursive") == 0) {
                 opts.recursive = true;
                 continue;
@@ -621,6 +692,9 @@ int main(int argc, char **argv) {
             case 'F':
             case 's':
                 opts.compile.fixed_strings = true;
+                break;
+            case 'A':
+                opts.compile.across = true;
                 break;
             case 'r':
                 opts.recursive = true;
@@ -731,6 +805,40 @@ int main(int argc, char **argv) {
         path_vec_destroy(&files);
         csd_engine_destroy(&eng);
         return had_collect_err ? 2 : 0;
+    }
+
+    // Fast single-file path: mmap + bounded-ring multi-threaded parallel chunking for >= 4 MiB!
+    if (files.len == 1 && opts.out_mode != CSD_OUT_PREVIEW) {
+        csd_fast_mode_t fmode = CSD_FAST_IN_PLACE;
+        bool skip_bin = true;
+        if (opts.out_mode == CSD_OUT_STDOUT) {
+            fmode = CSD_FAST_STDOUT;
+            skip_bin = false;
+        } else if (opts.out_mode == CSD_OUT_CHECK) {
+            fmode = CSD_FAST_CHECK;
+            skip_bin = true;
+        }
+        size_t count = 0;
+        bool skipped_bin = false;
+        err_buf[0] = '\0';
+        bool ok = csd_process_file_fast(&eng, files.items[0], fmode, skip_bin, STDOUT_FILENO,
+                                        opts.threads, &count, &skipped_bin, err_buf,
+                                        sizeof(err_buf));
+        if (!ok) {
+            fprintf(stderr, "csd: %s\n", err_buf[0] != '\0' ? err_buf : "file processing failed");
+        } else if (opts.out_mode == CSD_OUT_CHECK && !opts.quiet && count > 0) {
+            printf("Would modify %s (%zu replacement%s)\n", files.items[0], count,
+                   count == 1 ? "" : "s");
+        }
+        path_vec_destroy(&files);
+        csd_engine_destroy(&eng);
+        if (!ok || had_collect_err) {
+            return 2;
+        }
+        if (opts.check && count > 0) {
+            return 1;
+        }
+        return 0;
     }
 
     file_result_t *results = (file_result_t *)calloc(files.len, sizeof(file_result_t));

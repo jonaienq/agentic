@@ -7,15 +7,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-static constexpr size_t CWC_READ_BUF_SIZE = 256u * 1024u;
-static constexpr size_t CWC_MT_THRESHOLD = 4u * 1024u * 1024u;
-static constexpr size_t CWC_MIN_CHUNK_SIZE = 2u * 1024u * 1024u;
-static constexpr size_t CWC_L2_BLOCK_SIZE = 256u * 1024u;
-static constexpr uint32_t CWC_MAX_AUTO_THREADS = 16u;
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
+static constexpr size_t CWC_READ_BUF_SIZE = 512u * 1024u;
+static constexpr size_t CWC_MT_THRESHOLD = 2u * 1024u * 1024u;
+static constexpr size_t CWC_MIN_CHUNK_SIZE = 1u * 1024u * 1024u;
+static constexpr uint32_t CWC_MAX_AUTO_THREADS = 12u;
 
 uint32_t cwc_detect_threads(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -26,6 +28,16 @@ uint32_t cwc_detect_threads(void) {
         return CWC_MAX_AUTO_THREADS;
     }
     return (uint32_t)n;
+}
+
+static bool init_worker_attr(pthread_attr_t *attr) {
+    if (pthread_attr_init(attr) != 0) {
+        return false;
+    }
+#if defined(__APPLE__)
+    (void)pthread_attr_set_qos_class_np(attr, QOS_CLASS_USER_INITIATED, 0);
+#endif
+    return true;
 }
 
 // Determine how many trailing bytes (0..3) at the end of a read() buffer belong
@@ -59,174 +71,137 @@ static size_t utf8_trailing_incomplete(const uint8_t *buf, size_t len) {
     return 0;
 }
 
-// Scan a contiguous memory slice, using L2 cache blocking when both -L and
-// another scan metric are requested simultaneously.
-static void scan_slice_into_chunk(const uint8_t *buf, size_t len, uint32_t flags,
-                                  cwc_chunk_res_t *out) {
-    bool dual_pass =
-        ((flags & CWC_FLAG_MAX_LINE) != 0) &&
-        ((flags & (CWC_FLAG_LINES | CWC_FLAG_WORDS | CWC_FLAG_CHARS)) != 0);
-
-    if (!dual_pass || len <= CWC_L2_BLOCK_SIZE) {
-        cwc_scan_chunk(buf, len, flags, out);
-        return;
-    }
-
-    // Dual-pass L2-blocked fold within this chunk, then reconstruct chunk metadata
-    cwc_fold_t fold;
-    cwc_fold_init(&fold);
-
-    bool have_prefix_meta = false;
-    bool prefix_has_tab = false;
-    uint64_t prefix_before_tab = 0;
-    uint64_t prefix_after_tab = 0;
-    bool chunk_has_reset = false;
-    uint64_t inner_max = 0;
-    uint64_t cur_col = 0;
-
-    size_t off = 0;
-    while (off < len) {
-        size_t take = len - off;
-        if (take > CWC_L2_BLOCK_SIZE) {
-            take = CWC_L2_BLOCK_SIZE;
-            // Avoid splitting a UTF-8 sequence across L2 sub-blocks
-            size_t back = utf8_trailing_incomplete(buf + off, take);
-            if (back > 0 && back < take) {
-                take -= back;
-            }
-        }
-        cwc_chunk_res_t sub;
-        cwc_scan_chunk(buf + off, take, flags, &sub);
-
-        // Merge lines/words/chars/bytes into fold (without -L; handle -L chunk monoid below)
-        cwc_fold_merge(&fold, &sub, flags & ~CWC_FLAG_MAX_LINE);
-
-        // Associative merge of sub's -L chunk monoid into outer chunk monoid
-        if (!chunk_has_reset) {
-            if (!sub.prefix_has_tab) {
-                cur_col += sub.prefix_before_tab;
-            } else if (!prefix_has_tab) {
-                prefix_has_tab = true;
-                prefix_before_tab = cur_col + sub.prefix_before_tab;
-                cur_col = sub.prefix_after_tab;
-            } else {
-                cur_col = ((cur_col + sub.prefix_before_tab) & ~7ULL) + 8ULL + sub.prefix_after_tab;
-            }
-            if (sub.has_reset) {
-                chunk_has_reset = true;
-                have_prefix_meta = true;
-                if (prefix_has_tab) {
-                    prefix_after_tab = cur_col;
-                } else {
-                    prefix_before_tab = cur_col;
-                }
-                if (sub.inner_max > inner_max) {
-                    inner_max = sub.inner_max;
-                }
-                cur_col = sub.suffix_len;
-            }
-        } else {
-            uint64_t joined;
-            if (!sub.prefix_has_tab) {
-                joined = cur_col + sub.prefix_before_tab;
-            } else {
-                joined = ((cur_col + sub.prefix_before_tab) & ~7ULL) + 8ULL + sub.prefix_after_tab;
-            }
-            if (sub.has_reset) {
-                if (joined > inner_max) {
-                    inner_max = joined;
-                }
-                if (sub.inner_max > inner_max) {
-                    inner_max = sub.inner_max;
-                }
-                cur_col = sub.suffix_len;
-            } else {
-                cur_col = joined;
-            }
-        }
-
-        off += take;
-    }
-
-    memset(out, 0, sizeof(*out));
-    out->bytes = fold.counts.bytes;
-    out->lines = fold.counts.lines;
-    out->words = fold.counts.words;
-    out->chars = fold.counts.chars;
-    out->first_is_ws = (buf[0] == ' ' || (buf[0] >= 9u && buf[0] <= 13u));
-    out->last_is_ws = (buf[len - 1u] == ' ' || (buf[len - 1u] >= 9u && buf[len - 1u] <= 13u));
-    out->has_reset = chunk_has_reset;
-    out->prefix_has_tab = prefix_has_tab;
-    if (!have_prefix_meta) {
-        if (prefix_has_tab) {
-            out->prefix_before_tab = prefix_before_tab;
-            out->prefix_after_tab = cur_col;
-        } else {
-            out->prefix_before_tab = cur_col;
-            out->prefix_after_tab = 0;
-        }
-        out->suffix_len = 0;
-    } else {
-        out->prefix_before_tab = prefix_before_tab;
-        out->prefix_after_tab = prefix_after_tab;
-        out->suffix_len = cur_col;
-    }
-    out->inner_max = inner_max;
-}
-
 // ---------------------------------------------------------------------------
-// Parallel intra-file chunk worker for mmap'd large files
+// Parallel intra-file pread() chunk worker (zero mmap faults, L2-resident!)
 // ---------------------------------------------------------------------------
 
 typedef struct {
-    alignas(AG_CACHE_LINE) const uint8_t *base;
+    alignas(AG_CACHE_LINE) int fd;
+    size_t offset;
     size_t len;
     uint32_t flags;
+    int err_no;
+    bool failed;
     cwc_chunk_res_t res;
 } cwc_chunk_task_t;
 
+static void scan_pread_slice(cwc_chunk_task_t *task) {
+    memset(&task->res, 0, sizeof(task->res));
+    task->failed = false;
+    task->err_no = 0;
+
+    if (task->len == 0u) {
+        task->res.first_is_ws = true;
+        task->res.last_is_ws = true;
+        return;
+    }
+
+    size_t bsz = (task->len < CWC_READ_BUF_SIZE) ? task->len : CWC_READ_BUF_SIZE;
+    uint8_t *buf = (uint8_t *)malloc(bsz + 8u);
+    if (AG_UNLIKELY(buf == nullptr)) {
+        task->failed = true;
+        task->err_no = ENOMEM;
+        return;
+    }
+
+    bool need_utf8_carry = ((task->flags & (CWC_FLAG_MAX_LINE | CWC_FLAG_CHARS)) != 0u) &&
+                           ((task->flags & CWC_FLAG_C_LOCALE) == 0u);
+    size_t pos = 0;
+    size_t carry = 0;
+
+    while (pos < task->len) {
+        size_t want = task->len - pos;
+        if (want > bsz) {
+            want = bsz;
+        }
+        ssize_t n;
+        do {
+            n = pread(task->fd, buf + carry, want, (off_t)(task->offset + pos));
+        } while (n < 0 && errno == EINTR);
+
+        if (AG_UNLIKELY(n < 0)) {
+            task->failed = true;
+            task->err_no = errno;
+            free(buf);
+            return;
+        }
+        if (n == 0) {
+            break;
+        }
+
+        pos += (size_t)n;
+        size_t avail = carry + (size_t)n;
+        size_t process_len = avail;
+        size_t next_carry = 0;
+        if (need_utf8_carry && pos < task->len) {
+            next_carry = utf8_trailing_incomplete(buf, avail);
+            process_len = avail - next_carry;
+        }
+
+        if (process_len > 0u) {
+            cwc_chunk_res_t sub;
+            cwc_scan_chunk(buf, process_len, task->flags, &sub);
+            cwc_chunk_combine(&task->res, &sub, task->flags);
+        }
+
+        if (next_carry > 0u) {
+            memmove(buf, buf + process_len, next_carry);
+        }
+        carry = next_carry;
+    }
+
+    if (carry > 0u) {
+        cwc_chunk_res_t sub;
+        cwc_scan_chunk(buf, carry, task->flags, &sub);
+        cwc_chunk_combine(&task->res, &sub, task->flags);
+    }
+
+    free(buf);
+}
+
 static void *chunk_worker_main(void *arg) {
-    cwc_chunk_task_t *task = (cwc_chunk_task_t *)arg;
-    scan_slice_into_chunk(task->base, task->len, task->flags, &task->res);
+    scan_pread_slice((cwc_chunk_task_t *)arg);
     return nullptr;
 }
 
-static void scan_mmap_parallel(const uint8_t *base, size_t size, uint32_t flags, uint32_t threads,
-                               cwc_counts_t *out) {
+static int scan_fd_pread_parallel(int fd, size_t start_off, size_t size, uint32_t flags,
+                                  uint32_t threads, cwc_counts_t *out, int *out_errno) {
     uint32_t max_chunks = (uint32_t)(size / CWC_MIN_CHUNK_SIZE);
     if (max_chunks < 1u) {
         max_chunks = 1u;
     }
     uint32_t n_chunks = (threads < max_chunks) ? threads : max_chunks;
-    if (n_chunks <= 1u) {
-        cwc_chunk_res_t res;
-        scan_slice_into_chunk(base, size, flags, &res);
-        cwc_fold_t fold;
-        cwc_fold_init(&fold);
-        cwc_fold_merge(&fold, &res, flags);
-        *out = cwc_fold_finish(&fold);
-        return;
-    }
     if (n_chunks > 64u) {
         n_chunks = 64u;
     }
 
+    bool align_utf8 = ((flags & (CWC_FLAG_MAX_LINE | CWC_FLAG_CHARS)) != 0u) &&
+                      ((flags & CWC_FLAG_C_LOCALE) == 0u);
+
     size_t offsets[65];
     const size_t page_mask = (size_t)AG_PAGE_SIZE - 1u;
-    offsets[0] = 0;
-    offsets[n_chunks] = size;
+    offsets[0] = start_off;
+    offsets[n_chunks] = start_off + size;
 
     for (uint32_t k = 1u; k < n_chunks; ++k) {
-        size_t target = (size / (size_t)n_chunks) * (size_t)k;
-        target = (target + page_mask) & ~page_mask;
-        if (target > size) {
-            target = size;
+        size_t rel = (size / (size_t)n_chunks) * (size_t)k;
+        rel = (rel + page_mask) & ~page_mask;
+        if (rel > size) {
+            rel = size;
         }
-        // For -L, never split in the middle of a multi-byte UTF-8 sequence (max 3 cont bytes)
-        if ((flags & CWC_FLAG_MAX_LINE) != 0) {
-            int lim = 3;
-            while (lim-- > 0 && target < size && (base[target] & 0xC0u) == 0x80u) {
-                target++;
+        size_t target = start_off + rel;
+        if (align_utf8 && target < offsets[n_chunks]) {
+            uint8_t probe[3];
+            size_t rem = offsets[n_chunks] - target;
+            size_t plen = (rem < 3u) ? rem : 3u;
+            ssize_t pn;
+            do {
+                pn = pread(fd, probe, plen, (off_t)target);
+            } while (pn < 0 && errno == EINTR);
+            if (pn > 0) {
+                for (ssize_t j = 0; j < pn && (probe[j] & 0xC0u) == 0x80u; ++j) {
+                    target++;
+                }
             }
         }
         if (target < offsets[k - 1u]) {
@@ -237,32 +212,49 @@ static void scan_mmap_parallel(const uint8_t *base, size_t size, uint32_t flags,
 
     cwc_chunk_task_t tasks[64];
     pthread_t tids[64];
-    uint32_t spawned = 0;
+    bool has_tid[64];
 
     for (uint32_t k = 0; k < n_chunks; ++k) {
-        tasks[k].base = base + offsets[k];
+        tasks[k].fd = fd;
+        tasks[k].offset = offsets[k];
         tasks[k].len = offsets[k + 1u] - offsets[k];
         tasks[k].flags = flags;
+        tasks[k].err_no = 0;
+        tasks[k].failed = false;
+        has_tid[k] = false;
     }
 
-    // Spawn n_chunks - 1 worker threads; run chunk 0 on the calling thread
+    pthread_attr_t attr;
+    bool have_attr = init_worker_attr(&attr);
+    const pthread_attr_t *attr_ptr = have_attr ? &attr : nullptr;
+
     for (uint32_t k = 1u; k < n_chunks; ++k) {
-        if (pthread_create(&tids[k], nullptr, chunk_worker_main, &tasks[k]) == 0) {
-            spawned++;
+        if (tasks[k].len == 0u) {
+            tasks[k].res = (cwc_chunk_res_t){.first_is_ws = true, .last_is_ws = true};
+            continue;
+        }
+        if (pthread_create(&tids[k], attr_ptr, chunk_worker_main, &tasks[k]) == 0) {
+            has_tid[k] = true;
         } else {
-            // Fallback: run inline if thread creation fails
-            tids[k] = (pthread_t)0;
-            scan_slice_into_chunk(tasks[k].base, tasks[k].len, flags, &tasks[k].res);
+            scan_pread_slice(&tasks[k]);
         }
     }
-    (void)spawned;
 
-    // Run chunk 0 on current thread
-    scan_slice_into_chunk(tasks[0].base, tasks[0].len, flags, &tasks[0].res);
+    scan_pread_slice(&tasks[0]);
 
     for (uint32_t k = 1u; k < n_chunks; ++k) {
-        if (tids[k] != (pthread_t)0) {
+        if (has_tid[k]) {
             (void)pthread_join(tids[k], nullptr);
+        }
+    }
+    if (have_attr) {
+        (void)pthread_attr_destroy(&attr);
+    }
+
+    for (uint32_t k = 0; k < n_chunks; ++k) {
+        if (AG_UNLIKELY(tasks[k].failed)) {
+            *out_errno = tasks[k].err_no;
+            return -1;
         }
     }
 
@@ -272,10 +264,11 @@ static void scan_mmap_parallel(const uint8_t *base, size_t size, uint32_t flags,
         cwc_fold_merge(&fold, &tasks[k].res, flags);
     }
     *out = cwc_fold_finish(&fold);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
-// Streaming read() fallback (stdin, pipes, non-mmapable or small files)
+// Streaming read() fallback (stdin, pipes, non-seekable or small files)
 // ---------------------------------------------------------------------------
 
 static int scan_fd_streaming(int fd, uint32_t flags, cwc_counts_t *out, int *out_errno) {
@@ -288,7 +281,8 @@ static int scan_fd_streaming(int fd, uint32_t flags, cwc_counts_t *out, int *out
     cwc_fold_t fold;
     cwc_fold_init(&fold);
 
-    bool need_utf8_carry = (flags & CWC_FLAG_MAX_LINE) != 0;
+    bool need_utf8_carry = ((flags & (CWC_FLAG_MAX_LINE | CWC_FLAG_CHARS)) != 0u) &&
+                           ((flags & CWC_FLAG_C_LOCALE) == 0u);
     size_t carry = 0;
 
     for (;;) {
@@ -314,19 +308,19 @@ static int scan_fd_streaming(int fd, uint32_t flags, cwc_counts_t *out, int *out
             process_len = avail - next_carry;
         }
 
-        if (process_len > 0) {
+        if (process_len > 0u) {
             cwc_chunk_res_t chunk;
             cwc_scan_chunk(buf, process_len, flags, &chunk);
             cwc_fold_merge(&fold, &chunk, flags);
         }
 
-        if (next_carry > 0) {
+        if (next_carry > 0u) {
             memmove(buf, buf + process_len, next_carry);
         }
         carry = next_carry;
     }
 
-    if (carry > 0) {
+    if (carry > 0u) {
         cwc_chunk_res_t chunk;
         cwc_scan_chunk(buf, carry, flags, &chunk);
         cwc_fold_merge(&fold, &chunk, flags);
@@ -335,6 +329,18 @@ static int scan_fd_streaming(int fd, uint32_t flags, cwc_counts_t *out, int *out
     free(buf);
     *out = cwc_fold_finish(&fold);
     return 0;
+}
+
+static bool can_use_fstat_fast_path(uint32_t flags) {
+    uint32_t metrics = flags & CWC_FLAG_METRICS;
+    if (metrics == CWC_FLAG_BYTES) {
+        return true;
+    }
+    if ((flags & CWC_FLAG_C_LOCALE) != 0u &&
+        (metrics & (CWC_FLAG_LINES | CWC_FLAG_WORDS | CWC_FLAG_MAX_LINE)) == 0u) {
+        return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -354,22 +360,18 @@ int cwc_count_fd(int fd, uint32_t flags, uint32_t threads, cwc_counts_t *out, bo
             off_t cur_off = lseek(fd, 0, SEEK_CUR);
             if (cur_off >= 0 && cur_off <= st.st_size) {
                 size_t rem = (size_t)(st.st_size - cur_off);
-                // O(1) fast path for -c only on regular files (0 bytes read!)
-                if (flags == CWC_FLAG_BYTES) {
+                // O(1) fast path for -c (or -m in C locale) on regular files: 0 bytes read!
+                if (can_use_fstat_fast_path(flags)) {
                     out->bytes = (uint64_t)rem;
+                    if ((flags & CWC_FLAG_CHARS) != 0u) {
+                        out->chars = (uint64_t)rem;
+                    }
                     return 0;
                 }
-                // For large regular files at offset 0 with multiple threads, use mmap + parallel chunks
-                if (cur_off == 0 && rem >= CWC_MT_THRESHOLD && threads > 1u) {
-                    void *mapped = mmap(nullptr, rem, PROT_READ, MAP_PRIVATE, fd, 0);
-                    if (mapped != MAP_FAILED) {
-#if defined(MADV_SEQUENTIAL)
-                        (void)madvise(mapped, rem, MADV_SEQUENTIAL);
-#endif
-                        scan_mmap_parallel((const uint8_t *)mapped, rem, flags, threads, out);
-                        (void)munmap(mapped, rem);
-                        return 0;
-                    }
+                // Parallel pread() chunks for large regular files (zero mmap page-fault overhead)
+                if (rem >= CWC_MT_THRESHOLD && threads > 1u) {
+                    return scan_fd_pread_parallel(fd, (size_t)cur_off, rem, flags, threads, out,
+                                                  out_errno);
                 }
             }
         }
@@ -403,23 +405,18 @@ int cwc_count_file(const char *path, uint32_t flags, uint32_t threads, cwc_count
             *out_is_regular = true;
             if (st.st_size > 0) {
                 size_t sz = (size_t)st.st_size;
-                // O(1) fast path for -c only on regular files
-                if (flags == CWC_FLAG_BYTES) {
+                if (can_use_fstat_fast_path(flags)) {
                     out->bytes = (uint64_t)sz;
+                    if ((flags & CWC_FLAG_CHARS) != 0u) {
+                        out->chars = (uint64_t)sz;
+                    }
                     close(fd);
                     return 0;
                 }
                 if (sz >= CWC_MT_THRESHOLD && threads > 1u) {
-                    void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
-                    if (mapped != MAP_FAILED) {
-#if defined(MADV_SEQUENTIAL)
-                        (void)madvise(mapped, sz, MADV_SEQUENTIAL);
-#endif
-                        scan_mmap_parallel((const uint8_t *)mapped, sz, flags, threads, out);
-                        (void)munmap(mapped, sz);
-                        close(fd);
-                        return 0;
-                    }
+                    int rc = scan_fd_pread_parallel(fd, 0u, sz, flags, threads, out, out_errno);
+                    close(fd);
+                    return rc;
                 }
             }
         }
@@ -606,7 +603,10 @@ static int load_files0_list(const char *src, ag_buf_t *storage, const char ***ou
 
 int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, int out_fd,
             int err_fd) {
-    uint32_t flags = (cfg->flags == 0u) ? CWC_FLAG_DEFAULT : cfg->flags;
+    uint32_t flags = ((cfg->flags & CWC_FLAG_METRICS) == 0u) ? CWC_FLAG_DEFAULT : cfg->flags;
+    if (cfg->c_locale) {
+        flags |= CWC_FLAG_C_LOCALE;
+    }
     uint32_t threads = (cfg->threads == 0u) ? cwc_detect_threads() : cfg->threads;
     if (threads < 1u) {
         threads = 1u;
@@ -754,16 +754,21 @@ int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, i
         atomic_init(&pool.next_idx, 0u);
 
         pthread_t tids[64];
+        bool has_tid[64];
+        pthread_attr_t attr;
+        bool have_attr = init_worker_attr(&attr);
+        const pthread_attr_t *attr_ptr = have_attr ? &attr : nullptr;
         for (uint32_t w = 1u; w < n_workers; ++w) {
-            if (pthread_create(&tids[w], nullptr, file_worker_main, &pool) != 0) {
-                tids[w] = (pthread_t)0;
-            }
+            has_tid[w] = (pthread_create(&tids[w], attr_ptr, file_worker_main, &pool) == 0);
         }
         (void)file_worker_main(&pool);
         for (uint32_t w = 1u; w < n_workers; ++w) {
-            if (tids[w] != (pthread_t)0) {
+            if (has_tid[w]) {
                 (void)pthread_join(tids[w], nullptr);
             }
+        }
+        if (have_attr) {
+            (void)pthread_attr_destroy(&attr);
         }
     }
 
@@ -779,8 +784,8 @@ int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, i
         }
         if (slots[i].is_dir) {
             exit_rc = 1;
-        }
-        if (!slots[i].is_regular && !slots[i].is_dir) {
+            any_non_regular = true;
+        } else if (!slots[i].is_regular) {
             any_non_regular = true;
         }
         total.lines += slots[i].counts.lines;
@@ -798,14 +803,16 @@ int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, i
     if (total.bytes > max_printed) max_printed = total.bytes;
     if (total.max_line_len > max_printed) max_printed = total.max_line_len;
 
+    bool files0_from_stdin = (using_files0 && strcmp(cfg->files0_from, "-") == 0);
     uint32_t nf = count_selected_fields(flags);
     int width = 1;
-    if (cfg->total_mode == CWC_TOTAL_ONLY) {
+    if (cfg->total_mode == CWC_TOTAL_ONLY || files0_from_stdin) {
         width = 1;
     } else if (nf == 1u && path_count <= 1u) {
         width = 1;
     } else if (any_non_regular) {
-        width = 7;
+        int digits = count_digits_u64(max_printed);
+        width = (digits > 7) ? digits : 7;
     } else {
         width = count_digits_u64(max_printed);
     }

@@ -23,3 +23,10 @@ target_link_libraries(cwt_tests PRIVATE agentic_common)
 agentic_configure_target(cwt_tests)
 
 add_test(NAME cwt_unit_tests COMMAND cwt_tests)
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME cwt_parity_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parity.py $<TARGET_FILE:cwt>
+    )
+endif()

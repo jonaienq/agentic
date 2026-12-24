@@ -24,6 +24,7 @@ typedef struct {
 } csed_match_t;
 
 typedef struct csed_regex csed_regex_t;
+typedef struct csed_re_ctx csed_re_ctx_t;
 
 typedef struct {
     bool extended;
@@ -35,9 +36,20 @@ typedef struct {
                                                char *err_buf, size_t err_cap);
 void csed_regex_destroy(csed_regex_t *re);
 
+[[nodiscard]] csed_re_ctx_t *csed_re_ctx_create(const csed_regex_t *re);
+void csed_re_ctx_destroy(csed_re_ctx_t *ctx);
+
 [[nodiscard]] bool csed_regex_is_literal(const csed_regex_t *re, const char **lit_out,
                                          size_t *len_out);
 [[nodiscard]] bool csed_regex_is_icase(const csed_regex_t *re);
+[[nodiscard]] bool csed_regex_prefilter(const csed_regex_t *re, const char **lit_out,
+                                        size_t *len_out, bool *is_prefix_out, bool *icase_out,
+                                        bool *has_bol_out, bool *has_eol_out);
+[[nodiscard]] const char *csed_find_lit_ci(const char *hay, size_t hlen, const char *needle_lower,
+                                           size_t nlen);
+[[nodiscard]] bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx,
+                                        const char *subject, size_t subject_len, size_t start_off,
+                                        csed_match_t *out);
 [[nodiscard]] bool csed_regex_match(csed_regex_t *re, const char *subject, size_t subject_len,
                                     size_t start_off, csed_match_t *out);
 
@@ -211,6 +223,10 @@ void csed_writer_destroy(csed_writer_t *w);
 void csed_prog_destroy(csed_prog_t *prog);
 
 // ============================================================================
+// Shared replacement expansion helper (used by exec.c and fast.c)
+[[nodiscard]] bool csed_append_replacement(ag_buf_t *dst, const csed_subst_t *sub, const char *subj,
+                                           const csed_match_t *m);
+
 // Execution & Fast-Path API (exec.c, fast.c)
 // ============================================================================
 

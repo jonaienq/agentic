@@ -39,23 +39,23 @@ typedef struct cyq_val cyq_val_t;
 
 typedef struct {
     const char *key;
-    size_t key_len;
-    uint64_t hash;
     cyq_val_t *val;
+    uint32_t key_len;
+    uint32_t hash;
 } cyq_kv_t;
 
 typedef struct {
     cyq_kv_t *entries;
     uint32_t *buckets;
-    size_t len;
-    size_t cap;
-    size_t bucket_cap;
+    uint32_t len;
+    uint32_t cap;
+    uint32_t bucket_cap;
 } cyq_map_t;
 
 typedef struct {
     cyq_val_t **items;
-    size_t len;
-    size_t cap;
+    uint32_t len;
+    uint32_t cap;
 } cyq_arr_t;
 
 struct cyq_val {
@@ -129,6 +129,9 @@ void cyq_list_init(cyq_val_list_t *list);
 void cyq_list_destroy(cyq_val_list_t *list);
 bool cyq_list_push(cyq_val_list_t *list, cyq_val_t *v);
 
+// Arena reset helper for streaming multi-doc evaluation (keeps first block warm)
+void cyq_arena_reset(ag_arena_t *a);
+
 // UTF-8 helper
 size_t cyq_encode_utf8(uint32_t cp, char out[4]);
 
@@ -137,6 +140,9 @@ size_t cyq_encode_utf8(uint32_t cp, char out[4]);
 [[nodiscard]] cyq_val_t *cyq_parse_toml(ag_arena_t *a, const char *src, size_t len, cyq_err_t *err);
 bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
                     cyq_err_t *err);
+
+// Stack-allocated YAML 1.2 plain scalar resolver (zero arena allocation, borrows s for CYQ_STR)
+void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out);
 
 // Format detection
 cyq_fmt_t cyq_detect_fmt_path(const char *path);
@@ -150,7 +156,35 @@ bool cyq_emit_docs(const cyq_val_list_t *docs, const cyq_emit_opts_t *opts, ag_b
 // Query & Update engine (query.c)
 typedef struct cyq_expr cyq_expr_t;
 
+typedef struct {
+    const char *ptr;
+    size_t len;
+} cyq_path_seg_t;
+
 [[nodiscard]] cyq_expr_t *cyq_query_compile(ag_arena_t *a, const char *src, size_t len,
                                             cyq_err_t *err);
 bool cyq_query_eval(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input, cyq_val_list_t *out,
                     cyq_err_t *err);
+bool cyq_query_extract_dotted_path(const cyq_expr_t *expr, cyq_path_seg_t *segs, size_t max_segs,
+                                   size_t *out_n);
+
+// Zero-DOM streaming fast paths (fast_path.c)
+typedef enum : uint8_t {
+    CYQ_FP_HANDLED = 0,
+    CYQ_FP_FALLBACK = 1,
+    CYQ_FP_ERROR = 2,
+} cyq_fp_status_t;
+
+cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t *expr,
+                                   const cyq_path_seg_t *segs, size_t nsegs, int64_t doc_idx,
+                                   const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
+                                   bool *last_truthy, cyq_err_t *err);
+
+cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_seg_t *segs,
+                                   size_t nsegs, const cyq_emit_opts_t *eo, ag_buf_t *out,
+                                   bool *any_emitted, bool *last_truthy, cyq_err_t *err);
+
+// Streaming doc-by-doc YAML evaluator for non-slurp full-DOM queries (low RSS)
+bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, int64_t doc_idx,
+                          const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
+                          bool *last_truthy, cyq_err_t *err);

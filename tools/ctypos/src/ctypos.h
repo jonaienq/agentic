@@ -38,8 +38,9 @@ constexpr uint32_t CT_SLOT_EXACT_VAL = 1U << 0;
 
 typedef struct {
     alignas(AG_CACHE_LINE) uint64_t bloom[CT_BLOOM_WORDS];
+    uint8_t *ctrl;        // cap + 16 mirrored SwissTable control bytes (0x80=empty, 0..127=H2)
     ct_dict_slot_t *slots;
-    size_t cap;           // power of 2
+    size_t cap;           // power of 2 (>= 16)
     size_t mask;          // cap - 1
     size_t count;
 } ct_htab_t;
@@ -143,6 +144,19 @@ bool ct_dict_set_word(ct_dict_t *d, const char *key, size_t klen,
                       const char *val, size_t vlen);
 bool ct_dict_set_identifier(ct_dict_t *d, const char *key, size_t klen,
                             const char *val, size_t vlen);
+
+// Fast hash for already-lowercase ASCII bytes (zero copy). Returns non-zero 64-bit hash.
+AG_INLINE uint64_t ct_hash_lower(const char *src, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (unsigned char)src[i];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h == 0 ? 1ULL : h;
+}
 
 // Fast case-insensitive hash + lowercase copy into dst (must fit len bytes).
 // Returns non-zero 64-bit hash.

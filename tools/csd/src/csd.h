@@ -24,6 +24,7 @@ typedef struct {
     bool fixed_strings;      // -F / --fixed-strings
     uint32_t flags;          // bitmask of CSD_FLAG_*
     size_t max_replacements; // -n / --max-replacements (0 = unlimited)
+    bool across;             // -A / --across (force whole-input matching)
 } csd_compile_opts_t;
 
 typedef enum {
@@ -42,11 +43,27 @@ typedef struct {
     csd_mode_t mode;
     uint32_t flags;
     size_t max_replacements;
+    bool across;
 
     // Pattern storage (for literal modes)
     char *lit_find;
     char *lit_find_lower;
     size_t lit_find_len;
+
+    // Mandatory literal prefilter (for regex modes)
+    char *prefilter;
+    char *prefilter_lower;
+    size_t prefilter_len;
+    bool prefilter_is_prefix;
+    bool prefilter_ci;
+
+    // Structural properties (for streaming stdin & parallel single-file chunking)
+    bool can_match_newline;
+    bool has_bol_anchor;
+    bool has_eol_anchor;
+    bool has_subject_anchor;
+    bool can_stream_lines;
+    bool can_parallel_chunks;
 
     // Compiled replacement template
     char *repl_lit_buf;
@@ -87,15 +104,52 @@ void csd_engine_destroy(csd_engine_t *eng);
 void csd_worker_ctx_init(csd_worker_ctx_t *wctx, const csd_engine_t *eng);
 void csd_worker_ctx_destroy(csd_worker_ctx_t *wctx);
 
-// Execute replacement on an input buffer.
+// Execute replacement on an input buffer with explicit max replacement limit (0 = unlimited).
 // Fast path: if *out_replacements == 0, `out` is untouched (zero copy / zero alloc).
 // Otherwise `out->len` is reset to 0 and populated with the transformed output.
+[[nodiscard]] bool csd_engine_replace_limit(const csd_engine_t *eng,
+                                            csd_worker_ctx_t *wctx,
+                                            const char *input,
+                                            size_t input_len,
+                                            size_t max_repl,
+                                            ag_buf_t *out,
+                                            size_t *out_replacements);
+
+// Execute replacement on an input buffer using eng->max_replacements.
 [[nodiscard]] bool csd_engine_replace(const csd_engine_t *eng,
                                       csd_worker_ctx_t *wctx,
                                       const char *input,
                                       size_t input_len,
                                       ag_buf_t *out,
                                       size_t *out_replacements);
+
+// Stream replacement directly from in_fd to out_fd using 256 KiB chunks when safe
+// (O(1) memory for literal and line-based regex stdin pipelines).
+[[nodiscard]] bool csd_engine_stream_fd(const csd_engine_t *eng,
+                                        int in_fd,
+                                        int out_fd,
+                                        size_t *out_replacements,
+                                        char *err_buf,
+                                        size_t err_cap);
+
+typedef enum {
+    CSD_FAST_IN_PLACE = 0,
+    CSD_FAST_STDOUT,
+    CSD_FAST_CHECK,
+} csd_fast_mode_t;
+
+// High-speed single-file processor using mmap + bounded-ring multi-threaded parallel chunking
+// for large files (>= 4 MiB) when safe, falling back cleanly to serial mmap/read.
+[[nodiscard]] bool csd_process_file_fast(const csd_engine_t *eng,
+                                         const char *path,
+                                         csd_fast_mode_t mode,
+                                         bool skip_binary,
+                                         int out_fd,
+                                         size_t threads,
+                                         size_t *out_replacements,
+                                         bool *out_skipped_binary,
+                                         char *err_buf,
+                                         size_t err_cap);
 
 // Binary file detection: returns true if a NUL byte exists in the first 8 KiB.
 bool csd_is_binary(const char *data, size_t len);

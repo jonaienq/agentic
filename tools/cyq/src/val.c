@@ -106,12 +106,33 @@ cyq_val_t *cyq_val_map(ag_arena_t *a) {
     return val_alloc(a, CYQ_MAP);
 }
 
+void cyq_arena_reset(ag_arena_t *a) {
+    if (a == nullptr || a->head == nullptr) {
+        return;
+    }
+    // Keep the oldest block warm and free any overflow blocks allocated on top of it
+    while (a->head->prev != nullptr) {
+        ag_arena_block_t *top = a->head;
+        a->head = top->prev;
+        free(top);
+    }
+    a->head->used = 0;
+}
+
+static inline uint32_t cyq_hash32(const char *key, size_t len) {
+    uint64_t h = ag_hash_bytes(key, len);
+    return (uint32_t)(h ^ (h >> 32));
+}
+
 bool cyq_arr_push(ag_arena_t *a, cyq_val_t *arr, cyq_val_t *item) {
     if (AG_UNLIKELY(arr == nullptr || arr->type != CYQ_ARRAY)) {
         return false;
     }
     if (arr->u.arr.len == arr->u.arr.cap) {
-        size_t ncap = arr->u.arr.cap == 0 ? 8 : arr->u.arr.cap * 2;
+        size_t ncap = arr->u.arr.cap == 0 ? 4 : (size_t)arr->u.arr.cap * 2;
+        if (ncap > UINT32_MAX) {
+            return false;
+        }
         size_t bytes = 0;
         if (ckd_mul(&bytes, ncap, sizeof(cyq_val_t *))) {
             return false;
@@ -121,10 +142,10 @@ bool cyq_arr_push(ag_arena_t *a, cyq_val_t *arr, cyq_val_t *item) {
             return false;
         }
         if (arr->u.arr.len > 0) {
-            memcpy(ni, arr->u.arr.items, arr->u.arr.len * sizeof(cyq_val_t *));
+            memcpy(ni, arr->u.arr.items, (size_t)arr->u.arr.len * sizeof(cyq_val_t *));
         }
         arr->u.arr.items = ni;
-        arr->u.arr.cap = ncap;
+        arr->u.arr.cap = (uint32_t)ncap;
     }
     arr->u.arr.items[arr->u.arr.len++] = item;
     return true;
@@ -145,7 +166,7 @@ bool cyq_arr_del(cyq_val_t *arr, size_t idx) {
 static bool map_rebuild_buckets(ag_arena_t *a, cyq_map_t *m, size_t min_cap) {
     size_t bcap = 64;
     while (bcap < min_cap * 2) {
-        if (ckd_mul(&bcap, bcap, 2)) {
+        if (ckd_mul(&bcap, bcap, 2) || bcap > UINT32_MAX) {
             return false;
         }
     }
@@ -159,21 +180,21 @@ static bool map_rebuild_buckets(ag_arena_t *a, cyq_map_t *m, size_t min_cap) {
     }
     memset(buckets, 0, bytes);
     size_t mask = bcap - 1;
-    for (size_t i = 0; i < m->len; ++i) {
+    for (uint32_t i = 0; i < m->len; ++i) {
         size_t slot = (size_t)m->entries[i].hash & mask;
         while (buckets[slot] != 0) {
             slot = (slot + 1) & mask;
         }
-        buckets[slot] = (uint32_t)(i + 1);
+        buckets[slot] = i + 1;
     }
     m->buckets = buckets;
-    m->bucket_cap = bcap;
+    m->bucket_cap = (uint32_t)bcap;
     return true;
 }
 
-static cyq_kv_t *map_find_hashed(const cyq_map_t *m, const char *key, size_t key_len, uint64_t h) {
+static cyq_kv_t *map_find_hashed(const cyq_map_t *m, const char *key, size_t key_len, uint32_t h) {
     if (m->buckets != nullptr && m->bucket_cap > 0) {
-        size_t mask = m->bucket_cap - 1;
+        size_t mask = (size_t)m->bucket_cap - 1;
         size_t slot = (size_t)h & mask;
         while (true) {
             uint32_t idx1 = m->buckets[slot];
@@ -188,7 +209,7 @@ static cyq_kv_t *map_find_hashed(const cyq_map_t *m, const char *key, size_t key
             slot = (slot + 1) & mask;
         }
     }
-    for (size_t i = 0; i < m->len; ++i) {
+    for (uint32_t i = 0; i < m->len; ++i) {
         cyq_kv_t *e = &m->entries[i];
         if (e->hash == h && e->key_len == key_len &&
             (key_len == 0 || memcmp(e->key, key, key_len) == 0)) {
@@ -202,7 +223,7 @@ cyq_kv_t *cyq_map_find(const cyq_val_t *map, const char *key, size_t key_len) {
     if (map == nullptr || map->type != CYQ_MAP || map->u.map.len == 0) {
         return nullptr;
     }
-    uint64_t h = ag_hash_bytes(key, key_len);
+    uint32_t h = cyq_hash32(key, key_len);
     return map_find_hashed(&map->u.map, key, key_len, h);
 }
 
@@ -212,18 +233,21 @@ cyq_val_t *cyq_map_get(const cyq_val_t *map, const char *key, size_t key_len) {
 }
 
 bool cyq_map_set(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len, cyq_val_t *val) {
-    if (AG_UNLIKELY(map == nullptr || map->type != CYQ_MAP)) {
+    if (AG_UNLIKELY(map == nullptr || map->type != CYQ_MAP || key_len > UINT32_MAX)) {
         return false;
     }
     cyq_map_t *m = &map->u.map;
-    uint64_t h = ag_hash_bytes(key, key_len);
+    uint32_t h = cyq_hash32(key, key_len);
     cyq_kv_t *existing = map_find_hashed(m, key, key_len, h);
     if (existing != nullptr) {
         existing->val = val;
         return true;
     }
     if (m->len == m->cap) {
-        size_t ncap = m->cap == 0 ? 8 : m->cap * 2;
+        size_t ncap = m->cap == 0 ? 4 : (size_t)m->cap * 2;
+        if (ncap > UINT32_MAX) {
+            return false;
+        }
         size_t bytes = 0;
         if (ckd_mul(&bytes, ncap, sizeof(cyq_kv_t))) {
             return false;
@@ -233,20 +257,20 @@ bool cyq_map_set(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len,
             return false;
         }
         if (m->len > 0) {
-            memcpy(ne, m->entries, m->len * sizeof(cyq_kv_t));
+            memcpy(ne, m->entries, (size_t)m->len * sizeof(cyq_kv_t));
         }
         m->entries = ne;
-        m->cap = ncap;
+        m->cap = (uint32_t)ncap;
     }
     char *kcopy = ag_arena_strndup(a, key != nullptr ? key : "", key_len);
     if (AG_UNLIKELY(kcopy == nullptr)) {
         return false;
     }
-    size_t idx = m->len++;
+    uint32_t idx = m->len++;
     m->entries[idx].key = kcopy;
-    m->entries[idx].key_len = key_len;
-    m->entries[idx].hash = h;
     m->entries[idx].val = val;
+    m->entries[idx].key_len = (uint32_t)key_len;
+    m->entries[idx].hash = h;
 
     if (m->buckets == nullptr) {
         if (m->len >= CYQ_MAP_HASH_THRESHOLD) {
@@ -254,17 +278,17 @@ bool cyq_map_set(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len,
                 return false;
             }
         }
-    } else if (m->len * 2 >= m->bucket_cap) {
+    } else if ((size_t)m->len * 2 >= m->bucket_cap) {
         if (!map_rebuild_buckets(a, m, m->len)) {
             return false;
         }
     } else {
-        size_t mask = m->bucket_cap - 1;
+        size_t mask = (size_t)m->bucket_cap - 1;
         size_t slot = (size_t)h & mask;
         while (m->buckets[slot] != 0) {
             slot = (slot + 1) & mask;
         }
-        m->buckets[slot] = (uint32_t)(idx + 1);
+        m->buckets[slot] = idx + 1;
     }
     return true;
 }
@@ -274,7 +298,7 @@ bool cyq_map_del(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len)
         return false;
     }
     cyq_map_t *m = &map->u.map;
-    uint64_t h = ag_hash_bytes(key, key_len);
+    uint32_t h = cyq_hash32(key, key_len);
     cyq_kv_t *kv = map_find_hashed(m, key, key_len, h);
     if (kv == nullptr) {
         return false;

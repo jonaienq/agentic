@@ -564,10 +564,12 @@ static bool write_wfile(csed_vm_t *vm, int wfile_idx) {
         vm_err(vm, "write error on 'w' output file");
         return false;
     }
-    char d = vm->prog->delim;
-    if (!ag_write_all_fd(fd, &d, 1)) {
-        vm_err(vm, "write error on 'w' output file");
-        return false;
+    if (vm->has_delim) {
+        char d = vm->prog->delim;
+        if (!ag_write_all_fd(fd, &d, 1)) {
+            vm_err(vm, "write error on 'w' output file");
+            return false;
+        }
     }
     return true;
 }
@@ -670,10 +672,9 @@ static bool cmd_matches(csed_vm_t *vm, size_t idx, bool *range_ended_here) {
                     uint64_t end_l = vm->line_num;
                     if (mult > 0) {
                         uint64_t rem = vm->line_num % mult;
-                        if (rem != 0) {
-                            if (ckd_add(&end_l, vm->line_num, mult - rem)) {
-                                end_l = UINT64_MAX;
-                            }
+                        uint64_t add = (rem == 0) ? mult : (mult - rem);
+                        if (ckd_add(&end_l, vm->line_num, add)) {
+                            end_l = UINT64_MAX;
                         }
                     }
                     vm->range_end[idx] = end_l;
@@ -757,8 +758,8 @@ static bool append_cased(ag_buf_t *dst, const char *src, size_t len, int *mode, 
     return true;
 }
 
-static bool append_replacement(ag_buf_t *dst, const csed_subst_t *sub, const char *subj,
-                               const csed_match_t *m) {
+bool csed_append_replacement(ag_buf_t *dst, const csed_subst_t *sub, const char *subj,
+                             const csed_match_t *m) {
     if (sub->repl_is_plain) {
         return sub->repl_lit_len == 0 || ag_buf_append(dst, sub->repl_lit, sub->repl_lit_len);
     }
@@ -858,7 +859,7 @@ static bool exec_subst(csed_vm_t *vm, const csed_subst_t *sub) {
                 vm_err(vm, "out of memory");
                 return false;
             }
-            if (!append_replacement(&vm->scratch, sub, subj, &m)) {
+            if (!csed_append_replacement(&vm->scratch, sub, subj, &m)) {
                 vm_err(vm, "out of memory");
                 return false;
             }
@@ -905,7 +906,7 @@ static bool exec_subst(csed_vm_t *vm, const csed_subst_t *sub) {
 
     vm->subst_made = true;
 
-    if (sub->flag_print && !write_pattern(vm, true)) {
+    if (sub->flag_print && !write_pattern(vm, false)) {
         return false;
     }
     if (sub->wfile_idx >= 0 && !write_wfile(vm, sub->wfile_idx)) {

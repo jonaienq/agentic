@@ -2549,3 +2549,31 @@ bool cyq_query_eval(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input, cyq
     };
     return eval_expr(&ev, expr, input, out, 0);
 }
+
+bool cyq_query_extract_dotted_path(const cyq_expr_t *expr, cyq_path_seg_t *segs, size_t max_segs,
+                                   size_t *out_n) {
+    if (expr == nullptr || segs == nullptr || max_segs == 0 || out_n == nullptr) {
+        return false;
+    }
+    cyq_path_seg_t rev[32];
+    size_t cap = max_segs < 32 ? max_segs : 32;
+    size_t n = 0;
+    const cyq_expr_t *cur = expr;
+    while (cur != nullptr && cur->kind == EX_FIELD) {
+        if (cur->optional || n >= cap) {
+            return false;
+        }
+        rev[n].ptr = cur->u.field.name;
+        rev[n].len = cur->u.field.len;
+        n++;
+        cur = cur->u.field.base;
+    }
+    if (cur == nullptr || cur->kind != EX_IDENT || n == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        segs[i] = rev[n - 1 - i];
+    }
+    *out_n = n;
+    return true;
+}

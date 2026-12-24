@@ -188,6 +188,7 @@ static void test_addresses(void) {
     run_case_q("addr_rel_plus", "2,+2p", five, "l2\nl3\nl4\n");
     run_case_q("addr_rel_plus_zero", "2,+0p", five, "l2\n");
     run_case_q("addr_rel_tilde", "2,~3p", five, "l2\nl3\n");
+    run_case_q("addr_rel_tilde_exact_mult", "3,~3p", "l1\nl2\nl3\nl4\nl5\nl6\n", "l3\nl4\nl5\nl6\n");
     run_case_q("addr_custom_delim", "\\|l3|p", five, "l3\n");
     run_case_q("addr_regex_I", "/L3/Ip", five, "l3\n");
     run_case_q("addr_negated", "2,4!p", five, "l1\nl5\n");
@@ -277,6 +278,113 @@ static void test_fast_vs_vm_parity(void) {
     check_fast_matches_vm("parity_quit", "3q 5", def, sample, slen);
     check_fast_matches_vm("parity_quit_silent", "3Q 6", def, sample, slen);
     check_fast_matches_vm("parity_quit_oob", "99q 5", def, sample, slen);
+
+    // Regex fast paths (prefilter prefix, interior, anchored, icase, no-prefilter) vs VM
+    const char *log_sample =
+        "ok status=200 foo\nerr status=abc status=404 bar\nplain line\n"
+        "alpha_KEY_10 beta_KEY_20\nSTATUS=500 end\nno newline status=201";
+    size_t llen = strlen(log_sample);
+    csed_run_opts_t ere = {.extended = true};
+    csed_run_opts_t ere_q = {.extended = true, .quiet = true};
+    check_fast_matches_vm("parity_re_prefix_g", "s/status=([0-9]+)/code=\\1/g", ere, log_sample,
+                          llen);
+    check_fast_matches_vm("parity_re_prefix_gi", "s/status=([0-9]+)/code=\\1/gi", ere, log_sample,
+                          llen);
+    check_fast_matches_vm("parity_re_interior_g", "s/([a-z]+)_KEY_([0-9]+)/\\2:\\1/g", ere,
+                          log_sample, llen);
+    check_fast_matches_vm("parity_re_anchored", "s/^ok (.*)/OK:\\1/", ere, log_sample, llen);
+    check_fast_matches_vm("parity_re_nth", "s/status=([0-9]+)/X/2", ere, log_sample, llen);
+    check_fast_matches_vm("parity_re_nopf_g", "s/[0-9]+/NUM/g", ere, log_sample, llen);
+    check_fast_matches_vm("parity_re_caseconv", "s/(status)=([0-9]+)/\\U\\1\\E:\\2/g", ere,
+                          log_sample, llen);
+    check_fast_matches_vm("parity_re_filter_d", "/status=[0-9]+/d", ere, log_sample, llen);
+    check_fast_matches_vm("parity_re_filter_p", "/status=[0-9]+/p", ere_q, log_sample, llen);
+    check_fast_matches_vm("parity_re_filter_Id", "/status=[0-9]+/Id", ere, log_sample, llen);
+    check_fast_matches_vm("parity_re_filter_neg", "/status=[0-9]+/!p", ere_q, log_sample, llen);
+    check_fast_matches_vm("parity_lit_ci_g", "s/status/ST/gi", def, log_sample, llen);
+}
+
+static void test_parallel_large_file(void) {
+    char tmp_dir[] = "/tmp/csed_par_XXXXXX";
+    if (mkdtemp(tmp_dir) == nullptr) {
+        g_fail++;
+        return;
+    }
+    char in_path[256];
+    char out_path[256];
+    (void)snprintf(in_path, sizeof(in_path), "%s/big.log", tmp_dir);
+    (void)snprintf(out_path, sizeof(out_path), "%s/out.log", tmp_dir);
+
+    // > 4 MiB file (~5 MiB) to exercise multi-threaded bounded-ring parallel chunking
+    ag_buf_t big;
+    ag_buf_init(&big);
+    for (int i = 0; i < 160000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "row=%06d foo status=%d %s\n", i, 200 + (i % 7),
+                         (i % 25 == 0) ? "NEEDLE" : "ok");
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+    check_true("par_big_size", big.len > 4u * 1024u * 1024u);
+
+    int fd = open(in_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("par_write_in", fd >= 0 && ag_write_all_fd(fd, big.data, big.len));
+    if (fd >= 0) close(fd);
+
+    struct {
+        const char *name;
+        const char *script;
+        csed_run_opts_t opts;
+    } cases[] = {
+        {"par_lit_subst", "s/foo/BAR/g", {}},
+        {"par_re_subst", "s/status=([0-9]+)/code=\\1/g", {.extended = true}},
+        {"par_lit_del", "/NEEDLE/d", {}},
+        {"par_re_print", "/status=20[23]/p", {.extended = true, .quiet = true}},
+        {"par_translit", "y/abc/XYZ/", {}},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        csed_prog_t prog;
+        char err[256] = {};
+        check_true(cases[i].name,
+                   csed_parse_program(&prog, cases[i].script, strlen(cases[i].script),
+                                      cases[i].opts, err, sizeof(err)));
+
+        // Reference via unbuffered VM
+        csed_run_opts_t vm_opts = cases[i].opts;
+        vm_opts.unbuffered = true;
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        int exp_code = 0;
+        check_true("par_vm_ref",
+                   csed_exec_buffer(&prog, &vm_opts, big.data, big.len, &exp, &exp_code, err,
+                                    sizeof(err)));
+
+        // Parallel fast path on mapped file
+        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const char *inputs[1] = {in_path};
+        int par_code = 0;
+        bool ok = ofd >= 0 &&
+                  csed_exec_files(&prog, &cases[i].opts, inputs, 1, ofd, &par_code, err,
+                                  sizeof(err));
+        if (ofd >= 0) close(ofd);
+        check_true("par_exec", ok && par_code == exp_code);
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        check_true("par_read_out", ag_read_file(out_path, &got));
+        check_true(cases[i].name,
+                   got.len == exp.len &&
+                       (exp.len == 0 || memcmp(got.data, exp.data, exp.len) == 0));
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        csed_prog_destroy(&prog);
+    }
+
+    ag_buf_destroy(&big);
+    (void)unlink(in_path);
+    (void)unlink(out_path);
+    (void)rmdir(tmp_dir);
 }
 
 static void test_files_r_w_and_streaming(void) {
@@ -475,6 +583,7 @@ int main(void) {
     test_commands();
     test_null_data();
     test_fast_vs_vm_parity();
+    test_parallel_large_file();
     test_files_r_w_and_streaming();
     test_streaming_pipes();
     test_errors();

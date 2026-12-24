@@ -50,6 +50,7 @@ typedef struct {
 typedef struct {
     alignas(AG_CACHE_LINE) char *path;
     int64_t mtime;
+    uint64_t staged_count;
     uint64_t modified_count;
     uint64_t deleted_count;
     uint64_t untracked_count;

@@ -464,54 +464,66 @@ static bool yp_parse_squoted(yaml_p_t *p, const char **out_ptr, size_t *out_len)
     return false;
 }
 
-static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t len,
-                                          yaml_tag_t tag) {
-    if (tag == YTAG_STR) {
-        return cyq_val_str(a, s, len);
-    }
-    if (tag == YTAG_NULL) {
-        return cyq_val_null(a);
-    }
-
+void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
+    memset(out, 0, sizeof(*out));
     if (len == 0 || (len == 1 && s[0] == '~') ||
         (len == 4 && (memcmp(s, "null", 4) == 0 || memcmp(s, "Null", 4) == 0 ||
                       memcmp(s, "NULL", 4) == 0))) {
-        return cyq_val_null(a);
+        out->type = CYQ_NULL;
+        return;
     }
     if (len == 4 &&
         (memcmp(s, "true", 4) == 0 || memcmp(s, "True", 4) == 0 || memcmp(s, "TRUE", 4) == 0)) {
-        return cyq_val_bool(a, true);
+        out->type = CYQ_BOOL;
+        out->u.b = true;
+        return;
     }
     if (len == 5 && (memcmp(s, "false", 5) == 0 || memcmp(s, "False", 5) == 0 ||
                      memcmp(s, "FALSE", 5) == 0)) {
-        return cyq_val_bool(a, false);
+        out->type = CYQ_BOOL;
+        out->u.b = false;
+        return;
     }
-    if (tag == YTAG_BOOL) {
-        return cyq_val_bool(a, len > 0 && (s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y'));
+
+    // Fast reject: if first char cannot start a number or special float ('.', '+', '-', '0'..'9')
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.')) {
+        out->type = CYQ_STR;
+        out->u.s.ptr = s;
+        out->u.s.len = len;
+        return;
     }
 
     // Special YAML 1.2 floats
     if (len == 4 && (memcmp(s, ".inf", 4) == 0 || memcmp(s, ".Inf", 4) == 0 ||
                      memcmp(s, ".INF", 4) == 0)) {
-        return cyq_val_float(a, INFINITY);
+        out->type = CYQ_FLOAT;
+        out->u.f = INFINITY;
+        return;
     }
-    if (len == 5 && s[0] == '+' &&
+    if (len == 5 && c0 == '+' &&
         (memcmp(s + 1, ".inf", 4) == 0 || memcmp(s + 1, ".Inf", 4) == 0 ||
          memcmp(s + 1, ".INF", 4) == 0)) {
-        return cyq_val_float(a, INFINITY);
+        out->type = CYQ_FLOAT;
+        out->u.f = INFINITY;
+        return;
     }
-    if (len == 5 && s[0] == '-' &&
+    if (len == 5 && c0 == '-' &&
         (memcmp(s + 1, ".inf", 4) == 0 || memcmp(s + 1, ".Inf", 4) == 0 ||
          memcmp(s + 1, ".INF", 4) == 0)) {
-        return cyq_val_float(a, -INFINITY);
+        out->type = CYQ_FLOAT;
+        out->u.f = -INFINITY;
+        return;
     }
     if (len == 4 && (memcmp(s, ".nan", 4) == 0 || memcmp(s, ".NaN", 4) == 0 ||
                      memcmp(s, ".NAN", 4) == 0)) {
-        return cyq_val_float(a, NAN);
+        out->type = CYQ_FLOAT;
+        out->u.f = NAN;
+        return;
     }
 
     // Hex / Octal integers (YAML 1.2 core schema: 0x..., 0o...)
-    if (len >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o')) {
+    if (len >= 3 && c0 == '0' && (s[1] == 'x' || s[1] == 'o')) {
         uint64_t base = s[1] == 'x' ? 16ULL : 8ULL;
         uint64_t acc = 0;
         bool valid = true;
@@ -523,14 +535,18 @@ static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t l
             }
             acc = acc * base + (uint64_t)d;
         }
-        if (valid) return cyq_val_int(a, (int64_t)acc);
+        if (valid) {
+            out->type = CYQ_INT;
+            out->u.i = (int64_t)acc;
+            return;
+        }
     }
 
     // Decimal integer or float
     size_t i = 0;
     bool neg = false;
-    if (s[i] == '+' || s[i] == '-') {
-        neg = (s[i] == '-');
+    if (c0 == '+' || c0 == '-') {
+        neg = (c0 == '-');
         i++;
     }
     if (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) {
@@ -539,11 +555,10 @@ static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t l
             int_digits++;
             i++;
         }
-        if (i == len && int_digits > 0 && tag != YTAG_FLOAT) {
-            // Pure decimal integer
+        if (i == len && int_digits > 0) {
             uint64_t acc = 0;
             uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
-            size_t j = (s[0] == '+' || s[0] == '-') ? 1 : 0;
+            size_t j = (c0 == '+' || c0 == '-') ? 1 : 0;
             bool overflow = false;
             for (; j < len; ++j) {
                 uint64_t d = (uint64_t)(s[j] - '0');
@@ -554,9 +569,10 @@ static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t l
                 acc = acc * 10ULL + d;
             }
             if (!overflow) {
-                int64_t iv = neg ? (acc == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)acc)
-                                 : (int64_t)acc;
-                return cyq_val_int(a, iv);
+                out->type = CYQ_INT;
+                out->u.i = neg ? (acc == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)acc)
+                               : (int64_t)acc;
+                return;
             }
         }
         bool has_dot = false;
@@ -581,7 +597,7 @@ static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t l
             }
         }
         if (i == len && (int_digits > 0 || frac_digits > 0) && (!has_exp || exp_digits > 0) &&
-            (has_dot || has_exp || tag == YTAG_FLOAT)) {
+            (has_dot || has_exp)) {
             char tmp[128];
             if (len < sizeof(tmp)) {
                 memcpy(tmp, s, len);
@@ -589,12 +605,46 @@ static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t l
                 char *endp = nullptr;
                 double dv = strtod(tmp, &endp);
                 if (endp == tmp + len) {
-                    return cyq_val_float(a, dv);
+                    out->type = CYQ_FLOAT;
+                    out->u.f = dv;
+                    return;
                 }
             }
         }
     }
 
+    out->type = CYQ_STR;
+    out->u.s.ptr = s;
+    out->u.s.len = len;
+}
+
+static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t len,
+                                          yaml_tag_t tag) {
+    if (tag == YTAG_STR) {
+        return cyq_val_str(a, s, len);
+    }
+    if (tag == YTAG_NULL) {
+        return cyq_val_null(a);
+    }
+    if (tag == YTAG_NONE || tag == YTAG_OTHER || tag == YTAG_INT) {
+        cyq_val_t tmp;
+        cyq_yaml_resolve_plain_into(s, len, &tmp);
+        switch (tmp.type) {
+        case CYQ_NULL: return cyq_val_null(a);
+        case CYQ_BOOL: return cyq_val_bool(a, tmp.u.b);
+        case CYQ_INT: return cyq_val_int(a, tmp.u.i);
+        case CYQ_FLOAT: return cyq_val_float(a, tmp.u.f);
+        default: return cyq_val_str(a, s, len);
+        }
+    }
+    if (tag == YTAG_BOOL) {
+        return cyq_val_bool(a, len > 0 && (s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y'));
+    }
+    // YTAG_FLOAT
+    cyq_val_t tmp;
+    cyq_yaml_resolve_plain_into(s, len, &tmp);
+    if (tmp.type == CYQ_FLOAT) return cyq_val_float(a, tmp.u.f);
+    if (tmp.type == CYQ_INT) return cyq_val_float(a, (double)tmp.u.i);
     return cyq_val_str(a, s, len);
 }
 
@@ -1111,7 +1161,10 @@ static bool yp_line_has_block_map_colon(const yaml_p_t *p) {
     char first = p->src[p->pos];
     if (first == '?' && is_ws_or_eol(p, p->pos + 1)) return true;
     if (first == '-' && is_ws_or_eol(p, p->pos + 1)) return false;
-    if (first == '[' || first == '{' || first == '|' || first == '>' || first == '*') return false;
+    if (first == '[' || first == '{' || first == '|' || first == '>' || first == '*' ||
+        first == '&' || first == '!') {
+        return false;
+    }
 
     size_t i = p->pos;
     if (first == '"') {

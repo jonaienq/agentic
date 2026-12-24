@@ -1,6 +1,7 @@
 #include "cwc.h"
 
 #include <errno.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,11 +66,13 @@ static bool parse_total_mode(const char *s, cwc_total_mode_t *out) {
 }
 
 int main(int argc, char **argv) {
+    (void)setlocale(LC_CTYPE, "");
     cwc_cfg_t cfg = {
         .flags = 0u,
         .total_mode = CWC_TOTAL_AUTO,
         .threads = 0u,
         .files0_from = nullptr,
+        .c_locale = (MB_CUR_MAX == 1u),
     };
 
     const char **paths = nullptr;

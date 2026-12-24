@@ -272,7 +272,8 @@ int main(int argc, char **argv) {
     int64_t waited_ns = 0;
     cflock_acquire_result_t acq = cflock_acquire_ex(
         lock_fd, opts.mode, opts.nonblock, opts.has_timeout ? opts.timeout_ns : -1,
-        opts.verbose ? on_verbose_contended : nullptr, &vctx, &term_sig, &waited_ns);
+        opts.verbose ? on_verbose_contended : nullptr, &vctx, &term_sig,
+        opts.verbose ? &waited_ns : nullptr);
 
     if (acq == CFLOCK_ACQ_CONFLICT) {
         if (opts.verbose) {
@@ -315,11 +316,7 @@ int main(int argc, char **argv) {
     }
 
     if (opts.no_fork) {
-        // Ensure lock FD stays open across execvp.
-        int flags = fcntl(lock_fd, F_GETFD);
-        if (flags >= 0 && (flags & FD_CLOEXEC) != 0) {
-            (void)fcntl(lock_fd, F_SETFD, flags & ~FD_CLOEXEC);
-        }
+        // Lock FD was opened without O_CLOEXEC when opts.no_fork is set, so it stays open across exec.
         exec_child_command(&opts);
     }
 

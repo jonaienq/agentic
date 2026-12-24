@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__) && defined(__SSE2__)
+#include <immintrin.h>
+#endif
+
 // ---------------------------------------------------------------------------
 // Contiguous double[] vector
 // ---------------------------------------------------------------------------
@@ -240,9 +246,21 @@ void cjsonl_compute_stats_with_bounds(double *vals, size_t n, double sum, double
     if (n == 0) return;
 
     double mean = sum / (double)n;
-    double sq_sum = 0.0;
+    double sq0 = 0.0, sq1 = 0.0, sq2 = 0.0, sq3 = 0.0;
     const double *restrict ptr = vals;
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0;
+    for (; i + 4u <= n; i += 4u) {
+        double d0 = ptr[i] - mean;
+        double d1 = ptr[i + 1u] - mean;
+        double d2 = ptr[i + 2u] - mean;
+        double d3 = ptr[i + 3u] - mean;
+        sq0 += d0 * d0;
+        sq1 += d1 * d1;
+        sq2 += d2 * d2;
+        sq3 += d3 * d3;
+    }
+    double sq_sum = (sq0 + sq1) + (sq2 + sq3);
+    for (; i < n; ++i) {
         double d = ptr[i] - mean;
         sq_sum += d * d;
     }
@@ -288,10 +306,22 @@ void cjsonl_compute_stats(double *vals, size_t n, cjsonl_stats_t *out) {
 }
 
 // ---------------------------------------------------------------------------
-// Open-Addressed Robin-Hood Hash Table for --group-by
+// SwissTable 16-Byte SIMD Control-Byte Hash Table for --group-by
 // ---------------------------------------------------------------------------
 
+AG_INLINE uint8_t swisstable_h2(uint64_t h) {
+    return (uint8_t)((h >> 57) & 0x7Fu);
+}
+
+AG_INLINE void swisstable_set_ctrl(uint8_t *ctrl, size_t cap, size_t idx, uint8_t h2) {
+    ctrl[idx] = h2;
+    if (idx < 16u) {
+        ctrl[idx + cap] = h2;
+    }
+}
+
 void cjsonl_ht_init(cjsonl_ht_t *ht, bool track_samples) {
+    ht->ctrl = nullptr;
     ht->slots = nullptr;
     ht->cap = 0;
     ht->len = 0;
@@ -301,9 +331,9 @@ void cjsonl_ht_init(cjsonl_ht_t *ht, bool track_samples) {
 
 void cjsonl_ht_destroy(cjsonl_ht_t *ht) {
     if (ht->slots != nullptr) {
-        if (ht->track_samples) {
+        if (ht->track_samples && ht->ctrl != nullptr) {
             for (size_t i = 0; i < ht->cap; ++i) {
-                if (ht->slots[i].hash != 0) {
+                if (ht->ctrl[i] != CJSONL_HT_CTRL_EMPTY) {
                     cjsonl_dvec_destroy(&ht->slots[i].samples);
                 }
             }
@@ -311,125 +341,231 @@ void cjsonl_ht_destroy(cjsonl_ht_t *ht) {
         free(ht->slots);
         ht->slots = nullptr;
     }
+    free(ht->ctrl);
+    ht->ctrl = nullptr;
     ht->cap = 0;
     ht->len = 0;
     ag_arena_destroy(&ht->arena);
 }
 
-static void ht_insert_raw_slot(cjsonl_ht_slot_t *slots, size_t mask, cjsonl_ht_slot_t cur) {
-    size_t idx = (size_t)cur.hash & mask;
-    cur.psl = 0;
+static void ht_insert_unique_slot(uint8_t *ctrl, cjsonl_ht_slot_t *slots, size_t cap,
+                                  const cjsonl_ht_slot_t *src) {
+    size_t mask = cap - 1u;
+    uint8_t h2 = swisstable_h2(src->hash);
+    size_t pos = (size_t)src->hash & mask;
+    size_t step = 0;
+
+#if defined(__aarch64__)
+    const uint8x16_t vempty = vdupq_n_u8(CJSONL_HT_CTRL_EMPTY);
     for (;;) {
-        if (slots[idx].hash == 0) {
-            slots[idx] = cur;
+        uint8x16_t grp = vld1q_u8(ctrl + pos);
+        uint8x16_t eq_e = vceqq_u8(grp, vempty);
+        uint8x8_t ne = vshrn_n_u16(vreinterpretq_u16_u8(eq_e), 4);
+        uint64_t em = vget_lane_u64(vreinterpret_u64_u8(ne), 0);
+        if (AG_LIKELY(em != 0)) {
+            size_t off = (size_t)__builtin_ctzll(em) >> 2;
+            size_t idx = (pos + off) & mask;
+            swisstable_set_ctrl(ctrl, cap, idx, h2);
+            slots[idx] = *src;
             return;
         }
-        if (slots[idx].psl < cur.psl) {
-            cjsonl_ht_slot_t tmp = slots[idx];
-            slots[idx] = cur;
-            cur = tmp;
-        }
-        idx = (idx + 1u) & mask;
-        cur.psl++;
+        step += 16u;
+        pos = (pos + step) & mask;
     }
+#elif defined(__x86_64__) && defined(__SSE2__)
+    const __m128i vempty = _mm_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
+    for (;;) {
+        __m128i grp = _mm_loadu_si128((const __m128i *)(ctrl + pos));
+        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vempty));
+        if (AG_LIKELY(em != 0)) {
+            size_t off = (size_t)__builtin_ctz(em);
+            size_t idx = (pos + off) & mask;
+            swisstable_set_ctrl(ctrl, cap, idx, h2);
+            slots[idx] = *src;
+            return;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#else
+    for (;;) {
+        for (size_t b = 0; b < 16u; ++b) {
+            if (ctrl[pos + b] == CJSONL_HT_CTRL_EMPTY) {
+                size_t idx = (pos + b) & mask;
+                swisstable_set_ctrl(ctrl, cap, idx, h2);
+                slots[idx] = *src;
+                return;
+            }
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#endif
 }
 
 static bool ht_grow(cjsonl_ht_t *ht, size_t new_cap) {
-    if (new_cap < 64u) new_cap = 64u;
-    cjsonl_ht_slot_t *nslots = (cjsonl_ht_slot_t *)calloc(new_cap, sizeof(cjsonl_ht_slot_t));
-    if (AG_UNLIKELY(nslots == nullptr)) return false;
+    if (new_cap < 32u) new_cap = 32u;
+    size_t ctrl_bytes = 0;
+    size_t slot_bytes = 0;
+    if (ckd_add(&ctrl_bytes, new_cap, 16u) ||
+        ckd_mul(&slot_bytes, new_cap, sizeof(cjsonl_ht_slot_t))) {
+        return false;
+    }
 
-    size_t mask = new_cap - 1u;
-    for (size_t i = 0; i < ht->cap; ++i) {
-        if (ht->slots[i].hash != 0) {
-            ht_insert_raw_slot(nslots, mask, ht->slots[i]);
+    uint8_t *nctrl = (uint8_t *)malloc(ctrl_bytes);
+    if (AG_UNLIKELY(nctrl == nullptr)) return false;
+    cjsonl_ht_slot_t *nslots = (cjsonl_ht_slot_t *)malloc(slot_bytes);
+    if (AG_UNLIKELY(nslots == nullptr)) {
+        free(nctrl);
+        return false;
+    }
+
+    memset(nctrl, CJSONL_HT_CTRL_EMPTY, ctrl_bytes);
+    if (ht->ctrl != nullptr && ht->len > 0) {
+        for (size_t i = 0; i < ht->cap; ++i) {
+            if (ht->ctrl[i] != CJSONL_HT_CTRL_EMPTY) {
+                ht_insert_unique_slot(nctrl, nslots, new_cap, &ht->slots[i]);
+            }
         }
     }
+
+    free(ht->ctrl);
     free(ht->slots);
+    ht->ctrl = nctrl;
     ht->slots = nslots;
     ht->cap = new_cap;
     return true;
 }
 
+bool cjsonl_ht_reserve(cjsonl_ht_t *ht, size_t expected_items) {
+    if (expected_items == 0) return true;
+    size_t need = 32u;
+    while (need * 7u < expected_items * 8u) {
+        size_t doubled = 0;
+        if (ckd_mul(&doubled, need, 2u)) return false;
+        need = doubled;
+    }
+    if (need <= ht->cap) return true;
+    return ht_grow(ht, need);
+}
+
 static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, size_t key_len,
                                            bool *is_new) {
-    if (AG_UNLIKELY(ht->cap == 0 || (ht->len + 1u) * 4u >= ht->cap * 3u)) {
-        size_t ncap = (ht->cap == 0) ? 64u : (ht->cap * 2u);
+    if (AG_UNLIKELY(ht->cap == 0 || (ht->len + 1u) * 8u >= ht->cap * 7u)) {
+        size_t ncap = (ht->cap == 0) ? 32u : (ht->cap * 2u);
         if (!ht_grow(ht, ncap)) return nullptr;
     }
 
     uint64_t h = ag_hash_bytes(key, key_len);
-    if (h == 0) h = 1ULL;
-    size_t mask = ht->cap - 1u;
-    size_t idx = (size_t)h & mask;
-    uint32_t psl = 0;
+    uint8_t h2 = swisstable_h2(h);
+    size_t cap = ht->cap;
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)h & mask;
+    size_t step = 0;
+    uint8_t *ctrl = ht->ctrl;
+    cjsonl_ht_slot_t *slots = ht->slots;
+    size_t ins_idx = 0;
 
+#if defined(__aarch64__)
+    const uint8x16_t vh2 = vdupq_n_u8(h2);
+    const uint8x16_t vempty = vdupq_n_u8(CJSONL_HT_CTRL_EMPTY);
     for (;;) {
-        cjsonl_ht_slot_t *s = &ht->slots[idx];
-        if (s->hash == 0) {
-            // Empty slot -> insert brand-new key
-            char *kcopy = ag_arena_strndup(&ht->arena, key, key_len);
-            if (AG_UNLIKELY(kcopy == nullptr)) return nullptr;
-            *s = (cjsonl_ht_slot_t){
-                .hash = h,
-                .key = kcopy,
-                .key_len = (uint32_t)key_len,
-                .psl = psl,
-                .count = 0,
-                .samples = {nullptr, 0, 0},
-                .sum = 0.0,
-                .min = DBL_MAX,
-                .max = -DBL_MAX,
-            };
-            ht->len++;
-            *is_new = true;
-            return s;
-        }
-        if (s->hash == h && s->key_len == key_len &&
-            (key_len == 0 || memcmp(s->key, key, key_len) == 0)) {
-            *is_new = false;
-            return s;
-        }
-        if (s->psl < psl) {
-            // Robin-Hood invariant guarantees key is not present further down the chain
-            char *kcopy = ag_arena_strndup(&ht->arena, key, key_len);
-            if (AG_UNLIKELY(kcopy == nullptr)) return nullptr;
-            cjsonl_ht_slot_t incoming = {
-                .hash = h,
-                .key = kcopy,
-                .key_len = (uint32_t)key_len,
-                .psl = psl,
-                .count = 0,
-                .samples = {nullptr, 0, 0},
-                .sum = 0.0,
-                .min = DBL_MAX,
-                .max = -DBL_MAX,
-            };
-            size_t inserted_idx = idx;
-            cjsonl_ht_slot_t displaced = *s;
-            *s = incoming;
-            ht->len++;
-
-            // Re-insert displaced chain
-            for (;;) {
-                idx = (idx + 1u) & mask;
-                displaced.psl++;
-                if (ht->slots[idx].hash == 0) {
-                    ht->slots[idx] = displaced;
-                    break;
-                }
-                if (ht->slots[idx].psl < displaced.psl) {
-                    cjsonl_ht_slot_t tmp = ht->slots[idx];
-                    ht->slots[idx] = displaced;
-                    displaced = tmp;
-                }
+        uint8x16_t grp = vld1q_u8(ctrl + pos);
+        uint8x16_t eq_h2 = vceqq_u8(grp, vh2);
+        uint8x8_t nh2 = vshrn_n_u16(vreinterpretq_u16_u8(eq_h2), 4);
+        uint64_t mm = vget_lane_u64(vreinterpret_u64_u8(nh2), 0) & 0x1111111111111111ULL;
+        while (mm != 0) {
+            size_t off = (size_t)__builtin_ctzll(mm) >> 2;
+            size_t idx = (pos + off) & mask;
+            cjsonl_ht_slot_t *s = &slots[idx];
+            if (AG_LIKELY(s->hash == h && s->key_len == key_len &&
+                          (key_len == 0 || memcmp(s->key, key, key_len) == 0))) {
+                *is_new = false;
+                return s;
             }
-            *is_new = true;
-            return &ht->slots[inserted_idx];
+            mm &= mm - 1u;
         }
-        idx = (idx + 1u) & mask;
-        psl++;
+        uint8x16_t eq_e = vceqq_u8(grp, vempty);
+        uint8x8_t ne = vshrn_n_u16(vreinterpretq_u16_u8(eq_e), 4);
+        uint64_t em = vget_lane_u64(vreinterpret_u64_u8(ne), 0);
+        if (AG_LIKELY(em != 0)) {
+            size_t off = (size_t)__builtin_ctzll(em) >> 2;
+            ins_idx = (pos + off) & mask;
+            break;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
     }
+#elif defined(__x86_64__) && defined(__SSE2__)
+    const __m128i vh2 = _mm_set1_epi8((char)h2);
+    const __m128i vempty = _mm_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
+    for (;;) {
+        __m128i grp = _mm_loadu_si128((const __m128i *)(ctrl + pos));
+        uint32_t mm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vh2));
+        while (mm != 0) {
+            size_t off = (size_t)__builtin_ctz(mm);
+            size_t idx = (pos + off) & mask;
+            cjsonl_ht_slot_t *s = &slots[idx];
+            if (AG_LIKELY(s->hash == h && s->key_len == key_len &&
+                          (key_len == 0 || memcmp(s->key, key, key_len) == 0))) {
+                *is_new = false;
+                return s;
+            }
+            mm &= mm - 1u;
+        }
+        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vempty));
+        if (AG_LIKELY(em != 0)) {
+            size_t off = (size_t)__builtin_ctz(em);
+            ins_idx = (pos + off) & mask;
+            break;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#else
+    for (;;) {
+        size_t first_empty = 16u;
+        for (size_t b = 0; b < 16u; ++b) {
+            uint8_t c = ctrl[pos + b];
+            if (c == h2) {
+                size_t idx = (pos + b) & mask;
+                cjsonl_ht_slot_t *s = &slots[idx];
+                if (AG_LIKELY(s->hash == h && s->key_len == key_len &&
+                              (key_len == 0 || memcmp(s->key, key, key_len) == 0))) {
+                    *is_new = false;
+                    return s;
+                }
+            } else if (c == CJSONL_HT_CTRL_EMPTY && first_empty == 16u) {
+                first_empty = b;
+            }
+        }
+        if (AG_LIKELY(first_empty < 16u)) {
+            ins_idx = (pos + first_empty) & mask;
+            break;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+#endif
+
+    char *kcopy = ag_arena_strndup(&ht->arena, key, key_len);
+    if (AG_UNLIKELY(kcopy == nullptr)) return nullptr;
+    swisstable_set_ctrl(ctrl, cap, ins_idx, h2);
+    cjsonl_ht_slot_t *s = &slots[ins_idx];
+    *s = (cjsonl_ht_slot_t){
+        .hash = h,
+        .key = kcopy,
+        .key_len = (uint32_t)key_len,
+        ._pad = 0,
+        .count = 0,
+        .samples = {nullptr, 0, 0},
+        .sum = 0.0,
+        .min = DBL_MAX,
+        .max = -DBL_MAX,
+    };
+    ht->len++;
+    *is_new = true;
+    return s;
 }
 
 bool cjsonl_ht_add_count(cjsonl_ht_t *ht, const char *key, size_t key_len, uint64_t delta) {
@@ -454,9 +590,27 @@ bool cjsonl_ht_add_sample(cjsonl_ht_t *ht, const char *key, size_t key_len, doub
 
 bool cjsonl_ht_merge(cjsonl_ht_t *dst, cjsonl_ht_t *src) {
     if (src->len == 0) return true;
+
+    // Zero-copy transfer when dst is completely empty
+    if (dst->len == 0 && dst->track_samples == src->track_samples && dst->arena.head == nullptr) {
+        free(dst->ctrl);
+        free(dst->slots);
+        dst->ctrl = src->ctrl;
+        dst->slots = src->slots;
+        dst->cap = src->cap;
+        dst->len = src->len;
+        dst->arena = src->arena;
+        src->ctrl = nullptr;
+        src->slots = nullptr;
+        src->cap = 0;
+        src->len = 0;
+        ag_arena_init(&src->arena, 65536u);
+        return true;
+    }
+
     for (size_t i = 0; i < src->cap; ++i) {
+        if (src->ctrl[i] == CJSONL_HT_CTRL_EMPTY) continue;
         cjsonl_ht_slot_t *ss = &src->slots[i];
-        if (ss->hash == 0) continue;
         bool is_new = false;
         cjsonl_ht_slot_t *ds = ht_find_or_insert(dst, ss->key, ss->key_len, &is_new);
         if (AG_UNLIKELY(ds == nullptr)) return false;
@@ -507,8 +661,8 @@ cjsonl_group_result_t *cjsonl_ht_finalize(cjsonl_ht_t *ht, bool sort_by_p99, siz
 
     size_t j = 0;
     for (size_t i = 0; i < ht->cap; ++i) {
+        if (ht->ctrl[i] == CJSONL_HT_CTRL_EMPTY) continue;
         cjsonl_ht_slot_t *s = &ht->slots[i];
-        if (s->hash == 0) continue;
         res[j].group = s->key;
         res[j].group_len = s->key_len;
         res[j].count = s->count;

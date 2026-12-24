@@ -8,7 +8,33 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <unistd.h>
+
+static void raise_nofile_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        return;
+    }
+    rlim_t target = 65536;
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) {
+        target = rl.rlim_max;
+    }
+    if (rl.rlim_cur >= target) {
+        return;
+    }
+    rl.rlim_cur = target;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        rlim_t fallback = 10240;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < fallback) {
+            fallback = rl.rlim_max;
+        }
+        if (fallback > rl.rlim_cur) {
+            rl.rlim_cur = fallback;
+            (void)setrlimit(RLIMIT_NOFILE, &rl);
+        }
+    }
+}
 
 static bool cdu_should_fast_exit(void) {
 #if CDU_FAST_EXIT_ALLOWED
@@ -30,6 +56,7 @@ static void cdu_fast_exit(int rc) {
 
 int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_IGN);
+    raise_nofile_limit();
 
     cdu_config_t cfg;
     int parse_rc = cdu_cli_parse(argc, argv, &cfg);

@@ -520,9 +520,68 @@ static void test_cli_engine_features(void) {
     unlink(f0);
 }
 
+static void test_locale_and_invalid_utf8(void) {
+    constexpr uint32_t ALL =
+        CWC_FLAG_LINES | CWC_FLAG_WORDS | CWC_FLAG_BYTES | CWC_FLAG_CHARS | CWC_FLAG_MAX_LINE;
+    constexpr uint32_t ALL_C = ALL | CWC_FLAG_C_LOCALE;
+
+    // C locale: -m counts bytes, non-ASCII has width 0 for -L
+    const char *cafe = "caf\xC3\xA9\n";
+    cwc_counts_t cc = scan_single_simd((const uint8_t *)cafe, strlen(cafe), ALL_C);
+    cwc_counts_t cref = scan_single_scalar((const uint8_t *)cafe, strlen(cafe), ALL_C);
+    CHECK(cc.chars == 6u && cc.bytes == 6u && cc.max_line_len == 3u);
+    CHECK(counts_equal(cc, cref, ALL));
+
+    const char *cjk = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\n";
+    cc = scan_single_simd((const uint8_t *)cjk, strlen(cjk), ALL_C);
+    CHECK(cc.chars == 10u && cc.max_line_len == 0u);
+
+    // Invalid UTF-8 sequences in UTF-8 locale (GNU wc -m skips invalid bytes)
+    const uint8_t inv1[] = {'a', 0xFF, 0xFE, 0x80, 'b', '\n'};
+    cwc_counts_t u1 = scan_single_simd(inv1, sizeof(inv1), ALL);
+    cwc_counts_t u1r = scan_single_scalar(inv1, sizeof(inv1), ALL);
+    CHECK(u1.chars == 3u && u1.max_line_len == 2u && counts_equal(u1, u1r, ALL));
+
+    // Overlong 2-byte, surrogate, >U+10FFFF, truncated lead byte in >64B buffer (hits SIMD validator!)
+    uint8_t big[128];
+    memset(big, 'x', sizeof(big));
+    big[60] = 0xC0u;
+    big[61] = 0xAFu;
+    big[70] = 0xEDu;
+    big[71] = 0xA0u;
+    big[72] = 0x80u;
+    big[80] = 0xF4u;
+    big[81] = 0x90u;
+    big[82] = 0x80u;
+    big[83] = 0x80u;
+    big[127] = '\n';
+    cwc_counts_t b_simd = scan_single_simd(big, sizeof(big), ALL);
+    cwc_counts_t b_ref = scan_single_scalar(big, sizeof(big), ALL);
+    CHECK(counts_equal(b_simd, b_ref, ALL));
+    CHECK(b_simd.chars == sizeof(big) - 9u);
+
+    // C-locale -m O(1) fstat fast path on regular file
+    char tmpl[] = "/tmp/cwc_cloc_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(ag_write_all_fd(fd, cjk, strlen(cjk)));
+        close(fd);
+        cwc_counts_t got;
+        bool is_reg = false;
+        bool is_dir = false;
+        int err_no = 0;
+        int rc = cwc_count_file(tmpl, CWC_FLAG_CHARS | CWC_FLAG_C_LOCALE, 2u, &got, &is_reg,
+                                &is_dir, &err_no);
+        CHECK(rc == 0 && got.chars == 10u && got.bytes == 10u);
+        unlink(tmpl);
+    }
+}
+
 int main(void) {
     test_basic_edge_cases();
     test_utf8_and_max_line();
+    test_locale_and_invalid_utf8();
     test_simd_vs_scalar_exhaustive();
     test_associative_chunk_folding();
     test_parallel_mmap_large_file();

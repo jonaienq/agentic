@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define CSORT_READ_BUF_SIZE (64u * 1024u)
@@ -714,9 +715,120 @@ static bool kway_merge_fds(const csort_plan_t *plan, int *fds, bool *owns_fds, s
     return ok;
 }
 
-// ---- Write Sorted Records with Inline -u Dedup ----
-static bool write_sorted32(const csort_plan_t *plan, const char *buf, const csort_rec32_t *recs,
-                           size_t count, int out_fd) {
+// ---- Write Sorted Records with Parallel Wave Gather + Inline -u Dedup ----
+static bool writev_all_fd(int fd, struct iovec *iov, int iovcnt) {
+    int idx = 0;
+    while (idx < iovcnt) {
+        int batch = iovcnt - idx;
+        if (batch > 16) batch = 16; // POSIX guaranteed IOV_MAX >= 16
+        ssize_t n = writev(fd, iov + idx, batch);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        size_t rem = (size_t)n;
+        while (idx < iovcnt && rem > 0u) {
+            if (rem >= iov[idx].iov_len) {
+                rem -= iov[idx].iov_len;
+                idx++;
+            } else {
+                iov[idx].iov_base = (char *)iov[idx].iov_base + rem;
+                iov[idx].iov_len -= rem;
+                rem = 0u;
+            }
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    alignas(AG_CACHE_LINE) const csort_plan_t *plan;
+    const char *buf;
+    const csort_rec32_t *recs;
+    size_t start;
+    size_t end;
+    char *out_buf;
+    size_t out_len;
+    size_t out_cap;
+    bool err;
+} gather32_task_t;
+
+static void gather32_worker(void *arg) {
+    gather32_task_t *t = (gather32_task_t *)arg;
+    const csort_plan_t *plan = t->plan;
+    const char *buf = t->buf;
+    const csort_rec32_t *recs = t->recs;
+    size_t start = t->start;
+    size_t end = t->end;
+    unsigned char delim = plan->cfg.delim;
+    bool unique = plan->cfg.unique;
+    bool has_key = (plan->fast_mode != CSORT_FAST_NONE);
+    bool whole_lex = plan->whole_line_lex;
+
+    // Exact byte sizing pass (sequential over 16B descriptors only; zero random DRAM reads)
+    size_t max_bytes = 0;
+    for (size_t i = start; i < end; ++i) {
+        max_bytes += (size_t)recs[i].len + 1u;
+    }
+    if (max_bytes > t->out_cap) {
+        size_t ncap = max_bytes + 4096u;
+        char *nb = (char *)realloc(t->out_buf, ncap);
+        if (nb == nullptr) {
+            t->err = true;
+            t->out_len = 0;
+            return;
+        }
+        t->out_buf = nb;
+        t->out_cap = ncap;
+    }
+
+    char *dst = t->out_buf;
+    size_t pos = 0;
+
+    if (!unique) {
+        for (size_t i = start; i < end; ++i) {
+            if (i + 16u < end) {
+                __builtin_prefetch(buf + recs[i + 16u].off, 0, 0);
+            }
+            size_t len = recs[i].len;
+            if (len > 0u) {
+                memcpy(dst + pos, buf + recs[i].off, len);
+            }
+            dst[pos + len] = (char)delim;
+            pos += len + 1u;
+        }
+    } else {
+        for (size_t i = start; i < end; ++i) {
+            if (i + 16u < end) {
+                __builtin_prefetch(buf + recs[i + 16u].off, 0, 0);
+            }
+            if (i > 0u) {
+                if (!has_key || recs[i].key == recs[i - 1u].key) {
+                    bool dup = false;
+                    if (whole_lex) {
+                        dup = (recs[i].len == recs[i - 1u].len) &&
+                              (recs[i].len == 0u ||
+                               memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
+                    } else {
+                        dup = (csort_cmp_keys(plan, buf + recs[i - 1u].off, recs[i - 1u].len,
+                                              buf + recs[i].off, recs[i].len) == 0);
+                    }
+                    if (dup) continue;
+                }
+            }
+            size_t len = recs[i].len;
+            if (len > 0u) {
+                memcpy(dst + pos, buf + recs[i].off, len);
+            }
+            dst[pos + len] = (char)delim;
+            pos += len + 1u;
+        }
+    }
+    t->out_len = pos;
+}
+
+static bool write_sorted32_serial(const csort_plan_t *plan, const char *buf,
+                                  const csort_rec32_t *recs, size_t count, int out_fd) {
     out_writer_t writer;
     if (!out_writer_init(&writer, out_fd)) {
         return false;
@@ -727,20 +839,19 @@ static bool write_sorted32(const csort_plan_t *plan, const char *buf, const csor
     bool has_key = (plan->fast_mode != CSORT_FAST_NONE);
     bool whole_lex = plan->whole_line_lex;
 
-    size_t prev_idx = 0;
     for (size_t i = 0; i < count; ++i) {
         if (i + 16u < count) {
             __builtin_prefetch(buf + recs[i + 16u].off, 0, 0);
         }
         if (unique && i > 0u) {
-            if (!has_key || recs[i].key == recs[prev_idx].key) {
+            if (!has_key || recs[i].key == recs[i - 1u].key) {
                 bool dup = false;
                 if (whole_lex) {
-                    dup = (recs[i].len == recs[prev_idx].len) &&
+                    dup = (recs[i].len == recs[i - 1u].len) &&
                           (recs[i].len == 0u ||
-                           memcmp(buf + recs[prev_idx].off, buf + recs[i].off, recs[i].len) == 0);
+                           memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
                 } else {
-                    dup = (csort_cmp_keys(plan, buf + recs[prev_idx].off, recs[prev_idx].len,
+                    dup = (csort_cmp_keys(plan, buf + recs[i - 1u].off, recs[i - 1u].len,
                                           buf + recs[i].off, recs[i].len) == 0);
                 }
                 if (dup) continue;
@@ -750,12 +861,75 @@ static bool write_sorted32(const csort_plan_t *plan, const char *buf, const csor
             out_writer_destroy(&writer);
             return false;
         }
-        prev_idx = i;
     }
 
     bool ok = out_writer_flush(&writer);
     out_writer_destroy(&writer);
     return ok;
+}
+
+static bool write_sorted32_pool(const csort_plan_t *plan, csort_pool_t *pool, const char *buf,
+                                const csort_rec32_t *recs, size_t count, int out_fd) {
+    if (pool == nullptr || count < 16384u || plan->num_threads <= 1u) {
+        return write_sorted32_serial(plan, buf, recs, count, out_fd);
+    }
+
+    size_t nt = plan->num_threads;
+    if (nt > 16u) nt = 16u;
+
+    gather32_task_t tasks[16];
+    memset(tasks, 0, sizeof(tasks));
+    for (size_t t = 0; t < nt; ++t) {
+        tasks[t].plan = plan;
+        tasks[t].buf = buf;
+        tasks[t].recs = recs;
+    }
+
+    constexpr size_t k_wave_recs = 65536u;
+    bool ok = true;
+
+    for (size_t wstart = 0; wstart < count && ok; wstart += k_wave_recs) {
+        size_t wend = wstart + k_wave_recs;
+        if (wend > count) wend = count;
+        size_t wlen = wend - wstart;
+
+        size_t active = (wlen < nt) ? wlen : nt;
+        for (size_t t = 0; t < active; ++t) {
+            tasks[t].start = wstart + (wlen * t) / active;
+            tasks[t].end = wstart + (wlen * (t + 1u)) / active;
+            tasks[t].out_len = 0;
+            tasks[t].err = false;
+        }
+
+        csort_pool_run(pool, gather32_worker, tasks, sizeof(tasks[0]), active);
+
+        struct iovec iov[16];
+        int iovcnt = 0;
+        for (size_t t = 0; t < active; ++t) {
+            if (tasks[t].err) {
+                ok = false;
+                break;
+            }
+            if (tasks[t].out_len > 0u) {
+                iov[iovcnt].iov_base = tasks[t].out_buf;
+                iov[iovcnt].iov_len = tasks[t].out_len;
+                iovcnt++;
+            }
+        }
+        if (ok && iovcnt > 0 && !writev_all_fd(out_fd, iov, iovcnt)) {
+            ok = false;
+        }
+    }
+
+    for (size_t t = 0; t < nt; ++t) {
+        free(tasks[t].out_buf);
+    }
+    return ok;
+}
+
+static bool write_sorted32(const csort_plan_t *plan, const char *buf, const csort_rec32_t *recs,
+                           size_t count, int out_fd) {
+    return write_sorted32_serial(plan, buf, recs, count, out_fd);
 }
 
 static bool write_sorted64(const csort_plan_t *plan, const char *buf, const csort_rec64_t *recs,
@@ -1166,13 +1340,17 @@ static int run_inmem_sort(const csort_plan_t *plan, const char *const *paths, si
     bool ok = true;
     if (data_len > 0u) {
         if (data_len <= (size_t)UINT32_MAX) {
+            csort_pool_t *pool = (data_len >= 256u * 1024u && plan->num_threads > 1u)
+                                     ? csort_pool_create(plan->num_threads)
+                                     : nullptr;
             csort_rec32_t *recs = nullptr;
             size_t count = 0;
-            ok = csort_index_and_sort32(plan, data, data_len, &recs, &count);
+            ok = csort_index_and_sort32_pool(plan, pool, data, data_len, &recs, &count);
             if (ok) {
-                ok = write_sorted32(plan, data, recs, count, out.fd);
+                ok = write_sorted32_pool(plan, pool, data, recs, count, out.fd);
                 free(recs);
             }
+            csort_pool_destroy(pool);
         } else {
             csort_rec64_t *recs = nullptr;
             size_t count = 0;

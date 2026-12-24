@@ -35,3 +35,10 @@ add_dependencies(cflock_tests cflock)
 
 enable_testing()
 add_test(NAME cflock_unit_tests COMMAND cflock_tests)
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME cflock_parity_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parity.py $<TARGET_FILE:cflock>
+    )
+endif()

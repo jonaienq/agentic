@@ -21,6 +21,10 @@ AG_INLINE bool is_digit_byte(unsigned char c) {
     return c >= '0' && c <= '9';
 }
 
+AG_INLINE bool is_alpha_byte(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
 AG_INLINE bool is_alnum_byte(unsigned char c) {
     return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
@@ -335,6 +339,21 @@ void csort_plan_init(csort_plan_t *plan, const csort_cfg_t *cfg) {
     }
 }
 
+// Fast inline separator search optimized for short-to-medium CSV/TSV fields
+AG_INLINE size_t find_sep_pos(const char *line, size_t pos, size_t len, unsigned char sep) {
+    size_t rem = len - pos;
+    if (AG_LIKELY(rem <= 64u)) {
+        const unsigned char *p = (const unsigned char *)(line + pos);
+        const unsigned char *end = (const unsigned char *)(line + len);
+        while (p < end && *p != sep) {
+            p++;
+        }
+        return (size_t)(p - (const unsigned char *)line);
+    }
+    const char *hit = (const char *)memchr(line + pos, (int)sep, rem);
+    return (hit != nullptr) ? (size_t)(hit - line) : len;
+}
+
 void csort_extract_key(const csort_cfg_t *cfg, const csort_key_t *k, const char *line, size_t len,
                        const char **out_ptr, size_t *out_len) {
     size_t s_off = 0;
@@ -345,12 +364,12 @@ void csort_extract_key(const csort_cfg_t *cfg, const csort_key_t *k, const char 
         size_t pos = 0;
         size_t f = 1u;
         while (f < k->start_field && pos < len) {
-            const char *hit = (const char *)memchr(line + pos, (int)sep, len - pos);
-            if (hit == nullptr) {
+            size_t next = find_sep_pos(line, pos, len, sep);
+            if (next >= len) {
                 pos = len;
                 break;
             }
-            pos = (size_t)(hit - line) + 1u;
+            pos = next + 1u;
             f++;
         }
         if (f < k->start_field) {
@@ -360,8 +379,7 @@ void csort_extract_key(const csort_cfg_t *cfg, const csort_key_t *k, const char 
         }
         size_t field_start = pos;
         if (k->skip_blanks_start) {
-            while (pos < len && is_blank_byte((unsigned char)line[pos]) &&
-                   (unsigned char)line[pos] != sep) {
+            while (pos < len && is_blank_byte((unsigned char)line[pos])) {
                 pos++;
             }
         }
@@ -379,30 +397,25 @@ void csort_extract_key(const csort_cfg_t *cfg, const csort_key_t *k, const char 
                 ef = k->start_field;
             }
             while (ef < k->end_field && ep < len) {
-                const char *hit = (const char *)memchr(line + ep, (int)sep, len - ep);
-                if (hit == nullptr) {
+                size_t next = find_sep_pos(line, ep, len, sep);
+                if (next >= len) {
                     ep = len;
                     break;
                 }
-                ep = (size_t)(hit - line) + 1u;
+                ep = next + 1u;
                 ef++;
             }
             if (ef < k->end_field) {
                 e_off = len;
+            } else if (k->end_char == 0u) {
+                e_off = find_sep_pos(line, ep, len, sep);
             } else {
-                const char *fend_ptr = (const char *)memchr(line + ep, (int)sep, len - ep);
-                size_t fend = (fend_ptr != nullptr) ? (size_t)(fend_ptr - line) : len;
-                if (k->end_char == 0u) {
-                    e_off = fend;
-                } else {
-                    if (k->skip_blanks_end) {
-                        while (ep < fend && is_blank_byte((unsigned char)line[ep]) &&
-                               (unsigned char)line[ep] != sep) {
-                            ep++;
-                        }
+                if (k->skip_blanks_end) {
+                    while (ep < len && is_blank_byte((unsigned char)line[ep])) {
+                        ep++;
                     }
-                    e_off = (k->end_char >= fend - ep) ? fend : (ep + k->end_char);
                 }
+                e_off = (k->end_char >= len - ep) ? len : (ep + k->end_char);
             }
         }
     } else {
@@ -604,7 +617,8 @@ static const double k_pow10[23] = {
     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 };
 
-static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, int *unit_out) {
+static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, int *unit_out,
+                                    bool *exact_int_out) {
     size_t i = 0;
     while (i < len && is_blank_byte((unsigned char)s[i])) i++;
 
@@ -631,7 +645,9 @@ static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, 
         i++;
     }
 
-    if (i < len && s[i] == '.') {
+    bool saw_dot = false;
+    if (AG_UNLIKELY(i < len && s[i] == '.')) {
+        saw_dot = true;
         i++;
         if (sig_digits == 0) {
             while (i < len && s[i] == '0') {
@@ -639,11 +655,25 @@ static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, 
                 i++;
             }
         }
+        int pending_zeros = 0;
         while (i < len && is_digit_byte((unsigned char)s[i])) {
-            if (sig_digits < 18) {
-                mant = mant * 10ULL + (uint64_t)(s[i] - '0');
-                sig_digits++;
-                if (exp10 > -1000) exp10--;
+            unsigned char ch = (unsigned char)s[i];
+            if (ch == '0') {
+                pending_zeros++;
+            } else {
+                while (pending_zeros > 0) {
+                    if (sig_digits < 18) {
+                        mant *= 10ULL;
+                        sig_digits++;
+                        if (exp10 > -1000) exp10--;
+                    }
+                    pending_zeros--;
+                }
+                if (sig_digits < 18) {
+                    mant = mant * 10ULL + (uint64_t)(ch - '0');
+                    sig_digits++;
+                    if (exp10 > -1000) exp10--;
+                }
             }
             i++;
         }
@@ -654,6 +684,9 @@ static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, 
         *unit_out = (parse_unit && any_digit && mant != 0ULL && i < len)
                         ? parse_unit_suffix((unsigned char)s[i])
                         : 0;
+    }
+    if (exact_int_out != nullptr) {
+        *exact_int_out = (!saw_dot && sig_digits <= 15 && exp10 == 0);
     }
     if (mant == 0ULL) {
         return 0.0;
@@ -673,9 +706,12 @@ static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, 
         if (ae <= 22) {
             v /= k_pow10[ae];
         } else if (ae > 340) {
-            v = 0.0;
+            v = DBL_MIN;
         } else {
             v /= pow(10.0, (double)ae);
+        }
+        if (v == 0.0) {
+            v = DBL_MIN;
         }
     }
     return neg ? -v : v;
@@ -683,7 +719,7 @@ static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, 
 
 static uint64_t encode_human_u64(const char *s, size_t len, bool rev) {
     int unit = 0;
-    double d = fast_parse_dec_double(s, len, true, &unit);
+    double d = fast_parse_dec_double(s, len, true, &unit, nullptr);
     uint64_t key = 0x8000000000000000ULL;
     if (d > 0.0) {
         uint64_t bits = 0;
@@ -753,15 +789,42 @@ int csort_cmp_gnumeric(const char *a, size_t alen, const char *b, size_t blen) {
     return 0;
 }
 
-// Natural version comparison (-V) matching GNU/BSD filevercmp order
+// Natural version comparison (-V) matching GNU coreutils filenvercmp order
 static int ver_order(unsigned char c) {
     if (is_digit_byte(c)) return 0;
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return (int)c;
+    if (is_alpha_byte(c)) return (int)c;
     if (c == '~') return -1;
     return (int)c + 256;
 }
 
-int csort_cmp_version(const char *a, size_t alen, const char *b, size_t blen) {
+static size_t file_prefixlen(const char *s, size_t len) {
+    size_t n = 0;
+    size_t i = 0;
+    for (;;) {
+        if (i == len) return n;
+        if (s[i] == '.' && i + 1u < len &&
+            (is_alpha_byte((unsigned char)s[i + 1u]) || s[i + 1u] == '~')) {
+            n = i;
+            i += 2u;
+            while (i < len && (is_alnum_byte((unsigned char)s[i]) || s[i] == '~')) {
+                i++;
+            }
+            while (i + 1u < len && s[i] == '.' &&
+                   (is_alpha_byte((unsigned char)s[i + 1u]) || s[i + 1u] == '~')) {
+                i += 2u;
+                while (i < len && (is_alnum_byte((unsigned char)s[i]) || s[i] == '~')) {
+                    i++;
+                }
+            }
+            if (i == len) return n;
+        } else {
+            i++;
+            n = i;
+        }
+    }
+}
+
+static int verrevcmp(const char *a, size_t alen, const char *b, size_t blen) {
     size_t ia = 0;
     size_t ib = 0;
 
@@ -796,15 +859,40 @@ int csort_cmp_version(const char *a, size_t alen, const char *b, size_t blen) {
         if (ib < blen && is_digit_byte((unsigned char)b[ib])) return -1;
         if (first_diff != 0) return first_diff;
     }
-
-    // Break leading-zero ties (e.g. v1.02 vs v1.2) bytewise, matching GNU/BSD sort -V
-    size_t m = (alen < blen) ? alen : blen;
-    if (m > 0u) {
-        int c = memcmp(a, b, m);
-        if (c != 0) return (c < 0) ? -1 : 1;
-    }
-    if (alen != blen) return (alen < blen) ? -1 : 1;
     return 0;
+}
+
+int csort_cmp_version(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen == 0u && blen == 0u) return 0;
+    if (alen == 0u) return -1;
+    if (blen == 0u) return 1;
+
+    // Special ordering for ".", "..", and leading-dot hidden names (gnulib filenvercmp)
+    if (a[0] == '.') {
+        if (b[0] != '.') return -1;
+        if (alen == 1u) return (blen == 1u) ? 0 : -1;
+        if (blen == 1u) return 1;
+        bool a_dotdot = (alen == 2u && a[1] == '.');
+        bool b_dotdot = (blen == 2u && b[1] == '.');
+        if (a_dotdot && b_dotdot) return 0;
+        if (a_dotdot) return -1;
+        if (b_dotdot) return 1;
+        a++;
+        alen--;
+        b++;
+        blen--;
+    } else if (b[0] == '.') {
+        return 1;
+    }
+
+    size_t apref = file_prefixlen(a, alen);
+    size_t bpref = file_prefixlen(b, blen);
+    bool one_pass = (apref == alen && bpref == blen);
+    int res = verrevcmp(a, apref, b, bpref);
+    if (res != 0 || one_pass) {
+        return res;
+    }
+    return verrevcmp(a, alen, b, blen);
 }
 
 int csort_cmp_text(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts) {
@@ -892,18 +980,22 @@ csort_fast_mode_t csort_key_fast_mode(const csort_plan_t *plan, size_t key_idx) 
 }
 
 static uint64_t pack_slice_mode(csort_fast_mode_t mode, const char *kp, size_t klen, bool fold,
-                                bool rev) {
+                                bool rev, bool *exact_out) {
+    if (exact_out != nullptr) *exact_out = false;
     switch (mode) {
         case CSORT_FAST_LEX:
             return pack_lex_prefix(kp, klen, fold, rev);
         case CSORT_FAST_DICT:
             return pack_dict_prefix(kp, klen, fold, rev);
         case CSORT_FAST_NUM: {
-            double d = fast_parse_dec_double(kp, klen, false, nullptr);
+            bool exact = false;
+            double d = fast_parse_dec_double(kp, klen, false, nullptr, &exact);
+            if (exact_out != nullptr) *exact_out = exact;
             uint64_t k = encode_double_u64(d);
             return rev ? ~k : k;
         }
         case CSORT_FAST_GNUM:
+            if (exact_out != nullptr) *exact_out = true;
             return encode_gnum_u64(kp, klen, rev);
         case CSORT_FAST_HNUM:
             return encode_human_u64(kp, klen, rev);
@@ -913,8 +1005,10 @@ static uint64_t pack_slice_mode(csort_fast_mode_t mode, const char *kp, size_t k
     }
 }
 
-uint64_t csort_pack_key0(const csort_plan_t *plan, const char *line, size_t len) {
+uint64_t csort_pack_key0_ex(const csort_plan_t *plan, const char *line, size_t len,
+                            bool *exact_out) {
     if (AG_LIKELY(plan->whole_line_lex)) {
+        if (exact_out != nullptr) *exact_out = false;
         return pack_lex_prefix(line, len, false, plan->key0_reverse);
     }
 
@@ -928,21 +1022,111 @@ uint64_t csort_pack_key0(const csort_plan_t *plan, const char *line, size_t len)
             klen--;
         }
     }
-    return pack_slice_mode(plan->fast_mode, kp, klen, plan->key0_fold, plan->key0_reverse);
+    return pack_slice_mode(plan->fast_mode, kp, klen, plan->key0_fold, plan->key0_reverse,
+                           exact_out);
 }
 
-uint64_t csort_pack_key_n(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len) {
+uint64_t csort_pack_key0(const csort_plan_t *plan, const char *line, size_t len) {
+    return csort_pack_key0_ex(plan, line, len, nullptr);
+}
+
+uint64_t csort_pack_key_n_ex(const csort_plan_t *plan, size_t key_idx, const char *line,
+                             size_t len, bool *exact_out) {
     if (key_idx == 0u) {
-        return csort_pack_key0(plan, line, len);
+        return csort_pack_key0_ex(plan, line, len, exact_out);
     }
-    if (key_idx >= plan->cfg.key_count) return 0ULL;
+    if (key_idx >= plan->cfg.key_count) {
+        if (exact_out != nullptr) *exact_out = false;
+        return 0ULL;
+    }
     const csort_key_t *k = &plan->cfg.keys[key_idx];
     const char *kp = nullptr;
     size_t klen = 0;
     csort_extract_key(&plan->cfg, k, line, len, &kp, &klen);
     csort_fast_mode_t mode = classify_opts_mode(k->opts);
     return pack_slice_mode(mode, kp, klen, (k->opts & CSORT_OPT_FOLD) != 0,
-                           (k->opts & CSORT_OPT_REVERSE) != 0);
+                           (k->opts & CSORT_OPT_REVERSE) != 0, exact_out);
+}
+
+uint64_t csort_pack_key_n(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len) {
+    return csort_pack_key_n_ex(plan, key_idx, line, len, nullptr);
+}
+
+uint64_t csort_pack_whole_lex_at(const char *line, size_t len, size_t depth, bool rev) {
+    if (depth >= len) {
+        return rev ? ~0ULL : 0ULL;
+    }
+    return pack_lex_prefix(line + depth, len - depth, false, rev);
+}
+
+bool csort_check_lex_and_pack_next(const csort_plan_t *plan, size_t cur_key_idx, size_t ref_len,
+                                   const char *line, size_t len, uint64_t *next_key_out,
+                                   bool *next_exact_out) {
+    const csort_cfg_t *cfg = &plan->cfg;
+    const csort_key_t *k0 = &cfg->keys[cur_key_idx];
+    const csort_key_t *k1 = &cfg->keys[cur_key_idx + 1u];
+
+    // Fast path: single-char separator, simple single-field keys with k1 after k0
+    if (AG_LIKELY(cfg->has_sep && k0->end_field == k0->start_field && k0->end_char == 0u &&
+                  k0->start_char == 1u && !k0->skip_blanks_start &&
+                  k1->start_field > k0->end_field && k1->end_field == k1->start_field &&
+                  k1->end_char == 0u && k1->start_char == 1u && !k1->skip_blanks_start)) {
+        unsigned char sep = cfg->sep;
+        size_t pos = 0;
+        size_t f = 1u;
+        while (f < k0->start_field && pos < len) {
+            size_t next = find_sep_pos(line, pos, len, sep);
+            if (next >= len) {
+                pos = len;
+                break;
+            }
+            pos = next + 1u;
+            f++;
+        }
+        size_t k0_len = 0;
+        size_t k0_end = len;
+        if (f == k0->start_field) {
+            k0_end = find_sep_pos(line, pos, len, sep);
+            k0_len = k0_end - pos;
+        }
+        if (AG_UNLIKELY(k0_len != ref_len)) {
+            return false;
+        }
+
+        // Continue scanning forward from k0_end to k1->start_field!
+        pos = (k0_end < len) ? (k0_end + 1u) : len;
+        f = k0->start_field + 1u;
+        while (f < k1->start_field && pos < len) {
+            size_t next = find_sep_pos(line, pos, len, sep);
+            if (next >= len) {
+                pos = len;
+                break;
+            }
+            pos = next + 1u;
+            f++;
+        }
+        const char *kp1 = line + len;
+        size_t k1_len = 0;
+        if (f == k1->start_field) {
+            size_t k1_end = find_sep_pos(line, pos, len, sep);
+            kp1 = line + pos;
+            k1_len = k1_end - pos;
+        }
+        csort_fast_mode_t mode = classify_opts_mode(k1->opts);
+        *next_key_out = pack_slice_mode(mode, kp1, k1_len, (k1->opts & CSORT_OPT_FOLD) != 0,
+                                        (k1->opts & CSORT_OPT_REVERSE) != 0, next_exact_out);
+        return true;
+    }
+
+    // General path
+    const char *kp0 = nullptr;
+    size_t k0_len = 0;
+    csort_extract_key(cfg, k0, line, len, &kp0, &k0_len);
+    if (k0_len != ref_len) {
+        return false;
+    }
+    *next_key_out = csort_pack_key_n_ex(plan, cur_key_idx + 1u, line, len, next_exact_out);
+    return true;
 }
 
 uint64_t csort_pack_lex_at(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len,
@@ -1062,7 +1246,7 @@ int csort_cmp_lines(const csort_plan_t *plan, const char *a, size_t alen, const 
 }
 
 int csort_cmp_lines_tie(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
-                        size_t blen, size_t depth) {
+                        size_t blen, size_t depth, size_t key_idx, bool cur_key_exact) {
     if (AG_LIKELY(plan->whole_line_lex)) {
         size_t skip = (depth > 0u && alen >= depth && blen >= depth) ? depth : 0u;
         size_t ra = alen - skip;
@@ -1078,9 +1262,27 @@ int csort_cmp_lines_tie(const csort_plan_t *plan, const char *a, size_t alen, co
         }
         return plan->key0_reverse ? -c : c;
     }
-    if (plan->key0_exact_u64) {
-        if (plan->no_last_resort) return 0;
-        return cmp_last_resort(plan, a, alen, b, blen);
+    if (plan->cfg.key_count == 0u) {
+        if (cur_key_exact || plan->key0_exact_u64) {
+            if (plan->no_last_resort) return 0;
+            return cmp_last_resort(plan, a, alen, b, blen);
+        }
+        return csort_cmp_lines(plan, a, alen, b, blen);
     }
-    return csort_cmp_lines(plan, a, alen, b, blen);
+
+    // Keys 0 .. key_idx - 1 are already proven equal; if cur_key_exact is true, key_idx is too!
+    size_t start_k = cur_key_exact ? (key_idx + 1u) : key_idx;
+    for (size_t i = start_k; i < plan->cfg.key_count; ++i) {
+        const csort_key_t *k = &plan->cfg.keys[i];
+        const char *ap = nullptr;
+        const char *bp = nullptr;
+        size_t al = 0;
+        size_t bl = 0;
+        csort_extract_key(&plan->cfg, k, a, alen, &ap, &al);
+        csort_extract_key(&plan->cfg, k, b, blen, &bp, &bl);
+        int c = cmp_single_slice(ap, al, bp, bl, k->opts);
+        if (c != 0) return c;
+    }
+    if (plan->no_last_resort) return 0;
+    return cmp_last_resort(plan, a, alen, b, blen);
 }

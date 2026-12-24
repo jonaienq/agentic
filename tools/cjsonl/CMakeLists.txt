@@ -25,3 +25,10 @@ target_link_libraries(cjsonl_tests PRIVATE agentic_common)
 agentic_configure_target(cjsonl_tests NEEDS_MATH)
 
 add_test(NAME cjsonl_unit_tests COMMAND cjsonl_tests)
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME cjsonl_parity_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parity.py $<TARGET_FILE:cjsonl>
+    )
+endif()

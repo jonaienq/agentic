@@ -29,3 +29,10 @@ agentic_configure_target(ctypos_tests NEEDS_PCRE2)
 
 enable_testing()
 add_test(NAME ctypos_unit_tests COMMAND ctypos_tests)
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME ctypos_parity_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parity.py $<TARGET_FILE:ctypos>
+    )
+endif()

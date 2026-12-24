@@ -50,34 +50,59 @@ static void tp_skip_ws(toml_p_t *p) {
     }
 }
 
-static void tp_skip_comment(toml_p_t *p) {
+static bool tp_skip_comment(toml_p_t *p) {
     if (p->pos < p->len && p->src[p->pos] == '#') {
+        p->pos++;
         while (p->pos < p->len && p->src[p->pos] != '\n') {
+            unsigned char c = (unsigned char)p->src[p->pos];
+            if (c == '\r') {
+                if (p->pos + 1 < p->len && p->src[p->pos + 1] == '\n') {
+                    p->pos++;
+                    break;
+                }
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: bare CR in comment");
+                return false;
+            }
+            if ((c < 0x20 && c != '\t') || c == 0x7F) {
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: control character in comment");
+                return false;
+            }
             p->pos++;
         }
     }
+    return true;
 }
 
-static void tp_skip_ws_nl_comments(toml_p_t *p) {
+static bool tp_skip_ws_nl_comments(toml_p_t *p) {
     while (p->pos < p->len) {
         char c = p->src[p->pos];
-        if (c == ' ' || c == '\t' || c == '\r') {
+        if (c == ' ' || c == '\t') {
             p->pos++;
+        } else if (c == '\r') {
+            if (p->pos + 1 < p->len && p->src[p->pos + 1] == '\n') {
+                p->pos += 2;
+                p->line++;
+                p->line_start = p->pos;
+            } else {
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: bare CR");
+                return false;
+            }
         } else if (c == '\n') {
             p->pos++;
             p->line++;
             p->line_start = p->pos;
         } else if (c == '#') {
-            tp_skip_comment(p);
+            if (!tp_skip_comment(p)) return false;
         } else {
             break;
         }
     }
+    return true;
 }
 
 static bool tp_expect_eol_or_eof(toml_p_t *p) {
     tp_skip_ws(p);
-    tp_skip_comment(p);
+    if (!tp_skip_comment(p)) return false;
     if (p->pos >= p->len) return true;
     if (p->src[p->pos] == '\r') {
         p->pos++;
@@ -493,16 +518,73 @@ static bool tp_parse_key_path(toml_p_t *p, toml_key_seg_t *segs, size_t max_segs
     return true;
 }
 
-static bool looks_like_datetime(const char *s, size_t len) {
-    // Local time: HH:MM:SS(.frac)?
-    if (len >= 8 && is_digit(s[0]) && is_digit(s[1]) && s[2] == ':' && is_digit(s[3]) &&
-        is_digit(s[4]) && s[5] == ':' && is_digit(s[6]) && is_digit(s[7])) {
-        return true;
+static bool parse_2d(const char *s, int *out) {
+    if (!is_digit(s[0]) || !is_digit(s[1])) return false;
+    *out = (s[0] - '0') * 10 + (s[1] - '0');
+    return true;
+}
+
+static bool validate_time_part(const char *s, size_t len, size_t *out_end) {
+    if (len < 8 || s[2] != ':' || s[5] != ':') return false;
+    int hh = 0, mm = 0, ss = 0;
+    if (!parse_2d(s, &hh) || !parse_2d(s + 3, &mm) || !parse_2d(s + 6, &ss)) return false;
+    if (hh > 23 || mm > 59 || ss > 60) return false;
+    size_t i = 8;
+    if (i < len && s[i] == '.') {
+        i++;
+        size_t fstart = i;
+        while (i < len && is_digit(s[i])) i++;
+        if (i == fstart) return false;
     }
-    // Date or Date-Time: YYYY-MM-DD...
+    *out_end = i;
+    return true;
+}
+
+static bool validate_date_part(const char *s, size_t len) {
+    if (len < 10 || s[4] != '-' || s[7] != '-') return false;
+    if (!is_digit(s[0]) || !is_digit(s[1]) || !is_digit(s[2]) || !is_digit(s[3])) return false;
+    int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    int mon = 0, day = 0;
+    if (!parse_2d(s + 5, &mon) || !parse_2d(s + 8, &day)) return false;
+    if (mon < 1 || mon > 12 || day < 1) return false;
+    static const int mdays[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int maxd = mdays[mon];
+    if (mon == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) {
+        maxd = 29;
+    }
+    return day <= maxd;
+}
+
+static bool validate_datetime_str(const char *s, size_t len) {
+    // Local time: HH:MM:SS(.frac)?
+    if (len >= 8 && is_digit(s[0]) && is_digit(s[1]) && s[2] == ':') {
+        size_t tend = 0;
+        return validate_time_part(s, len, &tend) && tend == len;
+    }
+    // Date or DateTime: YYYY-MM-DD([Tt ]HH:MM:SS(.frac)?(Z|z|[+-]HH:MM)?)?
+    if (!validate_date_part(s, len)) return false;
+    if (len == 10) return true;
+    char sep = s[10];
+    if (sep != 'T' && sep != 't' && sep != ' ') return false;
+    size_t tend = 0;
+    if (!validate_time_part(s + 11, len - 11, &tend)) return false;
+    size_t pos = 11 + tend;
+    if (pos == len) return true;
+    if (s[pos] == 'Z' || s[pos] == 'z') {
+        return pos + 1 == len;
+    }
+    if ((s[pos] == '+' || s[pos] == '-') && pos + 6 == len && s[pos + 3] == ':') {
+        int oh = 0, om = 0;
+        if (!parse_2d(s + pos + 1, &oh) || !parse_2d(s + pos + 4, &om)) return false;
+        return oh <= 23 && om <= 59;
+    }
+    return false;
+}
+
+static bool looks_like_datetime(const char *s, size_t len) {
+    if (len >= 8 && is_digit(s[0]) && is_digit(s[1]) && s[2] == ':') return true;
     if (len >= 10 && is_digit(s[0]) && is_digit(s[1]) && is_digit(s[2]) && is_digit(s[3]) &&
-        s[4] == '-' && is_digit(s[5]) && is_digit(s[6]) && s[7] == '-' && is_digit(s[8]) &&
-        is_digit(s[9])) {
+        s[4] == '-' && is_digit(s[5]) && is_digit(s[6]) && s[7] == '-') {
         return true;
     }
     return false;
@@ -535,12 +617,21 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
                 p->pos++;
             }
             slen = p->pos - start;
+            if (!validate_datetime_str(s, slen)) {
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid datetime '%.*s'", (int)slen,
+                            s);
+                return nullptr;
+            }
             return cyq_val_datetime(p->arena, s, slen);
         }
         p->pos = save;
     }
 
     if (looks_like_datetime(s, slen)) {
+        if (!validate_datetime_str(s, slen)) {
+            cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid datetime '%.*s'", (int)slen, s);
+            return nullptr;
+        }
         return cyq_val_datetime(p->arena, s, slen);
     }
 
@@ -610,6 +701,8 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
     }
 
     bool prev_digit = false;
+    bool seen_dot = false;
+    bool seen_exp = false;
     for (; i < slen; ++i) {
         char ch = s[i];
         if (ch == '_') {
@@ -620,13 +713,42 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
             prev_digit = false;
             continue;
         }
-        if (ch == '.' || ch == 'e' || ch == 'E') {
+        if (ch == '.') {
+            if (seen_dot || seen_exp || !prev_digit || i + 1 >= slen || !is_digit(s[i + 1])) {
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid decimal point in float");
+                return nullptr;
+            }
+            seen_dot = true;
             is_float = true;
             prev_digit = false;
+        } else if (ch == 'e' || ch == 'E') {
+            if (seen_exp || !prev_digit) {
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid exponent in float");
+                return nullptr;
+            }
+            seen_exp = true;
+            is_float = true;
+            prev_digit = false;
+            if (clen + 1 >= sizeof(clean)) {
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: number too long");
+                return nullptr;
+            }
+            clean[clen++] = ch;
+            if (i + 1 < slen && (s[i + 1] == '+' || s[i + 1] == '-')) {
+                i++;
+                if (clen + 1 >= sizeof(clean)) {
+                    cyq_err_set(p->err, p->line, tp_col(p), "toml: number too long");
+                    return nullptr;
+                }
+                clean[clen++] = s[i];
+            }
+            if (i + 1 >= slen || !is_digit(s[i + 1])) {
+                cyq_err_set(p->err, p->line, tp_col(p), "toml: missing exponent digits");
+                return nullptr;
+            }
+            continue;
         } else if (is_digit(ch)) {
             prev_digit = true;
-        } else if (ch == '+' || ch == '-') {
-            prev_digit = false;
         } else {
             cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid character '%c' in number", ch);
             return nullptr;
@@ -668,7 +790,7 @@ static cyq_val_t *tp_parse_array(toml_p_t *p, int depth) {
     if (arr == nullptr) return nullptr;
 
     for (;;) {
-        tp_skip_ws_nl_comments(p);
+        if (!tp_skip_ws_nl_comments(p)) return nullptr;
         if (p->pos >= p->len) {
             cyq_err_set(p->err, p->line, tp_col(p), "toml: unterminated array");
             return nullptr;
@@ -680,7 +802,7 @@ static cyq_val_t *tp_parse_array(toml_p_t *p, int depth) {
         cyq_val_t *item = tp_parse_value(p, depth + 1);
         if (item == nullptr) return nullptr;
         if (!cyq_arr_push(p->arena, arr, item)) return nullptr;
-        tp_skip_ws_nl_comments(p);
+        if (!tp_skip_ws_nl_comments(p)) return nullptr;
         if (p->pos >= p->len) {
             cyq_err_set(p->err, p->line, tp_col(p), "toml: unterminated array");
             return nullptr;
@@ -708,7 +830,8 @@ static bool tp_assign_dotted(toml_p_t *p, cyq_val_t *table, const toml_key_seg_t
             if (next == nullptr) return false;
             next->flags |= CYQ_FLAG_TOML_DOTTED;
             if (!cyq_map_set(p->arena, cur, segs[i].ptr, segs[i].len, next)) return false;
-        } else if (next->type != CYQ_MAP || (next->flags & CYQ_FLAG_TOML_INLINE) != 0) {
+        } else if (next->type != CYQ_MAP ||
+                   (next->flags & (CYQ_FLAG_TOML_INLINE | CYQ_FLAG_TOML_EXPLICIT)) != 0) {
             cyq_err_set(p->err, p->line, tp_col(p), "toml: cannot extend non-table key '%.*s'",
                         (int)segs[i].len, segs[i].ptr);
             return false;
@@ -765,8 +888,8 @@ static cyq_val_t *tp_parse_inline_table(toml_p_t *p, int depth) {
         p->pos++;
         tp_skip_ws(p);
         if (p->pos < p->len && p->src[p->pos] == '}') {
-            p->pos++;
-            return map;
+            cyq_err_set(p->err, p->line, tp_col(p), "toml: trailing comma in inline table");
+            return nullptr;
         }
     }
 }
@@ -892,7 +1015,7 @@ cyq_val_t *cyq_parse_toml(ag_arena_t *a, const char *src, size_t len, cyq_err_t 
     cyq_val_t *cur_table = root;
 
     for (;;) {
-        tp_skip_ws_nl_comments(&p);
+        if (!tp_skip_ws_nl_comments(&p)) return nullptr;
         if (p.pos >= p.len) break;
 
         if (p.src[p.pos] == '[') {
