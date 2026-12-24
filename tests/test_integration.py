@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified integration test suite for all 6 agentic C23 tools (stdlib-only)."""
+"""Unified integration test suite for agentic C23 tools (stdlib-only)."""
 
 import argparse
 import concurrent.futures
@@ -197,12 +197,119 @@ def suite_cwt(bins, tmp):
     assert by_name["proj.feat"]["branch"] == "feat/fast" and by_name["proj.feat"]["dirty"] is True and by_name["proj.feat"]["is_linked"] is True
 
 
+def suite_csed(bins, tmp):
+    csed = bins["csed"]
+    d = os.path.join(tmp, "csed")
+    os.makedirs(d, exist_ok=True)
+    rc, out, err = run(csed, ["--version"])
+    assert rc == 0 and "csed" in out, f"version: {rc} {out!r} {err!r}"
+
+    # Literal replace fast-path & regex ERE backreference
+    rc, out, _ = run(csed, ["s/foo/bar/g"], stdin_data="foo one foo\ntwo\n")
+    assert rc == 0 and out == "bar one bar\ntwo\n"
+    rc, out, _ = run(csed, ["-E", r"s/([a-z]+)=([0-9]+)/\2:\1/"], stdin_data="alpha=42\nbeta=7\n")
+    assert rc == 0 and out == "42:alpha\n7:beta\n"
+
+    # Address ranges, -n, d, y///
+    rc, out, _ = run(csed, ["-n", "2,3p"], stdin_data="a\nb\nc\nd\n")
+    assert rc == 0 and out == "b\nc\n"
+    rc, out, _ = run(csed, ["/skip/d"], stdin_data="ok1\nskip me\nok2\n")
+    assert rc == 0 and out == "ok1\nok2\n"
+    rc, out, _ = run(csed, ["y/abc/XYZ/"], stdin_data="cab\n")
+    assert rc == 0 and out == "ZXY\n"
+
+    # Atomic in-place edit with backup
+    f = os.path.join(d, "edit.txt")
+    with open(f, "w") as fh:
+        fh.write("v1\nv2\n")
+    rc, _, _ = run(csed, ["-i.bak", "s/v1/v9/", f])
+    assert rc == 0
+    assert open(f).read() == "v9\nv2\n"
+    assert open(f + ".bak").read() == "v1\nv2\n"
+
+
+def suite_csort(bins, tmp):
+    csort = bins["csort"]
+    d = os.path.join(tmp, "csort")
+    os.makedirs(d, exist_ok=True)
+    rc, out, _ = run(csort, ["--version"])
+    assert rc == 0 and "csort" in out
+
+    rc, out, _ = run(csort, [], stdin_data="banana\napple\ncherry\napple\n")
+    assert rc == 0 and out == "apple\napple\nbanana\ncherry\n"
+    rc, out, _ = run(csort, ["-u", "-r"], stdin_data="banana\napple\ncherry\napple\n")
+    assert rc == 0 and out == "cherry\nbanana\napple\n"
+    rc, out, _ = run(csort, ["-n"], stdin_data="10\n2\n-5\n100\n0\n")
+    assert rc == 0 and out == "-5\n0\n2\n10\n100\n"
+    rc, out, _ = run(csort, ["-h"], stdin_data="2G\n500K\n10M\n1K\n")
+    assert rc == 0 and out == "1K\n500K\n10M\n2G\n"
+    rc, out, _ = run(csort, ["-t", ",", "-k2,2n", "-k1,1"], stdin_data="b,2\na,10\nc,2\n")
+    assert rc == 0 and out == "b,2\nc,2\na,10\n"
+
+    # Safe in-place -o and -c check
+    f = os.path.join(d, "in.txt")
+    with open(f, "w") as fh:
+        fh.write("3\n1\n2\n")
+    assert run(csort, ["-C", f])[0] == 1
+    assert run(csort, ["-o", f, f])[0] == 0
+    assert open(f).read() == "1\n2\n3\n"
+    assert run(csort, ["-c", f])[0] == 0
+
+
+def suite_cuniq(bins, tmp):
+    cuniq = bins["cuniq"]
+    rc, out, _ = run(cuniq, ["--version"])
+    assert rc == 0 and "cuniq" in out
+
+    rc, out, _ = run(cuniq, [], stdin_data="a\na\nb\na\n")
+    assert rc == 0 and out == "a\nb\na\n"
+    rc, out, _ = run(cuniq, ["-c"], stdin_data="a\na\nb\n")
+    assert rc == 0 and out == "      2 a\n      1 b\n"
+    rc, out, _ = run(cuniq, ["-d"], stdin_data="a\na\nb\nc\nc\n")
+    assert rc == 0 and out == "a\nc\n"
+    rc, out, _ = run(cuniq, ["-u"], stdin_data="a\na\nb\nc\nc\n")
+    assert rc == 0 and out == "b\n"
+    rc, out, _ = run(cuniq, ["-i"], stdin_data="Foo\nfoo\nBAR\n")
+    assert rc == 0 and out == "Foo\nBAR\n"
+
+    # Unsorted hash dedup & --top
+    rc, out, _ = run(cuniq, ["-U"], stdin_data="b\na\nb\nc\na\n")
+    assert rc == 0 and out == "b\na\nc\n"
+    rc, out, _ = run(cuniq, ["--top", "2"], stdin_data="x\ny\nx\nz\nx\ny\n")
+    assert rc == 0 and out == "      3 x\n      2 y\n"
+
+
+def suite_cwc(bins, tmp):
+    cwc = bins["cwc"]
+    d = os.path.join(tmp, "cwc")
+    os.makedirs(d, exist_ok=True)
+    rc, out, _ = run(cwc, ["--version"])
+    assert rc == 0 and "cwc" in out
+
+    f1 = os.path.join(d, "a.txt")
+    f2 = os.path.join(d, "b.txt")
+    with open(f1, "wb") as fh:
+        fh.write("hello world\nsecond line\n".encode("utf-8"))
+    with open(f2, "wb") as fh:
+        fh.write("café\t123\n".encode("utf-8"))
+
+    rc, out, _ = run(cwc, ["-l", "-w", "-c", f1])
+    assert rc == 0 and out.split()[:3] == ["2", "4", "24"]
+    rc, out, _ = run(cwc, ["-m", f2])
+    assert rc == 0 and out.split()[0] == "9"
+    rc, out, _ = run(cwc, ["-L", f2])
+    assert rc == 0 and out.split()[0] == "11"
+    rc, out, _ = run(cwc, ["-l", f1, f2])
+    assert rc == 0 and "total" in out and "3" in out.splitlines()[-1]
+
+
 def main():
     ap = argparse.ArgumentParser()
-    for name in ("cyq", "cflock", "csd", "cjsonl", "ctypos", "cwt"):
+    names = ("cyq", "cflock", "csd", "cjsonl", "ctypos", "cwt", "csed", "csort", "cuniq", "cwc")
+    for name in names:
         ap.add_argument(f"--{name}", required=True)
     ns = ap.parse_args()
-    bins = {k: os.path.abspath(getattr(ns, k)) for k in ("cyq", "cflock", "csd", "cjsonl", "ctypos", "cwt")}
+    bins = {k: os.path.abspath(getattr(ns, k)) for k in names}
     suites = [
         ("cyq", suite_cyq),
         ("cflock", suite_cflock),
@@ -210,6 +317,10 @@ def main():
         ("cjsonl", suite_cjsonl),
         ("ctypos", suite_ctypos),
         ("cwt", suite_cwt),
+        ("csed", suite_csed),
+        ("csort", suite_csort),
+        ("cuniq", suite_cuniq),
+        ("cwc", suite_cwc),
     ]
     failures = []
     with tempfile.TemporaryDirectory(prefix="agentic_int_") as tmp:

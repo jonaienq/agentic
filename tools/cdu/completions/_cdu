@@ -1,0 +1,46 @@
+#compdef cdu
+
+_cdu() {
+  _arguments -s \
+    '--top[show top N entries]:count:' \
+    '--json[emit compact structured JSON summary]' \
+    '--by-ext[breakdown by file extension]' \
+    '--flat[single ranked list of dirs and files]' \
+    '--tree[indented tree with subcell Unicode bars]' \
+    '(-d --max-depth)'{-d,--max-depth}'[limit output depth]:depth:' \
+    '--min-bytes[only show entries >= SIZE]:size:' \
+    '(-a --apparent)'{-a,--apparent}'[use apparent file sizes]' \
+    '--paths-only[print matching paths only]' \
+    '(-0 --print0)'{-0,--print0}'[NUL-delimited paths]' \
+    '(-j --threads)'{-j,--threads}'[worker thread count]:threads:' \
+    '*'{-E,--exclude}'[exclude entries matching GLOB]:glob:' \
+    '--exclude-caches[skip directories containing CACHEDIR.TAG]' \
+    '--exclude-kernfs[skip virtual kernel filesystems]' \
+    '(-x --one-file-system)'{-x,--one-file-system}'[do not cross filesystem boundaries]' \
+    '(-o --export-json)'{-o,--export-json}'[export ncdu JSON v1]:file:_files' \
+    '(-f --import-file)'{-f,--import-file}'[import ncdu JSON v1]:file:_files' \
+    '(-r --read-only)'{-r,--read-only}'[disable delete in TUI]' \
+    '--no-tui[force non-interactive output]' \
+    '--si[use decimal SI units]' \
+    '(-s --summarize)'{-s,--summarize}'[print one total per path]' \
+    '(-c --total)'{-c,--total}'[add grand total line]' \
+    '(-H --dereference-args)'{-H,--dereference-args}'[follow CLI symlink operands]' \
+    '(-L --dereference)'{-L,--dereference}'[follow all symlinks]' \
+    '(-P --no-dereference)'{-P,--no-dereference}'[do not follow symlinks]' \
+    '(-S --separate-dirs)'{-S,--separate-dirs}'[exclude subdir sizes]' \
+    '--inodes[list inode usage counts]' \
+    '--time[show newest modification time]' \
+    '(-l --count-links)'{-l,--count-links}'[count hardlinks once per name]' \
+    '-b[apparent bytes, block size 1]' \
+    '-k[1K blocks]' \
+    '-m[1M blocks]' \
+    '(-B --block-size)'{-B,--block-size}'[scale sizes by SIZE]:size:' \
+    '(-h --human-readable)'{-h,--human-readable}'[human-readable sizes]' \
+    '(-t --threshold)'{-t,--threshold}'[size threshold]:size:' \
+    '--sort[sort key]:key:(size name count)' \
+    '(-V --version)'{-V,--version}'[show version]' \
+    '--help[show help]' \
+    '*:path:_files'
+}
+
+_cdu "$@"

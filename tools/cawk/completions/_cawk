@@ -1,0 +1,16 @@
+#compdef cawk
+
+_cawk() {
+  _arguments -s \
+    '-F[input field separator]:separator:' \
+    '*-f[read AWK program from file]:file:_files' \
+    '*-v[assign variable before execution]:assignment:' \
+    '--posix[strict POSIX mode]' \
+    '-safe[disable file output, pipes, and system()]' \
+    '(-V --version)'{-V,--version}'[print version]' \
+    '(-h --help)'{-h,--help}'[show help]' \
+    '1:program:' \
+    '*:file:_files'
+}
+
+_cawk "$@"

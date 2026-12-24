@@ -1,0 +1,74 @@
+.TH CDU 1 "2026" "cdu 0.1.0" "User Commands"
+.SH NAME
+cdu \- high-speed parallel C23 du/bdu-compatible disk usage analyzer
+.SH SYNOPSIS
+.B cdu
+[\fIOPTIONS\fR] [\fIPATH\fR...]
+.SH DESCRIPTION
+.B cdu
+is a zero-dependency C23 disk usage analyzer compatible with GNU \fBdu\fR(1), \fBbdu\fR, and
+\fBncdu\fR(1) JSON v1 exports. It uses OS-native batched directory traversal (\fBgetattrlistbulk\fR
+on macOS APFS, \fBgetdents64\fR + \fBstatx\fR on Linux), lock-free work stealing, deterministic
+LCA hardlink deduplication, a zero-tree fast accumulator for \fB\-s\fR summaries, and an
+interactive streaming TUI.
+.SH OPTIONS
+.TP
+.BR \-s ", " \-\-summarize
+Print one total line per path (GNU \fBdu\fR format).
+.TP
+.BR \-h ", " \-\-human\-readable
+Print human-readable sizes.
+.TP
+.BR \-a ", " \-\-apparent
+Use apparent file sizes instead of allocated disk blocks.
+.TP
+.BR \-b ", " \-k ", " \-m ", " \-B " " \fISIZE\fR
+Select block scaling (1B apparent, 1KiB, 1MiB, or custom \fISIZE\fR).
+.TP
+.BR \-d ", " \-\-max\-depth " " \fIN\fR
+Limit output depth to \fIN\fR levels.
+.TP
+.BR \-c ", " \-\-total
+Add a grand total line.
+.TP
+.BR \-S ", " \-\-separate\-dirs
+Do not include subdirectory sizes in directory totals.
+.TP
+.B \-\-inodes
+Display inode counts instead of byte/block sizes.
+.TP
+.B \-\-time
+Display newest modification timestamp per directory or subtree.
+.TP
+.BR \-l ", " \-\-count\-links
+Count hardlinks once per name instead of once per inode.
+.TP
+.BR \-H ", " \-L ", " \-P
+Control symlink dereferencing (CLI args only, all symlinks, or none).
+.TP
+.BR \-x ", " \-\-one\-file\-system
+Do not cross filesystem boundaries.
+.TP
+.BR \-E ", " \-\-exclude " " \fIGLOB\fR
+Exclude entries matching \fIGLOB\fR (repeatable).
+.TP
+.B \-\-exclude\-caches
+Skip directories containing \fBCACHEDIR.TAG\fR.
+.TP
+.B \-\-exclude\-kernfs
+Skip virtual kernel filesystems (\fI/proc\fR, \fI/sys\fR, \fI/dev\fR).
+.TP
+.BR \-\-tree ", " \-\-flat ", " \-\-by\-ext ", " \-\-json ", " \-\-paths\-only ", " \-0
+Select output format.
+.TP
+.BR \-o ", " \-\-export\-json " " \fIFILE\fR ", " \-f ", " \-\-import\-file " " \fIFILE\fR
+Export or import \fBncdu\fR JSON v1 snapshots.
+.TP
+.BR \-\-no\-tui ", " \-r ", " \-\-read\-only
+Disable interactive TUI or disable deletion in TUI.
+.TP
+.BR \-j ", " \-\-threads " " \fIN\fR
+Worker threads for parallel scanning (0 = auto).
+.SH SEE ALSO
+.BR du (1),
+.BR ncdu (1)

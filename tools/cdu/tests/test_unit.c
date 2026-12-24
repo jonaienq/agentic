@@ -1,0 +1,309 @@
+#include "cli.h"
+#include "common.h"
+#include "model.h"
+#include "ncdu.h"
+#include "scan.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (cond) {                                                                                \
+            g_pass++;                                                                              \
+        } else {                                                                                   \
+            g_fail++;                                                                              \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg);                        \
+        }                                                                                          \
+    } while (0)
+
+static void test_glob_matcher(void) {
+    CHECK(cdu_glob_match("*.o", 3, "foo.o", 5), "glob *.o match");
+    CHECK(!cdu_glob_match("*.o", 3, "foo.c", 5), "glob *.o miss");
+    CHECK(cdu_glob_match("target", 6, "target", 6), "glob literal");
+    CHECK(!cdu_glob_match("target", 6, "targets", 7), "glob literal length mismatch");
+    CHECK(cdu_glob_match("a?c[0-9]", 8, "abc7", 4), "glob ? and char class");
+    CHECK(!cdu_glob_match("a?c[!0-9]", 9, "abc7", 4), "glob ! negated char class");
+    CHECK(cdu_glob_match("a?c[^0-9]", 9, "abcx", 4), "glob ^ negated char class");
+    CHECK(cdu_glob_match("[abc", 4, "[abc", 4), "glob unclosed [ matches literally");
+    CHECK(cdu_glob_match("src/*.rs", 8, "src/main.rs", 11), "glob path with slash");
+
+    // ReDoS-resistance check: pathological pattern must finish in linear time
+    const char *evil_pat = "*a*a*a*a*a*a*a*a*a*b";
+    const char *evil_str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    CHECK(!cdu_glob_match(evil_pat, strlen(evil_pat), evil_str, strlen(evil_str)),
+          "glob ReDoS pattern returns false quickly");
+}
+
+static void test_size_and_block_parsers(void) {
+    int64_t sz = 0;
+    CHECK(cdu_parse_size("0", false, &sz) && sz == 0, "parse_size 0");
+    CHECK(cdu_parse_size("4096", false, &sz) && sz == 4096, "parse_size 4096");
+    CHECK(cdu_parse_size("10M", false, &sz) && sz == 10LL * 1024 * 1024, "parse_size 10M");
+    CHECK(cdu_parse_size("1.5K", false, &sz) && sz == 1536, "parse_size 1.5K");
+    CHECK(cdu_parse_size("2KB", false, &sz) && sz == 2000, "parse_size 2KB");
+    CHECK(cdu_parse_size("2KiB", false, &sz) && sz == 2048, "parse_size 2KiB");
+    CHECK(cdu_parse_size(" 4 MiB ", false, &sz) && sz == 4LL * 1024 * 1024,
+          "parse_size whitespace");
+    CHECK(cdu_parse_size("-5K", true, &sz) && sz == -5120, "parse_size -5K");
+    CHECK(!cdu_parse_size("-5K", false, &sz), "parse_size rejects negative when disallowed");
+    CHECK(!cdu_parse_size("-0", true, &sz), "parse_size rejects -0");
+    CHECK(!cdu_parse_size("-0K", true, &sz), "parse_size rejects -0K");
+    CHECK(!cdu_parse_size("", false, &sz), "parse_size rejects empty");
+    CHECK(!cdu_parse_size("abc", false, &sz), "parse_size rejects garbage");
+    CHECK(!cdu_parse_size("99999999999999999999E", false, &sz), "parse_size rejects overflow");
+
+    uint64_t bs = 0;
+    bool si = false;
+    char suf = 0;
+    CHECK(cdu_parse_block_size("1", &bs, &si, &suf) && bs == 1 && suf == '\0', "block_size 1");
+    CHECK(cdu_parse_block_size("1M", &bs, &si, &suf) && bs == 1048576 && !si && suf == '\0',
+          "block_size 1M");
+    CHECK(cdu_parse_block_size("1MiB", &bs, &si, &suf) && bs == 1048576 && !si, "block_size 1MiB");
+    CHECK(cdu_parse_block_size("1KB", &bs, &si, &suf) && bs == 1000 && si, "block_size 1KB");
+    CHECK(cdu_parse_block_size("K", &bs, &si, &suf) && bs == 1024 && suf == '\0',
+          "block_size bare K");
+    CHECK(cdu_parse_block_size("KB", &bs, &si, &suf) && bs == 1000 && si && suf == '\0',
+          "block_size bare KB");
+    CHECK(cdu_parse_block_size("4096", &bs, &si, &suf) && bs == 4096, "block_size 4096");
+    CHECK(!cdu_parse_block_size("0", &bs, &si, &suf), "block_size rejects 0");
+    CHECK(!cdu_parse_block_size("1.5K", &bs, &si, &suf), "block_size rejects fractional");
+    CHECK(!cdu_parse_block_size("xyz", &bs, &si, &suf), "block_size rejects garbage");
+}
+
+static void test_formatters_and_ext_extract(void) {
+    char buf[64];
+
+    // Binary ranked vs du compact formatting
+    cdu_fmt_size(buf, sizeof(buf), 0, false, false);
+    CHECK(strcmp(buf, "0 B") == 0, "fmt_size 0 B");
+    cdu_fmt_size(buf, sizeof(buf), 1536, false, false);
+    CHECK(strcmp(buf, "1.5 KiB") == 0, "fmt_size 1.5 KiB");
+    cdu_fmt_size(buf, sizeof(buf), 1500, true, false);
+    CHECK(strcmp(buf, "1.5 kB") == 0, "fmt_size 1.5 kB SI");
+
+    cdu_fmt_size(buf, sizeof(buf), 0, false, true);
+    CHECK(strcmp(buf, "0") == 0, "fmt_size du 0");
+    cdu_fmt_size(buf, sizeof(buf), 1024, false, true);
+    CHECK(strcmp(buf, "1.0K") == 0, "fmt_size du 1.0K");
+    cdu_fmt_size(buf, sizeof(buf), 1000, true, true);
+    CHECK(strcmp(buf, "1.0k") == 0, "fmt_size du SI 1.0k");
+
+    // Extreme timestamps must never overflow or crash
+    cdu_fmt_time(buf, sizeof(buf), 0);
+    CHECK(strlen(buf) == 16 && buf[4] == '-' && buf[10] == ' ' && buf[13] == ':',
+          "fmt_time epoch 0 format");
+    cdu_fmt_time(buf, sizeof(buf), INT64_MIN);
+    CHECK(strcmp(buf, "0000-00-00 00:00") == 0, "fmt_time INT64_MIN safe");
+    cdu_fmt_time(buf, sizeof(buf), INT64_MAX);
+    CHECK(strcmp(buf, "0000-00-00 00:00") == 0, "fmt_time INT64_MAX safe");
+
+    // Extension extraction with numeric segment peeling and single-file dotted parents
+    char ext[64];
+    size_t n = cdu_extract_ext_lower("Main.RS", 7, false, ext, sizeof(ext));
+    CHECK(n == 3 && memcmp(ext, ".rs", 3) == 0, "ext lowercases .RS -> .rs");
+    n = cdu_extract_ext_lower("libfoo.so.1.2.3", 15, false, ext, sizeof(ext));
+    CHECK(n == 3 && memcmp(ext, ".so", 3) == 0, "ext peels trailing numeric segments");
+    n = cdu_extract_ext_lower("file.mp3", 8, false, ext, sizeof(ext));
+    CHECK(n == 4 && memcmp(ext, ".mp3", 4) == 0, "ext keeps alphanumeric .mp3");
+    n = cdu_extract_ext_lower(".gitignore", 10, false, ext, sizeof(ext));
+    CHECK(n == 8 && memcmp(ext, "(no ext)", 8) == 0, "ext treats dotfile as (no ext)");
+    n = cdu_extract_ext_lower("/tmp/dir.v1/README", 18, true, ext, sizeof(ext));
+    CHECK(n == 8 && memcmp(ext, "(no ext)", 8) == 0, "ext strips dotted parent dir on root file");
+}
+
+static void test_cli_flags_and_conflicts(void) {
+    cdu_config_t cfg;
+
+    char *argv1[] = {"cdu", "-sh", "/tmp"};
+    CHECK(cdu_cli_parse(3, argv1, &cfg) == 0, "parse -sh /tmp");
+    CHECK(cfg.summarize && cfg.human && cfg.mode == CDU_MODE_DU_LINES, "-sh resolves to DU_LINES");
+    CHECK(cdu_can_use_sum_fast(&cfg), "-sh uses sum_fast");
+    cdu_config_destroy(&cfg);
+
+    char *argv2[] = {"cdu", "-L", "-P", "-H", "."};
+    CHECK(cdu_cli_parse(5, argv2, &cfg) == 0, "parse -L -P -H");
+    CHECK(cfg.symlink_mode == CDU_SYMLINK_ARGS, "last of -L/-P/-H wins");
+    cdu_config_destroy(&cfg);
+
+    char *argv3[] = {"cdu", "--json", "--top", "0", "."};
+    CHECK(cdu_cli_parse(5, argv3, &cfg) == 0, "parse --json --top 0");
+    CHECK(cfg.mode == CDU_MODE_JSON && cfg.has_top && cfg.top_n == 0, "--top 0 preserved");
+    cdu_config_destroy(&cfg);
+
+    char *argv4[] = {"cdu", "-sB1", "."};
+    CHECK(cdu_cli_parse(3, argv4, &cfg) == 0, "parse clustered -sB1");
+    CHECK(cfg.summarize && cfg.has_block_size && cfg.block_size == 1 && !cfg.apparent,
+          "-sB1 is allocated bytes block_size=1");
+    cdu_config_destroy(&cfg);
+
+    char *argv5[] = {"cdu", "-E==z", "--", "-V"};
+    CHECK(cdu_cli_parse(4, argv5, &cfg) == 0, "parse -E==z -- -V");
+    CHECK(cfg.exclude_count == 1 && strcmp(cfg.excludes[0], "=z") == 0, "-E==z strips leading =");
+    CHECK(cfg.path_count == 1 && strcmp(cfg.paths[0], "-V") == 0 && !cfg.show_version,
+          "-- passes -V as literal path");
+    cdu_config_destroy(&cfg);
+
+    char *argv6[] = {"cdu", "-S", "-s", "."};
+    CHECK(cdu_cli_parse(4, argv6, &cfg) == 0, "parse -S -s");
+    CHECK(!cdu_can_use_sum_fast(&cfg), "-S disables sum_fast");
+    cdu_config_destroy(&cfg);
+
+    char *argv7[] = {"cdu", "-k", "-d", "0", "."};
+    CHECK(cdu_cli_parse(5, argv7, &cfg) == 0, "parse -k -d 0");
+    CHECK(cdu_can_use_sum_fast(&cfg), "-d 0 du-lines uses sum_fast");
+    cdu_config_destroy(&cfg);
+
+    char *argv8[] = {"cdu", "--by-ext", "."};
+    CHECK(cdu_cli_parse(3, argv8, &cfg) == 0, "parse --by-ext");
+    CHECK(cfg.mode == CDU_MODE_BY_EXT && cfg.by_ext, "--by-ext alone selects BY_EXT mode");
+    cdu_config_destroy(&cfg);
+
+    // Mutually exclusive flag conflicts must exit 2
+    char *c_km[] = {"cdu", "-k", "-m", "."};
+    CHECK(cdu_cli_parse(4, c_km, &cfg) == 2, "-k -m conflict");
+    cdu_config_destroy(&cfg);
+
+    char *c_bk[] = {"cdu", "-b", "-k", "."};
+    CHECK(cdu_cli_parse(4, c_bk, &cfg) == 2, "-b -k conflict");
+    cdu_config_destroy(&cfg);
+
+    char *c_Bh[] = {"cdu", "-B1", "-h", "."};
+    CHECK(cdu_cli_parse(4, c_Bh, &cfg) == 2, "-B1 -h conflict");
+    cdu_config_destroy(&cfg);
+
+    char *c_sd[] = {"cdu", "-s", "-d", "1", "."};
+    CHECK(cdu_cli_parse(5, c_sd, &cfg) == 2, "-s -d 1 conflict");
+    cdu_config_destroy(&cfg);
+
+    char *c_t0[] = {"cdu", "-t", "-0", "."};
+    CHECK(cdu_cli_parse(4, c_t0, &cfg) == 2, "-t -0 rejected");
+    cdu_config_destroy(&cfg);
+
+    char *c_o2[] = {"cdu", "-o", "out.ncdu", "a", "b"};
+    CHECK(cdu_cli_parse(5, c_o2, &cfg) == 2, "-o with two roots rejected");
+    cdu_config_destroy(&cfg);
+}
+
+static void test_forest_lca_hardlinks_and_seeded_rollup(void) {
+    cdu_forest_t f;
+    cdu_forest_init(&f);
+    uint32_t root = cdu_forest_add_node(&f, CDU_NO_NODE, "root", 4, CDU_NODE_DIR);
+    f.nodes[root].flags |= CDU_NF_ROOT;
+    f.nodes[root].dev = 1;
+    f.nodes[root].ino = 100;
+    cdu_forest_add_root(&f, root);
+
+    uint32_t da = cdu_forest_add_node(&f, root, "a", 1, CDU_NODE_DIR);
+    f.nodes[da].dev = 1;
+    f.nodes[da].ino = 101;
+    uint32_t da_sub = cdu_forest_add_node(&f, da, "sub", 3, CDU_NODE_DIR);
+    f.nodes[da_sub].dev = 1;
+    f.nodes[da_sub].ino = 103;
+    uint32_t db = cdu_forest_add_node(&f, root, "b", 1, CDU_NODE_DIR);
+    f.nodes[db].dev = 1;
+    f.nodes[db].ino = 102;
+
+    // Sibling-dir hardlink (a/x and b/y -> LCA is root)
+    uint32_t f1 = cdu_forest_add_node(&f, da, "x", 1, CDU_NODE_FILE);
+    f.nodes[f1].dev = 1;
+    f.nodes[f1].ino = 500;
+    f.nodes[f1].disk_bytes = 4096;
+    f.nodes[f1].apparent_bytes = 1000;
+    f.nodes[f1].flags |= CDU_NF_HARDLINK;
+
+    uint32_t f2 = cdu_forest_add_node(&f, db, "y", 1, CDU_NODE_FILE);
+    f.nodes[f2].dev = 1;
+    f.nodes[f2].ino = 500;
+    f.nodes[f2].disk_bytes = 4096;
+    f.nodes[f2].apparent_bytes = 1000;
+    f.nodes[f2].flags |= CDU_NF_HARDLINK;
+
+    // Nested-dir hardlink (a/n1 and a/sub/n2 -> LCA is a)
+    uint32_t n1 = cdu_forest_add_node(&f, da, "n1", 2, CDU_NODE_FILE);
+    f.nodes[n1].dev = 1;
+    f.nodes[n1].ino = 600;
+    f.nodes[n1].disk_bytes = 8192;
+    f.nodes[n1].apparent_bytes = 3000;
+    f.nodes[n1].flags |= CDU_NF_HARDLINK;
+
+    uint32_t n2 = cdu_forest_add_node(&f, da_sub, "n2", 2, CDU_NODE_FILE);
+    f.nodes[n2].dev = 1;
+    f.nodes[n2].ino = 600;
+    f.nodes[n2].disk_bytes = 8192;
+    f.nodes[n2].apparent_bytes = 3000;
+    f.nodes[n2].flags |= CDU_NF_HARDLINK;
+
+    // Pre-seeded collapsed bytes on b (simulating stream_summary non-stored nlink==1 files)
+    f.nodes[db].flags |= CDU_NF_SEEDED;
+    f.nodes[db].sub_disk_bytes = 16384;
+    f.nodes[db].sub_apparent_bytes = 12000;
+    f.nodes[db].sub_files = 3;
+    f.nodes[db].sub_inodes = 3;
+
+    f.trust_hardlink_flag = true;
+    cdu_forest_finalize(&f, false);
+
+    // Sibling hardlink (4096) charged to root LCA, NOT to a or b; nested (8192) charged to a!
+    CHECK(f.nodes[da].sub_disk_bytes == 8192, "dir a charged nested hardlink, not sibling link");
+    CHECK(f.nodes[da_sub].sub_disk_bytes == 0, "dir a/sub not charged for link shared with a");
+    CHECK(f.nodes[db].sub_disk_bytes == 16384, "dir b keeps seeded bytes, not sibling hardlink");
+    CHECK(f.nodes[root].sub_disk_bytes == 4096 + 8192 + 16384, "root sums all once");
+    CHECK(f.nodes[root].sub_apparent_bytes == 1000 + 3000 + 12000, "root apparent sums all once");
+    CHECK((f.nodes[f2].flags & CDU_NF_DUP_ZERO) != 0, "second sibling link marked DUP_ZERO");
+    CHECK(f.nodes[f2].disk_bytes == 4096 && f.nodes[f2].apparent_bytes == 1000,
+          "DUP_ZERO node preserves real disk/apparent bytes for ncdu -o export");
+
+    // Re-finalize with count_links=true (no seeded bytes left since CDU_NF_SEEDED cleared)
+    cdu_forest_finalize(&f, true);
+    CHECK((f.nodes[f2].flags & CDU_NF_DUP_ZERO) == 0, "count_links clears DUP_ZERO");
+    CHECK(f.nodes[root].sub_disk_bytes == 4096 * 2 + 8192 * 2,
+          "count_links counts every hardlink name");
+    cdu_forest_destroy(&f);
+}
+
+static void test_deep_tree_and_path_builder(void) {
+    cdu_forest_t f;
+    cdu_forest_init(&f);
+    uint32_t cur = cdu_forest_add_node(&f, CDU_NO_NODE, "top", 3, CDU_NODE_DIR);
+    f.nodes[cur].flags |= CDU_NF_ROOT;
+    cdu_forest_add_root(&f, cur);
+
+    // 200 levels deep -> exceeds 128-level stack chain in cdu_forest_build_path
+    for (int i = 0; i < 200; ++i) {
+        cur = cdu_forest_add_node(&f, cur, "d", 1, CDU_NODE_DIR);
+    }
+    uint32_t leaf = cdu_forest_add_node(&f, cur, "leaf.bin", 8, CDU_NODE_FILE);
+    f.nodes[leaf].disk_bytes = 4096;
+    f.nodes[leaf].apparent_bytes = 123;
+
+    cdu_forest_finalize(&f, false);
+    CHECK(f.nodes[f.roots[0]].sub_disk_bytes == 4096, "200-deep iterative rollup exact");
+    CHECK(f.nodes[f.roots[0]].sub_dirs == 200, "200-deep subdir count exact");
+
+    cdu_buf_t pbuf;
+    cdu_buf_init(&pbuf);
+    cdu_forest_build_path(&f, leaf, &pbuf);
+    // "top" (3) + 200 * "/d" (400) + "/leaf.bin" (9) = 412
+    CHECK(pbuf.len == 412, "deep path builder length exact across heap spill");
+    CHECK(memcmp(pbuf.data, "top/d/", 6) == 0 && memcmp(pbuf.data + pbuf.len - 9, "/leaf.bin", 9) == 0,
+          "deep path builder prefix and suffix exact");
+    cdu_buf_destroy(&pbuf);
+    cdu_forest_destroy(&f);
+}
+
+int main(void) {
+    test_glob_matcher();
+    test_size_and_block_parsers();
+    test_formatters_and_ext_extract();
+    test_cli_flags_and_conflicts();
+    test_forest_lca_hardlinks_and_seeded_rollup();
+    test_deep_tree_and_path_builder();
+    printf("cdu unit tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

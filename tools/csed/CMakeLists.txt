@@ -1,0 +1,29 @@
+add_executable(csed
+    src/main.c
+    src/parse.c
+    src/regex.c
+    src/exec.c
+    src/fast.c
+)
+target_include_directories(csed PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/common
+)
+target_link_libraries(csed PRIVATE agentic_common)
+agentic_configure_target(csed NEEDS_PCRE2)
+
+add_executable(csed_tests
+    tests/test_csed.c
+    src/parse.c
+    src/regex.c
+    src/exec.c
+    src/fast.c
+)
+target_include_directories(csed_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/common
+)
+target_link_libraries(csed_tests PRIVATE agentic_common)
+agentic_configure_target(csed_tests NEEDS_PCRE2)
+
+add_test(NAME csed_unit_tests COMMAND csed_tests)

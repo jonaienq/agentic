@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""Consolidated, deduplicated, self-contained integration & conformance suite for cjq.
+
+Stdlib-only Python 3. Runs:
+  1. Full deduplicated conformance suite (tests/conformance.test: jqlang/jq jq.test,
+     onig.test, base64.test + unique behavioral tests ported from bjq's 13 test files),
+     executed with smart batching + thread-pool parallelism.
+  2. Comprehensive CLI, I/O, UTF-8 BOM, -R, --raw-output0, error-recovery & exit-code suite.
+  3. Fast-path, array-whole rollback, duplicate-key, O(n) scale & parallel NDJSON suite
+     (with optional live differential verification against jq/bjq when installed on PATH).
+"""
+
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+JQ = "/opt/homebrew/bin/jq" if os.path.exists("/opt/homebrew/bin/jq") else shutil.which("jq")
+BJQ = "/opt/homebrew/bin/bjq" if os.path.exists("/opt/homebrew/bin/bjq") else shutil.which("bjq")
+CONFORMANCE_FILE = Path(__file__).resolve().parent / "conformance.test"
+
+UTC_ENV = os.environ.copy()
+UTC_ENV["TZ"] = "UTC"
+
+# Filters matching these tokens cannot be safely wrapped inside a shared batch filter.
+UNBATCHABLE_RE = re.compile(
+    r"\b(?:input|inputs|halt|halt_error|__loc__|module|import|include|stderr|debug|env|builtins)\b"
+    r"|#|\$ENV|\$ARGS|//\s*$"
+)
+
+
+def run_cmd(bin_path, args, stdin_data="", env=None):
+    if isinstance(stdin_data, str):
+        raw = stdin_data.encode("utf-8", errors="surrogateescape")
+    else:
+        raw = stdin_data
+    p = subprocess.run(
+        [bin_path, *args],
+        input=raw,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        env=env if env is not None else UTC_ENV,
+    )
+    return (
+        p.returncode,
+        p.stdout.decode("utf-8", errors="surrogateescape"),
+        p.stderr.decode("utf-8", errors="surrogateescape"),
+    )
+
+
+def run_cmd_bytes(bin_path, args, stdin_bytes=b"", env=None):
+    p = subprocess.run(
+        [bin_path, *args],
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        env=env if env is not None else UTC_ENV,
+    )
+    return p.returncode, p.stdout, p.stderr.decode("utf-8", errors="replace")
+
+
+def norm_json(s):
+    try:
+        return ("json", json.loads(s))
+    except Exception:
+        return ("raw", s.strip())
+
+
+def parse_conformance(path):
+    lines = path.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+    tests = []
+    sec = "default"
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+        if line.startswith("# SECTION "):
+            sec = line[10:].strip()
+            i += 1
+            continue
+        if line.startswith("#"):
+            i += 1
+            continue
+        if line == "%%FAIL":
+            prog = lines[i + 1]
+            i += 2
+            while i < n and lines[i].strip() != "":
+                i += 1
+            tests.append((sec, "FAIL", prog, "null", []))
+        elif line == "%%FAIL_INP":
+            prog = lines[i + 1]
+            inp = lines[i + 2]
+            i += 3
+            while i < n and lines[i].strip() != "":
+                i += 1
+            tests.append((sec, "FAIL_INP", prog, inp, []))
+        elif line == "%%ERR":
+            prog = lines[i + 1]
+            inp = lines[i + 2]
+            i += 3
+            exp = []
+            while i < n and lines[i].strip() != "":
+                exp.append(lines[i])
+                i += 1
+            tests.append((sec, "ERR", prog, inp, exp))
+        else:
+            prog = line
+            inp = lines[i + 1]
+            i += 2
+            exp = []
+            while i < n and lines[i].strip() != "":
+                exp.append(lines[i])
+                i += 1
+            tests.append((sec, "OK", prog, inp, exp))
+    return tests
+
+
+def is_batchable(case):
+    _sec, kind, prog, inp, exp = case
+    if kind != "OK":
+        return False
+    if UNBATCHABLE_RE.search(prog):
+        return False
+    # Only batch inputs that are strict JSON scalars/containers (no NaN/Infinity/multi-doc)
+    try:
+        json.loads(inp, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    except Exception:
+        return False
+    # Check expected lines are valid JSON too (no NaN/Infinity formatting nuances in wrapper)
+    for e in exp:
+        try:
+            json.loads(e, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        except Exception:
+            return False
+    # Avoid lone surrogates in JSON batch envelope
+    if "\\ud8" in inp.lower() or "\\udc" in inp.lower() or "\\u0000" in inp.lower():
+        return False
+    return True
+
+
+def run_single_conformance(binary, case):
+    sec, kind, prog, inp, exp = case
+    if kind == "FAIL":
+        rc, out, _err = run_cmd(binary, ["-n", "--", prog], "")
+        if rc == 0:
+            return f"[{sec}] FAIL expected non-zero rc for {prog!r}, got rc=0 out={out!r}"
+        return None
+    if kind == "FAIL_INP":
+        rc, out, _err = run_cmd(binary, ["-c", "--", prog], inp + "\n")
+        if rc == 0:
+            return f"[{sec}] FAIL_INP expected non-zero rc for {prog!r} on {inp!r}, got out={out!r}"
+        return None
+    rc, raw_out, err = run_cmd(binary, ["-c", "--", prog], inp + "\n")
+    got = raw_out[:-1].split("\n") if raw_out.endswith("\n") else (raw_out.split("\n") if raw_out else [])
+    if kind == "ERR":
+        if rc != 0 and len(got) == len(exp) and all(g == w or norm_json(g) == norm_json(w) for g, w in zip(got, exp)):
+            return None
+        return f"[{sec}] ERR mismatch for {prog!r} on {inp!r}: rc={rc} got={got!r} want={exp!r} err={err!r}"
+    if rc != 0:
+        return f"[{sec}] rc={rc} for {prog!r} on {inp!r}: err={err!r}"
+    if len(got) != len(exp):
+        return f"[{sec}] count {len(got)}!={len(exp)} for {prog!r} on {inp!r}: got={got!r} want={exp!r}"
+    for g, w in zip(got, exp):
+        if g != w and norm_json(g) != norm_json(w):
+            return f"[{sec}] mismatch for {prog!r} on {inp!r}: got={g!r} want={w!r}"
+    return None
+
+
+def run_conformance_batch(binary, batch):
+    """Run a batch of OK cases in ONE cjq invocation; fall back to individual runs on any discrepancy."""
+    inp_json = "[" + ",".join(c[3] for c in batch) + "]\n"
+    filt = ",".join(f"(.[{i}] | [({c[2]})])" for i, c in enumerate(batch))
+    rc, raw_out, _err = run_cmd(binary, ["-c", "--", filt], inp_json)
+    if rc == 0:
+        got_lines = raw_out[:-1].split("\n") if raw_out.endswith("\n") else []
+        if len(got_lines) == len(batch):
+            all_ok = True
+            for line, case in zip(got_lines, batch):
+                exp = case[4]
+                want_line = "[" + ",".join(exp) + "]"
+                if line == want_line:
+                    continue
+                if norm_json(line) == norm_json(want_line):
+                    continue
+                all_ok = False
+                break
+            if all_ok:
+                return []
+    # Fallback: run each case in this batch individually to pinpoint exact failure (or syntax nuance)
+    errs = []
+    for case in batch:
+        e = run_single_conformance(binary, case)
+        if e is not None:
+            errs.append(e)
+    return errs
+
+
+def suite_conformance(binary, _tmp):
+    tests = parse_conformance(CONFORMANCE_FILE)
+    assert len(tests) > 2000, f"expected full conformance suite, got {len(tests)}"
+
+    sec_counts = {}
+    batchable = []
+    standalone = []
+    for t in tests:
+        sec_counts[t[0]] = sec_counts.get(t[0], 0) + 1
+        if is_batchable(t):
+            batchable.append(t)
+        else:
+            standalone.append(t)
+
+    batch_size = 40
+    batches = [batchable[i : i + batch_size] for i in range(0, len(batchable), batch_size)]
+
+    max_workers = min(16, (os.cpu_count() or 4) * 2)
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(run_conformance_batch, binary, b) for b in batches]
+        futs.extend(ex.submit(lambda c: [e] if (e := run_single_conformance(binary, c)) else [], c) for c in standalone)
+        for fut in concurrent.futures.as_completed(futs):
+            errors.extend(fut.result())
+
+    if errors:
+        preview = "\n  ".join(errors[:15])
+        raise AssertionError(f"{len(errors)}/{len(tests)} conformance failures:\n  {preview}")
+
+    summary = ", ".join(f"{k}={v}" for k, v in sec_counts.items())
+    return f"{len(tests)} cases ({summary}; {len(batches)} batches + {len(standalone)} standalone)"
+
+
+def suite_cli_and_io(binary, tmp):
+    d = Path(tmp) / "cli_io"
+    d.mkdir(exist_ok=True)
+    checks_list = []
+
+    def chk(name, args, inp, want_rc, want_out=None, binary_mode=False):
+        checks_list.append((name, args, inp, want_rc, want_out, binary_mode))
+
+    # Core CLI flags & argument parsing
+    chk("sort_keys", ["-cS", "."], '{"z":1,"a":2,"m":3}\n', 0, '{"a":2,"m":3,"z":1}\n')
+    chk("slurp", ["-cs", "add"], "1\n2\n3\n", 0, "6\n")
+    chk("raw_input_slurp", ["-Rsc", r'split("\n") | length'], "a\nb\nc", 0, "3\n")
+    chk("join_output", ["-j", ".[]"], '["a","b","c"]\n', 0, "abc")
+    chk("binary_short", ["-bc", "."], '{"a":1}\n', 0, '{"a":1}\n')
+    chk("binary_long", ["--binary", "-c", "."], '{"a":1}\n', 0, '{"a":1}\n')
+    chk("neg_filter_no_dd", ["-c", "-.a"], '{"a":5}\n', 0, "-5\n")
+    chk("neg_num_no_dd", ["-nc", "-1"], "", 0, "-1\n")
+    chk("ddash_filter", ["-nc", "--", "-1"], "", 0, "-1\n")
+    chk("stdin_dash", ["-c", ".", "-"], '{"a":1}\n', 0, '{"a":1}\n')
+    chk("threads_1", ["--threads", "1", "-c", ".x"], '{"x":1}\n{"x":2}\n', 0, "1\n2\n")
+
+    # Indentation flags & precedence
+    chk("indent_tab", ["--tab", "."], '{"a":1}\n', 0, '{\n\t"a": 1\n}\n')
+    chk("indent_4", ["--indent", "4", "."], '{"a":1}\n', 0, '{\n    "a": 1\n}\n')
+    chk("indent_0", ["--indent", "0", "."], '{"a":[1],"b":2}\n', 0, '{\n"a": [\n1\n],\n"b": 2\n}\n')
+    chk("indent_neg0", ["--indent", "-0", "."], "[1]\n", 0, "[\n1\n]\n")
+    chk("indent_neg1_tab", ["--indent", "-1", "."], "[1]\n", 0, "[\n\t1\n]\n")
+    chk("tab_then_indent4", ["--tab", "--indent", "4", "."], '{"a":[1]}\n', 0, '{\n    "a": [\n        1\n    ]\n}\n')
+    chk("indent4_then_tab", ["--indent", "4", "--tab", "."], '{"a":[1]}\n', 0, '{\n\t"a": [\n\t\t1\n\t]\n}\n')
+    for bad_ind in ["-", "+", "abc", "8", "-2", "", "999999999999999999999999"]:
+        chk(f"indent_bad_{bad_ind}", ["--indent", bad_ind, "."], "[1]\n", 2, "")
+    chk("unknown_flag", ["--bogus", "."], "1\n", 2, "")
+    chk("compact_eq_bad", ["--compact-output=true", "."], "1\n", 2, "")
+
+    # --arg, --argjson, --args, --jsonargs, repeated first-wins & $ARGS protection
+    chk("arg_argjson", ["-nc", "--arg", "x", "hi", "--argjson", "n", "7", "{x:$x,n:$n}"], "", 0, '{"x":"hi","n":7}\n')
+    chk("repeat_arg_first_wins", ["-nc", "[$x, $ARGS.named]", "--arg", "x", "1", "--arg", "x", "2"], "", 0, '["1",{"x":"1"}]\n')
+    chk("arg_ARGS_protected", ["-nc", "$ARGS", "--arg", "ARGS", "foo"], "", 0, '{"positional":[],"named":{"ARGS":"foo"}}\n')
+    chk("args_positional", ["-nc", "$ARGS.positional", "--args", "a", "b"], "", 0, '["a","b"]\n')
+    chk("jsonargs", ["-nc", "$ARGS.positional", "--jsonargs", "1", '{"k":2}'], "", 0, '[1,{"k":2}]\n')
+    chk("argjson_bom", ["-nc", "--argjson", "a", "\ufeff1", "$a"], "", 0, "1\n")
+
+    # --raw-output0 & NUL rejection & precedence with -j/-r
+    chk("raw_output0", ["--raw-output0", ".[]"], b'["a","b"]\n', 0, b"a\x00b\x00", binary_mode=True)
+    chk("raw_output0_with_j", ["--raw-output0", "-j", "."], b'"a" "b"\n', 0, b"a\x00b\x00", binary_mode=True)
+    chk("raw_output0_after_j", ["-j", "--raw-output0", "."], b'"a" "b"\n', 0, b"a\x00b\x00", binary_mode=True)
+    chk("raw_output0_with_r", ["--raw-output0", "-r", "."], b'"a" "b"\n', 0, b"a\x00b\x00", binary_mode=True)
+    chk("raw_output0_nul_err", ["--raw-output0", "."], b'"a\\u0000b"\n', 5, b"", binary_mode=True)
+
+    # -R raw input: keeps CR, replaces invalid UTF-8 with U+FFFD, streams across files
+    chk("R_keeps_CR", ["-Rc", "."], b"a\r\nb\r\n", 0, b'"a\\r"\n"b\\r"\n', binary_mode=True)
+    chk("R_bad_utf8", ["-Rc", "."], b"\xff\n", 0, b'"\xef\xbf\xbd"\n', binary_mode=True)
+    f1 = d / "f1.txt"
+    f2 = d / "f2.txt"
+    f1.write_text("a\nb")
+    f2.write_text("c\nd\n")
+    chk("R_across_files", ["-Rc", ".", str(f1), str(f2)], "", 0, '"a"\n"bc"\n"d"\n')
+    chk("Rs_across_files", ["-Rsc", ".", str(f1), str(f2)], "", 0, '"a\\nbc\\nd\\n"\n')
+
+    # -f, --slurpfile, --rawfile, and UTF-8 BOM handling
+    flt = d / "filter.jq"
+    flt.write_text("{x: .a, s: ($sf | add), r: $rf}")
+    sf = d / "nums.json"
+    sf.write_text("10\n20\n")
+    rf = d / "raw.txt"
+    rf.write_text("rawdata")
+    chk("file_flags", ["-c", "-f", str(flt), "--slurpfile", "sf", str(sf), "--rawfile", "rf", str(rf)], '{"a":5}\n', 0, '{"x":5,"s":30,"r":"rawdata"}\n')
+    chk("f_empty_path", ["-f", ""], "1\n", 2, "")
+
+    bom_one = d / "bom_one.json"
+    bom_empty = d / "bom_empty.json"
+    bom_two = d / "bom_two.json"
+    empty_f = d / "empty.json"
+    bom_one.write_bytes(b'\xef\xbb\xbf{"a":1}\n')
+    bom_empty.write_bytes(b"\xef\xbb\xbf")
+    bom_two.write_bytes(b"\xef\xbb\xbf1\n\xef\xbb\xbf2\n")
+    empty_f.write_text("")
+    chk("bom_stdin", ["-c", "."], b'\xef\xbb\xbf{"a":1}\n', 0, b'{"a":1}\n', binary_mode=True)
+    chk("bom_only", ["-c", "."], b"\xef\xbb\xbf", 0, b"", binary_mode=True)
+    chk("bom_mid_err", ["-c", "."], b'{"a":1} \xef\xbb\xbf{"b":2}\n', 5, b'{"a":1}\n', binary_mode=True)
+    chk("bom_raw_kept", ["-Rc", "."], b"\xef\xbb\xbfa", 0, b'"\xef\xbb\xbfa"\n', binary_mode=True)
+    chk("bom_second_file", ["-c", ".", str(empty_f), str(bom_one)], "", 0, '{"a":1}\n')
+    chk("bom_slurpfile", ["-nc", "--slurpfile", "a", str(bom_one), "$a"], "", 0, '[{"a":1}]\n')
+    chk("bom_slurpfile_empty", ["-nc", "--slurpfile", "a", str(bom_empty), "$a"], "", 0, "[]\n")
+    chk("bom_slurpfile_two", ["-nc", "--slurpfile", "a", str(bom_two), "$a"], "", 2, "")
+    chk("bom_rawfile_kept", ["-nc", "--rawfile", "a", str(bom_one), "$a"], b"", 0, b'"\xef\xbb\xbf{\\"a\\":1}\\n"\n', binary_mode=True)
+
+    # Multi-doc error recovery, -e witness, multi-file missing continue, streaming flush
+    chk("multi_doc_recover", ["-c", ".[]"], '1 2 {"a":3}\n', 0, "3\n")
+    chk("multi_doc_last_err", ["-c", ".[]"], '{"a":3} 1\n', 5, "3\n")
+    chk("multi_doc_err_then_empty_e", ["-ce", ".[]"], "1 []\n", 4, "")
+    chk("multi_doc_fast_clears_err", ["-c", ".a"], '1\n{"a":3}\n', 0, "3\n")
+    chk("fault_keeps_prior_stdout", ["-n", "1, (1/0)"], "", 5, "1\n")
+    chk("fault_forgets_e_witness", ["-ce", "if .==1 then 1, (1/0) else empty end"], "1\n2\n", 4, "1\n")
+    chk("fault_restores_e_witness", ["-ce", "if .==1 then 1, (1/0) else 2 end"], "1\n2\n", 0, "1\n2\n")
+    chk("err_payload_no_leak", ["-c", 'if . == 1 then error({"a":1}) else try (1/0) catch type end'], "1\nnull\n", 0, '"string"\n')
+
+    ok_file = d / "ok.json"
+    ok_file.write_text('{"a":1}\n')
+    bad_ndjson = d / "bad.ndjson"
+    bad_ndjson.write_text('{"a":1}\nNOTJSON\n{"a":4}\n')
+    chk("missing_file_continues", ["-c", ".a", str(d / "missing.json"), str(ok_file)], "", 2, "1\n")
+    chk("ndjson_flush_before_err", ["-c", ".a", str(bad_ndjson)], "", 5, "1\n")
+    chk("ndjson_id_flush_before_err", ["-c", ".", str(bad_ndjson)], "", 5, '{"a":1}\n')
+    chk("slurp_withholds_on_err", ["-sc", "map(.a)"], '{"a":1}\nNOTJSON\n', 5, "")
+
+    # 0x7F DEL escaping on both fast path & general path
+    chk("del_0x7f_json", ["-c", "."], b'"\x7f"\n', 0, b'"\\u007f"\n', binary_mode=True)
+    chk("del_0x7f_raw", ["-r", "."], b'"\x7f"\n', 0, b"\x7f\n", binary_mode=True)
+
+    # Exit status codes, --version/--help ordering, strict @base64d
+    chk("exit_e_true", ["-e", "."], "true\n", 0)
+    chk("exit_e_false", ["-e", "."], "false\n", 1)
+    chk("exit_e_null", ["-e", "."], "null\n", 1)
+    chk("exit_e_empty", ["-e", "empty"], "1\n", 4)
+    chk("compile_err", ["[unclosed"], "null\n", 3)
+    chk("parse_err", ["."], "{invalid", 5)
+    chk("version", ["--version"], "", 0)
+    chk("help", ["--help"], "", 0)
+    chk("ver_then_bad_arg", ["--version", "--argjson", "x", "{"], "", 0)
+    chk("bad_arg_then_ver", ["--argjson", "x", "{", "--version"], "", 2, "")
+    chk("dup_arg_then_ver", ["--arg", "x", "1", "--argjson", "x", "{", "--version"], "", 0)
+    for bad_b64 in ['"a=bc"', '"ab cd"', '"a"', '"ab$c"']:
+        chk(f"bad_b64_{bad_b64}", ["-c", "@base64d"], bad_b64 + "\n", 5)
+
+    def run_cli_one(item):
+        name, args, inp, want_rc, want_out, binary_mode = item
+        if binary_mode:
+            rc, out, err = run_cmd_bytes(binary, args, inp)
+        else:
+            rc, out, err = run_cmd(binary, args, inp)
+        if rc != want_rc:
+            return f"{name}: rc={rc} != {want_rc}, err={err!r}"
+        if want_out is not None and out != want_out:
+            return f"{name}: got={out!r} != want={want_out!r}"
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        errs = [e for e in ex.map(run_cli_one, checks_list) if e is not None]
+    if errs:
+        raise AssertionError("\n  ".join(errs[:10]))
+
+    return f"{len(checks_list)} CLI/IO/BOM/recovery checks"
+
+
+def suite_fast_paths_and_parallel(binary, tmp):
+    d = Path(tmp) / "fast"
+    d.mkdir(exist_ok=True)
+    checks = 0
+
+    # 1. Fast-array rollback, duplicate keys, escaped duplicate keys, wide objects (from bjq fast_array_whole_tests)
+    late = d / "late.json"
+    late.write_text('{"items":[{"name":"item00001"},{"name":{"a":1}},{"name":"line\\ntwo"},{}]}')
+    rc, out, err = run_cmd(binary, ["-r", ".items[].name", str(late)])
+    assert rc == 0 and err == "" and out == 'item00001\n{\n  "a": 1\n}\nline\ntwo\nnull\n', f"late rollback: {rc} {out!r} {err!r}"
+    checks += 1
+
+    bad_arr = d / "bad_arr.json"
+    bad_arr.write_text('{"items":[{"name":"item00001"},;]}')
+    rc, out, _ = run_cmd(binary, ["-r", ".items[].name", str(bad_arr)])
+    assert rc != 0 and out == "", f"bad_arr rollback: rc={rc} out={out!r}"
+    checks += 1
+
+    nd_bom = d / "nd_bom.json"
+    nd_bom.write_bytes(b'\xef\xbb\xbf{"items":[{"name":"p"}]}\n{"items":[{"name":"q"}]}\n')
+    rc, out, err = run_cmd(binary, ["-r", ".items[].name", str(nd_bom)])
+    assert rc == 0 and err == "" and out == "p\nq\n"
+    checks += 1
+
+    kl_esc = d / "kl_esc.json"
+    kl_esc.write_text('{"a\\u0062":1,"ab":2}\n')
+    rc, out, _ = run_cmd(binary, ["keys_unsorted | length", str(kl_esc)])
+    assert rc == 0 and out == "1\n"
+    checks += 1
+
+    pretty_nd = d / "pretty_nd.jsonl"
+    pretty_nd.write_text('{"a":1}\n{"a\\u0062":1,"ab":2}\n{"ab":1,"a\\u0062":2}\n')
+    rc, out, _ = run_cmd(binary, [".", str(pretty_nd)])
+    assert rc == 0 and out == '{\n  "a": 1\n}\n{\n  "ab": 2\n}\n{\n  "ab": 2\n}\n'
+    checks += 1
+
+    map_dup = d / "map_dup.json"
+    map_dup.write_text('[{"id":1,"score":60,"id":9}]\n')
+    rc, out, _ = run_cmd(binary, ["-c", "[.[] | {id, score}]", str(map_dup)])
+    assert rc == 0 and out == '[{"id":9,"score":60}]\n'
+    checks += 1
+
+    # 33-key & 65-key wide objects with duplicate collapse and -cS
+    wide33 = "{" + ",".join(f'"prefix00_{32-i:02d}":1' for i in range(33)) + ',"prefix00_17":2}'
+    rc, out, _ = run_cmd(binary, ["-c", "length"], wide33 + "\n")
+    assert rc == 0 and out == "33\n"
+    checks += 1
+
+    wide65 = "{" + ",".join(f'"k{64-i:02d}":{64-i}' for i in range(65)) + "}"
+    rc, out, _ = run_cmd(binary, ["-cS", "."], wide65 + "\n")
+    assert rc == 0 and out.startswith('{"k00":0,"k01":1,') and out.endswith(',"k64":64}\n')
+    checks += 1
+
+    # 2. O(n) update, iterative until, and lazy first() short-circuiting
+    perf_cases = [
+        ("on_update_arr", ["-nc", "[range(0; 10000)] | .[] |= . + 1 | .[0] + .[9999]"], "", "10001\n"),
+        ("iter_until", ["-nc", "0 | until(. == 5000; . + 1)"], "", "5000\n"),
+        ("lazy_pow", ["-nc", "first(pow(2; repeat(3)))"], "", "8\n"),
+        ("lazy_obj", ["-nc", "first({x: repeat(1)})"], "", '{"x":1}\n'),
+        ("lazy_path", ["-nc", "first(path(.[range(1000000000)]))"], "[]\n", "[0]\n"),
+    ]
+    for name, args, inp, want in perf_cases:
+        rc, out, err = run_cmd(binary, args, inp)
+        assert rc == 0 and out == want, f"{name}: rc={rc} out={out!r} err={err!r}"
+        checks += 1
+
+    # 3. > 3 MiB NDJSON & 12,000-element JSON array (verifies parallel order + SIMD fast paths + live differential parity)
+    ndjson = d / "big.ndjson"
+    arr = d / "big_arr.json"
+    n_rows = 24000
+    with open(ndjson, "w") as f:
+        for i in range(n_rows):
+            st = "error" if i % 7 == 0 else "ok"
+            f.write(
+                f'{{"id":{i},"status":"{st}","user":{{"name":"user_{i}","role":"r{i%5}"}},'
+                f'"metrics":{{"latency_ms":{(i*37)%200}}},"pad":"xxxxxxxxxxxxxxxxxxxxxxxx"}}\n'
+            )
+
+    with open(arr, "w") as f:
+        f.write("[\n")
+        for i in range(12000):
+            st = "error" if i % 7 == 0 else "ok"
+            comma = "," if i < 11999 else ""
+            f.write(f'{{"id":{i},"status":"{st}","user":{{"name":"u{i}"}},"v":"a\\"b\\\\c"}}{comma}\n')
+        f.write("]\n")
+
+    err_count = (12000 + 6) // 7
+    err_sum = sum(i for i in range(12000) if i % 7 == 0)
+
+    workloads = [
+        ("ndjson_proj", ["-r", ".user.name", str(ndjson)]),
+        ("ndjson_select", ["-r", 'select(.status == "error") | .user.name', str(ndjson)]),
+        ("ndjson_vm_parallel", ["-c", "{id:.id, u:.user.name, slow:(.metrics.latency_ms>50)}", str(ndjson)]),
+        ("arr_length_simd", ["-c", "length", str(arr)]),
+        ("arr_select_proj", ["-r", '.[] | select(.status == "error") | .user.name', str(arr)]),
+        ("arr_map_select_add", ["-c", 'map(select(.status == "error") | .id) | add', str(arr)]),
+    ]
+    def run_workload(item):
+        name, args = item
+        rc, out, err = run_cmd(binary, args)
+        if rc != 0:
+            return f"{name}: rc={rc}, err={err!r}"
+        if name == "arr_length_simd":
+            if out != "12000\n":
+                return f"{name}: got {out!r}"
+        elif name == "arr_map_select_add":
+            if out != f"{err_sum}\n":
+                return f"{name}: got {out!r} != {err_sum}"
+        elif name == "arr_select_proj":
+            lines = out.splitlines()
+            if len(lines) != err_count or lines[0] != "u0" or lines[-1] != f"u{(err_count-1)*7}":
+                return f"{name}: bad output len={len(lines)}"
+        elif name == "ndjson_proj":
+            lines = out.splitlines()
+            if len(lines) != n_rows or lines[0] != "user_0" or lines[-1] != f"user_{n_rows-1}":
+                return f"{name}: bad output len={len(lines)}"
+        elif name == "ndjson_select":
+            lines = out.splitlines()
+            if len(lines) != (n_rows + 6) // 7 or lines[0] != "user_0":
+                return f"{name}: bad output len={len(lines)}"
+        elif name == "ndjson_vm_parallel":
+            lines = out.splitlines()
+            if len(lines) != n_rows or lines[0] != '{"id":0,"u":"user_0","slow":false}':
+                return f"{name}: bad output len={len(lines)}"
+        # Live differential check against jq (and bjq) when installed on PATH
+        if JQ:
+            rc2, out2, err2 = run_cmd(JQ, args)
+            if rc2 != 0 or out != out2:
+                return f"{name} vs jq mismatch! rc2={rc2} err2={err2!r}"
+        if BJQ and name in ("ndjson_proj", "ndjson_select", "arr_length_simd"):
+            rc3, out3, err3 = run_cmd(BJQ, args)
+            if rc3 != 0 or out != out3:
+                return f"{name} vs bjq mismatch! rc3={rc3} err3={err3!r}"
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(workloads)) as ex:
+        werrs = [e for e in ex.map(run_workload, workloads) if e is not None]
+    if werrs:
+        raise AssertionError("\n  ".join(werrs))
+    checks += len(workloads)
+
+    # 4. FAST_STEP_OBJ_PROJ + 256 KiB single-threaded streaming NDJSON edge-case suite
+    proj_cases = [
+        ("proj_shorthand", ["-c", "{id, level, ms}"],
+         '{"id":1,"level":"info","status":200,"ms":12}\n',
+         '{"id":1,"level":"info","ms":12}\n'),
+        ("proj_dup_keys", ["-c", "{id, level, ms}"],
+         '{"id":1,"level":"info","ms":5,"id":9,"level":"err","ms":99}\n',
+         '{"id":9,"level":"err","ms":99}\n'),
+        ("proj_dup_escaped_keys", ["-c", "{id, level, ms}"],
+         '{"id":1,"\\u0069d":42,"l\\u0065vel":"warn","ms":7}\n',
+         '{"id":42,"level":"warn","ms":7}\n'),
+        ("proj_missing_null", ["-c", "{id, missing, nested: .user.missing}"],
+         '{"id":3,"user":{"name":"a"}}\n',
+         '{"id":3,"missing":null,"nested":null}\n'),
+        ("proj_nested_and_lit", ["-c", '{id: .id, u: .user.name, t0: .tags[0], tag: "ok", n: 42}'],
+         '{"id":5,"user":{"name":"bob"},"tags":["x","y"]}\n',
+         '{"id":5,"u":"bob","t0":"x","tag":"ok","n":42}\n'),
+        ("proj_sort_keys_S", ["-cS", "{ms, level, id, meta}"],
+         '{"id":1,"level":"ok","ms":3,"meta":{"z":1,"a":2}}\n',
+         '{"id":1,"level":"ok","meta":{"a":2,"z":1},"ms":3}\n'),
+        ("proj_del_and_escapes", ["-c", "{a, b, c}"],
+         '{"a":"hi\x7fdel","b":"a\\u0062c","c":"line1\\n\\"q\\""}\n',
+         '{"a":"hi\\u007fdel","b":"abc","c":"line1\\n\\"q\\""}\n'),
+        ("proj_select_filter", ["-c", "select(.status >= 400) | {id, level, ms}"],
+         '{"id":1,"status":200,"level":"info","ms":1}\n'
+         '{"id":2,"status":404,"level":"warn","ms":8}\n'
+         '{"id":3,"status":500,"level":"error","ms":99,"status":200}\n'
+         '{"id":4,"status":200,"level":"error","ms":15,"status":503}\n',
+         '{"id":2,"level":"warn","ms":8}\n{"id":4,"level":"error","ms":15}\n'),
+        ("proj_null_input", ["-c", "{id, level}"],
+         'null\n',
+         '{"id":null,"level":null}\n'),
+        ("proj_arr_iter", ["-c", '.[] | select(.status >= 400) | {id, u: .user.name}'],
+         '[{"id":1,"status":200,"user":{"name":"a"}},{"id":2,"status":500,"user":{"name":"b"}}]\n',
+         '{"id":2,"u":"b"}\n'),
+    ]
+    for name, args, inp, want in proj_cases:
+        rc, out, err = run_cmd(binary, args, inp)
+        assert rc == 0 and out == want, f"{name}: rc={rc} out={out!r} want={want!r} err={err!r}"
+        checks += 1
+
+    # Malformed JSON & non-object error fallback on FAST_STEP_OBJ_PROJ
+    for name, args, inp in [
+        ("proj_bad_semi", ["-c", "{id, level}"], '{"id":1,"level":"a",;}\n'),
+        ("proj_bad_trailing_comma", ["-c", "{id, level}"], '{"id":1,"level":"a",}\n'),
+        ("proj_bad_non_obj", ["-c", "{id, level}"], '123\n'),
+        ("proj_bad_long_semi", ["-c", "select(.status >= 400) | {id, level, ms}"],
+         '{"id":1,"status":500,"level":"error","ms":10,"pad":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",;}\n'),
+    ]:
+        rc, out, _ = run_cmd(binary, args, inp)
+        assert rc != 0 and out == "", f"{name}: expected error with empty stdout, got rc={rc} out={out!r}"
+        checks += 1
+
+    # Streaming > 256 KiB NDJSON with --threads 1 (BOM + multi-chunk carry + huge >256 KiB single line)
+    stream_nd = d / "stream_1t.ndjson"
+    with open(stream_nd, "wb") as f:
+        f.write(b"\xef\xbb\xbf")
+        for i in range(4000):
+            st = 500 if i % 10 == 0 else 200
+            f.write(
+                f'{{"id":{i},"level":"lvl_{i%3}","status":{st},"ms":{i%97},'
+                f'"user":{{"name":"usr_{i}"}},"pad":"pppppppppppppppppppppppppppppp"}}\n'.encode()
+            )
+    rc, out1, err1 = run_cmd(binary, ["--threads", "1", "-c", "select(.status >= 400) | {id, level, ms}", str(stream_nd)])
+    assert rc == 0 and err1 == "", f"stream_1t_proj: rc={rc} err={err1!r}"
+    lines = out1.splitlines()
+    assert len(lines) == 400 and lines[0] == '{"id":0,"level":"lvl_0","ms":0}' and lines[-1] == '{"id":3990,"level":"lvl_0","ms":13}'
+    checks += 1
+
+    rc, out2, err2 = run_cmd(binary, ["--threads", "1", "-r", "select(.status == 500) | .user.name", str(stream_nd)])
+    assert rc == 0 and err2 == "", f"stream_1t_sel: rc={rc} err={err2!r}"
+    lines2 = out2.splitlines()
+    assert len(lines2) == 400 and lines2[0] == "usr_0" and lines2[-1] == "usr_3990"
+    checks += 1
+
+    # Single NDJSON line > 256 KiB (verifies dynamic streaming chunk growth)
+    big_line = d / "big_line.ndjson"
+    big_pad = "x" * 300_000
+    big_line.write_text(f'{{"id":1,"pad":"{big_pad}","level":"giant","ms":7}}\n{{"id":2,"level":"small","ms":9}}\n')
+    rc, out3, err3 = run_cmd(binary, ["--threads", "1", "-c", "{id, level, ms}", str(big_line)])
+    assert rc == 0 and err3 == "" and out3 == '{"id":1,"level":"giant","ms":7}\n{"id":2,"level":"small","ms":9}\n', f"big_line: {rc} {out3!r} {err3!r}"
+    checks += 1
+
+    return f"{checks} fast-path/rollback/scale/parallel checks"
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: test_integration.py <cjq-binary>", file=sys.stderr)
+        return 2
+    binary = os.path.abspath(sys.argv[1])
+    suites = [
+        ("conformance", suite_conformance),
+        ("cli_and_io", suite_cli_and_io),
+        ("fast_paths_and_parallel", suite_fast_paths_and_parallel),
+    ]
+    t_start = time.monotonic()
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="cjq_int_") as tmp:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(suites)) as ex:
+            futs = {ex.submit(fn, binary, tmp): name for name, fn in suites}
+            for fut in concurrent.futures.as_completed(futs):
+                name = futs[fut]
+                try:
+                    detail = fut.result()
+                    print(f"[PASS] {name}: {detail}")
+                except Exception as exc:
+                    print(f"[FAIL] {name}: {exc}", file=sys.stderr)
+                    failures.append((name, exc))
+    elapsed = time.monotonic() - t_start
+    if failures:
+        print(f"cjq integration tests: {len(suites)-len(failures)}/{len(suites)} passed in {elapsed:.2f}s", file=sys.stderr)
+        return 1
+    print(f"cjq integration tests: {len(suites)}/{len(suites)} suites passed in {elapsed:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

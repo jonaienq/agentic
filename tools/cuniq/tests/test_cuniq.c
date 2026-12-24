@@ -1,0 +1,545 @@
+#include "cuniq.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (cond) {                                                                                \
+            g_pass++;                                                                              \
+        } else {                                                                                   \
+            g_fail++;                                                                              \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                        \
+        }                                                                                          \
+    } while (0)
+
+// Run cuniq_run_fd via a regular file (exercises mmap zero-copy path)
+static int run_mmap(const cuniq_cfg_t *cfg, const char *input, size_t in_len, ag_buf_t *out) {
+    char in_tmpl[] = "/tmp/cuniq_in_XXXXXX";
+    char out_tmpl[] = "/tmp/cuniq_out_XXXXXX";
+    int in_fd = mkstemp(in_tmpl);
+    if (in_fd < 0) {
+        return -1;
+    }
+    unlink(in_tmpl);
+    int out_fd = mkstemp(out_tmpl);
+    if (out_fd < 0) {
+        close(in_fd);
+        return -1;
+    }
+    unlink(out_tmpl);
+
+    if (in_len > 0u && !ag_write_all_fd(in_fd, input, in_len)) {
+        close(in_fd);
+        close(out_fd);
+        return -1;
+    }
+    lseek(in_fd, 0, SEEK_SET);
+
+    int rc = cuniq_run_fd(cfg, in_fd, out_fd);
+    lseek(out_fd, 0, SEEK_SET);
+    (void)ag_read_all_fd(out_fd, out);
+    close(in_fd);
+    close(out_fd);
+    return rc;
+}
+
+// Run cuniq_run_fd via a real POSIX pipe (exercises 256 KiB streaming ring-buffer path)
+static int run_pipe(const cuniq_cfg_t *cfg, const char *input, size_t in_len, ag_buf_t *out) {
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return -1;
+    }
+    char out_tmpl[] = "/tmp/cuniq_pout_XXXXXX";
+    int out_fd = mkstemp(out_tmpl);
+    if (out_fd < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    unlink(out_tmpl);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        close(out_fd);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        close(out_fd);
+        if (in_len > 0u) {
+            (void)ag_write_all_fd(pfd[1], input, in_len);
+        }
+        close(pfd[1]);
+        _exit(0);
+    }
+
+    close(pfd[1]);
+    int rc = cuniq_run_fd(cfg, pfd[0], out_fd);
+    close(pfd[0]);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+
+    lseek(out_fd, 0, SEEK_SET);
+    (void)ag_read_all_fd(out_fd, out);
+    close(out_fd);
+    return rc;
+}
+
+static void check_both(const cuniq_cfg_t *cfg, const char *in, size_t in_len, const char *exp,
+                       size_t exp_len) {
+    ag_buf_t out_m;
+    ag_buf_t out_p;
+    ag_buf_init(&out_m);
+    ag_buf_init(&out_p);
+
+    int rc_m = run_mmap(cfg, in, in_len, &out_m);
+    int rc_p = run_pipe(cfg, in, in_len, &out_p);
+
+    CHECK(rc_m == 0);
+    CHECK(rc_p == 0);
+    CHECK(out_m.len == exp_len);
+    CHECK(out_p.len == exp_len);
+    if (exp_len > 0u && out_m.len == exp_len) {
+        CHECK(memcmp(out_m.data, exp, exp_len) == 0);
+    }
+    if (exp_len > 0u && out_p.len == exp_len) {
+        CHECK(memcmp(out_p.data, exp, exp_len) == 0);
+    }
+
+    ag_buf_destroy(&out_m);
+    ag_buf_destroy(&out_p);
+}
+
+static void check_both_str(const cuniq_cfg_t *cfg, const char *in, const char *exp) {
+    check_both(cfg, in, strlen(in), exp, strlen(exp));
+}
+
+static void test_simd_icase_and_hash(void) {
+    // Exhaustive single-byte ASCII case folding verification across all 256x256 pairs
+    for (int a = 0; a < 256; ++a) {
+        char ca = (char)a;
+        int la = (a >= 'A' && a <= 'Z') ? (a + 32) : a;
+        for (int b = 0; b < 256; ++b) {
+            char cb = (char)b;
+            int lb = (b >= 'A' && b <= 'Z') ? (b + 32) : b;
+            bool expected = (la == lb);
+            if (cuniq_eq_icase(&ca, &cb, 1u) != expected) {
+                g_fail++;
+                fprintf(stderr, "FAIL icase pair (%d, %d)\n", a, b);
+                return;
+            }
+        }
+    }
+    g_pass++;
+
+    // Multi-length icase equality (tests scalar, 8B SWAR, 16B NEON/SSE2, 32B AVX2)
+    char buf_up[128];
+    char buf_lo[128];
+    for (size_t i = 0; i < sizeof(buf_up); ++i) {
+        if ((i % 3u) == 0u) {
+            buf_up[i] = (char)('A' + (i % 26u));
+            buf_lo[i] = (char)('a' + (i % 26u));
+        } else if ((i % 3u) == 1u) {
+            buf_up[i] = (char)('0' + (i % 10u));
+            buf_lo[i] = buf_up[i];
+        } else {
+            buf_up[i] = (char)(0x80u + (i % 64u)); // high bytes must not fold
+            buf_lo[i] = buf_up[i];
+        }
+    }
+    for (size_t len = 0; len <= sizeof(buf_up); ++len) {
+        CHECK(cuniq_eq_icase(buf_up, buf_lo, len));
+        CHECK(cuniq_hash_bytes_icase(buf_up, len) == cuniq_hash_bytes(buf_lo, len));
+        CHECK(cuniq_hash_bytes_icase(buf_lo, len) == cuniq_hash_bytes(buf_lo, len));
+    }
+
+    // Mismatch at every position in a 65-byte buffer
+    for (size_t pos = 0; pos < 65u; ++pos) {
+        char mod[65];
+        memcpy(mod, buf_lo, 65u);
+        mod[pos] = (char)(mod[pos] ^ 0x01); // flip bit 0 -> guaranteed different even under icase
+        CHECK(!cuniq_eq_icase(buf_up, mod, 65u));
+    }
+
+    // Delimiter search at every position 0..70
+    char scan[72];
+    memset(scan, 'x', sizeof(scan));
+    CHECK(cuniq_find_delim(scan, scan + sizeof(scan), (uint8_t)'\n') == nullptr);
+    for (size_t pos = 0; pos < sizeof(scan); ++pos) {
+        scan[pos] = '\n';
+        const char *found = cuniq_find_delim(scan, scan + sizeof(scan), (uint8_t)'\n');
+        CHECK(found == scan + pos);
+        scan[pos] = '\0';
+        found = cuniq_find_delim(scan, scan + sizeof(scan), 0u);
+        CHECK(found == scan + pos);
+        scan[pos] = 'x';
+    }
+}
+
+static void test_fmt_count(void) {
+    static const uint64_t vals[] = {
+        0ULL,       1ULL,        9ULL,         10ULL,       99ULL,        100ULL,
+        999999ULL,  1000000ULL,  9999999ULL,   10000000ULL, 999999999ULL, UINT64_MAX,
+    };
+    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
+        char got[24];
+        char exp[32];
+        size_t glen = cuniq_fmt_count(got, vals[i]);
+        int elen = snprintf(exp, sizeof(exp), "%7llu ", (unsigned long long)vals[i]);
+        CHECK(elen > 0 && glen == (size_t)elen);
+        CHECK(memcmp(got, exp, glen) == 0);
+    }
+}
+
+static void test_adjacent_basic(void) {
+    cuniq_cfg_t cfg;
+
+    // Default dedup
+    cuniq_cfg_init(&cfg);
+    check_both_str(&cfg, "a\na\nb\nc\nc\nc\na\n", "a\nb\nc\na\n");
+
+    // Empty input & single empty line & multiple empty lines
+    check_both_str(&cfg, "", "");
+    check_both_str(&cfg, "\n", "\n");
+    check_both_str(&cfg, "\n\n\n", "\n");
+
+    // Missing final newline (unique and duplicate last line)
+    check_both_str(&cfg, "a\na\nb", "a\nb\n");
+    check_both_str(&cfg, "a\na", "a\n");
+    check_both_str(&cfg, "solo", "solo\n");
+
+    // -c / --count
+    cuniq_cfg_init(&cfg);
+    cfg.count = true;
+    check_both_str(&cfg, "a\na\nb\nc\nc\nc\n",
+                   "      2 a\n"
+                   "      1 b\n"
+                   "      3 c\n");
+    check_both_str(&cfg, "a\na\nb",
+                   "      2 a\n"
+                   "      1 b\n");
+
+    // -d / --repeated
+    cuniq_cfg_init(&cfg);
+    cfg.repeated = true;
+    check_both_str(&cfg, "a\na\nb\nc\nc\n", "a\nc\n");
+
+    // -c -d
+    cfg.count = true;
+    check_both_str(&cfg, "a\na\nb\nc\nc\n",
+                   "      2 a\n"
+                   "      2 c\n");
+
+    // -u / --unique
+    cuniq_cfg_init(&cfg);
+    cfg.unique = true;
+    check_both_str(&cfg, "a\na\nb\nc\nc\nd\n", "b\nd\n");
+
+    // -d -u (emits nothing)
+    cuniq_cfg_init(&cfg);
+    cfg.repeated = true;
+    cfg.unique = true;
+    check_both_str(&cfg, "a\na\nb\n", "");
+}
+
+static void test_all_repeated_and_icase(void) {
+    cuniq_cfg_t cfg;
+
+    // -D (none)
+    cuniq_cfg_init(&cfg);
+    cfg.all_repeated = true;
+    cfg.all_dup_mode = CUNIQ_ALL_DUP_NONE;
+    check_both_str(&cfg, "a\na\nb\nc\nc\nc\nd\n", "a\na\nc\nc\nc\n");
+
+    // --all-repeated=prepend
+    cfg.all_dup_mode = CUNIQ_ALL_DUP_PREPEND;
+    check_both_str(&cfg, "a\na\nb\nc\nc\n", "\na\na\n\nc\nc\n");
+    check_both_str(&cfg, "a\nb\nc\n", "");
+
+    // --all-repeated=separate
+    cfg.all_dup_mode = CUNIQ_ALL_DUP_SEPARATE;
+    check_both_str(&cfg, "a\na\nb\nc\nc\nd\nd\n", "a\na\n\nc\nc\n\nd\nd\n");
+    check_both_str(&cfg, "a\nb\nc\n", "");
+
+    // -D -u (GNU uniq semantics: omit first line of each duplicate group)
+    cuniq_cfg_init(&cfg);
+    cfg.all_repeated = true;
+    cfg.unique = true;
+    check_both_str(&cfg, "a\na\nb\nc\nc\nc\n", "a\nc\nc\n");
+
+    // -i / --ignore-case (first-seen casing preserved)
+    cuniq_cfg_init(&cfg);
+    cfg.ignore_case = true;
+    check_both_str(&cfg, "Foo\nfoo\nFOO\nbar\nBAR\n", "Foo\nbar\n");
+
+    // -i -D preserves each original line's casing
+    cfg.all_repeated = true;
+    check_both_str(&cfg, "Foo\nfoo\nFOO\nbar\n", "Foo\nfoo\nFOO\n");
+}
+
+static void test_fields_chars_zero(void) {
+    cuniq_cfg_t cfg;
+
+    // -f 1 (skip first blank-delimited field; leading blanks belong to first field)
+    cuniq_cfg_init(&cfg);
+    cfg.skip_fields = 1u;
+    check_both_str(&cfg, "  a foo\n\t\tb foo\nc bar\n", "  a foo\nc bar\n");
+    // Blanks after skipped field are preserved for comparison
+    check_both_str(&cfg, "a  x\nb x\n", "a  x\nb x\n");
+    // Blank-only lines collapse to empty key
+    check_both_str(&cfg, "   \n\t\n", "   \n");
+
+    // -f 1 -s 3
+    cuniq_cfg_init(&cfg);
+    cfg.skip_fields = 1u;
+    cfg.skip_chars = 3u;
+    check_both_str(&cfg, "f1 xxfoo\nf2 yyfoo\nf3 zzbar\n", "f1 xxfoo\nf3 zzbar\n");
+
+    // -w 3
+    cuniq_cfg_init(&cfg);
+    cfg.has_check_chars = true;
+    cfg.check_chars = 3u;
+    check_both_str(&cfg, "abc1\nabc2\nabd1\n", "abc1\nabd1\n");
+
+    // -w 0 compares 0 chars => all lines equal
+    cuniq_cfg_init(&cfg);
+    cfg.has_check_chars = true;
+    cfg.check_chars = 0u;
+    cfg.count = true;
+    check_both_str(&cfg, "abc\ndef\nghi\n", "      3 abc\n");
+
+    // -z (NUL-terminated records with embedded newlines)
+    cuniq_cfg_init(&cfg);
+    cfg.zero_terminated = true;
+    cfg.count = true;
+    static const char z_in[] = "a\nb\0a\nb\0c\0";
+    static const char z_exp[] = "      2 a\nb\0      1 c\0";
+    check_both(&cfg, z_in, sizeof(z_in) - 1u, z_exp, sizeof(z_exp) - 1u);
+
+    // -z --all-repeated=separate
+    cuniq_cfg_init(&cfg);
+    cfg.zero_terminated = true;
+    cfg.all_repeated = true;
+    cfg.all_dup_mode = CUNIQ_ALL_DUP_SEPARATE;
+    static const char zd_in[] = "a\0a\0b\0c\0c\0";
+    static const char zd_exp[] = "a\0a\0\0c\0c\0";
+    check_both(&cfg, zd_in, sizeof(zd_in) - 1u, zd_exp, sizeof(zd_exp) - 1u);
+}
+
+static void test_unsorted_and_top(void) {
+    cuniq_cfg_t cfg;
+
+    // -U pure streaming order-preserving dedup
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    check_both_str(&cfg, "b\na\nb\nc\na\nd\nb\n", "b\na\nc\nd\n");
+
+    // -U -c order-preserving counts
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.count = true;
+    check_both_str(&cfg, "b\na\nb\nc\na\nd\nb\n",
+                   "      3 b\n"
+                   "      2 a\n"
+                   "      1 c\n"
+                   "      1 d\n");
+
+    // -U -d and -U -u
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.repeated = true;
+    check_both_str(&cfg, "b\na\nb\nc\na\nd\n", "b\na\n");
+
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.unique = true;
+    check_both_str(&cfg, "b\na\nb\nc\na\nd\n", "c\nd\n");
+
+    // -U -i -f 1 -w 3
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.ignore_case = true;
+    cfg.skip_fields = 1u;
+    cfg.has_check_chars = true;
+    cfg.check_chars = 4u; // includes leading space + 3 chars
+    cfg.count = true;
+    check_both_str(&cfg, "1 fooA\n2 BAR1\n3 FOOz\n4 baz9\n5 bar2\n",
+                   "      2 1 fooA\n"
+                   "      2 2 BAR1\n"
+                   "      1 4 baz9\n");
+
+    // -U -D=separate
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.all_repeated = true;
+    cfg.all_dup_mode = CUNIQ_ALL_DUP_SEPARATE;
+    cfg.ignore_case = true;
+    check_both_str(&cfg, "Foo\nbar\nfoo\nBaz\nFOO\nbaz\n",
+                   "Foo\nfoo\nFOO\n\nBaz\nbaz\n");
+
+    // --top N (count DESC, tie-broken by first-seen order, implies -c)
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.has_top = true;
+    cfg.top_n = 3u;
+    cfg.count = true;
+    check_both_str(&cfg, "x\ny\nz\ny\nw\nz\ny\nx\n",
+                   "      3 y\n"
+                   "      2 x\n"
+                   "      2 z\n");
+
+    // --top 0 emits nothing
+    cfg.top_n = 0u;
+    check_both_str(&cfg, "x\ny\nx\n", "");
+
+    // --top N larger than unique count emits all sorted
+    cfg.top_n = 100u;
+    check_both_str(&cfg, "x\ny\nz\ny\n",
+                   "      2 y\n"
+                   "      1 x\n"
+                   "      1 z\n");
+
+    // --top N with -d only (no count prefix)
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.has_top = true;
+    cfg.top_n = 2u;
+    cfg.repeated = true;
+    cfg.count = false;
+    check_both_str(&cfg, "a\nb\nb\nc\nc\nc\nd\n", "c\nb\n");
+
+    // --top N with -u only (no count prefix)
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.has_top = true;
+    cfg.top_n = 2u;
+    cfg.unique = true;
+    cfg.count = false;
+    check_both_str(&cfg, "a\nb\nb\nc\nd\n", "a\nc\n");
+}
+
+static void test_long_lines_and_rehash(void) {
+    // Line > 256 KiB (300 KiB) duplicated twice + unique short line -> exercises ring-buffer growth
+    size_t big_len = 300u * 1024u;
+    ag_buf_t big_in;
+    ag_buf_t big_exp;
+    ag_buf_init(&big_in);
+    ag_buf_init(&big_exp);
+
+    char *big_line = (char *)malloc(big_len);
+    CHECK(big_line != nullptr);
+    if (big_line != nullptr) {
+        memset(big_line, 'A', big_len);
+        big_line[0] = 'S';
+        big_line[big_len - 1u] = 'E';
+
+        CHECK(ag_buf_append(&big_in, big_line, big_len));
+        CHECK(ag_buf_append_ch(&big_in, '\n'));
+        CHECK(ag_buf_append(&big_in, big_line, big_len));
+        CHECK(ag_buf_append_ch(&big_in, '\n'));
+        CHECK(ag_buf_append_str(&big_in, "tail\n"));
+
+        CHECK(ag_buf_append_str(&big_exp, "      2 "));
+        CHECK(ag_buf_append(&big_exp, big_line, big_len));
+        CHECK(ag_buf_append_str(&big_exp, "\n      1 tail\n"));
+
+        cuniq_cfg_t cfg;
+        cuniq_cfg_init(&cfg);
+        cfg.count = true;
+        check_both(&cfg, big_in.data, big_in.len, big_exp.data, big_exp.len);
+
+        cfg.unsorted = true;
+        check_both(&cfg, big_in.data, big_in.len, big_exp.data, big_exp.len);
+
+        free(big_line);
+    }
+    ag_buf_destroy(&big_in);
+    ag_buf_destroy(&big_exp);
+
+    // 10,000 unique lines with varying frequencies to stress hash table rehash & top-N heap
+    ag_buf_t many;
+    ag_buf_init(&many);
+    for (int i = 0; i < 10000; ++i) {
+        char line[32];
+        int n = snprintf(line, sizeof(line), "key_%05d\n", i);
+        (void)ag_buf_append(&many, line, (size_t)n);
+    }
+    // Add extra occurrences for key_04242 (total 5) and key_00007 (total 5) and key_09999 (total 8)
+    for (int k = 0; k < 4; ++k) {
+        (void)ag_buf_append_str(&many, "key_04242\n");
+        (void)ag_buf_append_str(&many, "key_00007\n");
+    }
+    for (int k = 0; k < 7; ++k) {
+        (void)ag_buf_append_str(&many, "key_09999\n");
+    }
+
+    cuniq_cfg_t top_cfg;
+    cuniq_cfg_init(&top_cfg);
+    top_cfg.unsorted = true;
+    top_cfg.has_top = true;
+    top_cfg.top_n = 3u;
+    top_cfg.count = true;
+
+    const char *exp_top =
+        "      8 key_09999\n"
+        "      5 key_00007\n"
+        "      5 key_04242\n";
+    check_both(&top_cfg, many.data, many.len, exp_top, strlen(exp_top));
+    ag_buf_destroy(&many);
+}
+
+static void test_same_file_inplace(void) {
+    char tmpl[] = "/tmp/cuniq_inplace_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    const char *src = "dup\ndup\nuniq\ndup\n";
+    CHECK(ag_write_all_fd(fd, src, strlen(src)));
+    close(fd);
+
+    cuniq_cfg_t cfg;
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.count = true;
+
+    int rc = cuniq_run_paths(&cfg, tmpl, tmpl);
+    CHECK(rc == 0);
+
+    ag_buf_t got;
+    ag_buf_init(&got);
+    CHECK(ag_read_file(tmpl, &got));
+    const char *exp =
+        "      3 dup\n"
+        "      1 uniq\n";
+    CHECK(got.len == strlen(exp) && memcmp(got.data, exp, got.len) == 0);
+
+    ag_buf_destroy(&got);
+    unlink(tmpl);
+}
+
+int main(void) {
+    test_simd_icase_and_hash();
+    test_fmt_count();
+    test_adjacent_basic();
+    test_all_repeated_and_icase();
+    test_fields_chars_zero();
+    test_unsorted_and_top();
+    test_long_lines_and_rehash();
+    test_same_file_inplace();
+
+    printf("cuniq_tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

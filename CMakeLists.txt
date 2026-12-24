@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(agentic VERSION 0.1.0 LANGUAGES C)
+project(agentic VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -14,6 +14,16 @@ set(AGENTIC_PGO_USE "" CACHE FILEPATH "Path to merged PGO profdata file")
 
 include(CheckCCompilerFlag)
 find_package(Threads REQUIRED)
+find_package(Python3 COMPONENTS Interpreter)
+
+add_compile_definitions(
+    AGENTIC_VERSION="${PROJECT_VERSION}"
+    CFD_VERSION="${PROJECT_VERSION}"
+    CRG_VERSION="${PROJECT_VERSION}"
+    CJQ_VERSION="${PROJECT_VERSION}"
+    CAWK_VERSION="${PROJECT_VERSION}"
+    CDU_VERSION="${PROJECT_VERSION}"
+)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_compile_definitions(_GNU_SOURCE)
@@ -50,22 +60,28 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_BUILD_TYPE STREQUAL "Release" AN
 endif()
 
 function(agentic_configure_target tgt)
-    cmake_parse_arguments(ARG "NEEDS_PCRE2;NEEDS_MATH" "" "" ${ARGN})
-    target_include_directories(${tgt} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common)
+    cmake_parse_arguments(ARG "NEEDS_PCRE2;NEEDS_MATH" "PCRE2_PREFIX" "" ${ARGN})
+    if(NOT ARG_PCRE2_PREFIX)
+        set(ARG_PCRE2_PREFIX "AGENTIC")
+    endif()
+    target_include_directories(${tgt} AFTER PRIVATE ${CMAKE_SOURCE_DIR}/common)
     target_link_libraries(${tgt} PRIVATE Threads::Threads)
     if(ARG_NEEDS_MATH)
         target_link_libraries(${tgt} PRIVATE m)
     endif()
     if(ARG_NEEDS_PCRE2)
         if(AGENTIC_PCRE2_MODE STREQUAL "STATIC")
-            target_compile_definitions(${tgt} PRIVATE AGENTIC_HAVE_PCRE2=1 PCRE2_CODE_UNIT_WIDTH=8)
+            target_compile_definitions(${tgt} PRIVATE
+                ${ARG_PCRE2_PREFIX}_HAVE_PCRE2=1
+                PCRE2_CODE_UNIT_WIDTH=8
+            )
             target_include_directories(${tgt} PRIVATE ${PCRE2_INCLUDE_DIR})
             target_link_libraries(${tgt} PRIVATE ${PCRE2_STATIC_LIBRARY})
         elseif(AGENTIC_PCRE2_MODE STREQUAL "DLOPEN")
             target_compile_definitions(${tgt} PRIVATE
-                AGENTIC_HAVE_PCRE2=1
-                AGENTIC_PCRE2_DLOPEN=1
-                AGENTIC_PCRE2_LIB_PATH="${PCRE2_LIBRARY}"
+                ${ARG_PCRE2_PREFIX}_HAVE_PCRE2=1
+                ${ARG_PCRE2_PREFIX}_PCRE2_DLOPEN=1
+                ${ARG_PCRE2_PREFIX}_PCRE2_LIB_PATH="${PCRE2_LIBRARY}"
                 PCRE2_CODE_UNIT_WIDTH=8
             )
             target_include_directories(${tgt} PRIVATE ${PCRE2_INCLUDE_DIR})
@@ -78,6 +94,7 @@ function(agentic_configure_target tgt)
     target_compile_options(${tgt} PRIVATE
         -Wall -Wextra -Wpedantic -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wundef
         $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:Release>:-fno-math-errno>
         $<$<CONFIG:Release>:-fomit-frame-pointer>
     )
     if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
@@ -117,7 +134,14 @@ agentic_configure_target(agentic_common)
 
 enable_testing()
 
-# 6 CLI tools
+# Core filesystem, search & structured-data tools
+add_subdirectory(tools/cfd)
+add_subdirectory(tools/crg)
+add_subdirectory(tools/cjq)
+add_subdirectory(tools/cawk)
+add_subdirectory(tools/cdu)
+
+# Agentic workflow tools
 add_subdirectory(tools/cyq)
 add_subdirectory(tools/cflock)
 add_subdirectory(tools/csd)
@@ -125,7 +149,12 @@ add_subdirectory(tools/cjsonl)
 add_subdirectory(tools/ctypos)
 add_subdirectory(tools/cwt)
 
-find_package(Python3 COMPONENTS Interpreter)
+# Streaming text & pipeline tools
+add_subdirectory(tools/csed)
+add_subdirectory(tools/csort)
+add_subdirectory(tools/cuniq)
+add_subdirectory(tools/cwc)
+
 if(Python3_Interpreter_FOUND)
     add_test(
         NAME agentic_integration_tests
@@ -136,5 +165,9 @@ if(Python3_Interpreter_FOUND)
             --cjsonl $<TARGET_FILE:cjsonl>
             --ctypos $<TARGET_FILE:ctypos>
             --cwt $<TARGET_FILE:cwt>
+            --csed $<TARGET_FILE:csed>
+            --csort $<TARGET_FILE:csort>
+            --cuniq $<TARGET_FILE:cuniq>
+            --cwc $<TARGET_FILE:cwc>
     )
 endif()

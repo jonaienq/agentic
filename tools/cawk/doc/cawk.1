@@ -1,0 +1,46 @@
+.TH CAWK 1 "2026" "cawk 0.1.2" "User Commands"
+.SH NAME
+cawk \- high-speed SIMD bytecode-VM C23 POSIX AWK implementation
+.SH SYNOPSIS
+.B cawk
+[\fB\-F\fR \fIfs\fR] [\fB\-v\fR \fIvar=val\fR] [\fB\-f\fR \fIprogfile\fR | \fIprogram\fR] [\fIfile\fR...]
+.SH DESCRIPTION
+.B cawk
+is a modern C23 POSIX AWK interpreter built around a computed-goto bytecode virtual machine,
+multi-architecture SIMD record and field scanning (NEON, SVE2, AVX-512BW, AVX2, SSE2, RVV),
+static field-usage analysis for lazy/partial field splitting, zero-copy \fBmmap\fR input
+with borrowed field slices, and Robin-Hood associative arrays.
+.SH OPTIONS
+.TP
+.BI \-F " fs"
+Set the input field separator (\fBFS\fR) to \fIfs\fR.
+.TP
+.BI \-f " progfile"
+Read AWK program text from \fIprogfile\fR. May be specified multiple times.
+.TP
+.BI \-v " var=val"
+Assign \fIval\fR to variable \fIvar\fR before executing \fBBEGIN\fR blocks.
+.TP
+.B \-\-posix
+Enable strict POSIX AWK compatibility behavior.
+.TP
+.B \-safe
+Disable potentially unsafe operations (output redirections, pipes, and \fBsystem()\fR).
+.TP
+.BR \-V ", " \-\-version
+Display version information.
+.TP
+.BR \-h ", " \-\-help
+Display usage summary.
+.SH EXIT STATUS
+.TP
+.B 0
+Normal completion.
+.TP
+.I N
+Explicit status code passed to \fBexit\fR \fIN\fR.
+.TP
+.B 2
+Syntax, usage, or runtime I/O error.
+.SH SEE ALSO
+.BR awk (1)

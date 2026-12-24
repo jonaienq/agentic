@@ -1,0 +1,1086 @@
+#include "csort.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+AG_INLINE bool is_blank_byte(unsigned char c) {
+    return c == ' ' || c == '\t';
+}
+
+AG_INLINE bool is_digit_byte(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+AG_INLINE bool is_alnum_byte(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+AG_INLINE unsigned char fold_upper(unsigned char c) {
+    return (c >= 'a' && c <= 'z') ? (unsigned char)(c - 32u) : c;
+}
+
+// Branchless SWAR ASCII toupper on 8 bytes in parallel
+AG_INLINE uint64_t swar_toupper64(uint64_t w) {
+    uint64_t lo = w & 0x7f7f7f7f7f7f7f7fULL;
+    uint64_t ge_a = (lo + 0x1f1f1f1f1f1f1f1fULL) & 0x8080808080808080ULL;
+    uint64_t gt_z = (lo + 0x0505050505050505ULL) & 0x8080808080808080ULL;
+    uint64_t is_lower = (ge_a & ~gt_z) & ~w & 0x8080808080808080ULL;
+    return w ^ (is_lower >> 2);
+}
+
+AG_INLINE uint64_t load_be64(const char *p, bool fold) {
+    uint64_t w;
+    memcpy(&w, p, sizeof(w));
+    if (fold) {
+        w = swar_toupper64(w);
+    }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return w;
+#else
+    return __builtin_bswap64(w);
+#endif
+}
+
+AG_INLINE uint64_t pack_lex_prefix(const char *p, size_t len, bool fold, bool rev) {
+    uint64_t w = 0;
+    if (AG_LIKELY(len >= 8u)) {
+        w = load_be64(p, fold);
+    } else if (len > 0u) {
+        const unsigned char *u = (const unsigned char *)p;
+        if (fold) {
+            for (size_t i = 0; i < len; ++i) {
+                w |= (uint64_t)fold_upper(u[i]) << (56u - (i << 3));
+            }
+        } else {
+            for (size_t i = 0; i < len; ++i) {
+                w |= (uint64_t)u[i] << (56u - (i << 3));
+            }
+        }
+    }
+    return rev ? ~w : w;
+}
+
+void csort_cfg_init(csort_cfg_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->delim = '\n';
+}
+
+size_t csort_detect_cpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) return 1u;
+    if (n > 64) return 64u;
+    return (size_t)n;
+}
+
+static uint64_t detect_total_ram(void) {
+#if defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    int mib[2] = {CTL_HW, HW_MEMSIZE};
+    if (sysctl(mib, 2, &mem, &len, nullptr, 0) == 0 && mem > 0) {
+        return mem;
+    }
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0) {
+        return (uint64_t)pages * (uint64_t)psize;
+    }
+#endif
+    return 4ULL * 1024ULL * 1024ULL * 1024ULL;
+}
+
+bool csort_parse_size(const char *spec, size_t *out_bytes) {
+    if (spec == nullptr || *spec == '\0') return false;
+    if (*spec == '-' || *spec == '+') return false;
+    errno = 0;
+    char *ep = nullptr;
+    unsigned long long val = strtoull(spec, &ep, 10);
+    if (errno != 0 || ep == spec || val == 0) return false;
+
+    if (*ep == '%' && ep[1] == '\0') {
+        if (val > 100ULL) val = 100ULL;
+        uint64_t ram = detect_total_ram();
+        uint64_t bytes = (ram / 100ULL) * (uint64_t)val;
+        if (bytes < CSORT_MIN_BUF_SIZE) bytes = CSORT_MIN_BUF_SIZE;
+        *out_bytes = (size_t)bytes;
+        return true;
+    }
+
+    size_t mult = 1024u; // POSIX/GNU sort -S default unit for bare numbers is KiB
+    if (*ep != '\0') {
+        unsigned char u = (unsigned char)*ep;
+        const char *rest = ep + 1;
+        switch (u) {
+            case 'b':
+            case 'B':
+                mult = 1u;
+                break;
+            case 'k':
+            case 'K':
+                mult = 1024u;
+                break;
+            case 'm':
+            case 'M':
+                mult = 1024u * 1024u;
+                break;
+            case 'g':
+            case 'G':
+                mult = 1024u * 1024u * 1024u;
+                break;
+            case 't':
+            case 'T':
+                mult = (size_t)1024ULL * 1024ULL * 1024ULL * 1024ULL;
+                break;
+            default:
+                return false;
+        }
+        // Allow optional trailing "B" or "iB" (e.g. MiB, MB, KiB, KB)
+        if (*rest != '\0') {
+            if (mult == 1u) return false;
+            if ((rest[0] == 'B' || rest[0] == 'b') && rest[1] == '\0') {
+                // accepted
+            } else if ((rest[0] == 'i' || rest[0] == 'I') &&
+                       (rest[1] == 'B' || rest[1] == 'b') && rest[2] == '\0') {
+                // accepted
+            } else {
+                return false;
+            }
+        }
+    }
+
+    size_t total = 0;
+    if (ckd_mul(&total, (size_t)val, mult)) {
+        return false;
+    }
+    *out_bytes = total;
+    return true;
+}
+
+static bool parse_key_opts(const char **pp, uint32_t *opts, bool *skip_blanks, bool *has_local,
+                           char *err, size_t err_cap) {
+    const char *p = *pp;
+    while (*p != '\0' && *p != ',') {
+        switch (*p) {
+            case 'b':
+                *skip_blanks = true;
+                *has_local = true;
+                break;
+            case 'd':
+                *opts |= CSORT_OPT_DICT;
+                *has_local = true;
+                break;
+            case 'f':
+                *opts |= CSORT_OPT_FOLD;
+                *has_local = true;
+                break;
+            case 'g':
+                *opts |= CSORT_OPT_GNUMERIC;
+                *has_local = true;
+                break;
+            case 'h':
+                *opts |= CSORT_OPT_HNUMERIC;
+                *has_local = true;
+                break;
+            case 'n':
+                *opts |= CSORT_OPT_NUMERIC;
+                *has_local = true;
+                break;
+            case 'r':
+                *opts |= CSORT_OPT_REVERSE;
+                *has_local = true;
+                break;
+            case 'V':
+                *opts |= CSORT_OPT_VERSION;
+                *has_local = true;
+                break;
+            default:
+                snprintf(err, err_cap, "invalid option '%c' in key specification", *p);
+                return false;
+        }
+        p++;
+    }
+    *pp = p;
+    return true;
+}
+
+static bool parse_pos_num(const char **pp, size_t *out, bool allow_zero) {
+    const char *p = *pp;
+    if (!is_digit_byte((unsigned char)*p)) return false;
+    size_t v = 0;
+    while (is_digit_byte((unsigned char)*p)) {
+        size_t d = (size_t)(*p - '0');
+        if (ckd_mul(&v, v, 10u) || ckd_add(&v, v, d)) {
+            return false;
+        }
+        p++;
+    }
+    if (!allow_zero && v == 0) return false;
+    *out = v;
+    *pp = p;
+    return true;
+}
+
+bool csort_parse_keydef(const char *spec, csort_key_t *out, char *err, size_t err_cap) {
+    if (spec == nullptr || *spec == '\0') {
+        snprintf(err, err_cap, "empty key specification");
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->start_char = 1u;
+
+    const char *p = spec;
+    if (!parse_pos_num(&p, &out->start_field, false)) {
+        snprintf(err, err_cap, "invalid start field in key '%s'", spec);
+        return false;
+    }
+    if (*p == '.') {
+        p++;
+        if (!parse_pos_num(&p, &out->start_char, false)) {
+            snprintf(err, err_cap, "invalid start char offset in key '%s'", spec);
+            return false;
+        }
+    }
+    if (!parse_key_opts(&p, &out->opts, &out->skip_blanks_start, &out->has_local_opts, err,
+                        err_cap)) {
+        return false;
+    }
+    if (*p == ',') {
+        p++;
+        if (!parse_pos_num(&p, &out->end_field, false)) {
+            snprintf(err, err_cap, "invalid end field in key '%s'", spec);
+            return false;
+        }
+        if (*p == '.') {
+            p++;
+            if (!parse_pos_num(&p, &out->end_char, true)) {
+                snprintf(err, err_cap, "invalid end char offset in key '%s'", spec);
+                return false;
+            }
+        }
+        if (!parse_key_opts(&p, &out->opts, &out->skip_blanks_end, &out->has_local_opts, err,
+                            err_cap)) {
+            return false;
+        }
+    }
+    if (*p != '\0') {
+        snprintf(err, err_cap, "unexpected trailing characters in key '%s'", spec);
+        return false;
+    }
+    return true;
+}
+
+void csort_plan_init(csort_plan_t *plan, const csort_cfg_t *cfg) {
+    memset(plan, 0, sizeof(*plan));
+    plan->cfg = *cfg;
+
+    // Resolve global option inheritance for each explicit -k key
+    for (size_t i = 0; i < plan->cfg.key_count; ++i) {
+        csort_key_t *k = &plan->cfg.keys[i];
+        if (!k->has_local_opts) {
+            k->opts = plan->cfg.global_opts & ~CSORT_OPT_BLANKS;
+            bool b = (plan->cfg.global_opts & CSORT_OPT_BLANKS) != 0;
+            k->skip_blanks_start = b;
+            k->skip_blanks_end = b;
+        }
+    }
+
+    plan->no_last_resort = plan->cfg.stable || plan->cfg.unique;
+    plan->num_threads = (plan->cfg.threads > 0u) ? plan->cfg.threads : csort_detect_cpus();
+    if (plan->num_threads > 64u) plan->num_threads = 64u;
+
+    uint32_t k0_opts = 0;
+    bool k0_blanks = false;
+    if (plan->cfg.key_count == 0u) {
+        plan->whole_line_fast = true;
+        k0_opts = plan->cfg.global_opts & ~CSORT_OPT_BLANKS;
+        k0_blanks = (plan->cfg.global_opts & CSORT_OPT_BLANKS) != 0;
+    } else {
+        plan->whole_line_fast = false;
+        k0_opts = plan->cfg.keys[0].opts;
+        k0_blanks = plan->cfg.keys[0].skip_blanks_start;
+    }
+
+    plan->key0_reverse = (k0_opts & CSORT_OPT_REVERSE) != 0;
+    plan->key0_fold = (k0_opts & CSORT_OPT_FOLD) != 0;
+    plan->key0_blanks = k0_blanks;
+
+    if ((k0_opts & CSORT_OPT_VERSION) != 0) {
+        plan->fast_mode = CSORT_FAST_NONE;
+    } else if ((k0_opts & CSORT_OPT_GNUMERIC) != 0) {
+        plan->fast_mode = CSORT_FAST_GNUM;
+        plan->key0_exact_u64 = (plan->cfg.key_count <= 1u);
+    } else if ((k0_opts & CSORT_OPT_HNUMERIC) != 0) {
+        plan->fast_mode = CSORT_FAST_HNUM;
+    } else if ((k0_opts & CSORT_OPT_NUMERIC) != 0) {
+        plan->fast_mode = CSORT_FAST_NUM;
+    } else if ((k0_opts & CSORT_OPT_DICT) != 0) {
+        plan->fast_mode = CSORT_FAST_DICT;
+    } else {
+        plan->fast_mode = CSORT_FAST_LEX;
+        plan->can_repack = true;
+        if (plan->whole_line_fast && !plan->key0_fold && !plan->key0_blanks) {
+            plan->whole_line_lex = true;
+        }
+    }
+}
+
+void csort_extract_key(const csort_cfg_t *cfg, const csort_key_t *k, const char *line, size_t len,
+                       const char **out_ptr, size_t *out_len) {
+    size_t s_off = 0;
+    size_t e_off = len;
+
+    if (cfg->has_sep) {
+        unsigned char sep = cfg->sep;
+        size_t pos = 0;
+        size_t f = 1u;
+        while (f < k->start_field && pos < len) {
+            const char *hit = (const char *)memchr(line + pos, (int)sep, len - pos);
+            if (hit == nullptr) {
+                pos = len;
+                break;
+            }
+            pos = (size_t)(hit - line) + 1u;
+            f++;
+        }
+        if (f < k->start_field) {
+            *out_ptr = line + len;
+            *out_len = 0u;
+            return;
+        }
+        size_t field_start = pos;
+        if (k->skip_blanks_start) {
+            while (pos < len && is_blank_byte((unsigned char)line[pos]) &&
+                   (unsigned char)line[pos] != sep) {
+                pos++;
+            }
+        }
+        if (k->start_char > 1u) {
+            size_t adv = k->start_char - 1u;
+            pos = (adv >= len - pos) ? len : (pos + adv);
+        }
+        s_off = pos;
+
+        if (k->end_field > 0u) {
+            size_t ep = 0;
+            size_t ef = 1u;
+            if (k->end_field >= k->start_field) {
+                ep = field_start;
+                ef = k->start_field;
+            }
+            while (ef < k->end_field && ep < len) {
+                const char *hit = (const char *)memchr(line + ep, (int)sep, len - ep);
+                if (hit == nullptr) {
+                    ep = len;
+                    break;
+                }
+                ep = (size_t)(hit - line) + 1u;
+                ef++;
+            }
+            if (ef < k->end_field) {
+                e_off = len;
+            } else {
+                const char *fend_ptr = (const char *)memchr(line + ep, (int)sep, len - ep);
+                size_t fend = (fend_ptr != nullptr) ? (size_t)(fend_ptr - line) : len;
+                if (k->end_char == 0u) {
+                    e_off = fend;
+                } else {
+                    if (k->skip_blanks_end) {
+                        while (ep < fend && is_blank_byte((unsigned char)line[ep]) &&
+                               (unsigned char)line[ep] != sep) {
+                            ep++;
+                        }
+                    }
+                    e_off = (k->end_char >= fend - ep) ? fend : (ep + k->end_char);
+                }
+            }
+        }
+    } else {
+        // Default blank-to-non-blank field separation
+        size_t pos = 0;
+        for (size_t f = 1u; f < k->start_field && pos < len; ++f) {
+            while (pos < len && is_blank_byte((unsigned char)line[pos])) pos++;
+            while (pos < len && !is_blank_byte((unsigned char)line[pos])) pos++;
+        }
+        size_t field_start = pos;
+        if (k->skip_blanks_start) {
+            while (pos < len && is_blank_byte((unsigned char)line[pos])) pos++;
+        }
+        if (k->start_char > 1u) {
+            size_t adv = k->start_char - 1u;
+            pos = (adv >= len - pos) ? len : (pos + adv);
+        }
+        s_off = pos;
+
+        if (k->end_field > 0u) {
+            size_t ep = 0;
+            size_t ef = 1u;
+            if (k->end_field >= k->start_field) {
+                ep = field_start;
+                ef = k->start_field;
+            }
+            for (; ef < k->end_field && ep < len; ++ef) {
+                while (ep < len && is_blank_byte((unsigned char)line[ep])) ep++;
+                while (ep < len && !is_blank_byte((unsigned char)line[ep])) ep++;
+            }
+            if (k->end_char == 0u) {
+                while (ep < len && is_blank_byte((unsigned char)line[ep])) ep++;
+                while (ep < len && !is_blank_byte((unsigned char)line[ep])) ep++;
+                e_off = ep;
+            } else {
+                if (k->skip_blanks_end) {
+                    while (ep < len && is_blank_byte((unsigned char)line[ep])) ep++;
+                }
+                e_off = (k->end_char >= len - ep) ? len : (ep + k->end_char);
+            }
+        }
+    }
+
+    if (s_off >= e_off) {
+        *out_ptr = line + len;
+        *out_len = 0u;
+    } else {
+        *out_ptr = line + s_off;
+        *out_len = e_off - s_off;
+    }
+}
+
+// ---- Normalized decimal representation for exact -n and -h ----
+typedef struct {
+    const char *int_ptr;
+    size_t int_len;
+    const char *frac_ptr;
+    size_t frac_len;
+    bool neg;
+    bool is_zero;
+    int unit; // 0..10 for -h
+} dec_num_t;
+
+static int parse_unit_suffix(unsigned char c) {
+    switch (c) {
+        case 'k':
+        case 'K': return 1;
+        case 'M': return 2;
+        case 'G': return 3;
+        case 'T': return 4;
+        case 'P': return 5;
+        case 'E': return 6;
+        case 'Z': return 7;
+        case 'Y': return 8;
+        case 'R': return 9;
+        case 'Q': return 10;
+        default: return 0;
+    }
+}
+
+static void parse_dec_num(const char *s, size_t len, bool parse_unit, dec_num_t *out) {
+    size_t i = 0;
+    while (i < len && is_blank_byte((unsigned char)s[i])) i++;
+
+    bool neg = false;
+    if (i < len && s[i] == '-') {
+        neg = true;
+        i++;
+    }
+
+    size_t digit_start = i;
+    while (i < len && s[i] == '0') i++;
+    size_t int_start = i;
+    while (i < len && is_digit_byte((unsigned char)s[i])) i++;
+    size_t int_end = i;
+
+    size_t frac_start = i;
+    size_t frac_end = i;
+    if (i < len && s[i] == '.') {
+        i++;
+        frac_start = i;
+        while (i < len && is_digit_byte((unsigned char)s[i])) i++;
+        frac_end = i;
+        while (frac_end > frac_start && s[frac_end - 1u] == '0') {
+            frac_end--;
+        }
+    }
+
+    bool any_digit = (i > digit_start && !(i == digit_start + 1u && s[digit_start] == '.'));
+    size_t int_len = int_end - int_start;
+    size_t frac_len = frac_end - frac_start;
+    bool is_zero = (int_len == 0u && frac_len == 0u);
+
+    out->int_ptr = s + int_start;
+    out->int_len = int_len;
+    out->frac_ptr = s + frac_start;
+    out->frac_len = frac_len;
+    out->neg = is_zero ? false : neg;
+    out->is_zero = is_zero;
+    out->unit = 0;
+    if (parse_unit && any_digit && !is_zero && i < len) {
+        out->unit = parse_unit_suffix((unsigned char)s[i]);
+    }
+}
+
+static int cmp_dec_mag(const dec_num_t *a, const dec_num_t *b) {
+    if (a->int_len != b->int_len) {
+        return (a->int_len < b->int_len) ? -1 : 1;
+    }
+    if (a->int_len > 0u) {
+        int c = memcmp(a->int_ptr, b->int_ptr, a->int_len);
+        if (c != 0) return (c < 0) ? -1 : 1;
+    }
+    size_t min_f = (a->frac_len < b->frac_len) ? a->frac_len : b->frac_len;
+    if (min_f > 0u) {
+        int c = memcmp(a->frac_ptr, b->frac_ptr, min_f);
+        if (c != 0) return (c < 0) ? -1 : 1;
+    }
+    if (a->frac_len != b->frac_len) {
+        return (a->frac_len < b->frac_len) ? -1 : 1;
+    }
+    return 0;
+}
+
+int csort_cmp_numeric(const char *a, size_t alen, const char *b, size_t blen) {
+    dec_num_t na, nb;
+    parse_dec_num(a, alen, false, &na);
+    parse_dec_num(b, blen, false, &nb);
+
+    if (na.is_zero && nb.is_zero) return 0;
+    if (na.is_zero) return nb.neg ? 1 : -1;
+    if (nb.is_zero) return na.neg ? -1 : 1;
+    if (na.neg != nb.neg) return na.neg ? -1 : 1;
+
+    int mag = cmp_dec_mag(&na, &nb);
+    return na.neg ? -mag : mag;
+}
+
+int csort_cmp_human(const char *a, size_t alen, const char *b, size_t blen) {
+    dec_num_t na, nb;
+    parse_dec_num(a, alen, true, &na);
+    parse_dec_num(b, blen, true, &nb);
+
+    if (na.is_zero && nb.is_zero) return 0;
+    if (na.is_zero) return nb.neg ? 1 : -1;
+    if (nb.is_zero) return na.neg ? -1 : 1;
+    if (na.neg != nb.neg) return na.neg ? -1 : 1;
+
+    if (na.unit != nb.unit) {
+        int uc = (na.unit < nb.unit) ? -1 : 1;
+        return na.neg ? -uc : uc;
+    }
+    int mag = cmp_dec_mag(&na, &nb);
+    return na.neg ? -mag : mag;
+}
+
+// IEEE-754 order-preserving double -> uint64_t mapping:
+//   0x0000000000000000 = non-number (used by -g)
+//   0x0000000000000001 = NaN        (used by -g)
+//   0x000FFFFFFFFFFFFF = -inf
+//   0x0010000000000000 .. 0x7FFFFFFFFFFFFFFF = negative finite
+//   0x8000000000000000 = 0.0 (-0.0 normalized to +0.0)
+//   0x8000000000000001 .. 0xFFEFFFFFFFFFFFFF = positive finite
+//   0xFFF0000000000000 = +inf
+AG_INLINE uint64_t encode_double_u64(double d) {
+    if (d == 0.0) {
+        return 0x8000000000000000ULL;
+    }
+    uint64_t bits = 0;
+    memcpy(&bits, &d, sizeof(bits));
+    if ((bits >> 63) != 0ULL) {
+        return ~bits;
+    }
+    return bits ^ 0x8000000000000000ULL;
+}
+
+static const double k_pow10[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
+
+static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, int *unit_out) {
+    size_t i = 0;
+    while (i < len && is_blank_byte((unsigned char)s[i])) i++;
+
+    bool neg = false;
+    if (i < len && s[i] == '-') {
+        neg = true;
+        i++;
+    }
+
+    size_t digit_start = i;
+    while (i < len && s[i] == '0') i++;
+
+    uint64_t mant = 0;
+    int sig_digits = 0;
+    int exp10 = 0;
+
+    while (i < len && is_digit_byte((unsigned char)s[i])) {
+        if (sig_digits < 18) {
+            mant = mant * 10ULL + (uint64_t)(s[i] - '0');
+            sig_digits++;
+        } else {
+            if (exp10 < 1000) exp10++;
+        }
+        i++;
+    }
+
+    if (i < len && s[i] == '.') {
+        i++;
+        if (sig_digits == 0) {
+            while (i < len && s[i] == '0') {
+                if (exp10 > -1000) exp10--;
+                i++;
+            }
+        }
+        while (i < len && is_digit_byte((unsigned char)s[i])) {
+            if (sig_digits < 18) {
+                mant = mant * 10ULL + (uint64_t)(s[i] - '0');
+                sig_digits++;
+                if (exp10 > -1000) exp10--;
+            }
+            i++;
+        }
+    }
+
+    bool any_digit = (i > digit_start && !(i == digit_start + 1u && s[digit_start] == '.'));
+    if (unit_out != nullptr) {
+        *unit_out = (parse_unit && any_digit && mant != 0ULL && i < len)
+                        ? parse_unit_suffix((unsigned char)s[i])
+                        : 0;
+    }
+    if (mant == 0ULL) {
+        return 0.0;
+    }
+
+    double v = (double)mant;
+    if (exp10 > 0) {
+        if (exp10 <= 22) {
+            v *= k_pow10[exp10];
+        } else if (exp10 > 310) {
+            v = HUGE_VAL;
+        } else {
+            v *= pow(10.0, (double)exp10);
+        }
+    } else if (exp10 < 0) {
+        int ae = -exp10;
+        if (ae <= 22) {
+            v /= k_pow10[ae];
+        } else if (ae > 340) {
+            v = 0.0;
+        } else {
+            v /= pow(10.0, (double)ae);
+        }
+    }
+    return neg ? -v : v;
+}
+
+static uint64_t encode_human_u64(const char *s, size_t len, bool rev) {
+    int unit = 0;
+    double d = fast_parse_dec_double(s, len, true, &unit);
+    uint64_t key = 0x8000000000000000ULL;
+    if (d > 0.0) {
+        uint64_t bits = 0;
+        memcpy(&bits, &d, sizeof(bits));
+        uint64_t mag = bits >> 4; // 59 bits (11 exp + 48 mantissa)
+        key = 0x8000000000000000ULL | (((uint64_t)(unit + 1) & 0xFULL) << 59) | mag;
+    } else if (d < 0.0) {
+        double ad = -d;
+        uint64_t bits = 0;
+        memcpy(&bits, &ad, sizeof(bits));
+        uint64_t mag = bits >> 4;
+        uint64_t pk = (((uint64_t)(unit + 1) & 0xFULL) << 59) | mag;
+        key = (~pk) & 0x7FFFFFFFFFFFFFFFULL;
+    }
+    return rev ? ~key : key;
+}
+
+// Parse general numeric (-g) via strtod and return bijective sortable uint64_t
+static uint64_t encode_gnum_u64(const char *s, size_t len, bool rev) {
+    size_t i = 0;
+    while (i < len && isspace((unsigned char)s[i])) i++;
+    size_t rem = len - i;
+
+    uint64_t key = 0ULL; // non-number
+    if (rem > 0u) {
+        char stack_buf[128];
+        char *buf = stack_buf;
+        size_t copy_len = rem;
+        if (rem >= sizeof(stack_buf)) {
+            // Only allocate if token is very long; scan ahead to end of possible float token
+            size_t tok = 0;
+            while (tok < rem && !isspace((unsigned char)s[i + tok])) tok++;
+            copy_len = tok;
+            if (copy_len >= sizeof(stack_buf)) {
+                buf = (char *)malloc(copy_len + 1u);
+                if (buf == nullptr) {
+                    buf = stack_buf;
+                    copy_len = sizeof(stack_buf) - 1u;
+                }
+            }
+        }
+        memcpy(buf, s + i, copy_len);
+        buf[copy_len] = '\0';
+
+        char *ep = nullptr;
+        errno = 0;
+        double val = strtod(buf, &ep);
+        if (ep != buf) {
+            if (isnan(val)) {
+                key = 1ULL;
+            } else {
+                key = encode_double_u64(val);
+            }
+        }
+        if (buf != stack_buf) {
+            free(buf);
+        }
+    }
+    return rev ? ~key : key;
+}
+
+int csort_cmp_gnumeric(const char *a, size_t alen, const char *b, size_t blen) {
+    uint64_t ka = encode_gnum_u64(a, alen, false);
+    uint64_t kb = encode_gnum_u64(b, blen, false);
+    if (ka < kb) return -1;
+    if (ka > kb) return 1;
+    return 0;
+}
+
+// Natural version comparison (-V) matching GNU/BSD filevercmp order
+static int ver_order(unsigned char c) {
+    if (is_digit_byte(c)) return 0;
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return (int)c;
+    if (c == '~') return -1;
+    return (int)c + 256;
+}
+
+int csort_cmp_version(const char *a, size_t alen, const char *b, size_t blen) {
+    size_t ia = 0;
+    size_t ib = 0;
+
+    while (ia < alen || ib < blen) {
+        // Compare non-digit segments
+        while ((ia < alen && !is_digit_byte((unsigned char)a[ia])) ||
+               (ib < blen && !is_digit_byte((unsigned char)b[ib]))) {
+            int ca = (ia < alen && !is_digit_byte((unsigned char)a[ia]))
+                         ? ver_order((unsigned char)a[ia])
+                         : 0;
+            int cb = (ib < blen && !is_digit_byte((unsigned char)b[ib]))
+                         ? ver_order((unsigned char)b[ib])
+                         : 0;
+            if (ca != cb) return (ca < cb) ? -1 : 1;
+            if (ia < alen && !is_digit_byte((unsigned char)a[ia])) ia++;
+            if (ib < blen && !is_digit_byte((unsigned char)b[ib])) ib++;
+        }
+        // Compare digit segments numerically
+        while (ia < alen && a[ia] == '0') ia++;
+        while (ib < blen && b[ib] == '0') ib++;
+
+        int first_diff = 0;
+        while (ia < alen && is_digit_byte((unsigned char)a[ia]) && ib < blen &&
+               is_digit_byte((unsigned char)b[ib])) {
+            if (first_diff == 0 && a[ia] != b[ib]) {
+                first_diff = ((unsigned char)a[ia] < (unsigned char)b[ib]) ? -1 : 1;
+            }
+            ia++;
+            ib++;
+        }
+        if (ia < alen && is_digit_byte((unsigned char)a[ia])) return 1;
+        if (ib < blen && is_digit_byte((unsigned char)b[ib])) return -1;
+        if (first_diff != 0) return first_diff;
+    }
+
+    // Break leading-zero ties (e.g. v1.02 vs v1.2) bytewise, matching GNU/BSD sort -V
+    size_t m = (alen < blen) ? alen : blen;
+    if (m > 0u) {
+        int c = memcmp(a, b, m);
+        if (c != 0) return (c < 0) ? -1 : 1;
+    }
+    if (alen != blen) return (alen < blen) ? -1 : 1;
+    return 0;
+}
+
+int csort_cmp_text(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts) {
+    bool fold = (opts & CSORT_OPT_FOLD) != 0;
+    bool dict = (opts & CSORT_OPT_DICT) != 0;
+
+    if (!fold && !dict) {
+        size_t m = (alen < blen) ? alen : blen;
+        if (m > 0u) {
+            int c = memcmp(a, b, m);
+            if (c != 0) return (c < 0) ? -1 : 1;
+        }
+        if (alen != blen) return (alen < blen) ? -1 : 1;
+        return 0;
+    }
+
+    if (!dict) {
+        size_t m = (alen < blen) ? alen : blen;
+        for (size_t i = 0; i < m; ++i) {
+            unsigned char ca = fold_upper((unsigned char)a[i]);
+            unsigned char cb = fold_upper((unsigned char)b[i]);
+            if (ca != cb) return (ca < cb) ? -1 : 1;
+        }
+        if (alen != blen) return (alen < blen) ? -1 : 1;
+        return 0;
+    }
+
+    // Dictionary order (-d): only blanks and ASCII alphanumerics
+    size_t ia = 0;
+    size_t ib = 0;
+    for (;;) {
+        while (ia < alen) {
+            unsigned char c = (unsigned char)a[ia];
+            if (is_blank_byte(c) || is_alnum_byte(c)) break;
+            ia++;
+        }
+        while (ib < blen) {
+            unsigned char c = (unsigned char)b[ib];
+            if (is_blank_byte(c) || is_alnum_byte(c)) break;
+            ib++;
+        }
+        if (ia >= alen || ib >= blen) {
+            if (ia >= alen && ib >= blen) return 0;
+            return (ia >= alen) ? -1 : 1;
+        }
+        unsigned char ca = (unsigned char)a[ia++];
+        unsigned char cb = (unsigned char)b[ib++];
+        if (fold) {
+            ca = fold_upper(ca);
+            cb = fold_upper(cb);
+        }
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+    }
+}
+
+static uint64_t pack_dict_prefix(const char *s, size_t len, bool fold, bool rev) {
+    uint64_t w = 0;
+    size_t out = 0;
+    for (size_t i = 0; i < len && out < 8u; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (is_blank_byte(c) || is_alnum_byte(c)) {
+            if (fold) c = fold_upper(c);
+            w |= (uint64_t)c << (56u - (out << 3));
+            out++;
+        }
+    }
+    return rev ? ~w : w;
+}
+
+static csort_fast_mode_t classify_opts_mode(uint32_t opts) {
+    if ((opts & CSORT_OPT_VERSION) != 0) return CSORT_FAST_NONE;
+    if ((opts & CSORT_OPT_GNUMERIC) != 0) return CSORT_FAST_GNUM;
+    if ((opts & CSORT_OPT_HNUMERIC) != 0) return CSORT_FAST_HNUM;
+    if ((opts & CSORT_OPT_NUMERIC) != 0) return CSORT_FAST_NUM;
+    if ((opts & CSORT_OPT_DICT) != 0) return CSORT_FAST_DICT;
+    return CSORT_FAST_LEX;
+}
+
+csort_fast_mode_t csort_key_fast_mode(const csort_plan_t *plan, size_t key_idx) {
+    if (plan->cfg.key_count == 0u) {
+        return (key_idx == 0u) ? plan->fast_mode : CSORT_FAST_NONE;
+    }
+    if (key_idx >= plan->cfg.key_count) return CSORT_FAST_NONE;
+    return classify_opts_mode(plan->cfg.keys[key_idx].opts);
+}
+
+static uint64_t pack_slice_mode(csort_fast_mode_t mode, const char *kp, size_t klen, bool fold,
+                                bool rev) {
+    switch (mode) {
+        case CSORT_FAST_LEX:
+            return pack_lex_prefix(kp, klen, fold, rev);
+        case CSORT_FAST_DICT:
+            return pack_dict_prefix(kp, klen, fold, rev);
+        case CSORT_FAST_NUM: {
+            double d = fast_parse_dec_double(kp, klen, false, nullptr);
+            uint64_t k = encode_double_u64(d);
+            return rev ? ~k : k;
+        }
+        case CSORT_FAST_GNUM:
+            return encode_gnum_u64(kp, klen, rev);
+        case CSORT_FAST_HNUM:
+            return encode_human_u64(kp, klen, rev);
+        case CSORT_FAST_NONE:
+        default:
+            return 0ULL;
+    }
+}
+
+uint64_t csort_pack_key0(const csort_plan_t *plan, const char *line, size_t len) {
+    if (AG_LIKELY(plan->whole_line_lex)) {
+        return pack_lex_prefix(line, len, false, plan->key0_reverse);
+    }
+
+    const char *kp = line;
+    size_t klen = len;
+    if (!plan->whole_line_fast) {
+        csort_extract_key(&plan->cfg, &plan->cfg.keys[0], line, len, &kp, &klen);
+    } else if (plan->key0_blanks) {
+        while (klen > 0u && is_blank_byte((unsigned char)*kp)) {
+            kp++;
+            klen--;
+        }
+    }
+    return pack_slice_mode(plan->fast_mode, kp, klen, plan->key0_fold, plan->key0_reverse);
+}
+
+uint64_t csort_pack_key_n(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len) {
+    if (key_idx == 0u) {
+        return csort_pack_key0(plan, line, len);
+    }
+    if (key_idx >= plan->cfg.key_count) return 0ULL;
+    const csort_key_t *k = &plan->cfg.keys[key_idx];
+    const char *kp = nullptr;
+    size_t klen = 0;
+    csort_extract_key(&plan->cfg, k, line, len, &kp, &klen);
+    csort_fast_mode_t mode = classify_opts_mode(k->opts);
+    return pack_slice_mode(mode, kp, klen, (k->opts & CSORT_OPT_FOLD) != 0,
+                           (k->opts & CSORT_OPT_REVERSE) != 0);
+}
+
+uint64_t csort_pack_lex_at(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len,
+                           size_t depth, bool *has_more) {
+    const char *kp = line;
+    size_t klen = len;
+    bool fold = plan->key0_fold;
+    bool rev = plan->key0_reverse;
+    if (AG_UNLIKELY(!plan->whole_line_lex || key_idx > 0u)) {
+        if (!plan->whole_line_fast) {
+            const csort_key_t *k = &plan->cfg.keys[key_idx];
+            csort_extract_key(&plan->cfg, k, line, len, &kp, &klen);
+            fold = (k->opts & CSORT_OPT_FOLD) != 0;
+            rev = (k->opts & CSORT_OPT_REVERSE) != 0;
+        } else if (plan->key0_blanks) {
+            while (klen > 0u && is_blank_byte((unsigned char)*kp)) {
+                kp++;
+                klen--;
+            }
+        }
+    }
+    if (depth >= klen) {
+        return rev ? ~0ULL : 0ULL;
+    }
+    *has_more = true;
+    return pack_lex_prefix(kp + depth, klen - depth, fold, rev);
+}
+
+static int cmp_single_slice(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts);
+
+int csort_cmp_key_n(const csort_plan_t *plan, size_t key_idx, const char *a, size_t alen,
+                    const char *b, size_t blen) {
+    if (plan->cfg.key_count == 0u) {
+        return csort_cmp_keys(plan, a, alen, b, blen);
+    }
+    const csort_key_t *k = &plan->cfg.keys[key_idx];
+    const char *ap = nullptr;
+    const char *bp = nullptr;
+    size_t al = 0;
+    size_t bl = 0;
+    csort_extract_key(&plan->cfg, k, a, alen, &ap, &al);
+    csort_extract_key(&plan->cfg, k, b, blen, &bp, &bl);
+    return cmp_single_slice(ap, al, bp, bl, k->opts);
+}
+
+static int cmp_single_slice(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts) {
+    int cmp = 0;
+    if ((opts & CSORT_OPT_VERSION) != 0) {
+        cmp = csort_cmp_version(a, alen, b, blen);
+    } else if ((opts & CSORT_OPT_GNUMERIC) != 0) {
+        cmp = csort_cmp_gnumeric(a, alen, b, blen);
+    } else if ((opts & CSORT_OPT_HNUMERIC) != 0) {
+        cmp = csort_cmp_human(a, alen, b, blen);
+    } else if ((opts & CSORT_OPT_NUMERIC) != 0) {
+        cmp = csort_cmp_numeric(a, alen, b, blen);
+    } else {
+        cmp = csort_cmp_text(a, alen, b, blen, opts);
+    }
+    return ((opts & CSORT_OPT_REVERSE) != 0) ? -cmp : cmp;
+}
+
+int csort_cmp_keys(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                   size_t blen) {
+    if (plan->cfg.key_count == 0u) {
+        const char *ap = a;
+        const char *bp = b;
+        size_t al = alen;
+        size_t bl = blen;
+        if ((plan->cfg.global_opts & CSORT_OPT_BLANKS) != 0) {
+            while (al > 0u && is_blank_byte((unsigned char)*ap)) {
+                ap++;
+                al--;
+            }
+            while (bl > 0u && is_blank_byte((unsigned char)*bp)) {
+                bp++;
+                bl--;
+            }
+        }
+        return cmp_single_slice(ap, al, bp, bl, plan->cfg.global_opts);
+    }
+
+    for (size_t i = 0; i < plan->cfg.key_count; ++i) {
+        const csort_key_t *k = &plan->cfg.keys[i];
+        const char *ap = nullptr;
+        const char *bp = nullptr;
+        size_t al = 0;
+        size_t bl = 0;
+        csort_extract_key(&plan->cfg, k, a, alen, &ap, &al);
+        csort_extract_key(&plan->cfg, k, b, blen, &bp, &bl);
+        int c = cmp_single_slice(ap, al, bp, bl, k->opts);
+        if (c != 0) return c;
+    }
+    return 0;
+}
+
+AG_INLINE int cmp_last_resort(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                              size_t blen) {
+    size_t m = (alen < blen) ? alen : blen;
+    int c = 0;
+    if (m > 0u) {
+        c = memcmp(a, b, m);
+        if (c != 0) c = (c < 0) ? -1 : 1;
+    }
+    if (c == 0 && alen != blen) {
+        c = (alen < blen) ? -1 : 1;
+    }
+    return ((plan->cfg.global_opts & CSORT_OPT_REVERSE) != 0) ? -c : c;
+}
+
+int csort_cmp_lines(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                    size_t blen) {
+    int c = csort_cmp_keys(plan, a, alen, b, blen);
+    if (c != 0 || plan->no_last_resort) {
+        return c;
+    }
+    return cmp_last_resort(plan, a, alen, b, blen);
+}
+
+int csort_cmp_lines_tie(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                        size_t blen, size_t depth) {
+    if (AG_LIKELY(plan->whole_line_lex)) {
+        size_t skip = (depth > 0u && alen >= depth && blen >= depth) ? depth : 0u;
+        size_t ra = alen - skip;
+        size_t rb = blen - skip;
+        size_t m = (ra < rb) ? ra : rb;
+        int c = 0;
+        if (m > 0u) {
+            c = memcmp(a + skip, b + skip, m);
+            if (c != 0) c = (c < 0) ? -1 : 1;
+        }
+        if (c == 0 && ra != rb) {
+            c = (ra < rb) ? -1 : 1;
+        }
+        return plan->key0_reverse ? -c : c;
+    }
+    if (plan->key0_exact_u64) {
+        if (plan->no_last_resort) return 0;
+        return cmp_last_resort(plan, a, alen, b, blen);
+    }
+    return csort_cmp_lines(plan, a, alen, b, blen);
+}

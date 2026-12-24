@@ -1,0 +1,473 @@
+#include "ast.h"
+#include "bytecode.h"
+#include "cli.h"
+#include "common.h"
+#include "regex.h"
+#include "simd.h"
+#include "val.h"
+#include "vm.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (cond) {                                                                                \
+            g_pass++;                                                                              \
+        } else {                                                                                   \
+            g_fail++;                                                                              \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg);                        \
+        }                                                                                          \
+    } while (0)
+
+static void test_simd_primitives(void) {
+    const char *s = "   \t\t  hello\tworld  \nline2\nline3\n";
+    size_t len = strlen(s);
+    const char *p = cawk_simd_skip_sp_tab(s, s + len);
+    CHECK(p == s + 7 && memcmp(p, "hello", 5) == 0, "skip_sp_tab skips spaces and tabs");
+
+    const char *sp = cawk_simd_find_sp_tab(p, s + len);
+    CHECK(sp == p + 5 && *sp == '\t', "find_sp_tab finds tab after hello");
+
+    CHECK(cawk_simd_count_nl(s, len) == 3, "count_nl counts 3 newlines");
+    CHECK(cawk_simd_count_nl("", 0) == 0, "count_nl empty buffer");
+    CHECK(cawk_simd_memchr("", '\n', 0) == nullptr, "simd memchr empty buffer");
+    CHECK(cawk_simd_memrchr("", '\n', 0) == nullptr, "simd memrchr empty buffer");
+
+    // Cross SIMD boundary sizes (1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 512)
+    static const size_t sizes[] = {1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 512};
+    char buf[512];
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        size_t n = sizes[i];
+        memset(buf, 'x', n);
+        buf[n - 1] = '\n';
+        CHECK(cawk_simd_count_nl(buf, n) == 1, "count_nl boundary size");
+        CHECK(cawk_simd_memchr(buf, '\n', n) == buf + n - 1, "memchr boundary size");
+        CHECK(cawk_simd_memrchr(buf, '\n', n) == buf + n - 1, "memrchr boundary size");
+    }
+
+    // Large buffer test (> 128 bytes to exercise NEON/AVX2/SVE2 vector loops)
+    char big[512];
+    memset(big, 'a', sizeof(big));
+    big[0] = ' ';
+    big[1] = '\t';
+    big[73] = '\n';
+    big[200] = '\n';
+    big[399] = '\t';
+    big[450] = '\n';
+    CHECK(cawk_simd_count_nl(big, sizeof(big)) == 3, "count_nl large buffer");
+    CHECK(cawk_simd_memchr(big, '\n', sizeof(big)) == big + 73, "simd memchr first newline");
+    CHECK(cawk_simd_memrchr(big, '\n', sizeof(big)) == big + 450, "simd memrchr last newline");
+    CHECK(cawk_simd_find_sp_tab(big + 2, big + sizeof(big)) == big + 399,
+          "simd find_sp_tab large buffer");
+
+    // Literal finder (short 1-byte, 3-byte, and longer needles)
+    const char *hay = "the quick brown fox jumps over the lazy dog and another fox here";
+    cawk_lit_finder_t f;
+    cawk_lit_finder_init(&f, "fox", 3);
+    const char *hit = cawk_simd_find_lit(&f, hay, strlen(hay));
+    CHECK(hit != nullptr && (size_t)(hit - hay) == 16, "find_lit finds first fox");
+    const char *hit2 = cawk_simd_find_exact(hay + 20, strlen(hay) - 20, "fox", 3);
+    CHECK(hit2 != nullptr && memcmp(hit2, "fox", 3) == 0, "find_exact finds second fox");
+    CHECK(cawk_simd_find_exact(hay, strlen(hay), "zebra", 5) == nullptr,
+          "find_exact returns nullptr on miss");
+    cawk_lit_finder_init(&f, "z", 1);
+    const char *hz = cawk_simd_find_lit(&f, hay, strlen(hay));
+    CHECK(hz != nullptr && *hz == 'z', "find_lit 1-byte needle");
+
+    // SIMD whitespace & single-char field locators (including >16B, >32B, empty lines, tail)
+    const char *ws_buf =
+        "  alpha\t\tbeta   gamma  delta epsilon zeta 200 12345  \n"
+        "\n"
+        "   \t  \n"
+        "short1 short2\n"
+        "a b c\n";
+    const char *ws_end = ws_buf + strlen(ws_buf);
+    const char *fs = nullptr, *fe = nullptr, *ms = nullptr, *me = nullptr;
+    const char *next = cawk_simd_ws_field_range(ws_buf, ws_end, 7, &fs, &fe);
+    CHECK((size_t)(fe - fs) == 3 && memcmp(fs, "200", 3) == 0 && *next == '\n',
+          "ws_field_range finds $7='200' across >32B");
+    const char *next2 = cawk_simd_ws_fields_2(ws_buf, ws_end, 7, 8, &fs, &fe, &ms, &me);
+    CHECK(next2 == next && (size_t)(fe - fs) == 3 && memcmp(fs, "200", 3) == 0 &&
+              (size_t)(me - ms) == 5 && memcmp(ms, "12345", 5) == 0,
+          "ws_fields_2 finds $7='200' and $8='12345'");
+    const char *next_rev = cawk_simd_ws_fields_2(ws_buf, ws_end, 8, 1, &fs, &fe, &ms, &me);
+    CHECK(next_rev == next && (size_t)(fe - fs) == 5 && memcmp(fs, "12345", 5) == 0 &&
+              (size_t)(me - ms) == 5 && memcmp(ms, "alpha", 5) == 0,
+          "ws_fields_2 handles k > m ($8 and $1)");
+    // Empty line & whitespace-only line
+    next = cawk_simd_ws_field_range(next, ws_end, 1, &fs, &fe);
+    CHECK(fs == fe && *next == ' ', "ws_field_range empty line returns empty slice");
+    next = cawk_simd_ws_field_range(next, ws_end, 1, &fs, &fe);
+    CHECK(fs == fe && memcmp(next, "short1", 6) == 0,
+          "ws_field_range whitespace-only line returns empty slice");
+    // Out-of-range k > NF and final <16B scalar tail
+    next = cawk_simd_ws_field_range(next, ws_end, 5, &fs, &fe);
+    CHECK(fs == fe && memcmp(next, "a b c\n", 6) == 0, "ws_field_range k > NF returns empty");
+    next = cawk_simd_ws_field_range(next, ws_end, 3, &fs, &fe);
+    CHECK((size_t)(fe - fs) == 1 && *fs == 'c' && next == ws_end,
+          "ws_field_range scalar tail finds $3='c'");
+
+    // Single-char delimiter SIMD field locator (tabs, empty fields, trailing delim, tail)
+    const char *tsv_buf =
+        "svc_alpha\tus-east-1\t100042\t8192\t500\t12.34\n"
+        "\n"
+        "a\t\tc\t\n"
+        "x\ty\n";
+    const char *tsv_end = tsv_buf + strlen(tsv_buf);
+    next = cawk_simd_char_field_range(tsv_buf, tsv_end, '\t', 5, &fs, &fe);
+    CHECK((size_t)(fe - fs) == 3 && memcmp(fs, "500", 3) == 0 && *next == '\n',
+          "char_field_range finds $5='500'");
+    next2 = cawk_simd_char_fields_2(tsv_buf, tsv_end, '\t', 1, 6, &fs, &fe, &ms, &me);
+    CHECK(next2 == next && (size_t)(fe - fs) == 9 && memcmp(fs, "svc_alpha", 9) == 0 &&
+              (size_t)(me - ms) == 5 && memcmp(ms, "12.34", 5) == 0,
+          "char_fields_2 finds $1 and $6");
+    next = cawk_simd_char_field_range(next, tsv_end, '\t', 1, &fs, &fe);
+    CHECK(fs == fe && *next == 'a', "char_field_range empty line");
+    next = cawk_simd_char_field_range(next, tsv_end, '\t', 2, &fs, &fe);
+    CHECK(fs == fe && *next == 'x', "char_field_range empty middle field");
+    next = cawk_simd_char_field_range(next, tsv_end, '\t', 2, &fs, &fe);
+    CHECK((size_t)(fe - fs) == 1 && *fs == 'y' && next == tsv_end,
+          "char_field_range scalar tail finds $2='y'");
+
+    // Whole-chunk word & char-FS NF counters (streaming chunk-boundary invariance!)
+    uint8_t prev = 1;
+    uint64_t w_all = 0, l_all = 0;
+    cawk_simd_count_ws_words(ws_buf, strlen(ws_buf), &prev, &w_all, &l_all);
+    CHECK(w_all == 13 && l_all == 5, "count_ws_words whole buffer");
+    // Feed 7 bytes at a time across boundaries
+    prev = 1;
+    uint64_t w_stream = 0, l_stream = 0;
+    for (size_t off = 0; off < strlen(ws_buf); off += 7) {
+        size_t chunk = strlen(ws_buf) - off < 7 ? strlen(ws_buf) - off : 7;
+        uint64_t cw = 0, cl = 0;
+        cawk_simd_count_ws_words(ws_buf + off, chunk, &prev, &cw, &cl);
+        w_stream += cw;
+        l_stream += cl;
+    }
+    CHECK(w_stream == w_all && l_stream == l_all, "count_ws_words chunked matches whole");
+
+    // 300 consecutive "\t\n" lines (tests uint8_t accumulator chunk cap <= 127!)
+    char tab_lines[600];
+    for (size_t i = 0; i < 300; ++i) {
+        tab_lines[2 * i] = '\t';
+        tab_lines[2 * i + 1] = '\n';
+    }
+    prev = 1;
+    uint64_t nf_tab = 0, l_tab = 0;
+    cawk_simd_count_char_nf(tab_lines, sizeof(tab_lines), '\t', &prev, &nf_tab, &l_tab);
+    CHECK(nf_tab == 600 && l_tab == 300, "count_char_nf 300 leading-tab lines no overflow");
+}
+
+static void test_values_and_posix_rules(void) {
+    double d = 0.0;
+    CHECK(cawk_str_is_numeric("42", 2, &d) && d == 42.0, "numeric int");
+    CHECK(cawk_str_is_numeric("  -3.5e2  ", 10, &d) && fabs(d - (-350.0)) < 1e-9,
+          "numeric scientific with whitespace");
+    CHECK(cawk_str_is_numeric("+0.25", 5, &d) && fabs(d - 0.25) < 1e-9, "numeric leading plus");
+    CHECK(cawk_str_is_numeric(".5", 2, &d) && fabs(d - 0.5) < 1e-9, "numeric leading dot");
+    CHECK(cawk_str_is_numeric("5.", 2, &d) && fabs(d - 5.0) < 1e-9, "numeric trailing dot");
+    CHECK(!cawk_str_is_numeric("12abc", 5, &d), "non-numeric suffix rejected");
+    CHECK(!cawk_str_is_numeric("", 0, &d), "empty string not numeric");
+    CHECK(!cawk_str_is_numeric("   ", 3, &d), "whitespace-only not numeric");
+    CHECK(!cawk_str_is_numeric(".", 1, &d), "lone dot not numeric");
+    CHECK(!cawk_str_is_numeric("+", 1, &d), "lone plus not numeric");
+
+    // Prefix fast_strtod coercion (AWK +0 semantics)
+    bool full = false;
+    CHECK(fabs(cawk_fast_strtod("12abc", 5, &full) - 12.0) < 1e-9 && !full,
+          "fast_strtod parses numeric prefix");
+    CHECK(fabs(cawk_fast_strtod("0500", 4, &full) - 500.0) < 1e-9 && full,
+          "fast_strtod treats leading zero as decimal");
+    CHECK(cawk_fast_strtod("xyz", 3, &full) == 0.0 && !full, "fast_strtod non-numeric -> 0");
+
+    // Truthiness: 0 / -0.0 / "" / uninit / strnum("0") are falsy; plain string "0" is truthy
+    cawk_val_t v_uninit = cawk_val_uninit();
+    cawk_val_t v_zero = cawk_val_num(0.0);
+    cawk_val_t v_nzero = cawk_val_num(-0.0);
+    cawk_val_t v_one = cawk_val_num(1.0);
+    cawk_val_t v_str0 = cawk_val_str_owned(cawk_str_new("0", 1));
+    cawk_val_t v_stremp = cawk_val_str_owned(cawk_str_empty());
+    cawk_val_t v_sn0 = cawk_val_slice("0", 1, true);
+    CHECK(!cawk_val_truthy(&v_uninit), "uninit is falsy");
+    CHECK(!cawk_val_truthy(&v_zero), "0 is falsy");
+    CHECK(!cawk_val_truthy(&v_nzero), "-0.0 is falsy");
+    CHECK(cawk_val_truthy(&v_one), "1 is truthy");
+    CHECK(cawk_val_truthy(&v_str0), "plain string \"0\" is truthy");
+    CHECK(!cawk_val_truthy(&v_stremp), "empty string \"\" is falsy");
+    CHECK(!cawk_val_truthy(&v_sn0), "strnum \"0\" is falsy");
+    cawk_val_release(&v_str0);
+    cawk_val_release(&v_stremp);
+
+    // POSIX comparison: strnum vs strnum is numeric ("2" < "10"), string vs string is lexical
+    cawk_val_t sn2 = cawk_val_slice("2", 1, true);
+    cawk_val_t sn10 = cawk_val_slice("10", 2, true);
+    CHECK(cawk_val_cmp(&sn2, &sn10, "%.6g") < 0, "strnum 2 < strnum 10");
+
+    cawk_val_t v2 = cawk_val_str_owned(cawk_str_new("2", 1));
+    cawk_val_t v10 = cawk_val_str_owned(cawk_str_new("10", 2));
+    cawk_val_t n9 = cawk_val_num(9.0);
+    CHECK(cawk_val_cmp(&v2, &v10, "%.6g") > 0, "pure string \"2\" > \"10\"");
+    CHECK(cawk_val_cmp(&v10, &n9, "%.6g") < 0, "pure string \"10\" < num 9 (lexical)");
+    CHECK(cawk_val_cmp(&sn10, &n9, "%.6g") > 0, "strnum \"10\" > num 9 (numeric)");
+    CHECK(cawk_val_cmp(&v_uninit, &v_zero, "%.6g") == 0, "uninit == 0");
+    cawk_val_t v_empty = cawk_val_str_owned(cawk_str_empty());
+    CHECK(cawk_val_cmp(&v_uninit, &v_empty, "%.6g") == 0, "uninit == \"\"");
+    CHECK(cawk_val_cmp(&v_empty, &v_zero, "%.6g") != 0, "\"\" != 0");
+    cawk_val_release(&v2);
+    cawk_val_release(&v10);
+    cawk_val_release(&v_empty);
+
+    // Number formatting canonicalizes -0.0 to "0" under %.6g
+    cawk_buf_t fbuf;
+    cawk_buf_init(&fbuf);
+    cawk_fmt_num(&fbuf, -0.0, "%.6g");
+    CHECK(fbuf.len == 1 && fbuf.data[0] == '0', "fmt_num -0.0 -> \"0\"");
+    fbuf.len = 0;
+    cawk_fmt_num(&fbuf, 1851850.5, "%.2f");
+    CHECK(fbuf.len == 10 && memcmp(fbuf.data, "1851850.50", 10) == 0, "fmt_num %.2f");
+    cawk_buf_destroy(&fbuf);
+}
+
+static void test_robin_hood_arrays(void) {
+    cawk_array_t arr;
+    cawk_array_init(&arr);
+
+    // Empty key and embedded NUL key
+    cawk_val_t *ek = cawk_array_get_or_insert(&arr, "", 0);
+    CHECK(ek != nullptr, "insert empty key");
+    *ek = cawk_val_num(7.0);
+    const char nul_key[3] = {'a', '\0', 'b'};
+    cawk_val_t *nk = cawk_array_get_or_insert(&arr, nul_key, 3);
+    CHECK(nk != nullptr, "insert embedded NUL key");
+    *nk = cawk_val_num(99.0);
+    CHECK(cawk_array_has(&arr, "", 0) && cawk_array_has(&arr, nul_key, 3), "special keys present");
+    CHECK(!cawk_array_has(&arr, "a", 1), "embedded NUL key distinct from prefix");
+
+    // 2000-key resize + lookup + delete + reinsert churn
+    for (int i = 0; i < 2000; i++) {
+        char key[32];
+        int klen = snprintf(key, sizeof(key), "key_%d", i);
+        cawk_val_t *slot = cawk_array_get_or_insert(&arr, key, (size_t)klen);
+        CHECK(slot != nullptr, "array insert succeeds");
+        *slot = cawk_val_num((double)i * 2.5);
+    }
+    CHECK(arr.len == 2002, "array len == 2002");
+    CHECK(cawk_array_has(&arr, "key_42", 6), "array has key_42");
+    CHECK(!cawk_array_has(&arr, "key_9999", 8), "array does not have key_9999");
+
+    cawk_val_t *v42 = cawk_array_get_existing(&arr, "key_42", 6);
+    CHECK(v42 != nullptr && fabs(v42->num - 105.0) < 1e-9, "array value lookup");
+
+    for (int i = 0; i < 1000; i += 2) {
+        char key[32];
+        int klen = snprintf(key, sizeof(key), "key_%d", i);
+        cawk_array_delete(&arr, key, (size_t)klen);
+    }
+    CHECK(arr.len == 1502 && !cawk_array_has(&arr, "key_42", 6) && cawk_array_has(&arr, "key_43", 6),
+          "array bulk delete preserves remaining keys");
+
+    cawk_array_clear(&arr);
+    CHECK(arr.len == 0 && !cawk_array_has(&arr, "key_43", 6), "array clear empties table");
+    cawk_array_destroy(&arr);
+}
+
+static void test_regex_and_leftmost_longest(void) {
+    char err[256] = {0};
+    cawk_regex_t *re = cawk_regex_compile("err[0-9]+", 9, err, sizeof(err));
+    CHECK(re != nullptr, "compile ERE");
+    if (re != nullptr) {
+        CHECK(cawk_regex_test(re, "status err404 ok", 16), "regex_test hit");
+        CHECK(!cawk_regex_test(re, "status ok", 9), "regex_test miss");
+
+        size_t s = 0, e = 0;
+        CHECK(cawk_regex_find(re, "xx err12 yy err99", 17, 0, &s, &e) && s == 3 && e == 8,
+              "regex_find offsets");
+
+        cawk_buf_t out;
+        cawk_buf_init(&out);
+        uint64_t n = cawk_regex_sub(re, "a err1 b err22 c", 16, "[&]", 3, true, false, &out);
+        CHECK(n == 2 && out.len == 20 && memcmp(out.data, "a [err1] b [err22] c", 20) == 0,
+              "gsub with & replacement");
+        cawk_buf_destroy(&out);
+        cawk_regex_destroy(re);
+    }
+
+    // POSIX ERE leftmost-longest alternation (must NOT return Perl leftmost-first!)
+    struct {
+        const char *pat;
+        const char *hay;
+        size_t exp_s;
+        size_t exp_e;
+    } ll_cases[] = {
+        {"a|ab", "ab", 0, 2},
+        {"a|ab|abc", "zabc", 1, 4},
+        {"dog|doghouse|zzz", "xxdoghouseyy", 2, 10},
+        {"(ab|a)(b|bc)", "abc", 0, 3},
+        {"b*|a", "ab", 0, 1},
+    };
+    for (size_t i = 0; i < sizeof(ll_cases) / sizeof(ll_cases[0]); ++i) {
+        cawk_regex_t *r =
+            cawk_regex_compile(ll_cases[i].pat, strlen(ll_cases[i].pat), err, sizeof(err));
+        CHECK(r != nullptr, "compile leftmost-longest ERE");
+        if (r != nullptr) {
+            size_t s = 0, e = 0;
+            bool ok = cawk_regex_find(r, ll_cases[i].hay, strlen(ll_cases[i].hay), 0, &s, &e);
+            CHECK(ok && s == ll_cases[i].exp_s && e == ll_cases[i].exp_e,
+                  "leftmost-longest ERE match span");
+            cawk_regex_destroy(r);
+        }
+    }
+
+    // Literal fast-path regex & cache
+    cawk_regex_t *lit = cawk_regex_compile("ERROR", 5, err, sizeof(err));
+    CHECK(lit != nullptr && cawk_regex_is_literal(lit, nullptr), "compile literal regex");
+    if (lit != nullptr) {
+        CHECK(cawk_regex_test(lit, "2026 ERROR boom", 15), "literal regex hit");
+        cawk_regex_destroy(lit);
+    }
+
+    cawk_regex_cache_t *cache = cawk_regex_cache_new();
+    CHECK(cache != nullptr, "regex cache init");
+    if (cache != nullptr) {
+        const cawk_regex_t *c1 = cawk_regex_cache_get(cache, "[0-9]+", 6, err, sizeof(err));
+        const cawk_regex_t *c2 = cawk_regex_cache_get(cache, "[0-9]+", 6, err, sizeof(err));
+        CHECK(c1 != nullptr && c1 == c2, "regex cache hit returns same compiled entry");
+        cawk_regex_cache_destroy(cache);
+    }
+}
+
+static void test_parser_static_hints_and_fast_paths(void) {
+    cawk_arena_t a;
+    cawk_arena_init(&a, 32768);
+    char err[256] = {0};
+
+    // 1. END { print NR } -> CAWK_FAST_NR_ONLY, needs_fields == false
+    cawk_ast_prog_t ast;
+    const char *s1 = "END { print NR }";
+    CHECK(cawk_parse(&a, s1, strlen(s1), &ast, err, sizeof(err)), "parse END { print NR }");
+    cawk_prog_t *p1 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p1 != nullptr, "compile END { print NR }");
+    if (p1 != nullptr) {
+        CHECK(!cawk_prog_needs_fields(p1), "END { print NR } does not need fields");
+        CHECK(p1->fast_kind == CAWK_FAST_NR_ONLY, "fast_kind == CAWK_FAST_NR_ONLY");
+        cawk_prog_destroy(p1);
+    }
+
+    // 2. { sum += $3 } END { print sum } -> CAWK_FAST_SUM_FIELD, max_const_field == 3
+    const char *s2 = "{ sum += $3 } END { print sum }";
+    CHECK(cawk_parse(&a, s2, strlen(s2), &ast, err, sizeof(err)), "parse sum += $3");
+    cawk_prog_t *p2 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p2 != nullptr, "compile sum += $3");
+    if (p2 != nullptr) {
+        CHECK(cawk_prog_needs_fields(p2), "sum += $3 needs fields");
+        CHECK(cawk_prog_max_const_field(p2) == 3, "max_const_field == 3");
+        CHECK(p2->fast_kind == CAWK_FAST_SUM_FIELD, "fast_kind == CAWK_FAST_SUM_FIELD");
+        cawk_prog_destroy(p2);
+    }
+
+    // 3. { c[$1]++ } END { print c["a"] } -> CAWK_FAST_ARR_INC_FIELD
+    const char *s3 = "{ c[$1]++ } END { print c[\"a\"] }";
+    CHECK(cawk_parse(&a, s3, strlen(s3), &ast, err, sizeof(err)), "parse c[$1]++");
+    cawk_prog_t *p3 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p3 != nullptr && p3->fast_kind == CAWK_FAST_ARR_INC_FIELD,
+          "fast_kind == CAWK_FAST_ARR_INC_FIELD");
+    cawk_prog_destroy(p3);
+
+    // 4. { s[$1] += $4 } END { print s["a"] } -> CAWK_FAST_ARR_ADD_FIELD
+    const char *s4 = "{ s[$1] += $4 } END { print s[\"a\"] }";
+    CHECK(cawk_parse(&a, s4, strlen(s4), &ast, err, sizeof(err)), "parse s[$1] += $4");
+    cawk_prog_t *p4 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p4 != nullptr && p4->fast_kind == CAWK_FAST_ARR_ADD_FIELD,
+          "fast_kind == CAWK_FAST_ARR_ADD_FIELD");
+    cawk_prog_destroy(p4);
+
+    // 5. /ERROR/ { n++ } END { print n } -> CAWK_FAST_LIT_COUNT
+    const char *s5 = "/ERROR/ { n++ } END { print n }";
+    CHECK(cawk_parse(&a, s5, strlen(s5), &ast, err, sizeof(err)), "parse /ERROR/ { n++ }");
+    cawk_prog_t *p5 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p5 != nullptr && p5->fast_kind == CAWK_FAST_LIT_COUNT,
+          "fast_kind == CAWK_FAST_LIT_COUNT");
+    cawk_prog_destroy(p5);
+
+    // 6. Dynamic $i -> max_const_field == UINT32_MAX
+    const char *s6 = "{ for (i = 1; i <= NF; i++) s += $i }";
+    CHECK(cawk_parse(&a, s6, strlen(s6), &ast, err, sizeof(err)), "parse dynamic $i");
+    cawk_prog_t *p6 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p6 != nullptr && cawk_prog_max_const_field(p6) == UINT32_MAX,
+          "dynamic $i sets UINT32_MAX");
+    cawk_prog_destroy(p6);
+
+    // 6b. { w += NF } END { print NR, w } -> CAWK_FAST_SUM_NF
+    const char *s_nf = "{ w += NF } END { print NR, w }";
+    CHECK(cawk_parse(&a, s_nf, strlen(s_nf), &ast, err, sizeof(err)), "parse w += NF");
+    cawk_prog_t *p_nf = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p_nf != nullptr && p_nf->fast_kind == CAWK_FAST_SUM_NF,
+          "fast_kind == CAWK_FAST_SUM_NF");
+    cawk_prog_destroy(p_nf);
+
+    // 6c. $6 >= 500 { n++; s += $7 } -> CAWK_FAST_PRED_AGG
+    const char *s_pa1 = "$6 >= 500 { n++; s += $7 } END { print n, s }";
+    CHECK(cawk_parse(&a, s_pa1, strlen(s_pa1), &ast, err, sizeof(err)), "parse pred agg 1");
+    cawk_prog_t *p_pa1 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p_pa1 != nullptr && p_pa1->fast_kind == CAWK_FAST_PRED_AGG && !p_pa1->pred_has_nr &&
+              p_pa1->pred_has_field && p_pa1->pred_field_idx == 6 &&
+              p_pa1->pred_field_op == CAWK_CMP_GE && p_pa1->pred_act_count == 2,
+          "fast_kind == CAWK_FAST_PRED_AGG ($6 >= 500)");
+    cawk_prog_destroy(p_pa1);
+
+    // 6d. NR > 1 && $5 == 500 { n++ } -> CAWK_FAST_PRED_AGG
+    const char *s_pa2 = "NR > 1 && $5 == 500 { n++ } END { print n }";
+    CHECK(cawk_parse(&a, s_pa2, strlen(s_pa2), &ast, err, sizeof(err)), "parse pred agg 2");
+    cawk_prog_t *p_pa2 = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p_pa2 != nullptr && p_pa2->fast_kind == CAWK_FAST_PRED_AGG && p_pa2->pred_has_nr &&
+              p_pa2->pred_nr_op == CAWK_CMP_GT && p_pa2->pred_has_field &&
+              p_pa2->pred_field_idx == 5 && p_pa2->pred_field_op == CAWK_CMP_EQ &&
+              p_pa2->pred_act_count == 1,
+          "fast_kind == CAWK_FAST_PRED_AGG (NR > 1 && $5 == 500)");
+    cawk_prog_destroy(p_pa2);
+
+    // 6e. Duplicate target slot disables CAWK_FAST_PRED_AGG
+    const char *s_pa_dup = "$1 >= 5 { n++; n++ } END { print n }";
+    CHECK(cawk_parse(&a, s_pa_dup, strlen(s_pa_dup), &ast, err, sizeof(err)), "parse dup pred agg");
+    cawk_prog_t *p_pa_dup = cawk_compile(&ast, err, sizeof(err));
+    CHECK(p_pa_dup != nullptr && p_pa_dup->fast_kind == CAWK_FAST_NONE,
+          "duplicate target slot disables CAWK_FAST_PRED_AGG");
+    cawk_prog_destroy(p_pa_dup);
+
+    // 7. Parser syntax edge cases: RHS assignment accepted, invalid forms rejected
+    const char *ok_rhs = "BEGIN { a == b = 1; print a, b }";
+    CHECK(cawk_parse(&a, ok_rhs, strlen(ok_rhs), &ast, err, sizeof(err)),
+          "parse RHS assignment a == b = 1");
+
+    static const char *const bad_progs[] = {
+        "BEGIN { print () }",
+        "BEGIN { (a)++ }",
+        "function int() {}",
+        "function NF() {}",
+        "function f(f) {}",
+        "function f(length) {}",
+    };
+    for (size_t i = 0; i < sizeof(bad_progs) / sizeof(bad_progs[0]); ++i) {
+        CHECK(!cawk_parse(&a, bad_progs[i], strlen(bad_progs[i]), &ast, err, sizeof(err)),
+              "reject invalid AWK syntax");
+    }
+
+    cawk_arena_destroy(&a);
+}
+
+int main(void) {
+    test_simd_primitives();
+    test_values_and_posix_rules();
+    test_robin_hood_arrays();
+    test_regex_and_leftmost_longest();
+    test_parser_static_hints_and_fast_paths();
+
+    printf("cawk unit tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

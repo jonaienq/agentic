@@ -28,10 +28,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           PKG="agentic-${TAG}-aarch64-apple-darwin"
-          mkdir -p "${PKG}/bin"
-          for t in cyq cflock csd cjsonl ctypos cwt; do
+          mkdir -p "${PKG}/bin" "${PKG}/doc" "${PKG}/completions"
+          for t in cfd crg cjq cawk cdu cyq cflock csd cjsonl ctypos cwt csed csort cuniq cwc; do
             cp "build/portable-release/tools/${t}/${t}" "${PKG}/bin/${t}"
             strip "${PKG}/bin/${t}"
+            if [ -d "tools/${t}/doc" ]; then cp tools/${t}/doc/*.1 "${PKG}/doc/" 2>/dev/null || true; fi
+            if [ -d "tools/${t}/completions" ]; then cp tools/${t}/completions/* "${PKG}/completions/" 2>/dev/null || true; fi
           done
           cp LICENSE README.md "${PKG}/"
           tar -czf "${PKG}.tar.gz" "${PKG}"
@@ -68,10 +70,12 @@ jobs:
             cmake --build build/static
             ctest --test-dir build/static --output-on-failure
             PKG="agentic-${TAG}-${TARGET}"
-            mkdir -p "${PKG}/bin"
-            for t in cyq cflock csd cjsonl ctypos cwt; do
+            mkdir -p "${PKG}/bin" "${PKG}/doc" "${PKG}/completions"
+            for t in cfd crg cjq cawk cdu cyq cflock csd cjsonl ctypos cwt csed csort cuniq cwc; do
               cp "build/static/tools/${t}/${t}" "${PKG}/bin/${t}"
               strip "${PKG}/bin/${t}"
+              if [ -d "tools/${t}/doc" ]; then cp tools/${t}/doc/*.1 "${PKG}/doc/" 2>/dev/null || true; fi
+              if [ -d "tools/${t}/completions" ]; then cp tools/${t}/completions/* "${PKG}/completions/" 2>/dev/null || true; fi
             done
             cp LICENSE README.md "${PKG}/"
             tar -czf "${PKG}.tar.gz" "${PKG}"

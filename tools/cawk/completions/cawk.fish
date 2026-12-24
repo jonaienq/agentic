@@ -1,0 +1,7 @@
+complete -c cawk -s F -x -d 'Input field separator (FS)'
+complete -c cawk -s f -r -F -d 'Read AWK program source from file'
+complete -c cawk -s v -x -d 'Assign variable before BEGIN (var=val)'
+complete -c cawk -l posix -d 'Strict POSIX compatibility mode'
+complete -c cawk -o safe -d 'Disable file redirection, pipes, and system()'
+complete -c cawk -s V -l version -d 'Show version'
+complete -c cawk -s h -l help -d 'Show help'

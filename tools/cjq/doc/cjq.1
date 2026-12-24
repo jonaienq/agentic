@@ -1,0 +1,95 @@
+.TH CJQ 1 "2026" "cjq 0.1.2" "User Commands"
+.SH NAME
+cjq \- high-speed SIMD and parallel C23 jq-compatible JSON processor
+.SH SYNOPSIS
+.B cjq
+[\fIOPTIONS\fR] \fIFILTER\fR [\fIFILE\fR...]
+.SH DESCRIPTION
+.B cjq
+is a lightweight, zero-runtime-dependency C23 command-line JSON processor compatible with
+.BR jq (1).
+It combines multi-architecture SIMD scanning (NEON, SVE2, AVX-512BW, AVX2, SSE2, RVV),
+arena-backed JSON parsing, zero-DOM fast paths for common projections and predicates, and
+order-preserving multi-threaded NDJSON execution.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-compact\-output
+Print each JSON value on a single line.
+.TP
+.BR \-r ", " \-\-raw\-output
+Write string results directly without JSON quotes.
+.TP
+.BR \-j ", " \-\-join\-output
+Like \fB\-r\fR, without printing a newline after each output.
+.TP
+.BR \-\-raw\-output0
+Like \fB\-r\fR, terminating each output with a NUL byte.
+.TP
+.BR \-R ", " \-\-raw\-input
+Read each input line as a JSON string rather than parsing JSON.
+.TP
+.BR \-s ", " \-\-slurp
+Collect all input values into a single JSON array before running the filter.
+.TP
+.BR \-n ", " \-\-null\-input
+Do not read input; run the filter once with \fBnull\fR.
+.TP
+.BR \-S ", " \-\-sort\-keys
+Sort object keys lexicographically when printing.
+.TP
+.BR \-e ", " \-\-exit\-status
+Exit with status 1 if the last output is \fBfalse\fR or \fBnull\fR, or 4 if no output was produced.
+.TP
+.BR \-C ", " \-\-color\-output ", " \-M ", " \-\-monochrome\-output
+Enable or disable ANSI colorized output.
+.TP
+.BR \-\-indent " " \fIN\fR ", " \-\-tab
+Configure pretty-print indentation width (0..7) or tabs.
+.TP
+.B \-\-unbuffered
+Flush output stream after each emitted value.
+.TP
+.BI \-\-threads " N"
+Worker thread count for parallel NDJSON processing (0 = auto).
+.TP
+.BR \-f ", " \-\-from\-file " " \fIFILE\fR
+Read the filter expression from \fIFILE\fR.
+.TP
+.BR \-\-arg " " \fINAME\fR " " \fIVALUE\fR
+Bind \fB$NAME\fR to the string \fIVALUE\fR.
+.TP
+.BR \-\-argjson " " \fINAME\fR " " \fIJSON\fR
+Bind \fB$NAME\fR to the parsed \fIJSON\fR value.
+.TP
+.BR \-\-slurpfile " " \fINAME\fR " " \fIFILE\fR
+Bind \fB$NAME\fR to an array of all JSON values parsed from \fIFILE\fR.
+.TP
+.BR \-\-rawfile " " \fINAME\fR " " \fIFILE\fR
+Bind \fB$NAME\fR to the raw text contents of \fIFILE\fR.
+.TP
+.BR \-V ", " \-\-version
+Display version information.
+.TP
+.BR \-h ", " \-\-help
+Display usage summary.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+With \fB\-e\fR, the last output was \fBfalse\fR or \fBnull\fR.
+.TP
+.B 2
+Usage or I/O error.
+.TP
+.B 3
+Filter compilation error.
+.TP
+.B 4
+With \fB\-e\fR, no valid result was produced.
+.TP
+.B 5
+Runtime or JSON parse error.
+.SH SEE ALSO
+.BR jq (1)

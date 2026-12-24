@@ -1,0 +1,484 @@
+#include "csed.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void check_eq_bytes(const char *name, const char *got, size_t got_len, const char *exp,
+                           size_t exp_len) {
+    if (got_len == exp_len && (got_len == 0 || memcmp(got, exp, got_len) == 0)) {
+        g_pass++;
+    } else {
+        g_fail++;
+        fprintf(stderr, "FAIL [%s]\n  exp (%zu): \"%.*s\"\n  got (%zu): \"%.*s\"\n", name, exp_len,
+                (int)exp_len, exp != nullptr ? exp : "", got_len, (int)got_len,
+                got != nullptr ? got : "");
+    }
+}
+
+static void check_int(const char *name, int got, int exp) {
+    if (got == exp) {
+        g_pass++;
+    } else {
+        g_fail++;
+        fprintf(stderr, "FAIL [%s]: exp %d, got %d\n", name, exp, got);
+    }
+}
+
+static void check_true(const char *name, bool cond) {
+    if (cond) {
+        g_pass++;
+    } else {
+        g_fail++;
+        fprintf(stderr, "FAIL [%s]: condition was false\n", name);
+    }
+}
+
+static void run_case_opts(const char *name, const char *script, csed_run_opts_t opts,
+                          const char *input, size_t input_len, const char *exp, size_t exp_len,
+                          int exp_code) {
+    csed_prog_t prog;
+    char err[256] = {};
+    if (!csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err))) {
+        g_fail++;
+        fprintf(stderr, "FAIL [%s]: parse failed: %s\n", name, err);
+        return;
+    }
+
+    ag_buf_t out;
+    ag_buf_init(&out);
+    int code = 0;
+    bool ok = csed_exec_buffer(&prog, &opts, input, input_len, &out, &code, err, sizeof(err));
+    if (!ok) {
+        g_fail++;
+        fprintf(stderr, "FAIL [%s]: exec failed: %s\n", name, err);
+    } else {
+        check_eq_bytes(name, out.data != nullptr ? out.data : "", out.len, exp, exp_len);
+        check_int(name, code, exp_code);
+    }
+    ag_buf_destroy(&out);
+    csed_prog_destroy(&prog);
+}
+
+static void run_case(const char *name, const char *script, const char *input, const char *exp) {
+    csed_run_opts_t opts = {};
+    run_case_opts(name, script, opts, input, strlen(input), exp, strlen(exp), 0);
+}
+
+static void run_case_q(const char *name, const char *script, const char *input, const char *exp) {
+    csed_run_opts_t opts = {.quiet = true};
+    run_case_opts(name, script, opts, input, strlen(input), exp, strlen(exp), 0);
+}
+
+static void run_case_ere(const char *name, const char *script, const char *input, const char *exp) {
+    csed_run_opts_t opts = {.extended = true};
+    run_case_opts(name, script, opts, input, strlen(input), exp, strlen(exp), 0);
+}
+
+static void check_fast_matches_vm(const char *name, const char *script, csed_run_opts_t opts,
+                                  const char *input, size_t input_len) {
+    csed_prog_t prog;
+    char err[256] = {};
+    if (!csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err))) {
+        g_fail++;
+        fprintf(stderr, "FAIL [%s]: parse failed: %s\n", name, err);
+        return;
+    }
+
+    ag_buf_t out_fast;
+    ag_buf_t out_vm;
+    ag_buf_init(&out_fast);
+    ag_buf_init(&out_vm);
+    int code_fast = 0;
+    int code_vm = 0;
+
+    csed_run_opts_t vm_opts = opts;
+    vm_opts.unbuffered = true; // forces VM path
+
+    bool ok1 =
+        csed_exec_buffer(&prog, &opts, input, input_len, &out_fast, &code_fast, err, sizeof(err));
+    bool ok2 =
+        csed_exec_buffer(&prog, &vm_opts, input, input_len, &out_vm, &code_vm, err, sizeof(err));
+
+    check_true(name, ok1 && ok2);
+    check_eq_bytes(name, out_fast.data != nullptr ? out_fast.data : "", out_fast.len,
+                   out_vm.data != nullptr ? out_vm.data : "", out_vm.len);
+    check_int(name, code_fast, code_vm);
+
+    ag_buf_destroy(&out_fast);
+    ag_buf_destroy(&out_vm);
+    csed_prog_destroy(&prog);
+}
+
+static void check_parse_error(const char *name, const char *script, bool extended) {
+    csed_prog_t prog;
+    csed_run_opts_t opts = {.extended = extended};
+    char err[256] = {};
+    bool ok = csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err));
+    check_true(name, !ok && err[0] != '\0');
+    if (ok) {
+        csed_prog_destroy(&prog);
+    }
+}
+
+static void test_substitutions(void) {
+    run_case("s_basic", "s/foo/bar/", "foo foo\nbar\n", "bar foo\nbar\n");
+    run_case("s_global", "s/foo/bar/g", "foo foo\nfoo\n", "bar bar\nbar\n");
+    run_case("s_nth", "s/a/X/2", "ababa\n", "abXba\n");
+    run_case("s_nth_g", "s/a/X/2g", "ababa\n", "abXbX\n");
+    run_case("s_custom_delim", "s|a/b|c/d|g", "a/b a/b\n", "c/d c/d\n");
+    run_case("s_escaped_delim", "s/a\\/b/c\\/d/g", "a/b\n", "c/d\n");
+    run_case("s_icase_i", "s/foo/bar/gi", "FoO FOO foo\n", "bar bar bar\n");
+    run_case("s_icase_I", "s/foo/bar/gI", "FoO\n", "bar\n");
+    run_case_q("s_print_flag", "s/foo/bar/p", "foo\nbaz\n", "bar\n");
+    run_case("s_amp_backref", "s/[0-9][0-9]*/[&]/g", "a12 b345\n", "a[12] b[345]\n");
+    run_case("s_escaped_amp", "s/x/\\&\\\\/g", "x\n", "&\\\n");
+    run_case("s_bre_groups", "s/\\([a-z]*\\)-\\([0-9]*\\)/\\2:\\1/", "abc-123\n", "123:abc\n");
+    run_case("s_bre_quant", "s/a\\{2,3\\}/X/g", "a aa aaa aaaa\n", "a X X Xa\n");
+    run_case("s_bre_gnu_ext", "s/\\(foo\\|bar\\)\\+/X/g", "foobar baz foo\n", "X baz X\n");
+    run_case("s_bre_lit_meta", "s/(a+b)?/OK/", "(a+b)?\n", "OK\n");
+    run_case("s_bre_lit_star", "s/^*/X/", "*abc\n", "Xabc\n");
+    run_case("s_bre_bracket_delim", "s/[a/b]/X/g", "a/b/c\n", "XXXXc\n");
+    run_case("s_bre_bracket_rbrack", "s/[]a]/X/g", "]a]\n", "XXX\n");
+    run_case("s_bre_posix_class", "s/[[:digit:]]\\+/N/g", "x12y345z\n", "xNyNz\n");
+    run_case_ere("s_ere_groups", "s/([a-z]+)=([0-9]+)/\\2:\\1/", "key=42\n", "42:key\n");
+    run_case_ere("s_ere_alt", "s/(cat|dog)/pet/g", "cat and dog\n", "pet and pet\n");
+    run_case("s_case_u_l", "s/\\([a-z]*\\)/\\u\\1/", "hello\n", "Hello\n");
+    run_case("s_case_l_one", "s/\\([A-Z]*\\)/\\l\\1/", "HELLO\n", "hELLO\n");
+    run_case("s_case_U_E", "s/\\([a-z]*\\) \\([a-z]*\\)/\\U\\1\\E \\2/", "hello world\n",
+             "HELLO world\n");
+    run_case("s_case_L_E", "s/\\([A-Z]*\\)/\\L\\1\\E/", "HELLO\n", "hello\n");
+    run_case("s_empty_re_reuse_addr", "/foo/s//bar/g", "foo foo\nbaz\n", "bar bar\nbaz\n");
+    run_case("s_empty_re_reuse_sub", "s/foo/X/;s//Y/", "foo foo\n", "X Y\n");
+    run_case("s_zero_len_caret", "s/^/X/g", "ab\n", "Xab\n");
+    run_case("s_zero_len_dollar", "s/$/X/g", "ab\n", "abX\n");
+    run_case("s_zero_len_astar", "s/a*/X/g", "ab\n", "XbX\n");
+    run_case("s_zero_len_xstar", "s/x*/X/g", "ab\n", "XaXbX\n");
+    run_case("s_repl_escapes", "s/ /\\t/g", "a b c\n", "a\tb\tc\n");
+    run_case("s_repl_nl", "s/,/\\n/g", "a,b,c\n", "a\nb\nc\n");
+    run_case("s_multiline_flag", "N;s/^/X/gm", "a\nb\n", "Xa\nXb\n");
+    run_case("s_no_trailing_nl", "s/a/A/g", "a\nb", "A\nb");
+}
+
+static void test_translit(void) {
+    run_case("y_basic", "y/abc/XYZ/", "aabbccdd\n", "XXYYZZdd\n");
+    run_case("y_custom_delim", "y|a/b|X_Y|", "a/b\n", "X_Y\n");
+    run_case("y_addressed", "2y/abc/ABC/", "abc\nabc\nabc\n", "abc\nABC\nabc\n");
+    run_case("y_escapes", "y/\\t/ /", "a\tb\n", "a b\n");
+}
+
+static void test_addresses(void) {
+    const char *five = "l1\nl2\nl3\nl4\nl5\n";
+    run_case_q("addr_line", "3p", five, "l3\n");
+    run_case_q("addr_last", "$p", five, "l5\n");
+    run_case_q("addr_last_single", "$p", "only\n", "only\n");
+    run_case_q("addr_last_empty", "$p", "", "");
+    run_case_q("addr_range", "2,4p", five, "l2\nl3\nl4\n");
+    run_case_q("addr_range_rev", "4,2p", five, "l4\n");
+    run_case_q("addr_range_dollar", "4,$p", five, "l4\nl5\n");
+    run_case_q("addr_step_odd", "1~2p", five, "l1\nl3\nl5\n");
+    run_case_q("addr_step_even", "2~2p", five, "l2\nl4\n");
+    run_case_q("addr_rel_plus", "2,+2p", five, "l2\nl3\nl4\n");
+    run_case_q("addr_rel_plus_zero", "2,+0p", five, "l2\n");
+    run_case_q("addr_rel_tilde", "2,~3p", five, "l2\nl3\n");
+    run_case_q("addr_custom_delim", "\\|l3|p", five, "l3\n");
+    run_case_q("addr_regex_I", "/L3/Ip", five, "l3\n");
+    run_case_q("addr_negated", "2,4!p", five, "l1\nl5\n");
+    run_case_q("addr_zero_regex", "0,/l1/p", five, "l1\n");
+    run_case_q("addr_one_regex", "1,/l1/p", "l1\nl2\nl1\nl4\n", "l1\nl2\nl1\n");
+    run_case("addr_regex_range", "/b/,/d/d", "a\nb\nc\nd\ne\n", "a\ne\n");
+}
+
+static void test_commands(void) {
+    const char *five = "1\n2\n3\n4\n5\n";
+
+    // d, D, p, P, q, Q
+    run_case("cmd_d", "2,4d", five, "1\n5\n");
+    run_case("cmd_D_dedup", "N;/^\\(.*\\)\\n\\1$/!P;D", "a\na\nb\nc\nc\nc\n", "a\nb\nc\n");
+    run_case_q("cmd_P", "N;P", "a\nb\nc\nd\n", "a\nc\n");
+
+    csed_run_opts_t opts = {};
+    run_case_opts("cmd_q_code", "2q 7", opts, five, strlen(five), "1\n2\n", 4, 7);
+    run_case_opts("cmd_q_unreached", "99q 7", opts, five, strlen(five), five, strlen(five), 0);
+    run_case_opts("cmd_Q_code", "3Q 9", opts, five, strlen(five), "1\n2\n", 4, 9);
+
+    // a, i, c
+    run_case("cmd_a_gnu", "2a after2", "1\n2\n3\n", "1\n2\nafter2\n3\n");
+    run_case("cmd_a_posix_multi", "1a\\\nL1\\\nL2", "a\nb\n", "a\nL1\nL2\nb\n");
+    run_case("cmd_i_gnu", "2i before2", "1\n2\n3\n", "1\nbefore2\n2\n3\n");
+    run_case("cmd_c_single", "2c REPL", "1\n2\n3\n", "1\nREPL\n3\n");
+    run_case("cmd_c_range", "2,4c REPL", five, "1\nREPL\n5\n");
+    run_case("cmd_c_open_eof", "4,99c REPL", five, "1\n2\n3\nREPL\n");
+
+    // n, N
+    run_case("cmd_n", "n;s/^/>/", "a\nb\nc\nd\n", "a\n>b\nc\n>d\n");
+    run_case("cmd_N_pair", "N;s/\\n/ /", "a\nb\nc\nd\n", "a b\nc d\n");
+    run_case("cmd_N_odd", "N;s/\\n/ /", "a\nb\nc\n", "a b\nc\n");
+
+    // h, H, g, G, x (classic tac reverse lines!)
+    run_case("cmd_hold_tac", "1!G;h;$!d", "a\nb\nc\n", "c\nb\na\n");
+    run_case("cmd_hold_exchange", "h;s/a/A/;x;G;s/\\n/:/", "a\n", "a:A\n");
+    run_case("cmd_H_g", "H;$g;$s/^\\n//;$!d", "a\nb\nc\n", "a\nb\nc\n");
+
+    // =, l
+    run_case_q("cmd_line_num", "/b/=", "a\nb\nc\nb\n", "2\n4\n");
+    run_case_q("cmd_list", "l", "a\tb\\c\n", "a\\tb\\\\c$\n");
+
+    // Labels & branches: : b t T
+    run_case("cmd_branch_join", ":a;N;$!ba;s/\\n/,/g", "a\nb\nc\n", "a,b,c\n");
+    run_case("cmd_test_t", ":loop;s/aa/a/;t loop", "aaaaa\n", "a\n");
+    run_case("cmd_test_T", "s/foo/bar/;T skip;s/$/!/;:skip", "foo\nbaz\n", "bar!\nbaz\n");
+
+    // Nested blocks & comments & #n
+    run_case("cmd_nested_blocks", "2,4{ /3/!{ s/^/[/; s/$/]/; } }", five,
+             "1\n[2]\n3\n[4]\n5\n");
+    run_case("cmd_comments_hash_n", "#n\n# comment\n2p # inline?\n", "a\nb\nc\n", "b\n");
+}
+
+static void test_null_data(void) {
+    csed_run_opts_t zopts = {.null_data = true};
+    const char in[] = "foo\0bar\0foo\0";
+    const char exp[] = "baz\0bar\0baz\0";
+    run_case_opts("null_subst", "s/foo/baz/g", zopts, in, sizeof(in) - 1, exp, sizeof(exp) - 1, 0);
+
+    const char exp_del[] = "bar\0";
+    run_case_opts("null_del", "/foo/d", zopts, in, sizeof(in) - 1, exp_del, sizeof(exp_del) - 1, 0);
+
+    csed_run_opts_t zqopts = {.null_data = true, .quiet = true};
+    const char exp_p[] = "bar\0";
+    run_case_opts("null_range_p", "2p", zqopts, in, sizeof(in) - 1, exp_p, sizeof(exp_p) - 1, 0);
+}
+
+static void test_fast_vs_vm_parity(void) {
+    const char *sample = "alpha foo beta\nfoo bar baz\nno match here\nfoo at start\nend foo";
+    size_t slen = strlen(sample);
+    csed_run_opts_t def = {};
+    csed_run_opts_t quiet = {.quiet = true};
+
+    check_fast_matches_vm("parity_subst_g", "s/foo/QUUX/g", def, sample, slen);
+    check_fast_matches_vm("parity_subst_empty_repl", "s/foo//g", def, sample, slen);
+    check_fast_matches_vm("parity_translit", "y/aeiou/AEIOU/", def, sample, slen);
+    check_fast_matches_vm("parity_lit_del", "/foo/d", def, sample, slen);
+    check_fast_matches_vm("parity_lit_del_neg", "/foo/!d", def, sample, slen);
+    check_fast_matches_vm("parity_lit_print", "/foo/p", quiet, sample, slen);
+    check_fast_matches_vm("parity_lit_print_neg", "/foo/!p", quiet, sample, slen);
+    check_fast_matches_vm("parity_range_p", "2,4p", quiet, sample, slen);
+    check_fast_matches_vm("parity_range_p_single", "5p", quiet, sample, slen);
+    check_fast_matches_vm("parity_range_p_oob", "9,12p", quiet, sample, slen);
+    check_fast_matches_vm("parity_range_d", "2,4d", def, sample, slen);
+    check_fast_matches_vm("parity_range_d_dollar", "3,$d", def, sample, slen);
+    check_fast_matches_vm("parity_quit", "3q 5", def, sample, slen);
+    check_fast_matches_vm("parity_quit_silent", "3Q 6", def, sample, slen);
+    check_fast_matches_vm("parity_quit_oob", "99q 5", def, sample, slen);
+}
+
+static void test_files_r_w_and_streaming(void) {
+    char tmp_dir[] = "/tmp/csed_test_XXXXXX";
+    if (mkdtemp(tmp_dir) == nullptr) {
+        g_fail++;
+        return;
+    }
+
+    char in_path[256];
+    char r_path[256];
+    char w_path[256];
+    (void)snprintf(in_path, sizeof(in_path), "%s/in.txt", tmp_dir);
+    (void)snprintf(r_path, sizeof(r_path), "%s/inc.txt", tmp_dir);
+    (void)snprintf(w_path, sizeof(w_path), "%s/out.txt", tmp_dir);
+
+    int fd = open(in_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("open_in", fd >= 0);
+    if (fd >= 0) {
+        (void)ag_write_all_fd(fd, "one\ntwo\nthree\n", 14);
+        close(fd);
+    }
+
+    fd = open(r_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("open_r", fd >= 0);
+    if (fd >= 0) {
+        (void)ag_write_all_fd(fd, "INCLUDED\n", 9);
+        close(fd);
+    }
+
+    char script[512];
+    (void)snprintf(script, sizeof(script), "2r %s\n/t/w %s\n", r_path, w_path);
+
+    csed_prog_t prog;
+    csed_run_opts_t opts = {};
+    char err[256] = {};
+    check_true("parse_rw", csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err)));
+
+    char out_path[256];
+    (void)snprintf(out_path, sizeof(out_path), "%s/stdout.txt", tmp_dir);
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("open_out", out_fd >= 0);
+
+    const char *inputs[1] = {in_path};
+    int code = 0;
+    bool ok = csed_exec_files(&prog, &opts, inputs, 1, out_fd, &code, err, sizeof(err));
+    close(out_fd);
+    check_true("exec_rw", ok && code == 0);
+
+    ag_buf_t got_out;
+    ag_buf_t got_w;
+    ag_buf_init(&got_out);
+    ag_buf_init(&got_w);
+    check_true("read_out", ag_read_file(out_path, &got_out));
+    check_true("read_w", ag_read_file(w_path, &got_w));
+
+    const char *exp_out = "one\ntwo\nINCLUDED\nthree\n";
+    const char *exp_w = "two\nthree\n";
+    check_eq_bytes("rw_stdout", got_out.data, got_out.len, exp_out, strlen(exp_out));
+    check_eq_bytes("rw_wfile", got_w.data, got_w.len, exp_w, strlen(exp_w));
+
+    ag_buf_destroy(&got_out);
+    ag_buf_destroy(&got_w);
+    csed_prog_destroy(&prog);
+
+    (void)unlink(in_path);
+    (void)unlink(r_path);
+    (void)unlink(w_path);
+    (void)unlink(out_path);
+    (void)rmdir(tmp_dir);
+}
+
+static void test_errors(void) {
+    check_parse_error("err_unterm_re", "/abc", false);
+    check_parse_error("err_unterm_s", "s/abc/def", false);
+    check_parse_error("err_bad_s_flag", "s/a/b/Z", false);
+    check_parse_error("err_y_len", "y/ab/xyz/", false);
+    check_parse_error("err_unclosed_brace", "1{p", false);
+    check_parse_error("err_extra_brace", "p}", false);
+    check_parse_error("err_undef_label", "b nope", false);
+    check_parse_error("err_unknown_cmd", "Z", false);
+    check_parse_error("err_bad_regex_ere", "s/([a-z/x/", true);
+
+    // Runtime error: empty regex with no prior regex
+    csed_prog_t prog;
+    csed_run_opts_t opts = {};
+    char err[256] = {};
+    bool parsed = csed_parse_program(&prog, "s//x/", 5, opts, err, sizeof(err));
+    check_true("parse_empty_re", parsed);
+    if (parsed) {
+        ag_buf_t out;
+        ag_buf_init(&out);
+        int code = 0;
+        bool ok = csed_exec_buffer(&prog, &opts, "abc\n", 4, &out, &code, err, sizeof(err));
+        check_true("runtime_no_prev_re", !ok && err[0] != '\0');
+        ag_buf_destroy(&out);
+        csed_prog_destroy(&prog);
+    }
+}
+
+static void test_streaming_pipes(void) {
+    // Generate > 300 KiB payload so streaming 256 KiB chunks split mid-line and mid-match
+    ag_buf_t big;
+    ag_buf_init(&big);
+    for (int i = 1; i <= 12000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "line-%05d foo bar %s\n", i,
+                         (i % 100 == 0) ? "NEEDLE" : "plain");
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+
+    const char *scripts[] = {
+        "s/foo/QUUX/g",
+        "y/abc/XYZ/",
+        "/NEEDLE/d",
+        "100,200p",
+        "500q",
+        "$p",
+    };
+    const bool quiets[] = {false, false, false, true, false, true};
+
+    for (size_t s = 0; s < sizeof(scripts) / sizeof(scripts[0]); ++s) {
+        csed_run_opts_t opts = {.quiet = quiets[s]};
+        csed_prog_t prog;
+        char err[256] = {};
+        check_true("pipe_parse",
+                   csed_parse_program(&prog, scripts[s], strlen(scripts[s]), opts, err,
+                                      sizeof(err)));
+
+        // Reference via in-memory VM (unbuffered = true forces VM)
+        csed_run_opts_t vm_opts = opts;
+        vm_opts.unbuffered = true;
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        int exp_code = 0;
+        check_true("pipe_ref",
+                   csed_exec_buffer(&prog, &vm_opts, big.data, big.len, &exp, &exp_code, err,
+                                    sizeof(err)));
+
+        // Execute via real pipe on STDIN_FILENO using fork + pipe
+        int in_pipe[2];
+        int out_pipe[2];
+        check_true("pipe_create", pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            (void)dup2(in_pipe[0], STDIN_FILENO);
+            close(in_pipe[0]);
+            int code = 0;
+            bool ok =
+                csed_exec_files(&prog, &opts, nullptr, 0, out_pipe[1], &code, err, sizeof(err));
+            close(out_pipe[1]);
+            _exit(ok ? code : 99);
+        }
+
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+
+        // Write input in a child-safe way: fork a writer or use small non-blocking?
+        // Actually fork a tiny feeder so pipes never deadlock even if output > pipe buffer!
+        pid_t feeder = fork();
+        if (feeder == 0) {
+            close(out_pipe[0]);
+            (void)ag_write_all_fd(in_pipe[1], big.data, big.len);
+            close(in_pipe[1]);
+            _exit(0);
+        }
+        close(in_pipe[1]);
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        check_true("pipe_read", ag_read_all_fd(out_pipe[0], &got));
+        close(out_pipe[0]);
+
+        int st1 = 0, st2 = 0;
+        (void)waitpid(pid, &st1, 0);
+        (void)waitpid(feeder, &st2, 0);
+
+        check_eq_bytes(scripts[s], got.data != nullptr ? got.data : "", got.len,
+                       exp.data != nullptr ? exp.data : "", exp.len);
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        csed_prog_destroy(&prog);
+    }
+
+    ag_buf_destroy(&big);
+}
+
+int main(void) {
+    test_substitutions();
+    test_translit();
+    test_addresses();
+    test_commands();
+    test_null_data();
+    test_fast_vs_vm_parity();
+    test_files_r_w_and_streaming();
+    test_streaming_pipes();
+    test_errors();
+
+    printf("csed_tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

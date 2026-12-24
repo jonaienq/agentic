@@ -1,13 +1,14 @@
 #!/bin/sh
-# Install the agentic C23 CLI suite (cyq, cflock, csd, cjsonl, ctypos, cwt)
+# Install the unified agentic C23 CLI suite (15 zero-dependency binaries):
+#   cfd crg cjq cawk cdu cyq cflock csd cjsonl ctypos cwt csed csort cuniq cwc
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | sh
-#   TOOLS="cyq cflock" INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | sh
+#   TOOLS="cfd crg cjq cawk" INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | sh
 set -eu
 
 REPO="jonaienq/agentic"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
-TOOLS="${TOOLS:-cyq cflock csd cjsonl ctypos cwt}"
+TOOLS="${TOOLS:-cfd crg cjq cawk cdu cyq cflock csd cjsonl ctypos cwt csed csort cuniq cwc}"
 
 os="$(uname -s)"
 arch="$(uname -m)"

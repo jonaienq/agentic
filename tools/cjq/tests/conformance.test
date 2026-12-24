@@ -1,0 +1,9324 @@
+# Consolidated deduplicated jq + bjq conformance test suite for cjq
+# Sources: jqlang/jq (jq.test, onig.test, base64.test) + bjq behavioral tests
+
+# SECTION jq.test
+
+true
+null
+true
+
+false
+null
+false
+
+null
+42
+null
+
+1
+null
+1
+
+-1
+null
+-1
+
+{}
+null
+{}
+
+[]
+null
+[]
+
+{x:-1},{x:-.},{x:-.|abs}
+1
+{"x":-1}
+{"x":-1}
+{"x":1}
+
+"Aa\r\n\t\b\f\u03bc"
+null
+"Aa\u000d\u000a\u0009\u0008\u000c\u03bc"
+
+.
+"Aa\r\n\t\b\f\u03bc"
+"Aa\u000d\u000a\u0009\u0008\u000c\u03bc"
+
+%%FAIL
+"u\vw"
+
+"inter\("pol" + "ation")"
+null
+"interpolation"
+
+@text,@json,([1,.]|@csv,@tsv),@html,(@uri|.,@urid),@sh,(@base64|.,@base64d)
+"!()<>&'\"\t"
+"!()<>&'\"\t"
+"\"!()<>&'\\\"\\t\""
+"1,\"!()<>&'\"\"\t\""
+"1\t!()<>&'\"\\t"
+"!()&lt;&gt;&amp;&apos;&quot;\t"
+"%21%28%29%3C%3E%26%27%22%09"
+"!()<>&'\"\t"
+"'!()<>&'\\''\"\t'"
+"ISgpPD4mJyIJ"
+"!()<>&'\"\t"
+
+@base64
+"foóbar\n"
+"Zm/Ds2Jhcgo="
+
+@base64d
+"Zm/Ds2Jhcgo="
+"foóbar\n"
+
+map(@base64d)
+["YWJjZGVmZ2hpav9rbG1ub3A=", "YWJjZGVmZ2hpasOpa2xtbm9w5pel", "/2FiY2RlZmdoaWo=", "YWJjZGVmZ2hpauaX", "YWJjZGVmZ2hpau2ggHh5eg=="]
+["abcdefghij�klmnop","abcdefghijéklmnop日","�abcdefghij","abcdefghij�","abcdefghij�xyz"]
+
+map(@base64d)
+["8Fo=", "4mE=", "8J9a", "YfBaYg==", "8J+Y"]
+["�Z","�a","�Z","a�Zb","�"]
+
+@uri
+"\u03bc"
+"%CE%BC"
+
+@urid
+"%CE%BC"
+"\u03bc"
+
+@html "<b>\(.)</b>"
+"<script>hax</script>"
+"<b>&lt;script&gt;hax&lt;/script&gt;</b>"
+
+[.[]|tojson|fromjson]
+["foo", 1, ["a", 1, "b", 2, {"foo":"bar"}]]
+["foo",1,["a",1,"b",2,{"foo":"bar"}]]
+
+map(tojson)
+["abcdefg\"", "abcdefgh\\", "abcdefghi\u0001j", "abcdefghijklmno\u007f", "abcdefgh\té", "abcdefghijklmnop\n"]
+["\"abcdefg\\\"\"","\"abcdefgh\\\\\"","\"abcdefghi\\u0001j\"","\"abcdefghijklmno\\u007f\"","\"abcdefgh\\té\"","\"abcdefghijklmnop\\n\""]
+
+[range(18) as $i | ("\"", "\\", "\u0001", "\u007f", "é", "😀") as $c | "abcdefghijklmnopq"[:$i] + $c + "abcdefghijklmnopq"[$i:] | (tojson | fromjson) == .] | all
+null
+true
+
+{a: 1}
+null
+{"a":1}
+
+{a,b,(.d):.a,e:.b}
+{"a":1, "b":2, "c":3, "d":"c"}
+{"a":1, "b":2, "c":1, "e":2}
+
+{"a",b,"a$\(1+1)"}
+{"a":1, "b":2, "c":3, "a$2":4}
+{"a":1, "b":2, "a$2":4}
+
+%%FAIL
+{(0):1}
+
+%%FAIL
+{1+2:3}
+
+%%FAIL
+{non_const:., (0):1}
+
+.foo
+{"foo": 42, "bar": 43}
+42
+
+.foo | .bar
+{"foo": {"bar": 42}, "bar": "badvalue"}
+42
+
+.foo.bar
+{"foo": {"bar": 42}, "bar": "badvalue"}
+42
+
+.foo_bar
+{"foo_bar": 2}
+2
+
+.["foo"].bar
+{"foo": {"bar": 42}, "bar": "badvalue"}
+42
+
+."foo"."bar"
+{"foo": {"bar": 20}}
+20
+
+.e0, .E1, .E-1, .E+1
+{"e0": 1, "E1": 2, "E": 3}
+1
+2
+2
+4
+
+[.[]|.foo?]
+[1,[2],{"foo":3,"bar":4},{},{"foo":5}]
+[3,null,5]
+
+[.[]|.foo?.bar?]
+[1,[2],[],{"foo":3},{"foo":{"bar":4}},{}]
+[4,null]
+
+[..]
+[1,[[2]],{ "a":[1]}]
+[[1,[[2]],{"a":[1]}],1,[[2]],[2],2,{"a":[1]},[1],1]
+
+[.[]|.[]?]
+[1,null,[],[1,[2,[[3]]]],[{}],[{"a":[1,[2]]}]]
+[1,[2,[[3]]],{},{"a":[1,[2]]}]
+
+[.[]|.[1:3]?]
+[1,null,true,false,"abcdef",{},{"a":1,"b":2},[],[1,2,3,4,5],[1,2]]
+[null,"bc",[],[2,3],[2]]
+
+map(try .a[] catch ., try .a.[] catch ., .a[]?, .a.[]?)
+[{"a": [1,2]}, {"a": 123}]
+[1,2,1,2,1,2,1,2,"Cannot iterate over number (123)","Cannot iterate over number (123)"]
+
+try ["OK", (.[] | error)] catch ["KO", .]
+{"a":["b"],"c":["d"]}
+["KO",["b"]]
+
+try (.foo[-1] = 0) catch .
+null
+"Out of bounds negative array index"
+
+try (.foo[-2] = 0) catch .
+null
+"Out of bounds negative array index"
+
+.[-1] = 5
+[0,1,2]
+[0,1,5]
+
+.[-2] = 5
+[0,1,2]
+[0,5,2]
+
+try (.[999999999] = 0) catch .
+null
+"Array index too large"
+
+.[]
+[1,2,3]
+1
+2
+3
+
+1,1
+[]
+1
+1
+
+1,.
+[]
+1
+[]
+
+[.]
+[2]
+[[2]]
+
+[[2]]
+[3]
+[[2]]
+
+[{}]
+[2]
+[{}]
+
+[.[]]
+["a"]
+["a"]
+
+[(.,1),((.,.[]),(2,3))]
+["a","b"]
+[["a","b"],1,["a","b"],"a","b",2,3]
+
+[([5,5][]),.,.[]]
+[1,2,3]
+[5,5,[1,2,3],1,2,3]
+
+{x: (1,2)},{x:3} | .x
+null
+1
+2
+3
+
+[.[-4,-3,-2,-1,0,1,2,3]]
+[1,2,3]
+[null,1,2,3,1,2,3,null]
+
+[range(0;10)]
+null
+[0,1,2,3,4,5,6,7,8,9]
+
+[range(0,1;3,4)]
+null
+[0,1,2, 0,1,2,3, 1,2, 1,2,3]
+
+[range(0;10;3)]
+null
+[0,3,6,9]
+
+[range(0;10;-1)]
+null
+[]
+
+[range(0;-5;-1)]
+null
+[0,-1,-2,-3,-4]
+
+[range(0;-10;-3)]
+null
+[0,-3,-6,-9]
+
+[range(0;10;0)]
+null
+[]
+
+[range(0,1;4,5;1,2)]
+null
+[0,1,2,3,0,2, 0,1,2,3,4,0,2,4, 1,2,3,1,3, 1,2,3,4,1,3]
+
+try range(.) catch .
+null
+"Range bounds and step must be numeric"
+
+try range(0;"") catch .
+null
+"Range bounds and step must be numeric"
+
+try range(0;1;[]) catch .
+null
+"Range bounds and step must be numeric"
+
+[while(.<100; .*2)]
+1
+[1,2,4,8,16,32,64]
+
+[(label $here | .[] | if .>1 then break $here else . end), "hi!"]
+[0,1,2]
+[0,1,"hi!"]
+
+[(label $here | .[] | if .>1 then break $here else . end), "hi!"]
+[0,2,1]
+[0,"hi!"]
+
+%%FAIL
+. as $foo | break $foo
+
+[.[]|[.,1]|until(.[0] < 1; [.[0] - 1, .[1] * .[0]])|.[1]]
+[1,2,3,4,5]
+[1,2,6,24,120]
+
+[label $out | foreach .[] as $item ([3, null]; if .[0] < 1 then break $out else [.[0] -1, $item] end; .[1])]
+[11,22,33,44,55,66,77,88,99]
+[11,22,33]
+
+[foreach range(5) as $item (0; $item)]
+null
+[0,1,2,3,4]
+
+[foreach .[] as [$i, $j] (0; . + $i - $j)]
+[[2,1], [5,3], [6,4]]
+[1,3,5]
+
+[foreach .[] as {a:$a} (0; . + $a; -.)]
+[{"a":1}, {"b":2}, {"a":3, "b":4}]
+[-1, -1, -4]
+
+[-foreach -.[] as $x (0; . + $x)]
+[1,2,3]
+[1,3,6]
+
+[foreach .[] / .[] as $i (0; . + $i)]
+[1,2]
+[1,3,3.5,4.5]
+
+[foreach .[] as $x (0; . + $x) as $x | $x]
+[1,2,3]
+[1,3,6]
+
+[limit(3; .[])]
+[11,22,33,44,55,66,77,88,99]
+[11,22,33]
+
+[limit(0; error)]
+"badness"
+[]
+
+[limit(1; 1, error)]
+"badness"
+[1]
+
+try limit(-1; error) catch .
+null
+"limit doesn't support negative count"
+
+[skip(3; .[])]
+[1,2,3,4,5,6,7,8,9]
+[4,5,6,7,8,9]
+
+[skip(0,2,3,4; .[])]
+[1,2,3]
+[1,2,3,3]
+
+[skip(3; .[])]
+[]
+[]
+
+try skip(-1; error) catch .
+null
+"skip doesn't support negative count"
+
+nth(1; 0,1,error("foo"))
+null
+1
+
+[first(range(.)), last(range(.))]
+10
+[0,9]
+
+[first(range(.)), last(range(.))]
+0
+[]
+
+[nth(0,5,9,10,15; range(.)), try nth(-1; range(.)) catch .]
+10
+[0,5,9,"nth doesn't support negative indices"]
+
+first(1,error("foo"))
+null
+1
+
+[limit(5,7; range(9))]
+null
+[0,1,2,3,4,0,1,2,3,4,5,6]
+
+[nth(5,7; range(9;0;-1))]
+null
+[4,2]
+
+[range(0,1,2;4,3,2;2,3)]
+null
+[0,2,0,3,0,2,0,0,0,1,3,1,1,1,1,1,2,2,2,2]
+
+[range(3,5)]
+null
+[0,1,2,0,1,2,3,4]
+
+[(index(",","|"), rindex(",","|")), indices(",","|")]
+"a,b|c,d,e||f,g,h,|,|,i,j"
+[1,3,22,19,[1,5,7,12,14,16,18,20,22],[3,9,10,17,19]]
+
+join(",","/")
+["a","b","c","d"]
+"a,b,c,d"
+"a/b/c/d"
+
+[.[]|join("a")]
+[[],[""],["",""],["","",""]]
+["","","a","aa"]
+
+flatten(3,2,1)
+[0, [1], [[2]], [[[3]]]]
+[0,1,2,3]
+[0,1,2,[3]]
+[0,1,[2],[[3]]]
+
+[.[3:2], .[-5:4], .[:-2], .[-2:], .[3:3][1:], .[10:]]
+[0,1,2,3,4,5,6]
+[[], [2,3], [0,1,2,3,4], [5,6], [], []]
+
+[.[3:2], .[-5:4], .[:-2], .[-2:], .[3:3][1:], .[10:]]
+"abcdefghi"
+["","","abcdefg","hi","",""]
+
+[range(10)] | .[0:3] | .[5] = true
+null
+[0,1,2,null,null,true]
+
+[range(6) | {index: .}] | .[1:3] | .[5] = true
+null
+[{"index":1},{"index":2},null,null,null,true]
+
+del(.[2:4],.[0],.[-2:])
+[0,1,2,3,4,5,6,7]
+[1,4,5]
+
+.[2:4] = ([], ["a","b"], ["a","b","c"])
+[0,1,2,3,4,5,6,7]
+[0,1,4,5,6,7]
+[0,1,"a","b",4,5,6,7]
+[0,1,"a","b","c",4,5,6,7]
+
+reduce range(65540;65536;-1) as $i ([]; .[$i] = $i)|.[65536:]
+null
+[null,65537,65538,65539,65540]
+
+1 as $x | 2 as $y | [$x,$y,$x]
+null
+[1,2,1]
+
+[1,2,3][] as $x | [[4,5,6,7][$x]]
+null
+[5]
+[6]
+[7]
+
+42 as $x | . | . | . + 432 | $x + 1
+34324
+43
+
+1 + 2 as $x | -$x
+null
+-3
+
+"x" as $x | "a"+"y" as $y | $x+","+$y
+null
+"x,ay"
+
+1 as $x | [$x,$x,$x as $x | $x]
+null
+[1,1,1]
+
+[1, {c:3, d:4}] as [$a, {c:$b, b:$c}] | $a, $b, $c
+null
+1
+3
+null
+
+. as {as: $kw, "str": $str, ("e"+"x"+"p"): $exp} | [$kw, $str, $exp]
+{"as": 1, "str": 2, "exp": 3}
+[1, 2, 3]
+
+.[] as [$a, $b] | [$b, $a]
+[[1], [1, 2, 3]]
+[null, 1]
+[2, 1]
+
+. as $i | . as [$i] | $i
+[0]
+0
+
+. as [$i] | . as $i | $i
+[0]
+[0]
+
+%%FAIL
+. as [] | null
+
+%%FAIL
+. as {} | null
+
+%%FAIL
+. as $foo | [$foo, $bar]
+
+%%FAIL
+. as {(true):$foo} | $foo
+
+1+1
+null
+2
+
+1+1
+"wtasdf"
+2.0
+
+2-1
+null
+1
+
+2-(-1)
+null
+3
+
+1e+0+0.001e3
+"I wonder what this will be?"
+20e-1
+
+.+4
+15
+19.0
+
+.+null
+{"a":42}
+{"a":42}
+
+null+.
+null
+null
+
+.a+.b
+{"a":42}
+42
+
+[1,2,3] + [.]
+null
+[1,2,3,null]
+
+{"a":1} + {"b":2} + {"c":3}
+"asdfasdf"
+{"a":1, "b":2, "c":3}
+
+"asdf" + "jkl;" + . + . + .
+"some string"
+"asdfjkl;some stringsome stringsome string"
+
+"\u0000\u0020\u0000" + .
+"\u0000\u0020\u0000"
+"\u0000 \u0000\u0000 \u0000"
+
+42 - .
+11
+31
+
+[1,2,3,4,1] - [.,3]
+1
+[2,4]
+
+[-1 as $x | 1,$x]
+null
+[1,-1]
+
+[10 * 20, 20 / .]
+4
+[200, 5]
+
+1 + 2 * 2 + 10 / 2
+null
+10
+
+[16 / 4 / 2, 16 / 4 * 2, 16 - 4 - 2, 16 - 4 + 2]
+null
+[2, 8, 10, 14]
+
+1e-19 + 1e-20 - 5e-21
+null
+1.05e-19
+
+1 / 1e-17
+null
+1e+17
+
+5E500000000 > 5E-5000000000, 10000E500000000 > 10000E-5000000000
+null
+true
+true
+
+(1e999999999, 10e999999999) > (1e-1147483646, 0.1e-1147483646)
+null
+true
+true
+true
+true
+
+1e999999999 > 1e-1147483645
+null
+true
+
+1e-1147483645, 1e-1147483646
+null
+1E-1147483645
+0E-1147483645
+
+25 % 7
+null
+4
+
+49732 % 472
+null
+172
+
+[(infinite, -infinite) % (1, -1, infinite)]
+null
+[0,0,0,0,0,-1]
+
+[nan % 1, 1 % nan | isnan]
+null
+[true,true]
+
+nan|isfinite
+null
+false
+
+[0, 1, nan, infinite, -infinite] | map(isfinite)
+null
+[true, true, false, false, false]
+
+[0, 1, nan, infinite, -infinite] | [.[] | finites]
+null
+[0, 1]
+
+1 + tonumber + ("10" | tonumber)
+4
+15
+
+"123\u0000456" | try tonumber catch .
+null
+"string (\"123\\u0000456\") cannot be parsed as a number"
+
+"" | try tonumber catch .
+null
+"string (\"\") cannot be parsed as a number"
+
+map(toboolean)
+["false","true",false,true]
+[false,true,false,true]
+
+.[] | try toboolean catch .
+[null,0,"tru","truee","fals","falsee",[],{}]
+"null (null) cannot be parsed as a boolean"
+"number (0) cannot be parsed as a boolean"
+"string (\"tru\") cannot be parsed as a boolean"
+"string (\"truee\") cannot be parsed as a boolean"
+"string (\"fals\") cannot be parsed as a boolean"
+"string (\"falsee\") cannot be parsed as a boolean"
+"array ([]) cannot be parsed as a boolean"
+"object ({}) cannot be parsed as a boolean"
+
+"true\u0000x", "false\u0000" | try toboolean catch .
+null
+"string (\"true\\u0000x\") cannot be parsed as a boolean"
+"string (\"false\\u0000\") cannot be parsed as a boolean"
+
+[{"a":42},.object,10,.num,false,true,null,"b",[1,4]] | .[] as $x | [$x == .[]]
+{"object": {"a":42}, "num":10.0}
+[true,  true,  false, false, false, false, false, false, false]
+[true,  true,  false, false, false, false, false, false, false]
+[false, false, true,  true,  false, false, false, false, false]
+[false, false, true,  true,  false, false, false, false, false]
+[false, false, false, false, true,  false, false, false, false]
+[false, false, false, false, false, true,  false, false, false]
+[false, false, false, false, false, false, true,  false, false]
+[false, false, false, false, false, false, false, true,  false]
+[false, false, false, false, false, false, false, false, true ]
+
+[.[] | length]
+[[], {}, [1,2], {"a":42}, "asdf", "\u03bc"]
+[0, 0, 2, 1, 4, 1]
+
+utf8bytelength
+"asdf\u03bc"
+6
+
+[.[] | try utf8bytelength catch .]
+[[], {}, [1,2], 55, true, false]
+["array ([]) only strings have UTF-8 byte length","object ({}) only strings have UTF-8 byte length","array ([1,2]) only strings have UTF-8 byte length","number (55) only strings have UTF-8 byte length","boolean (true) only strings have UTF-8 byte length","boolean (false) only strings have UTF-8 byte length"]
+
+map(keys)
+[{}, {"abcd":1,"abc":2,"abcde":3}, {"x":1, "z": 3, "y":2}]
+[[], ["abc","abcd","abcde"], ["x","y","z"]]
+
+[1,2,empty,3,empty,4]
+null
+[1,2,3,4]
+
+map(add)
+[[], [1,2,3], ["a","b","c"], [[3],[4,5],[6]], [{"a":1}, {"b":2}, {"a":3}]]
+[null, 6, "abc", [3,4,5,6], {"a":3, "b": 2}]
+
+map_values(.+1)
+[0,1,2]
+[1,2,3]
+
+[add(null), add(range(range(10))), add(empty), add(10,range(10))]
+null
+[null,120,null,55]
+
+.sum = add(.arr[])
+{"arr":[]}
+{"arr":[],"sum":null}
+
+add({(.[]):1}) | keys
+["a","a","b","a","d","b","d","a","d"]
+["a","b","d"]
+
+def f: . + 1; def g: def g: . + 100; f | g | f; (f | g), g
+3.0
+106.0
+105.0
+
+def f: (1000,2000); f
+123412345
+1000
+2000
+
+def f(a;b;c;d;e;f): [a+1,b,c,d,e,f]; f(.[0];.[1];.[0];.[0];.[0];.[0])
+[1,2]
+[2,2,1,1,1,1]
+
+def f: 1; def g: f, def f: 2; def g: 3; f, def f: g; f, g; def f: 4; [f, def f: g; def g: 5; f, g]+[f,g]
+null
+[4,1,2,3,3,5,4,1,2,3,3]
+
+def a: 0; . | a
+null
+0
+
+def f(a;b;c;d;e;f;g;h;i;j): [j,i,h,g,f,e,d,c,b,a]; f(.[0];.[1];.[2];.[3];.[4];.[5];.[6];.[7];.[8];.[9])
+[0,1,2,3,4,5,6,7,8,9]
+[9,8,7,6,5,4,3,2,1,0]
+
+([1,2] + [4,5])
+[1,2,3]
+[1,2,4,5]
+
+true
+[1]
+true
+
+null,1,null
+"hello"
+null
+1
+null
+
+[1,2,3]
+[5,6]
+[1,2,3]
+
+[.[]|floor]
+[-1.1,1.1,1.9]
+[-2, 1, 1]
+
+[.[]|sqrt]
+[4,9]
+[2,3]
+
+(add / length) as $m | map((. - $m) as $d | $d * $d) | add / length | sqrt
+[2,4,4,4,5,5,7,9]
+2
+
+atan * 4 * 1000000|floor / 1000000
+1
+3.141592
+
+[(3.141592 / 2) * (range(0;20) / 20)|cos * 1000000|floor / 1000000]
+null
+[1,0.996917,0.987688,0.972369,0.951056,0.923879,0.891006,0.85264,0.809017,0.760406,0.707106,0.649448,0.587785,0.522498,0.45399,0.382683,0.309017,0.233445,0.156434,0.078459]
+
+[(3.141592 / 2) * (range(0;20) / 20)|sin * 1000000|floor / 1000000]
+null
+[0,0.078459,0.156434,0.233445,0.309016,0.382683,0.45399,0.522498,0.587785,0.649447,0.707106,0.760405,0.809016,0.85264,0.891006,0.923879,0.951056,0.972369,0.987688,0.996917]
+
+def f(x): x | x; f([.], . + [42])
+[1,2,3]
+[[[1,2,3]]]
+[[1,2,3],42]
+[[1,2,3,42]]
+[1,2,3,42,42]
+
+def f: .+1; def g: f; def f: .+100; def f(a):a+.+11; [(g|f(20)), f]
+1
+[33,101]
+
+def id(x):x; 2000 as $x | def f(x):1 as $x | id([$x, x, x]); def g(x): 100 as $x | f($x,$x+x); g($x)
+"more testing"
+[1,100,2100.0,100,2100.0]
+
+def x(a;b): a as $a | b as $b | $a + $b; def y($a;$b): $a + $b; def check(a;b): [x(a;b)] == [y(a;b)]; check(.[];.[]*2)
+[1,2,3]
+true
+
+def x: 0; def f($x; g; $g): [$x, x, g, $g]; f(1; 2; 3)
+null
+[1,0,2,3]
+
+%%FAIL
+def f($x): x; f(1)
+
+[[20,10][1,0] as $x | def f: (100,200) as $y | def g: [$x + $y, .]; . + $x | g; f[0] | [f][0][1] | f]
+999999999
+[[110.0, 130.0], [210.0, 130.0], [110.0, 230.0], [210.0, 230.0], [120.0, 160.0], [220.0, 160.0], [120.0, 260.0], [220.0, 260.0]]
+
+def fac: if . == 1 then 1 else . * (. - 1 | fac) end; [.[] | fac]
+[1,2,3,4]
+[1,2,6,24]
+
+reduce .[] as $x (0; . + $x)
+[1,2,4]
+7
+
+reduce .[] as [$i, {j:$j}] (0; . + $i - $j)
+[[2,{"j":1}], [5,{"j":3}], [6,{"j":4}]]
+5
+
+reduce [[1,2,10], [3,4,10]][] as [$i,$j] (0; . + $i * $j)
+null
+14
+
+[-reduce -.[] as $x (0; . + $x)]
+[1,2,3]
+[6]
+
+[reduce .[] / .[] as $i (0; . + $i)]
+[1,2]
+[4.5]
+
+reduce .[] as $x (0; . + $x) as $x | $x
+[1,2,3]
+6
+
+reduce . as $n (.; .)
+null
+null
+
+. as {$a, b: [$c, {$d}]} | [$a, $c, $d]
+{"a":1, "b":[2,{"d":3}]}
+[1,2,3]
+
+. as {$a, $b:[$c, $d]}| [$a, $b, $c, $d]
+{"a":1, "b":[2,{"d":3}]}
+[1,[2,{"d":3}],2,{"d":3}]
+
+.[] | . as {$a, b: [$c, {$d}]} ?// [$a, {$b}, $e] ?// $f | [$a, $b, $c, $d, $e, $f]
+[{"a":1, "b":[2,{"d":3}]}, [4, {"b":5, "c":6}, 7, 8, 9], "foo"]
+[1, null, 2, 3, null, null]
+[4, 5, null, null, 7, null]
+[null, null, null, null, null, "foo"]
+
+%%ERR
+.[] | . as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+[[3],[4],[5],6]
+
+%%ERR
+.[] as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+[[3],[4],[5],6]
+
+%%ERR
+[[3],[4],[5],6][] | . as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+null
+
+%%ERR
+[[3],[4],[5],6] | .[] as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+null
+
+.[] | . as {a:$a} ?// {a:$a} ?// $a | $a
+[[3],[4],[5],6]
+[3]
+[4]
+[5]
+6
+
+.[] as {a:$a} ?// {a:$a} ?// $a | $a
+[[3],[4],[5],6]
+[3]
+[4]
+[5]
+6
+
+[[3],[4],[5],6][] | . as {a:$a} ?// {a:$a} ?// $a | $a
+null
+[3]
+[4]
+[5]
+6
+
+[[3],[4],[5],6] | .[] as {a:$a} ?// {a:$a} ?// $a | $a
+null
+[3]
+[4]
+[5]
+6
+
+.[] | . as {a:$a} ?// $a ?// {a:$a} | $a
+[[3],[4],[5],6]
+[3]
+[4]
+[5]
+6
+
+.[] as {a:$a} ?// $a ?// {a:$a} | $a
+[[3],[4],[5],6]
+[3]
+[4]
+[5]
+6
+
+[[3],[4],[5],6][] | . as {a:$a} ?// $a ?// {a:$a} | $a
+null
+[3]
+[4]
+[5]
+6
+
+[[3],[4],[5],6] | .[] as {a:$a} ?// $a ?// {a:$a} | $a
+null
+[3]
+[4]
+[5]
+6
+
+.[] | . as $a ?// {a:$a} ?// {a:$a} | $a
+[[3],[4],[5],6]
+[3]
+[4]
+[5]
+6
+
+.[] as $a ?// {a:$a} ?// {a:$a} | $a
+[[3],[4],[5],6]
+[3]
+[4]
+[5]
+6
+
+[[3],[4],[5],6][] | . as $a ?// {a:$a} ?// {a:$a} | $a
+null
+[3]
+[4]
+[5]
+6
+
+[[3],[4],[5],6] | .[] as $a ?// {a:$a} ?// {a:$a} | $a
+null
+[3]
+[4]
+[5]
+6
+
+label $out | . as [$a] ?// $b | {$a, $b}, break $out
+[7]
+{"a":7,"b":null}
+
+[first((. as [$a] ?// $b | {$a, $b})?)]
+[7]
+[{"a":7,"b":null}]
+
+. as $dot|any($dot[];not)
+[1,2,3,4,true,false,1,2,3,4,5]
+true
+
+. as $dot|any($dot[];not)
+[1,2,3,4,true]
+false
+
+. as $dot|all($dot[];.)
+[1,2,3,4,true,false,1,2,3,4,5]
+false
+
+. as $dot|all($dot[];.)
+[1,2,3,4,true]
+true
+
+any(true, error; .)
+"badness"
+true
+
+all(false, error; .)
+"badness"
+false
+
+any(not)
+[]
+false
+
+all(not)
+[]
+true
+
+any(not)
+[false]
+true
+
+all(not)
+[false]
+true
+
+[any,all]
+[]
+[false,true]
+
+[any,all]
+[true]
+[true,true]
+
+[any,all]
+[false]
+[false,false]
+
+[any,all]
+[true,false]
+[true,false]
+
+[any,all]
+[null,null,true]
+[true,false]
+
+path(.foo[0,1])
+null
+["foo", 0]
+["foo", 1]
+
+path(.[] | select(.>3))
+[1,5,3]
+[1]
+
+path(.)
+42
+[]
+
+[path({} as {$a} | .), path(. as {$a} | .)]
+null
+[[], []]
+
+path({meta: {key: "a"}} as {meta: {$key}} | .[$key])
+{"a": 1}
+["a"]
+
+[path({key: "a"} as {$key} ?// [$key] | .[$key]), path(["a"] as {$key} ?// [$key] | .[$key])]
+{"a": 1}
+[["a"], ["a"]]
+
+try path(.a | map(select(.b == 0))) catch .
+{"a":[{"b":0}]}
+"Invalid path expression with result [{\"b\":0}]"
+
+try path(.a | map(select(.b == 0)) | .[0]) catch .
+{"a":[{"b":0}]}
+"Invalid path expression near attempt to access element 0 of [{\"b\":0}]"
+
+try path(.a | map(select(.b == 0)) | .c) catch .
+{"a":[{"b":0}]}
+"Invalid path expression near attempt to access element \"c\" of [{\"b\":0}]"
+
+try path(.a | map(select(.b == 0)) | .[]) catch .
+{"a":[{"b":0}]}
+"Invalid path expression near attempt to iterate through [{\"b\":0}]"
+
+path(.a[path(.b)[0]])
+{"a":{"b":0}}
+["a","b"]
+
+[paths]
+[1,[[],{"a":2}]]
+[[0],[1],[1,0],[1,1],[1,1,"a"]]
+
+["foo",1] as $p | getpath($p), setpath($p; 20), delpaths([$p])
+{"bar": 42, "foo": ["a", "b", "c", "d"]}
+"b"
+{"bar": 42, "foo": ["a", 20, "c", "d"]}
+{"bar": 42, "foo": ["a", "c", "d"]}
+
+map(getpath([2])), map(setpath([2]; 42)), map(delpaths([[2]]))
+[[0], [0,1], [0,1,2]]
+[null, null, 2]
+[[0,null,42], [0,1,42], [0,1,42]]
+[[0], [0,1], [0,1]]
+
+map(delpaths([[0,"foo"]]))
+[[{"foo":2, "x":1}], [{"bar":2}]]
+[[{"x":1}], [{"bar":2}]]
+
+["foo",1] as $p | getpath($p), setpath($p; 20), delpaths([$p])
+{"bar":false}
+null
+{"bar":false, "foo": [null, 20]}
+{"bar":false}
+
+del(.[0][-6], .[-1][6]), del(.[-1][-6], .[0][6])
+[[0,1,2,3,4,5,6,7,8,9]]
+[[0,1,2,3,5,7,8,9]]
+[[0,1,2,3,5,7,8,9]]
+
+del(.[-1][0], .[0][0].x)
+[[{"x":1},null,{}]]
+[[null,{}]]
+
+del(.[0][0:2], .[-1][1:3])
+[[{},null,2,{},4]]
+[[{},4]]
+
+del(.[0:1][0][1], .[0][0])
+[[0,1,2,3,4],[5,6,7]]
+[[2,3,4],[5,6,7]]
+
+delpaths([[-200]])
+[1,2,3]
+[1,2,3]
+
+try delpaths(0) catch .
+{}
+"Paths must be specified as an array"
+
+del(.), del(empty), del((.foo,.bar,.baz) | .[2,3,0]), del(.foo[0], .bar[0], .foo, .baz.bar[0].x)
+{"foo": [0,1,2,3,4], "bar": [0,1]}
+null
+{"foo": [0,1,2,3,4], "bar": [0,1]}
+{"foo": [1,4], "bar": [1]}
+{"bar": [1]}
+
+del(.[1], .[-6], .[2], .[-3:9])
+[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+[0, 3, 5, 6, 9]
+
+del(.[nan])
+[1,2,3]
+[1,2,3]
+
+del(.[nan,nan])
+[1,2,3]
+[1,2,3]
+
+setpath([-1]; 1)
+[0]
+[1]
+
+pick(.a.b.c)
+null
+{"a":{"b":{"c":null}}}
+
+pick(first)
+[1,2]
+[1]
+
+pick(first|first)
+[[10,20],30]
+[[10]]
+
+try pick(last) catch .
+[1,2]
+"Out of bounds negative array index"
+
+.message = "goodbye"
+{"message": "hello"}
+{"message": "goodbye"}
+
+.foo = .bar
+{"bar":42}
+{"foo":42, "bar":42}
+
+.foo |= .+1
+{"foo": 42}
+{"foo": 43}
+
+.[] += 2, .[] *= 2, .[] -= 2, .[] /= 2, .[] %=2
+[1,3,5]
+[3,5,7]
+[2,6,10]
+[-1,1,3]
+[0.5, 1.5, 2.5]
+[1,1,1]
+
+[.[] % 7]
+[-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7]
+[0,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,0]
+
+.foo += .foo
+{"foo":2}
+{"foo":4}
+
+.[0].a |= {"old":., "new":(.+1)}
+[{"a":1,"b":2}]
+[{"a":{"old":1, "new":2},"b":2}]
+
+def inc(x): x |= .+1; inc(.[].a)
+[{"a":1,"b":2},{"a":2,"b":4},{"a":7,"b":8}]
+[{"a":2,"b":2},{"a":3,"b":4},{"a":8,"b":8}]
+
+.[] | try (getpath(["a",0,"b"]) |= 5) catch .
+[null,{"b":0},{"a":0},{"a":null},{"a":[0,1]},{"a":{"b":1}},{"a":[{}]},{"a":[{"c":3}]}]
+{"a":[{"b":5}]}
+{"b":0,"a":[{"b":5}]}
+"Cannot index number with number (0)"
+{"a":[{"b":5}]}
+"Cannot index number with string (\"b\")"
+"Cannot index object with number (0)"
+{"a":[{"b":5}]}
+{"a":[{"c":3,"b":5}]}
+
+(.[] | select(. >= 2)) |= empty
+[1,5,3,0,7]
+[1,0]
+
+.[] |= select(. % 2 == 0)
+[0,1,2,3,4,5]
+[0,2,4]
+
+.foo[1,4,2,3] |= empty
+{"foo":[0,1,2,3,4,5]}
+{"foo":[0,5]}
+
+.[2][3] = 1
+[4]
+[4, null, [null, null, null, 1]]
+
+.foo[2].bar = 1
+{"foo":[11], "bar":42}
+{"foo":[11,null,{"bar":1}], "bar":42}
+
+try ((map(select(.a == 1))[].b) = 10) catch .
+[{"a":0},{"a":1}]
+"Invalid path expression near attempt to iterate through [{\"a\":1}]"
+
+try ((map(select(.a == 1))[].a) |= .+1) catch .
+[{"a":0},{"a":1}]
+"Invalid path expression near attempt to iterate through [{\"a\":1}]"
+
+def x: .[1,2]; x=10
+[0,1,2]
+[0,10,10]
+
+try (def x: reverse; x=10) catch .
+[0,1,2]
+"Invalid path expression with result [2,1,0]"
+
+.[] = 1
+[1,null,Infinity,-Infinity,NaN,-NaN]
+[1,1,1,1,1,1]
+
+[.[] | if .foo then "yep" else "nope" end]
+[{"foo":0},{"foo":1},{"foo":[]},{"foo":true},{"foo":false},{"foo":null},{"foo":"foo"},{}]
+["yep","yep","yep","yep","nope","nope","yep","nope"]
+
+[.[] | if .baz then "strange" elif .foo then "yep" else "nope" end]
+[{"foo":0},{"foo":1},{"foo":[]},{"foo":true},{"foo":false},{"foo":null},{"foo":"foo"},{}]
+["yep","yep","yep","yep","nope","nope","yep","nope"]
+
+[if 1,null,2 then 3 else 4 end]
+null
+[3,4,3]
+
+[if empty then 3 else 4 end]
+null
+[]
+
+[if 1 then 3,4 else 5 end]
+null
+[3,4]
+
+[if null then 3 else 5,6 end]
+null
+[5,6]
+
+[if true then 3 end]
+7
+[3]
+
+[if false then 3 end]
+7
+[7]
+
+[if false then 3 else . end]
+7
+[7]
+
+[if false then 3 elif false then 4 end]
+7
+[7]
+
+[if false then 3 elif false then 4 else . end]
+7
+[7]
+
+[-if true then 1 else 2 end]
+null
+[-1]
+
+{x: if true then 1 else 2 end}
+null
+{"x":1}
+
+if true then [.] else . end []
+null
+null
+
+[.[] | [.foo[] // .bar]]
+[{"foo":[1,2], "bar": 42}, {"foo":[1], "bar": null}, {"foo":[null,false,3], "bar": 18}, {"foo":[], "bar":42}, {"foo": [null,false,null], "bar": 41}]
+[[1,2], [1], [3], [42], [41]]
+
+.[] //= .[0]
+["hello",true,false,[false],null]
+["hello",true,"hello",[false],"hello"]
+
+.[] | [.[0] and .[1], .[0] or .[1]]
+[[true,[]], [false,1], [42,null], [null,false]]
+[true,true]
+[false,true]
+[false,true]
+[false,false]
+
+[.[] | not]
+[1,0,false,null,true,"hello"]
+[false,false,true,true,false,false]
+
+[10 > 0, 10 > 10, 10 > 20, 10 < 0, 10 < 10, 10 < 20]
+{}
+[true,false,false,false,false,true]
+
+[10 >= 0, 10 >= 10, 10 >= 20, 10 <= 0, 10 <= 10, 10 <= 20]
+{}
+[true,true,false,false,true,true]
+
+[ 10 == 10, 10 != 10, 10 != 11, 10 == 11]
+{}
+[true,false,true,false]
+
+["hello" == "hello", "hello" != "hello", "hello" == "world", "hello" != "world" ]
+{}
+[true,false,false,true]
+
+[[1,2,3] == [1,2,3], [1,2,3] != [1,2,3], [1,2,3] == [4,5,6], [1,2,3] != [4,5,6]]
+{}
+[true,false,false,true]
+
+[{"foo":42} == {"foo":42},{"foo":42} != {"foo":42}, {"foo":42} != {"bar":42}, {"foo":42} == {"bar":42}]
+{}
+[true,false,true,false]
+
+[{"foo":[1,2,{"bar":18},"world"]} == {"foo":[1,2,{"bar":18},"world"]},{"foo":[1,2,{"bar":18},"world"]} == {"foo":[1,2,{"bar":19},"world"]}]
+{}
+[true,false]
+
+[("foo" | contains("foo")), ("foobar" | contains("foo")), ("foo" | contains("foobar"))]
+{}
+[true, true, false]
+
+[contains(""), contains("\u0000")]
+"\u0000"
+[true, true]
+
+[contains(""), contains("a"), contains("ab"), contains("c"), contains("d")]
+"ab\u0000cd"
+[true, true, true, true, true]
+
+[contains("cd"), contains("b\u0000"), contains("ab\u0000")]
+"ab\u0000cd"
+[true, true, true]
+
+[contains("b\u0000c"), contains("b\u0000cd"), contains("b\u0000cd")]
+"ab\u0000cd"
+[true, true, true]
+
+[contains("@"), contains("\u0000@"), contains("\u0000what")]
+"ab\u0000cd"
+[false, false, false]
+
+[.[]|try if . == 0 then error("foo") elif . == 1 then .a elif . == 2 then empty else . end catch .]
+[0,1,2,3]
+["foo","Cannot index number with string (\"a\")",3]
+
+[.[]|(.a, .a)?]
+[null,true,{"a":1}]
+[null,null,1,1]
+
+[[.[]|[.a,.a]]?]
+[null,true,{"a":1}]
+[]
+
+[if error then 1 else 2 end?]
+"foo"
+[]
+
+try error(0) // 1
+null
+1
+
+error(0) ?// 1
+null
+1
+
+1, try error(2), 3
+null
+1
+3
+
+1 + try 2 catch 3 + 4
+null
+7
+
+[-try .]
+1
+[-1]
+
+try -.? catch .
+"foo"
+"string (\"foo\") cannot be negated"
+
+{x: try 1, y: try error catch 2, z: if true then 3 end}
+null
+{"x":1,"y":2,"z":3}
+
+{x: 1 + 2, y: false or true, z: null // 3}
+null
+{"x":3,"y":true,"z":3}
+
+.[] | try error catch .
+[1,null,2]
+1
+null
+2
+
+try error("\($__loc__)") catch .
+null
+"{\"file\":\"<top-level>\",\"line\":1}"
+
+[.[]|startswith("foo")]
+["fo", "foo", "barfoo", "foobar", "barfoob"]
+[false, true, false, true, false]
+
+[.[]|endswith("foo")]
+["fo", "foo", "barfoo", "foobar", "barfoob"]
+[false, true, true, false, false]
+
+[.[] | split(", ")]
+["a,b, c, d, e,f",", a,b, c, d, e,f, "]
+[["a,b","c","d","e,f"],["","a,b","c","d","e,f",""]]
+
+split("")
+"abc"
+["a","b","c"]
+
+[.[]|ltrimstr("foo")]
+["fo", "foo", "barfoo", "foobar", "afoo"]
+["fo","","barfoo","bar","afoo"]
+
+[.[]|rtrimstr("foo")]
+["fo", "foo", "barfoo", "foobar", "foob"]
+["fo","","bar","foobar","foob"]
+
+[.[]|trimstr("foo")]
+["fo", "foo", "barfoo", "foobarfoo", "foob"]
+["fo","","bar","bar","b"]
+
+[.[]|ltrimstr("")]
+["a", "xx", ""]
+["a", "xx", ""]
+
+[.[]|rtrimstr("")]
+["a", "xx", ""]
+["a", "xx", ""]
+
+[.[]|trimstr("")]
+["a", "xx", ""]
+["a", "xx", ""]
+
+[(index(","), rindex(",")), indices(",")]
+"a,bc,def,ghij,klmno"
+[1,13,[1,4,8,13]]
+
+[ index("aba"), rindex("aba"), indices("aba") ]
+"xababababax"
+[1,7,[1,3,5,7]]
+
+try _strindices("abc") catch .
+123
+"number (123) cannot be searched, as it is not a string"
+
+try _strindices(123) catch .
+"abc"
+"number (123) is not a string"
+
+map(trim), map(ltrim), map(rtrim)
+[" \n\t\r\f\u000b", "","  ", "a", " a ", "abc", "  abc  ", "  abc", "abc  "]
+["", "", "", "a", "a", "abc", "abc", "abc", "abc"]
+["", "", "", "a", "a ", "abc", "abc  ", "abc", "abc  "]
+["", "", "", "a", " a", "abc", "  abc", "  abc", "abc"]
+
+trim, ltrim, rtrim
+"\u0009\u000A\u000B\u000C\u000D\u0020\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000abc\u0009\u000A\u000B\u000C\u000D\u0020\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000"
+"abc"
+"abc\u0009\u000A\u000B\u000C\u000D\u0020\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000"
+"\u0009\u000A\u000B\u000C\u000D\u0020\u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000abc"
+
+try trim catch ., try ltrim catch ., try rtrim catch .
+123
+"trim input must be a string"
+"trim input must be a string"
+"trim input must be a string"
+
+indices(1)
+[0,1,1,2,3,4,1,5]
+[1,2,6]
+
+indices([1,2])
+[0,1,2,3,1,4,2,5,1,2,6,7]
+[1,8]
+
+indices([1,2])
+[1]
+[]
+
+indices(", ")
+"a,b, cd,e, fgh, ijkl"
+[3,9,14]
+
+index("!")
+"здравствуй мир!"
+14
+
+.[:rindex("x")]
+"正xyz"
+"正"
+
+indices("o")
+"🇬🇧oo"
+[2,3]
+
+indices("o")
+"ƒoo"
+[1,2]
+
+[.[]|split(",")]
+["a, bc, def, ghij, jklmn, a,b, c,d, e,f", "a,b,c,d, e,f,g,h"]
+[["a"," bc"," def"," ghij"," jklmn"," a","b"," c","d"," e","f"],["a","b","c","d"," e","f","g","h"]]
+
+[.[]|split(", ")]
+["a, bc, def, ghij, jklmn, a,b, c,d, e,f", "a,b,c,d, e,f,g,h"]
+[["a","bc","def","ghij","jklmn","a,b","c,d","e,f"],["a,b,c,d","e,f,g,h"]]
+
+[.[] * 3]
+["a", "ab", "abc"]
+["aaa", "ababab", "abcabcabc"]
+
+[.[] * "abc"]
+[-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 3.7, 10.0]
+[null,null,"","","abc","abc","abcabcabc","abcabcabcabcabcabcabcabcabcabc"]
+
+[. * (nan,-nan)]
+"abc"
+[null,null]
+
+. * 100000 | [.[:10],.[-10:]]
+"abc"
+["abcabcabca","cabcabcabc"]
+
+. * 1000000000
+""
+""
+
+try (. * 1000000000) catch .
+"abc"
+"Repeat string result too long"
+
+[.[] / ","]
+["a, bc, def, ghij, jklmn, a,b, c,d, e,f", "a,b,c,d, e,f,g,h"]
+[["a"," bc"," def"," ghij"," jklmn"," a","b"," c","d"," e","f"],["a","b","c","d"," e","f","g","h"]]
+
+[.[] / ", "]
+["a, bc, def, ghij, jklmn, a,b, c,d, e,f", "a,b,c,d, e,f,g,h"]
+[["a","bc","def","ghij","jklmn","a,b","c,d","e,f"],["a,b,c,d","e,f,g,h"]]
+
+map(.[1] as $needle | .[0] | contains($needle))
+[[[],[]], [[1,2,3], [1,2]], [[1,2,3], [3,1]], [[1,2,3], [4]], [[1,2,3], [1,4]]]
+[true, true, true, false, false]
+
+map(.[1] as $needle | .[0] | contains($needle))
+[[["foobar", "foobaz"], ["baz", "bar"]], [["foobar", "foobaz"], ["foo"]], [["foobar", "foobaz"], ["blap"]]]
+[true, true, false]
+
+[({foo: 12, bar:13} | contains({foo: 12})), ({foo: 12} | contains({})), ({foo: 12, bar:13} | contains({baz:14}))]
+{}
+[true, true, false]
+
+{foo: {baz: 12, blap: {bar: 13}}, bar: 14} | contains({bar: 14, foo: {blap: {}}})
+{}
+true
+
+{foo: {baz: 12, blap: {bar: 13}}, bar: 14} | contains({bar: 14, foo: {blap: {bar: 14}}})
+{}
+false
+
+sort
+[42,[2,5,3,11],10,{"a":42,"b":2},{"a":42},true,2,[2,6],"hello",null,[2,5,6],{"a":[],"b":1},"abc","ab",[3,10],{},false,"abcd",null]
+[null,null,false,true,2,10,42,"ab","abc","abcd","hello",[2,5,3,11],[2,5,6],[2,6],[3,10],{},{"a":42},{"a":42,"b":2},{"a":[],"b":1}]
+
+(sort_by(.b) | sort_by(.a)), sort_by(.a, .b), sort_by(.b, .c), group_by(.b), group_by(.a + .b - .c == 2)
+[{"a": 1, "b": 4, "c": 14}, {"a": 4, "b": 1, "c": 3}, {"a": 1, "b": 4, "c": 3}, {"a": 0, "b": 2, "c": 43}]
+[{"a": 0, "b": 2, "c": 43}, {"a": 1, "b": 4, "c": 14}, {"a": 1, "b": 4, "c": 3}, {"a": 4, "b": 1, "c": 3}]
+[{"a": 0, "b": 2, "c": 43}, {"a": 1, "b": 4, "c": 14}, {"a": 1, "b": 4, "c": 3}, {"a": 4, "b": 1, "c": 3}]
+[{"a": 4, "b": 1, "c": 3}, {"a": 0, "b": 2, "c": 43}, {"a": 1, "b": 4, "c": 3}, {"a": 1, "b": 4, "c": 14}]
+[[{"a": 4, "b": 1, "c": 3}], [{"a": 0, "b": 2, "c": 43}], [{"a": 1, "b": 4, "c": 14}, {"a": 1, "b": 4, "c": 3}]]
+[[{"a": 1, "b": 4, "c": 14}, {"a": 0, "b": 2, "c": 43}], [{"a": 4, "b": 1, "c": 3}, {"a": 1, "b": 4, "c": 3}]]
+
+unique
+[1,2,5,3,5,3,1,3]
+[1,2,3,5]
+
+unique
+[]
+[]
+
+[min, max, min_by(.[1]), max_by(.[1]), min_by(.[2]), max_by(.[2])]
+[[4,2,"a"],[3,1,"a"],[2,4,"a"],[1,3,"a"]]
+[[1,3,"a"],[4,2,"a"],[3,1,"a"],[2,4,"a"],[4,2,"a"],[1,3,"a"]]
+
+[min,max,min_by(.),max_by(.)]
+[]
+[null,null,null,null]
+
+.foo[.baz]
+{"foo":{"bar":4},"baz":"bar"}
+4
+
+.[] | .error = "no, it's OK"
+[{"error":true}]
+{"error": "no, it's OK"}
+
+[{a:1}] | .[] | .a=999
+null
+{"a": 999}
+
+to_entries
+{"a": 1, "b": 2}
+[{"key":"a", "value":1}, {"key":"b", "value":2}]
+
+from_entries
+[{"key":"a", "value":1}, {"Key":"b", "Value":2}, {"name":"c", "value":3}, {"Name":"d", "Value":4}]
+{"a": 1, "b": 2, "c": 3, "d": 4}
+
+with_entries(.key |= "KEY_" + .)
+{"a": 1, "b": 2}
+{"KEY_a": 1, "KEY_b": 2}
+
+map(has("foo"))
+[{"foo": 42}, {}]
+[true, false]
+
+map(has(2))
+[[0,1], ["a","b","c"]]
+[false, true]
+
+has(nan)
+[0,1,2]
+false
+
+has(infinite)
+[0,1,2]
+false
+
+has(-infinite)
+[0,1,2]
+false
+
+del(.[infinite])
+[1,2,3]
+[1,2,3]
+
+del(.[-infinite])
+[1,2,3]
+[1,2,3]
+
+has(1e10)
+[0,1,2]
+false
+
+has(-1e10)
+[0,1,2]
+false
+
+del(.[1e10])
+[1,2,3]
+[1,2,3]
+
+del(.[-1e10])
+[1,2,3]
+[1,2,3]
+
+keys
+[42,3,35]
+[0,1,2]
+
+[][.]
+1000000000000000000
+null
+
+map([1,2][0:.])
+[-1, 1, 2, 3, 1000000000000000000]
+[[1], [1], [1,2], [1,2], [1,2]]
+
+{"k": {"a": 1, "b": 2}} * .
+{"k": {"a": 0,"c": 3}}
+{"k": {"a": 0, "b": 2, "c": 3}}
+
+{"k": {"a": 1, "b": 2}, "hello": {"x": 1}} * .
+{"k": {"a": 0,"c": 3}, "hello": 1}
+{"k": {"a": 0, "b": 2, "c": 3}, "hello": 1}
+
+{"k": {"a": 1, "b": 2}, "hello": 1} * .
+{"k": {"a": 0,"c": 3}, "hello": {"x": 1}}
+{"k": {"a": 0, "b": 2, "c": 3}, "hello": {"x": 1}}
+
+{"a": {"b": 1}, "c": {"d": 2}, "e": 5} * .
+{"a": {"b": 2}, "c": {"d": 3, "f": 9}}
+{"a": {"b": 2}, "c": {"d": 3, "f": 9}, "e": 5}
+
+[.[]|arrays]
+[1,2,"foo",[],[3,[]],{},true,false,null]
+[[],[3,[]]]
+
+[.[]|objects]
+[1,2,"foo",[],[3,[]],{},true,false,null]
+[{}]
+
+[.[]|iterables]
+[1,2,"foo",[],[3,[]],{},true,false,null]
+[[],[3,[]],{}]
+
+[.[]|scalars]
+[1,2,"foo",[],[3,[]],{},true,false,null]
+[1,2,"foo",true,false,null]
+
+[.[]|values]
+[1,2,"foo",[],[3,[]],{},true,false,null]
+[1,2,"foo",[],[3,[]],{},true,false]
+
+[.[]|booleans]
+[1,2,"foo",[],[3,[]],{},true,false,null]
+[true,false]
+
+[.[]|nulls]
+[1,2,"foo",[],[3,[]],{},true,false,null]
+[null]
+
+flatten
+[0, [1], [[2]], [[[3]]]]
+[0, 1, 2, 3]
+
+flatten(0)
+[0, [1], [[2]], [[[3]]]]
+[0, [1], [[2]], [[[3]]]]
+
+flatten(2)
+[0, [1], [[2]], [[[3]]]]
+[0, 1, 2, [3]]
+
+flatten(2)
+[0, [1, [2]], [1, [[3], 2]]]
+[0, 1, 2, 1, [3], 2]
+
+try flatten(-1) catch .
+[0, [1], [[2]], [[[3]]]]
+"flatten depth must not be negative"
+
+transpose
+[[1], [2,3]]
+[[1,2],[null,3]]
+
+transpose
+[]
+[]
+
+ascii_upcase
+"useful but not for é"
+"USEFUL BUT NOT FOR é"
+
+[ascii_downcase, ascii_upcase]
+"@AZ[`az{ ÀÉé ǅ 日本 😀 0123456789 THE QUICK brown fox JUMPS over"
+["@az[`az{ ÀÉé ǅ 日本 😀 0123456789 the quick brown fox jumps over","@AZ[`AZ{ ÀÉé ǅ 日本 😀 0123456789 THE QUICK BROWN FOX JUMPS OVER"]
+
+[ascii_downcase, ascii_upcase]
+""
+["",""]
+
+[ascii_downcase, ascii_upcase]
+"A\u0000z"
+["a\u0000z","A\u0000Z"]
+
+[.[] | try ascii_downcase catch ., try ascii_upcase catch .]
+[null, ["A"]]
+["ascii_downcase input must be a string","ascii_upcase input must be a string","ascii_downcase input must be a string","ascii_upcase input must be a string"]
+
+bsearch(0,1,2,3,4)
+[1,2,3]
+-1
+0
+1
+2
+-4
+
+bsearch({x:1})
+[{ "x": 0 },{ "x": 1 },{ "x": 2 }]
+1
+
+try ["OK", bsearch(0)] catch ["KO",.]
+"aa"
+["KO","string (\"aa\") cannot be searched from"]
+
+strftime("%Y-%m-%dT%H:%M:%SZ")
+[2015,2,5,23,51,47,4,63]
+"2015-03-05T23:51:47Z"
+
+strftime("%A, %B %d, %Y")
+1435677542.822351
+"Tuesday, June 30, 2015"
+
+[strftime("%Y年%m月%d日 ✓"), strflocaltime("%H時%M分 📅")]
+[2015,5,30,15,19,2,2,180]
+["2015年06月30日 ✓","15時19分 📅"]
+
+strftime("%Y-%m-%dT%H:%M:%SZ")
+[2024,2,15]
+"2024-03-15T00:00:00Z"
+
+mktime
+[2024,8,21]
+1726876800
+
+gmtime
+1425599507
+[2015,2,5,23,51,47,4,63]
+
+gmtime[5]
+1425599507.25
+47.25
+
+[(1e20, -1e20, infinite, -infinite, nan, 9223372036854775808, 18446744073709551616, -18446744073709551616) | (try gmtime catch ., try localtime catch ., try strftime("%Y") catch ., try strflocaltime("%Y") catch .)] | length == 32 and all(. == "error converting number of seconds since epoch to datetime")
+null
+true
+
+gmtime | .[0:6]
+-0.5
+[1969,11,31,23,59,59.5]
+
+try strftime("%Y-%m-%dT%H:%M:%SZ") catch .
+["a",1,2,3,4,5,6,7]
+"strftime/1 requires parsed datetime inputs"
+
+try strflocaltime("%Y-%m-%dT%H:%M:%SZ") catch .
+["a",1,2,3,4,5,6,7]
+"strflocaltime/1 requires parsed datetime inputs"
+
+try mktime catch .
+["a",1,2,3,4,5,6,7]
+"mktime requires parsed datetime inputs"
+
+[.[] | try mktime catch .]
+[[2015,0,1,0,0,3e9,3,0],[2100,0,1,0,0,-3e9,5,0],[1e10,0,1,0,0,0,0,0],[2015,0,1,0,0,86400,3,0]]
+[4420070400,1102444800,"mktime requires parsed datetime inputs",1420156800]
+
+1420070400 | gmtime | .[5] += 3e9 | mktime | todate
+null
+"2110-01-25T05:20:00Z"
+
+[-5877985,0,2147625901,0,0,0,0,0] | mktime
+null
+1420070400
+
+try ["OK", strftime([])] catch ["KO", .]
+0
+["KO","strftime/1 requires a string format"]
+
+try ["OK", strflocaltime({})] catch ["KO", .]
+0
+["KO","strflocaltime/1 requires a string format"]
+
+[strftime("", " %Y ")]
+0
+["", " 1970 "]
+
+try strftime("%c" * 10) catch .
+0
+"strftime/1: result too long"
+
+[strflocaltime("", " %Y ")]
+[2015,2,5,23,51,47,4,63]
+["", " 2015 "]
+
+try strflocaltime("%c" * 10) catch .
+[2015,2,5,23,51,47,4,63]
+"strflocaltime/1: result too long"
+
+[strptime("%Y-%m-%dT%H:%M:%SZ")|(.,mktime)]
+"2015-03-05T23:51:47Z"
+[[2015,2,5,23,51,47,4,63],1425599507]
+
+[("2024-06" | strptime("%Y-%m")), ("2024" | strptime("%Y")) | ., todate]
+null
+[[2024,5,1,0,0,0,6,152],"2024-06-01T00:00:00Z",[2024,0,1,0,0,0,1,0],"2024-01-01T00:00:00Z"]
+
+"10:15" | strptime("%H:%M")
+null
+[1900,0,1,10,15,0,1,0]
+
+[-3,-2,-1,0,1 | gmtime | mktime]
+null
+[-3,-2,-1,0,1]
+
+[1970,0,0,23,59,59,0,0] | mktime
+null
+-1
+
+last(range(365 * 67)|("1970-03-01T01:02:03Z"|strptime("%Y-%m-%dT%H:%M:%SZ")|mktime) + (86400 * .)|strftime("%Y-%m-%dT%H:%M:%SZ")|strptime("%Y-%m-%dT%H:%M:%SZ"))
+null
+[2037,1,11,1,2,3,3,41]
+
+[("2015-03-05T23:51:47Z", "20150305T235147Z", "2015-064T23:51:47Z", "2015064T235147Z", "2015-W10-4T23:51:47Z", "2015W104T235147Z") | fromdateiso8601]
+null
+[1425599507,1425599507,1425599507,1425599507,1425599507,1425599507]
+
+[("2015-03-05T23:51:47.25Z", "2015-03-05T23:51:47,25Z", "20150305T235147.25Z") | fromdateiso8601]
+null
+[1425599507.25,1425599507.25,1425599507.25]
+
+[("2015-03-06T08:51:47+09:00", "2015-03-06T08:51:47+0900", "2015-03-06T08:51:47+09", "2015-03-05T18:21:47-05:30", "2015-03-05T23:51:47z", "2015-03-05T23:51:47") | fromdateiso8601]
+null
+[1425599507,1425599507,1425599507,1425599507,1425599507,1425599507]
+
+[("2015-03-05t23:51:47Z", "2015-03-05 23:51:47Z") | fromdateiso8601]
+null
+[1425599507,1425599507]
+
+[("2015-w10-4t23:51:47z", "2015w104t235147z", "2015-03-05t23:51:47z") | fromdateiso8601]
+null
+[1425599507,1425599507,1425599507]
+
+[("+012015-03-05T23:51:47Z", "-000001-01-01T00:00:00Z", "+0020150305T235147Z", "+2025-03-05", "+02025-03-05", "+0002025-03-05") | try fromdateiso8601 catch "ERR"]
+null
+[316995119507,-62198755200,1425599507,"ERR","ERR","ERR"]
+
+map(todate)
+[[1,0,1,0,0,0,0,0],[999,11,31,23,59,59,0,0],[1000,0,1,0,0,0,0,0],[1970,0,1,0,0,0,0,0],[9999,11,31,23,59,59,0,0],[10000,0,1,0,0,0,0,0],[12015,2,5,23,51,47,0,0],[1000000,0,1,0,0,0,0,0],[0,0,1,0,0,0,0,0],[-1,0,1,0,0,0,0,0]]
+["0001-01-01T00:00:00Z","0999-12-31T23:59:59Z","1000-01-01T00:00:00Z","1970-01-01T00:00:00Z","9999-12-31T23:59:59Z","+010000-01-01T00:00:00Z","+012015-03-05T23:51:47Z","+1000000-01-01T00:00:00Z","0000-01-01T00:00:00Z","-000001-01-01T00:00:00Z"]
+
+try todate catch .
+["a",1,2,3,4,5,6,7]
+"todateiso8601 requires parsed datetime inputs"
+
+[("2015-03-05T24:00:00Z", "2015-03-05T24:00Z", "2015-03-05T24Z") | fromdateiso8601 | todate]
+null
+["2015-03-06T00:00:00Z","2015-03-06T00:00:00Z","2015-03-06T00:00:00Z"]
+
+"2015-06-30T23:59:60Z" | fromdateiso8601 | todate
+null
+"2015-06-30T23:59:59Z"
+
+"2015-W53-1T00:00:00Z" | fromdateiso8601 | todate
+null
+"2015-12-28T00:00:00Z"
+
+[("2016-366T00:00:00Z", "2016-W52-7T00:00:00Z") | fromdateiso8601 | todate]
+null
+["2016-12-31T00:00:00Z","2017-01-01T00:00:00Z"]
+
+fromdate
+"2038-01-19T03:14:08Z"
+2147483648
+
+[("2015-03-05T23:51Z", "2015-03-05T23Z", "20150305T2351Z", "20150305T23Z") | fromdateiso8601]
+null
+[1425599460,1425596400,1425599460,1425596400]
+
+[("2015-03-05T23:51:47,5Z", "2015-03-05T23:51,5Z", "2015-03-05T23,5Z") | fromdateiso8601]
+null
+[1425599507.5,1425599490,1425598200]
+
+[("2015-03-05", "20150305", "2015-064", "2015064", "2015-W10-4", "2015W104") | fromdateiso8601]
+null
+[1425513600,1425513600,1425513600,1425513600,1425513600,1425513600]
+
+[("2015-03-05Z", "2015-03-05+09:00", "2015-03-05T") | try fromdateiso8601 catch "ERR"]
+null
+["ERR","ERR","ERR"]
+
+[("2015", "2015-03", "2015-W10", "2015-03T00:00:00Z", "T23:51:47Z", "T23:51:47", "23:51:47", "") | try fromdateiso8601 catch "ERR"]
+null
+["ERR","ERR","ERR","ERR","ERR","ERR","ERR","ERR"]
+
+[("2015-03-05T235147Z", "20150305T23:51:47Z", "201503T00:00:00Z", "2015-03-05T2351Z", "20150305T23:51Z", "20150305T23205Z") | try fromdateiso8601 catch "ERR"]
+null
+["ERR","ERR","ERR","ERR","ERR","ERR"]
+
+[("2015-02-30T00:00:00Z", "2015-13-01T00:00:00Z", "2015-00-01T00:00:00Z", "2015-366T00:00:00Z", "2016-W53-1T00:00:00Z", "2015-W10-8T00:00:00Z", "2015-W00-1T00:00:00Z", "2015-03-05T25:00:00Z", "2015-03-05T24:00:01Z", "2015-03-05T24:01Z", "2015-03-05T23:60:00Z", "2015-03-05T23:51:47+24:00", "2015-03-05T23:51:47+09:") | try fromdateiso8601 catch "ERR"]
+null
+["ERR","ERR","ERR","ERR","ERR","ERR","ERR","ERR","ERR","ERR","ERR","ERR","ERR"]
+
+[(" 2015-03-05T23:51:47Z", "2015-03-05T23:51:47Z ") | try fromdateiso8601 catch "ERR"]
+null
+["ERR","ERR"]
+
+try fromdateiso8601 catch .
+123
+"fromdateiso8601 requires string inputs"
+
+try fromdateiso8601 catch .
+"not a date"
+"date \"not a date\" is not a valid ISO 8601 datetime"
+
+%%FAIL
+module (.+1); 0
+
+%%FAIL
+module []; 0
+
+%%FAIL
+include "a" (.+1); 0
+
+%%FAIL
+include "a" []; 0
+
+%%FAIL
+include "\ "; 0
+
+%%FAIL
+include "\(a)"; 0
+
+%%FAIL
+import "syntaxerror" as e; .
+
+%%FAIL
+%::wat
+
+try -. catch .
+"very-long-long-long-long-string"
+"string (\"very-long-long-long-long...\") cannot be negated"
+
+try (.-.) catch .
+"very-long-long-long-long-string"
+"string (\"very-long-long-long-long...\") and string (\"very-long-long-long-long...\") cannot be subtracted"
+
+"x" * range(0; 12; 2) + "☆" * 8 | try -. catch .
+null
+"string (\"☆☆☆☆☆☆☆☆\") cannot be negated"
+"string (\"xx☆☆☆☆☆☆☆☆\") cannot be negated"
+"string (\"xxxx☆☆☆☆☆☆...\") cannot be negated"
+"string (\"xxxxxx☆☆☆☆☆☆...\") cannot be negated"
+"string (\"xxxxxxxx☆☆☆☆☆...\") cannot be negated"
+"string (\"xxxxxxxxxx☆☆☆☆...\") cannot be negated"
+
+join(",")
+["1",2,true,false,3.4]
+"1,2,true,false,3.4"
+
+.[] | join(",")
+[[], [null], [null,null], [null,null,null]]
+""
+""
+","
+",,"
+
+.[] | join(",")
+[["a",null], [null,"a"]]
+"a,"
+",a"
+
+try join(",") catch .
+["1","2",{"a":{"b":{"c":33}}}]
+"string (\"1,2,\") and object ({\"a\":{\"b\":{\"c\":33}}}) cannot be added"
+
+try join(",") catch .
+["1","2",[3,4,5]]
+"string (\"1,2,\") and array ([3,4,5]) cannot be added"
+
+join("-")
+{"a":"x","b":1,"c":null,"d":false}
+"x-1--false"
+
+try join(1) catch .
+["a","b"]
+"string (\"a\") and number (1) cannot be added"
+
+join(null)
+["a","b"]
+"ab"
+
+try join(",") catch .
+"abc"
+"Cannot iterate over string (\"abc\")"
+
+{if:0,and:1,or:2,then:3,else:4,elif:5,end:6,as:7,def:8,reduce:9,foreach:10,try:11,catch:12,label:13,import:14,include:15,module:16}
+null
+{"if":0,"and":1,"or":2,"then":3,"else":4,"elif":5,"end":6,"as":7,"def":8,"reduce":9,"foreach":10,"try":11,"catch":12,"label":13,"import":14,"include":15,"module":16}
+
+try (1/.) catch .
+0
+"number (1) and number (0) cannot be divided because the divisor is zero"
+
+try (1/0) catch .
+0
+"number (1) and number (0) cannot be divided because the divisor is zero"
+
+try (0/0) catch .
+0
+"number (0) and number (0) cannot be divided because the divisor is zero"
+
+try (1%.) catch .
+0
+"number (1) and number (0) cannot be divided (remainder) because the divisor is zero"
+
+try (1%0) catch .
+0
+"number (1) and number (0) cannot be divided (remainder) because the divisor is zero"
+
+[range(-52;52;1)] as $powers | [$powers[]|pow(2;.)|log2|round] == $powers
+null
+true
+
+[range(-99/2;99/2;1)] as $orig | [$orig[]|pow(2;.)|log2] as $back | ($orig|keys)[]|. as $k | (($orig|.[$k])-($back|.[$k]))|if . < 0 then . * -1 else . end|select(.>.00005)
+null
+
+%%FAIL
+{
+
+%%FAIL
+}
+
+(.[{}] = 0)?
+null
+
+INDEX(range(5)|[., "foo\(.)"]; .[0])
+null
+{"0":[0,"foo0"],"1":[1,"foo1"],"2":[2,"foo2"],"3":[3,"foo3"],"4":[4,"foo4"]}
+
+JOIN({"0":[0,"abc"],"1":[1,"bcd"],"2":[2,"def"],"3":[3,"efg"],"4":[4,"fgh"]}; .[0]|tostring)
+[[5,"foo"],[3,"bar"],[1,"foobar"]]
+[[[5,"foo"],null],[[3,"bar"],[3,"efg"]],[[1,"foobar"],[1,"bcd"]]]
+
+range(5;10)|IN(range(10))
+null
+true
+true
+true
+true
+true
+
+range(5;13)|IN(range(0;10;3))
+null
+false
+true
+false
+false
+true
+false
+false
+false
+
+range(10;12)|IN(range(10))
+null
+false
+false
+
+IN(range(10;20); range(10))
+null
+false
+
+IN(range(5;20); range(10))
+null
+true
+
+(.a as $x | .b) = "b"
+{"a":null,"b":null}
+{"a":null,"b":"b"}
+
+(.. | select(type == "object" and has("b") and (.b | type) == "array")|.b) |= .[0]
+{"a": {"b": [1, {"b": 3}]}}
+{"a": {"b": 1}}
+
+isempty(empty)
+null
+true
+
+isempty(range(3))
+null
+false
+
+isempty(1,error("foo"))
+null
+false
+
+index("")
+""
+null
+
+builtins|length > 10
+null
+true
+
+"-1"|IN(builtins[] / "/"|.[1])
+null
+false
+
+all(builtins[] / "/"; .[1]|tonumber >= 0)
+null
+true
+
+builtins|any(.[:1] == "_")
+null
+false
+
+map(. == 1)
+[1, 1.0, 1.000, 100e-2, 1e+0, 0.0001e4]
+[true, true, true, true, true, true]
+
+-. | tojson == if have_decnum then "0.12345678901234567890123456789" else "0.12345678901234568" end
+-0.12345678901234567890123456789
+true
+
+[1E+1000,-1E+1000 | tojson] == if have_decnum then ["1E+1000","-1E+1000"] else ["1.7976931348623157e+308","-1.7976931348623157e+308"] end
+null
+true
+
+[-0, -(-0), (.[] | -.)] | map(tojson)
+[0, -0]
+["-0","0","-0","0"]
+
+. |= try . catch .
+1
+1
+
+abs
+"abc"
+"abc"
+
+map(abs)
+[-0, 0, -10, -1.1]
+[0,0,10,1.1]
+
+map(fabs)
+[-0, 0, -10, -1.1]
+[0,0,10,1.1]
+
+map(abs == length) | unique
+[-10, -1.1, -1e-1, 1000000000000000002]
+[true]
+
+map(abs)
+[0.1,1000000000000000002]
+[1e-1, 1000000000000000002]
+
+[1E+1000,-1E+1000 | abs | tojson] | unique == if have_decnum then ["1E+1000"] else ["1.7976931348623157e+308"] end
+null
+true
+
+[1E+1000,-1E+1000 | length | tojson] | unique == if have_decnum then ["1E+1000"] else ["1.7976931348623157e+308"] end
+null
+true
+
+123 as $label | $label
+null
+123
+
+[ label $if | range(10) | ., (select(. == 5) | break $if) ]
+null
+[0,1,2,3,4,5]
+
+reduce .[] as $then (4 as $else | $else; . as $elif | . + $then * $elif)
+[1,2,3]
+96
+
+1 as $foreach | 2 as $and | 3 as $or | { $foreach, $and, $or, a }
+{"a":4,"b":5}
+{"foreach":1,"and":2,"or":3,"a":4}
+
+[ foreach .[] as $try (1 as $catch | $catch - 1; . + $try; .) ]
+[10,9,8,7]
+[10,19,27,34]
+
+{ a, $__loc__, c }
+{"a":[1,2,3],"b":"foo","c":{"hi":"hey"}}
+{"a":[1,2,3],"__loc__":{"file":"<top-level>","line":1},"c":{"hi":"hey"}}
+
+1 as $x | "2" as $y | "3" as $z | { $x, as, $y: 4, ($z): 5, if: 6, foo: 7 }
+{"as":8}
+{"x":1,"as":8,"2":4,"3":5,"if":6,"foo":7}
+
+fromjson | isnan
+"nan"
+true
+
+tojson | fromjson
+{"a":nan}
+{"a":null}
+
+.[] | try (fromjson | isnan) catch .
+["NaN","-NaN","NaN1","NaN10","NaN100","NaN1000","NaN10000","NaN100000"]
+true
+true
+"Invalid numeric literal at EOF at line 1, column 4 (while parsing 'NaN1')"
+"Invalid numeric literal at EOF at line 1, column 5 (while parsing 'NaN10')"
+"Invalid numeric literal at EOF at line 1, column 6 (while parsing 'NaN100')"
+"Invalid numeric literal at EOF at line 1, column 7 (while parsing 'NaN1000')"
+"Invalid numeric literal at EOF at line 1, column 8 (while parsing 'NaN10000')"
+"Invalid numeric literal at EOF at line 1, column 9 (while parsing 'NaN100000')"
+
+try input catch .
+null
+"break"
+
+debug
+1
+1
+
+"foo" | try ((try . catch "caught too much") | error) catch "caught just right"
+null
+"caught just right"
+
+.[]|(try (if .=="hi" then . else error end) catch empty) | "\(.) there!"
+["hi","ho"]
+"hi there!"
+
+try (["hi","ho"]|.[]|(try . catch (if .=="ho" then "BROKEN"|error else empty end)) | if .=="ho" then error else "\(.) there!" end) catch "caught outside \(.)"
+null
+"hi there!"
+"caught outside ho"
+
+%%ERR
+.[]|(try . catch (if .=="ho" then "BROKEN"|error else empty end)) | if .=="ho" then error else "\(.) there!" end
+["hi","ho"]
+"hi there!"
+
+try (try error catch "inner catch \(.)") catch "outer catch \(.)"
+"foo"
+"inner catch foo"
+
+try ((try error catch "inner catch \(.)")|error) catch "outer catch \(.)"
+"foo"
+"outer catch inner catch foo"
+
+first(.?,.?)
+null
+null
+
+{foo: "bar"} | .foo |= .?
+null
+{"foo": "bar"}
+
+. |= try 2
+1
+2
+
+. |= try 2 catch 3
+1
+2
+
+.[] |= try tonumber
+["1", "2a", "3", " 4", "5 ", "6.7", ".89", "-876", "+5.43", 21]
+[1, 3, 6.7, 0.89, -876, 5.43, 21]
+
+any(keys[]|tostring?;true)
+{"a":"1","b":"2","c":"3"}
+true
+
+implode|explode
+[-1,0,1,2,3,1114111,1114112,55295,55296,57343,57344,1.1,1.9]
+[65533,0,1,2,3,1114111,65533,55295,65533,65533,57344,1,1]
+
+map(try implode catch .)
+[123,["a"],[nan]]
+["implode input must be an array","string (\"a\") can't be imploded, unicode codepoint needs to be numeric","number (null) can't be imploded, unicode codepoint needs to be numeric"]
+
+try 0[implode] catch .
+[]
+"Cannot index number with string (\"\")"
+
+walk(.)
+{"x":0}
+{"x":0}
+
+walk(1)
+{"x":0}
+1
+
+[walk(.,1)]
+{"x":0}
+[{"x":0},1]
+
+walk(select(IN({}, []) | not))
+{"a":1,"b":[]}
+{"a":1}
+
+[range(10)] | .[1.2:3.5]
+null
+[1,2,3]
+
+[range(10)] | .[1.5:3.5]
+null
+[1,2,3]
+
+[range(10)] | .[1.7:3.5]
+null
+[1,2,3]
+
+[range(10)] | .[1.7:4294967295]
+null
+[1,2,3,4,5,6,7,8,9]
+
+[range(10)] | .[1.7:-4294967296]
+null
+[]
+
+[[range(10)] | .[1.1,1.5,1.7]]
+null
+[1,1,1]
+
+[range(5)] | .[1.1] = 5
+null
+[0,5,2,3,4]
+
+[range(3)] | .[nan:1]
+null
+[0]
+
+[range(3)] | .[1:nan]
+null
+[1,2]
+
+[range(3)] | .[nan]
+null
+null
+
+try ([range(3)] | .[nan] = 9) catch .
+null
+"Cannot set array element at NaN index"
+
+try ("foobar" | .[1.5:3.5] = "xyz") catch .
+null
+"Cannot update string slices"
+
+try ([range(10)] | .[1.5:3.5] = ["xyz"]) catch .
+null
+[0,"xyz",4,5,6,7,8,9]
+
+try ("foobar" | .[1.5]) catch .
+null
+"Cannot index string with number (1.5)"
+
+try ["ok", setpath([1]; 1)] catch ["ko", .]
+{"hi":"hello"}
+["ko","Cannot index object with number (1)"]
+
+try ltrimstr(1) catch "x", try rtrimstr(1) catch "x" | "ok"
+"hi"
+"ok"
+"ok"
+
+try ltrimstr("x") catch "x", try rtrimstr("x") catch "x" | "ok"
+{"hey":[]}
+"ok"
+"ok"
+
+.[] as [$x, $y] | try ["ok", ($x | ltrimstr($y))] catch ["ko", .]
+[["hi",1],[1,"hi"],["hi","hi"],[1,1]]
+["ko","startswith() requires string inputs"]
+["ko","startswith() requires string inputs"]
+["ok",""]
+["ko","startswith() requires string inputs"]
+
+.[] as [$x, $y] | try ["ok", ($x | rtrimstr($y))] catch ["ko", .]
+[["hi",1],[1,"hi"],["hi","hi"],[1,1]]
+["ko","endswith() requires string inputs"]
+["ko","endswith() requires string inputs"]
+["ok",""]
+["ko","endswith() requires string inputs"]
+
+try ["OK", setpath([[1]]; 1)] catch ["KO", .]
+[]
+["KO","Cannot update field at array index of array"]
+
+[] | reduce .[] as $x (0, 1; .)
+null
+0
+1
+
+reduce .[] as $x (0, 10; . + $x)
+[1, 2]
+3
+13
+
+foreach .[] as $x (0, 1; . + $x)
+[1, 2]
+1
+3
+2
+4
+
+strflocaltime("" | ., @uri)
+0
+""
+""
+
+reduce range(9999) as $_ ([];[.]) | tojson | fromjson | flatten
+null
+[]
+
+reduce range(10000) as $_ ([];[.]) | tojson | try (fromjson) catch . | (contains("<skipped: too deep>") | not) and contains("Exceeds depth limit for parsing")
+null
+true
+
+reduce range(10001) as $_ ([];[.]) | tojson | contains("<skipped: too deep>")
+null
+true
+
+setpath([range(10000) | 0]; 0) | flatten
+null
+[0]
+
+try setpath([range(10001) | 0]; 0) catch .
+null
+"Path too deep"
+
+getpath([range(10000) | 0])
+null
+null
+
+try getpath([range(10001) | 0]) catch .
+null
+"Path too deep"
+
+delpaths([[range(10000) | 0]])
+null
+null
+
+try delpaths([[range(10001) | 0]]) catch .
+null
+"Path too deep"
+
+try ((reduce range(10000) as $i ([]; [.])) as $x | null | delpaths([[$x], [$x]])) catch .
+null
+"Comparison too deep"
+
+reduce range(10000) as $_ ([]; [.]) | contains([[]])
+null
+true
+
+try (reduce range(10001) as $_ ([]; [.]) as $x | $x | contains($x)) catch .
+null
+"Containment check too deep"
+
+reduce range(10000) as $_ ({}; {a: .}) as $x | $x * $x | length
+null
+1
+
+try (reduce range(10001) as $_ ({}; {a: .}) as $x | $x * $x) catch .
+null
+"Object merge too deep"
+
+try ((reduce range(10001) as $_ ([]; [.])) as $x | (reduce range(10001) as $_ ([]; [.])) as $y | $x == $y) catch .
+null
+"Equality check too deep"
+
+try ((reduce range(10001) as $_ ([]; [.])) as $x | [$x, $x] | sort) catch .
+null
+"Comparison too deep"
+
+try ((reduce range(10001) as $_ ([]; [.])) as $x | [$x, $x] | unique) catch .
+null
+"Comparison too deep"
+
+try ((reduce range(10001) as $_ ({}; {a: .})) as $x | [$x, $x] | sort) catch .
+null
+"Comparison too deep"
+
+try ((reduce range(10001) as $_ ({}; {a: .})) as $x | [$x, $x] | unique) catch .
+null
+"Comparison too deep"
+
+# SECTION onig.test
+
+[match("( )*"; "g")]
+"abc"
+[{"offset":0,"length":0,"string":"","captures":[{"offset":-1,"string":null,"length":0,"name":null}]},{"offset":1,"length":0,"string":"","captures":[{"offset":-1,"string":null,"length":0,"name":null}]},{"offset":2,"length":0,"string":"","captures":[{"offset":-1,"string":null,"length":0,"name":null}]},{"offset":3,"length":0,"string":"","captures":[{"offset":-1,"string":null,"length":0,"name":null}]}]
+
+[match("( )*"; "gn")]
+"abc"
+[]
+
+[match("(?=(b))"; "g")]
+"abc"
+[{"offset":1,"length":0,"string":"","captures":[{"offset":1,"length":1,"string":"b","name":null}]}]
+
+[match("(?<=(é))(?=(🚀x))"; "g") | .offset, (.captures[] | .offset, .length, .string)]
+"aé🚀x"
+[2,1,1,"é",2,2,"🚀x"]
+
+[scan("(?=(b))")]
+"abc"
+[["b"]]
+
+[match(""; "g")]
+"ab"
+[{"offset":0,"length":0,"string":"","captures":[]},{"offset":1,"length":0,"string":"","captures":[]},{"offset":2,"length":0,"string":"","captures":[]}]
+
+[match(""; "g") | .offset]
+"aé€🚀b"
+[0,1,2,3,4,5]
+
+gsub(""; "-")
+"aé"
+"-a-é-"
+
+[splits("")]
+"aé"
+["","a","é",""]
+
+[match("a"; "gi")]
+"āáàä"
+[]
+
+[match(["(bar)"])]
+"foo bar"
+[{"offset": 4, "length": 3, "string": "bar", "captures":[{"offset": 4, "length": 3, "string": "bar", "name": null}]}]
+
+[match("bar")]
+"ā bar with a combining codepoint U+0304"
+[{"offset": 3, "length": 3, "string": "bar", "captures":[]}]
+
+[match("bār")]
+"a bār"
+[{"offset": 2, "length": 4, "string": "bār", "captures":[]}]
+
+[match(".+?\\b")]
+"ā two-codepoint grapheme"
+[{"offset": 0, "length": 2, "string": "ā", "captures":[]}]
+
+[match("(?<=(é|🚀))b(?=(é?))"; "g") | [.offset, (.captures[] | .offset, .length)]]
+"ébé🚀bb"
+[[1,0,1,2,1],[4,3,1,5,0]]
+
+"aé🚀" * 1000 | [match("é(🚀)"; "g") | .offset, .captures[0].offset] == [range(1000) | 3 * . + 1, 3 * . + 2]
+null
+true
+
+[match(["foo (?<bar123>bar)? foo", "ig"])]
+"foo bar foo foo  foo"
+[{"offset": 0, "length": 11, "string": "foo bar foo", "captures":[{"offset": 4, "length": 3, "string": "bar", "name": "bar123"}]},{"offset":12, "length": 8, "string": "foo  foo", "captures":[{"offset": -1, "length": 0, "string": null, "name": "bar123"}]}]
+
+"a","b","c" | capture("(?<x>a)?b?")
+null
+{"x":"a"}
+{"x":null}
+{"x":null}
+
+"a","b","c" | match("(?<x>a)?b?")
+null
+{"offset":0,"length":1,"string":"a","captures":[{"offset":0,"length":1,"string":"a","name":"x"}]}
+{"offset":0,"length":1,"string":"b","captures":[{"offset":-1,"string":null,"length":0,"name":"x"}]}
+{"offset":0,"length":0,"string":"","captures":[{"offset":-1,"string":null,"length":0,"name":"x"}]}
+
+"a","b","c" | capture("(?<x>a?)?b?")
+null
+{"x":"a"}
+{"x":""}
+{"x":""}
+
+"a","b","c" | match("(?<x>a?)?b?")
+null
+{"offset":0,"length":1,"string":"a","captures":[{"offset":0,"length":1,"string":"a","name":"x"}]}
+{"offset":0,"length":1,"string":"b","captures":[{"offset":0,"string":"","length":0,"name":"x"}]}
+{"offset":0,"length":0,"string":"","captures":[{"offset":0,"string":"","length":0,"name":"x"}]}
+
+"b", "xb" | match("(b*){2}b")
+null
+{"offset":0,"length":1,"string":"b","captures":[{"offset":0,"length":0,"string":"","name":null}]}
+{"offset":1,"length":1,"string":"b","captures":[{"offset":1,"length":0,"string":"","name":null}]}
+
+"b" | match("(?=(b*){2}b)")
+null
+{"offset":0,"length":0,"string":"","captures":[{"offset":0,"length":0,"string":"","name":null}]}
+
+"b a" | gsub("(b*){2}[ab]"; "x")
+null
+"x x"
+
+[test("( )*"; "gn")]
+"abc"
+[false]
+
+[test("ā")]
+"ā"
+[true]
+
+capture("(?<a>[a-z]+)-(?<n>[0-9]+)")
+"xyzzy-14"
+{"a":"xyzzy","n":"14"}
+
+"(?<x>^$)|(?<x>a)|(?<x>b)|c" as $re | map([capture($re), sub($re; "<\(.x)>"), gsub($re; "<\(.x)>")])
+["a","b","","c","ab"]
+[[{"x":"a"},"<a>","<a>"],[{"x":"b"},"<b>","<b>"],[{"x":""},"<>","<>"],[{"x":null},"<null>","<null>"],[{"x":"a"},"<a>b","<a><b>"]]
+
+[.[] | sub(", "; ":")]
+["a,b, c, d, e,f", ", a,b, c, d, e,f, "]
+["a,b:c, d, e,f",":a,b, c, d, e,f, "]
+
+sub("^(?<head>.)"; "Head=\(.head) Tail=")
+"abcdef"
+"Head=a Tail=bcdef"
+
+[.[] | gsub(", "; ":")]
+["a,b, c, d, e,f",", a,b, c, d, e,f, "]
+["a,b:c:d:e,f",":a,b:c:d:e,f:"]
+
+gsub("(?<d>\\d)"; ":\(.d);")
+"a1b2"
+"a:1;b:2;"
+
+gsub("a";"b")
+"aaaaa"
+"bbbbb"
+
+gsub("(.*)"; ""; "x")
+""
+""
+
+gsub(""; "a"; "g")
+""
+"a"
+
+gsub("^"; ""; "g")
+"a"
+"a"
+
+gsub(""; "a"; "g")
+"a"
+"aaa"
+
+gsub("$"; "a"; "g")
+"a"
+"aa"
+
+gsub("^"; "a")
+""
+"a"
+
+gsub("(?=u)"; "u")
+"qux"
+"quux"
+
+gsub("^.*a"; "b")
+"aaa"
+"b"
+
+gsub("^.*?a"; "b")
+"aaa"
+"baa"
+
+[gsub("a"; "b", "c")]
+"a"
+["b","c"]
+
+[.[] | scan(", ")]
+["a,b, c, d, e,f",", a,b, c, d, e,f, "]
+[", ",", ",", ",", ",", ",", ",", ",", "]
+
+[.[]|[[sub(", *";":")], [gsub(", *";":")], [scan(", *")]]]
+["a,b, c, d, e,f",", a,b, c, d, e,f, "]
+[[["a:b, c, d, e,f"],["a:b:c:d:e:f"],[",",", ",", ",", ",","]],[[":a,b, c, d, e,f, "],[":a:b:c:d:e:f:"],[", ",",",", ",", ",", ",",",", "]]]
+
+[.[]|[[sub(", +";":")], [gsub(", +";":")], [scan(", +")]]]
+["a,b, c, d, e,f",", a,b, c, d, e,f, "]
+[[["a,b:c, d, e,f"],["a,b:c:d:e,f"],[", ",", ",", "]],[[":a,b, c, d, e,f, "],[":a,b:c:d:e,f:"],[", ",", ",", ",", ",", "]]]
+
+[.[] | scan("b+"; "i")]
+["","bBb","abcABBBCabbbc"]
+["bBb","b","BBB","bbb"]
+
+gsub("(?<x>.)[^a]*"; "+\(.x)-")
+"Abcabc"
+"+A-+a-"
+
+gsub("(?<x>.)(?<y>[0-9])"; "\(.x|ascii_downcase)\(.y)")
+"A1 B2 CD"
+"a1 b2 CD"
+
+gsub("\\b(?<x>.)"; "\(.x|ascii_downcase)")
+"ABC DEF"
+"aBC dEF"
+
+gsub("[^a-z]*(?<x>[a-z]*)"; "Z\(.x)")
+"123foo456bar"
+"ZfooZbarZ"
+
+sub("(?<x>.)"; "\(.x)!")
+"’"
+"’!"
+
+[sub("a"; "b", "c")]
+"a"
+["b","c"]
+
+[sub("(?<a>.)"; "\(.a|ascii_upcase)", "\(.a|ascii_downcase)", "c")]
+"aB"
+["AB","aB","cB"]
+
+[gsub("(?<a>.)"; "\(.a|ascii_upcase)", "\(.a|ascii_downcase)", "c")]
+"aB"
+["AB","ab","cc"]
+
+[splits("")]
+"ab"
+["","a","b",""]
+
+[splits("c")]
+"ab"
+["ab"]
+
+[splits("a+"; "i")]
+"abAABBabA"
+["","b","BB","b",""]
+
+[splits("b+"; "i")]
+"abAABBabA"
+["a","AA","a","A"]
+
+# SECTION base64.test
+
+@base64
+""
+""
+
+@base64
+"<>&'\"\t"
+"PD4mJyIJ"
+
+(@base64|@base64d)
+"<>&'\"\t"
+"<>&'\"\t"
+
+@base64d
+""
+""
+
+@base64d
+"="
+""
+
+@base64d
+"cWl4YmF6Cg"
+"qixbaz\n"
+
+. | try @base64d catch .
+"Not base64 data"
+"string (\"Not base64 data\") is not valid base64 data"
+
+. | try @base64d catch .
+"QUJDa"
+"string (\"QUJDa\") trailing base64 byte found"
+
+. | try @base64d catch .
+"YWJjZA==ZWZn"
+"string (\"YWJjZA==ZWZn\") is not valid base64 data"
+
+. | try @base64d catch .
+"YW=Jj"
+"string (\"YW=Jj\") is not valid base64 data"
+
+. | try @base64d catch .
+"=YWJj"
+"string (\"=YWJj\") is not valid base64 data"
+
+. | try @base64d catch .
+"bW9ua2V5Cg== ZmlzaAo="
+"string (\"bW9ua2V5Cg== ZmlzaAo=\") is not valid base64 data"
+
+@base64 "\("a")\("bc")" | ., try @base64d catch .
+null
+"YQ==YmM="
+"string (\"YQ==YmM=\") is not valid base64 data"
+
+map(@base64d)
+["YWJjZA==", "YWJjZA", "YWJjZGU=", "YWJjZGU", "YWJjZGVm", "YQ==", "=="]
+["abcd","abcd","abcde","abcde","abcdef","a",""]
+
+# SECTION bjq_behavioral
+
+[1970,0,1,0,0,0,4,0] | strftime("%A %j")
+null
+"Thursday 001"
+
+"bad" | strftime(empty)
+null
+
+0 | strftime("a\u0000%105d")
+null
+"a"
+
+0 | gmtime
+null
+[1970,0,1,0,0,0,4,0]
+
+1.9 | gmtime
+null
+[1970,0,1,0,0,1.9,4,0]
+
+253402300799 | gmtime
+null
+[9999,11,31,23,59,59,5,364]
+
+[2023,12,1,0,0,0,0,0] | mktime
+null
+1704067200
+
+[2020,13,1,0,0,0,0,0] | mktime
+null
+1612137600
+
+[[1,[2]],{"a":{"b":1}}] | flatten
+null
+[1,2,{"a":{"b":1}}]
+
+[[{"a":1}]] | flatten
+null
+[{"a":1}]
+
+{"a":{"b":1},"c":[2]} | flatten
+null
+[{"b":1},2]
+
+[[1,[2]]] | flatten(0)
+null
+[[1,[2]]]
+
+[[1,[2]]] | flatten(1)
+null
+[1,[2]]
+
+[[1,[[2]]]] | flatten(infinite)
+null
+[1,2]
+
+[[1,[[2]]]] | flatten(1e30)
+null
+[1,2]
+
+[[1]] | flatten(empty)
+null
+
+[1] | all((true,false))
+null
+false
+
+[1] | all(.[]; (true,false))
+null
+false
+
+[1] | all(.[]; (true,true))
+null
+true
+
+[1] | any((true,false))
+null
+true
+
+any(repeat(true); .)
+null
+true
+
+any(recurse(.+1); . > 3)
+0
+true
+
+any((true, 1/0); .)
+null
+true
+
+all((false, 1/0); .)
+null
+false
+
+2 | IN(2, 1/0)
+null
+true
+
+[1,2] | IN(.[]; 2)
+null
+true
+
+null | IN(1/0; empty)
+null
+false
+
+[1,2,3] | all(.[]; empty)
+null
+true
+
+[1,2,3] | any(.[]; empty)
+null
+false
+
+[10,20] | getpath([nan])
+null
+null
+
+null | getpath([nan])
+null
+null
+
+[1,2,3,4] | getpath([{"start":1,"end":3}])
+null
+[2,3]
+
+[1,2,3] | getpath([{"start":1.9,"end":2.1}])
+null
+[2,3]
+
+[1,2,3] | getpath([{"start":null,"end":null}])
+null
+[1,2,3]
+
+[1,2,3,4] | setpath([{"start":1,"end":3}]; [9])
+null
+[1,9,4]
+
+[1,2,3] | setpath([{"start":1,"end":1}]; [9,8])
+null
+[1,9,8,2,3]
+
+[1,2,3] | setpath([{"start":3,"end":1}]; [9])
+null
+[1,2,3,9]
+
+[1,2,3,4] | delpaths([[{"start":1,"end":3}]])
+null
+[1,4]
+
+null | setpath(123; empty)
+null
+
+null | setpath([1]; 1,2)
+null
+[null,1]
+[null,2]
+
+fmod(1e20; 3)
+null
+1
+
+fmod(1e308; 1e-10)
+null
+8.242447678659312e-11
+
+fmod(1e-10; 1e308)
+null
+1e-10
+
+fmod(7;3), fmod(-7;3), fmod(7;-3)
+null
+1
+-1
+1
+
+fmod(1;0)
+null
+null
+
+pow(2; empty)
+null
+
+pow(empty; 2)
+null
+
+pow(2,3; 2)
+null
+4
+9
+
+null | stderr
+null
+null
+
+[limit(3; skip(2; repeat(1)))]
+null
+[1,1,1]
+
+[skip(2; 1,2,3)]
+null
+[3]
+
+{"a":1} | [recurse(.[]?; true,true)]
+null
+[{"a":1},1,1]
+
+{"a":{"b":1}} | [recurse(.[]?; true,true)]
+null
+[{"a":{"b":1}},{"b":1},1,1,{"b":1},1,1]
+
+{"a":1} | [paths(true,true)]
+null
+[["a"],["a"]]
+
+{"a":[1,2]} | [limit(2; paths)]
+null
+[["a"],["a",0]]
+
+5 | JOIN(empty; .id)
+null
+
+5 | [JOIN(empty; .id)]
+null
+[]
+
+acosh
+1
+0
+
+ldexp(3; 2)
+null
+12
+
+.id > 9007199254740992
+{"id":9007199254740993}
+true
+
+.
+{"a":"\udc00"}
+{"a":"�"}
+
+"\u007f"
+null
+"\u007f"
+
+. | unique
+[3,1,2,1]
+[1,2,3]
+
+. | reverse
+[1,2,3]
+[3,2,1]
+
+reduce range(3) as $k ({}; .[$k|tostring] = ($k | select(. != 1)))
+null
+{"2":2}
+
+reduce range(4) as $k ({}; .[$k|tostring] = ($k | select(. != 2)))
+null
+{"3":3}
+
+reduce range(2) as $k ({}; .[$k] = (1|empty))
+null
+null
+
+reduce (1,2) as $k ({}; .[$k] += (1|empty))
+null
+null
+
+reduce range(3) as $k ({}; .[($k|tostring) | select(false)] = $k)
+null
+{}
+
+reduce range(2) as $k ({}; .[$k|tostring] = (if $k == 0 then (1,2) else 3 end))
+null
+{"0":2,"1":3}
+
+reduce (1,2) as $k ({}; .[($k | if . == 1 then error("key") else tostring end)] = (1|empty))
+null
+null
+
+reduce range(3) as $k ({}; .[($k|tostring) | select(false)] |= (1|error("boom")))
+null
+{}
+
+.[error("key")] = empty
+{}
+
+.[error("key")] = empty
+[]
+
+.[error("key")] += empty
+{}
+
+reduce range(1) as $k ({}; .[error("key")] = empty)
+null
+null
+
+reduce range(1) as $k ([]; .[error("key")] = empty)
+null
+null
+
+foreach (1,2) as $x ({}; .[error("key")] = empty)
+null
+
+reduce range(1) as $k ({"a":10}; .a += (1,2))
+null
+{"a":12}
+
+reduce range(2) as $k ({"a":10}; .a += (1,2))
+null
+{"a":14}
+
+reduce range(4) as $i (1; [., .])
+null
+[[[[1,1],[1,1]],[[1,1],[1,1]]],[[[1,1],[1,1]],[[1,1],[1,1]]]]
+
+foreach range(3) as $i (null; [.]; length)
+null
+1
+1
+1
+
+[range(0; 2000)] | group_by(. % 3) | length
+null
+3
+
+[range(0; 1000)] | .[] |= . * 2 | add
+null
+999000
+
+[range(300) | try (def f: error("e"); f) catch "ok"] | length
+null
+300
+
+[range(300) | try (def g($x): error($x); g("e")) catch "ok"] | length
+null
+300
+
+def f: error("e"); [range(300) | try f catch "ok"] | length
+null
+300
+
+"é" | try .a catch "ok"
+null
+"ok"
+
+[.[] | select(.a // true)] | length
+[{}, {"a":false}, {"a":0}]
+3
+
+[select(. // true)] | length
+null
+1
+
+[select(. // error("unused"))] | length
+3
+1
+
+[select((false,true,2) // 0)] | length
+{}
+2
+
+[path(limit(infinite; .a, .b))]
+{"a":1,"b":2}
+[["a"],["b"]]
+
+[path(skip(infinite; .a, .b))]
+{"a":1,"b":2}
+[]
+
+[path(nth(infinite; .a, .b))]
+{"a":1,"b":2}
+[]
+
+def f($x): $x; first(f(1,error("late")))
+null
+1
+
+def p($k): .[$k]; p("a","b") |= 1
+null
+{"a":1,"b":1}
+
+42 as $x | def f: $x; 17 as $x | f
+null
+42
+
+try (1+(1,2,error("late"))) catch .
+null
+2
+3
+"late"
+
+first(pow(2; repeat(3)))
+null
+8
+
+first({x:repeat(1)})
+null
+{"x":1}
+
+{(.):empty}
+null
+
+[range(empty;error("unused"))]
+null
+[]
+
+[range(1000) | select(.%2==0)] | length
+null
+500
+
+[1,2]|first(combinations(512))|length
+null
+512
+
+truncate_stream([[0,"a"], .])
+1
+[["a"],null]
+
+truncate_stream([[0,"a"], .])
+0
+[[0,"a"],null]
+
+[truncate_stream([[0,"a"], .], [[0], .], [[0,"a"]])]
+1
+[[["a"],null],[["a"]]]
+
+[truncate_stream(empty)]
+1
+[]
+
+[truncate_stream([[0], 99])]
+1
+[]
+
+. as $n | truncate_stream([[0,"a"], [., $n]])
+1
+[["a"],[null,1]]
+
+map(truncate_stream([[0,"a"], .]))
+[1,2]
+[[["a"],null]]
+
+fromstream([[], .])
+42
+42
+
+[indices("a"), match("a").offset]
+"💚a"
+[[1],1]
+
+delpaths([[0],[0,1]])
+[1,2]
+[2]
+
+bsearch(1)
+[1,1,1,1]
+2
+
+.
+{"b":1,"a":[1,2]}
+{"b":1,"a":[1,2]}
+
+.a.b
+{"a":{"b":7}}
+7
+
+."a b"
+{"a b":5}
+5
+
+.a.z
+{"a":{"b":1}}
+null
+
+.a
+null
+null
+
+.a?
+5
+
+.[1], .[-1], .[-2]
+[10,20,30]
+20
+30
+20
+
+.[99], .[-99]
+[10,20,30]
+null
+null
+
+.[1.5]
+[10,20,30]
+20
+
+.[]?
+3
+
+.[1:3]
+[0,1,2,3,4]
+[1,2]
+
+.[:2], .[3:], .[-2:]
+[0,1,2,3,4]
+[0,1]
+[3,4]
+[3,4]
+
+.[-99:2], .[2:99]
+[0,1,2,3,4]
+[0,1]
+[2,3,4]
+
+.[3:1]
+[0,1,2,3,4]
+[]
+
+.[999999999999]
+[1,2,3]
+null
+
+.[-999999999999]
+[1,2,3]
+null
+
+.[1:999999999999]
+[1,2,3]
+[2,3]
+
+.[-999999999999:]
+[1,2,3]
+[1,2,3]
+
+.[1:3]
+"abcdef"
+"bc"
+
+.[-2:]
+"abcdef"
+"ef"
+
+.
+"a\tb\u00e9\u0001"
+"a\tbé\u0001"
+
+.
+"\ud83d\ude00"
+"😀"
+
+.items[]
+{"items":[1,2]}
+1
+2
+
+.items[] | . * 2
+{"items":[1,2]}
+2
+4
+
+.a.b[]
+{"a":{"b":[1,2]}}
+1
+2
+
+.[] | . + 1
+[1,2]
+2
+3
+
+[[1,2]] | .[0].[1]
+null
+2
+
+{"a":[7]} | .a.[0]
+null
+7
+
+{"a":{"b":1}} | .a.["b"]
+null
+1
+
+[{"x":1}] | .[0].["x"]
+null
+1
+
+.a, .b
+{"a":1,"b":2}
+1
+2
+
+[.[] | . * 2]
+[1,2,3]
+[2,4,6]
+
+.[] | select(. > 1, . > 2)
+[1,2,3]
+2
+3
+3
+
+{a, b: .x}
+{"a":1,"x":2}
+{"a":1,"b":2}
+
+{(.k): .v}
+{"k":"name","v":9}
+{"name":9}
+
+if . == 1 then "one" elif . == 2 then "two" else "many" end
+2
+"two"
+
+if . == 2 then "y" end
+1
+1
+
+if . == 1 then "y" else empty end
+2
+
+. // "fallback"
+false
+"fallback"
+
+. // "fallback"
+0
+0
+
+."a\(1)"
+{"a1":99}
+99
+
+{"a\(1)"}
+{"a1":99}
+{"a1":99}
+
+.[empty]
+1
+
+.[empty:1]
+1
+
+.[1:empty]
+1
+
+.["a":1]?
+[1,2]
+
+length
+"abcd"
+4
+
+length
+-5
+5
+
+keys
+{"b":1,"a":2}
+["a","b"]
+
+keys
+[5,6]
+[0,1]
+
+keys_unsorted
+{"b":1,"a":2}
+["b","a"]
+
+type
+[]
+"array"
+
+has("a"), has("z")
+{"a":1}
+true
+false
+
+map(.n)
+[{"n":1},{"n":2}]
+[1,2]
+
+map(type)
+{"a":1,"b":"x"}
+["number","string"]
+
+to_entries
+{"b":2,"a":1}
+[{"key":"b","value":2},{"key":"a","value":1}]
+
+to_entries | from_entries
+{"b":2,"a":1}
+{"b":2,"a":1}
+
+from_entries
+[{"name":"c","value":3},{"Name":"d","Value":4}]
+{"c":3,"d":4}
+
+from_entries
+[{"key":"a","":99}]
+{"a":null}
+
+from_entries
+[{"key":"a","value":false,"":99}]
+{"a":false}
+
+from_entries
+[{"key":"a","value":null,"Value":7}]
+{"a":null}
+
+from_entries
+[{"key":"a","Value":7}]
+{"a":7}
+
+from_entries
+[{"key":"a"}]
+{"a":null}
+
+from_entries
+[{"key":"","value":1}]
+{"":1}
+
+from_entries
+[{"key":false,"Key":"b","value":1}]
+{"b":1}
+
+from_entries
+[{"key":null,"Key":"b","value":1}]
+{"b":1}
+
+from_entries
+[{"key":"a","value":1},{"key":"b","value":2},{"key":"a","value":3}]
+{"a":3,"b":2}
+
+sort
+[3,"a",[1],null,true,false,2]
+[null,false,true,2,3,"a",[1]]
+
+unique
+[3,1,2,1,3]
+[1,2,3]
+
+unique
+[{"a":1},{"a":1},{"b":1}]
+[{"a":1},{"b":1}]
+
+reverse
+[1,2,3]
+[3,2,1]
+
+add
+[1,2,3]
+6
+
+add
+[]
+null
+
+first, last
+[1,2,3]
+1
+3
+
+last(.[])
+[]
+
+last(.[] | select(. > 5))
+[1,9,2]
+9
+
+[last(.[])]
+[1,2]
+[2]
+
+add
+[-0.0, -0.0]
+-0
+
+add
+[-0, -0]
+-0
+
+add(.[])
+[-0, -0]
+-0
+
+.[0] + .[1]
+[-0, -0]
+-0
+
+. - 0
+-0
+-0
+
+group_by(.k)
+[{"k":2,"v":1},{"k":1,"v":2},{"k":2,"v":3}]
+[[{"k":1,"v":2}],[{"k":2,"v":1},{"k":2,"v":3}]]
+
+sort_by(.k)
+[{"k":2,"v":"a"},{"k":1,"v":"b"},{"k":2,"v":"c"}]
+[{"k":1,"v":"b"},{"k":2,"v":"a"},{"k":2,"v":"c"}]
+
+unique_by(.k)
+[{"k":2,"v":"a"},{"k":1,"v":"b"},{"k":2,"v":"c"}]
+[{"k":1,"v":"b"},{"k":2,"v":"a"}]
+
+min
+[1,1.0,2]
+1
+
+min_by(.k)
+[{"k":1,"v":"a"},{"k":1,"v":"b"}]
+{"k":1,"v":"a"}
+
+max_by(.k)
+[{"k":1,"v":"a"},{"k":1,"v":"b"}]
+{"k":1,"v":"b"}
+
+first(.[] | 10 / .)
+[1, 0]
+10
+
+map_values(., .+10)
+{"a":1,"b":2}
+{"a":1,"b":2}
+
+map_values(., .+10)
+[1,2]
+[1,2]
+
+map_values(empty)
+{"a":1,"b":2}
+{}
+
+tojson | fromjson
+{"a":[1,true,null]}
+{"a":[1,true,null]}
+
+fromjson
+"{\"a\":1,\"b\":2,\"a\":3}"
+{"a":3,"b":2}
+
+utf8bytelength
+"hé😀"
+7
+
+implode
+[55296]
+"�"
+
+implode
+[57343]
+"�"
+
+implode
+[65, 55296, 66]
+"A�B"
+
+implode
+[-1]
+"�"
+
+implode
+[1114112]
+"�"
+
+implode
+[1e30]
+"�"
+
+implode
+[-1e30]
+"�"
+
+implode
+[1.5]
+"\u0001"
+
+implode
+[-0.5]
+"\u0000"
+
+implode
+[0]
+"\u0000"
+
+implode
+[1114111]
+"􏿿"
+
+contains("bc")
+"abcd"
+true
+
+contains([2,3])
+[1,2,3,4]
+true
+
+contains({"a":{"b":1}})
+{"a":{"b":1,"c":2}}
+true
+
+startswith("abc"), endswith("def")
+"abcdef"
+true
+true
+
+ascii_downcase, ascii_upcase
+"AbCé"
+"abcé"
+"ABCé"
+
+split(",")
+"a,b,,c"
+["a","b","","c"]
+
+join("-")
+["x",1,null,true]
+"x-1--true"
+
+startswith(empty)
+"abc"
+
+split(empty)
+"a,b"
+
+join(empty)
+["a","b"]
+
+startswith("a", "b")
+"abc"
+true
+false
+
+split(",", "b")
+"a,b"
+["a","b"]
+["a,",""]
+
+join(",", "-")
+["a","b"]
+"a,b"
+"a-b"
+
+contains([null])
+[1]
+false
+
+contains([null])
+[1,null]
+true
+
+contains({"a":null})
+{"a":1}
+false
+
+contains({"a":null})
+{"a":null}
+true
+
+contains(["a"])
+[1,2]
+false
+
+contains({"a":"x"})
+{"a":1}
+false
+
+has(-0.1)
+[10,20]
+true
+
+has(-0.5)
+[10,20]
+true
+
+has(-0.9)
+[10,20]
+true
+
+has(-0.1)
+[]
+false
+
+has(-1.0)
+[10,20]
+false
+
+has(-1)
+[10,20]
+false
+
+has(0)
+[10,20]
+true
+
+has(0.5)
+[10,20]
+true
+
+has(1.9)
+[10,20]
+true
+
+has(2)
+[10,20]
+false
+
+has(1e30)
+[10,20]
+false
+
+has(-1e30)
+[10,20]
+false
+
+contains(true)
+true
+true
+
+contains(false)
+false
+true
+
+contains([false])
+[true]
+false
+
+contains({"a":false})
+{"a":true}
+false
+
+contains(1)
+0
+false
+
+split(",")
+""
+[]
+
+split("")
+""
+[]
+
+split("")
+"café🚀"
+["c","a","f","é","🚀"]
+
+tostring
+[1,"x"]
+"[1,\"x\"]"
+
+tonumber
+"1.5"
+1.5
+
+.[0.5:2.5]
+[0,1,2,3,4]
+[0,1,2]
+
+.[-2.5:-0.5]
+[0,1,2,3,4]
+[2,3,4]
+
+.[0.5:2.5]
+"abcde"
+"abc"
+
+.[-2.5:-0.5]
+"héllo"
+"llo"
+
+.[:-0.0]
+"abc"
+""
+
+. as $i | "abc"[:$i]
+-0.0
+""
+
+.[(1e309-1e309):2]
+[0,1,2,3]
+[0,1]
+
+.[1:(1e309-1e309)]
+[0,1,2,3]
+[1,2,3]
+
+add
+{"a":1,"b":2,"c":3}
+6
+
+add
+{}
+null
+
+join(",")
+{"a":"x","b":null,"c":1}
+"x,,1"
+
+from_entries
+{"x":{"key":"a","value":1},"y":{"name":"b","Value":2}}
+{"a":1,"b":2}
+
+join(empty)
+123
+
+split(empty)
+123
+
+startswith(empty)
+123
+
+endswith(empty)
+123
+
+tonumber
+"+1.5"
+1.5
+
+tonumber
+"01"
+1
+
+tonumber
+".5"
+0.5
+
+tonumber
+"1."
+1
+
+tonumber | type
+"NaN"
+"number"
+
+tonumber
+"Infinity"
+1.7976931348623157e+308
+
+tonumber
+"-Infinity"
+-1.7976931348623157e+308
+
+. == {"a":1,"a":2}
+{"a":1,"a":2}
+true
+
+. == {"a":2}
+{"a":1,"a":2}
+true
+
+. == {"a":2}
+{"a":2,"a":1}
+false
+
+. == {"b":3,"a":2}
+{"a":1,"a":2,"b":3}
+true
+
+. == {"a":1,"a":1}
+{"a":1}
+true
+
+. == .
+{"a":1,"a":2}
+true
+
+. > {"a":2}
+{"a":1,"a":2}
+false
+
+. < {"a":2}
+{"a":1,"a":2}
+false
+
+unique | length
+[{"a":1,"a":2},{"a":3},{"a":2}]
+2
+
+unique | length
+[{"a":2},{"a":3},{"a":1,"a":2}]
+2
+
+. + [3]
+[1,2]
+[1,2,3]
+
+. + "cd", . * 3
+"ab"
+"abcd"
+"ababab"
+
+. + {"b":2}
+{"a":1}
+{"a":1,"b":2}
+
+. - [1]
+[1,2,3,1]
+[2,3]
+
+. * {"a":{"c":2}}
+{"a":{"b":1}}
+{"a":{"b":1,"c":2}}
+
+. - [9007199254740992,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+[9007199254740992,9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+[9007199254740993]
+
+.[-9223372036854775808]
+[1,2,3]
+null
+
+.[-9223372036854775808:]
+[1,2,3]
+[1,2,3]
+
+.[:9223372036854775808]
+[1,2,3]
+[1,2,3]
+
+10 / . * 3
+5
+6
+
+.
+1.10
+1.10
+
+.
+3.000
+3.000
+
+.
+-0
+-0
+
+.
+9007199254740993
+9007199254740993
+
+.
+1e1000000000
+1.7976931348623157e+308
+
+.
+-1e1000000000
+-1.7976931348623157e+308
+
+.
+1e100000000000000000000
+1.7976931348623157e+308
+
+. == 0
+-0
+true
+
+.[0] == .[1]
+[-0,0]
+true
+
+. == -0
+-0
+true
+
+.
+0.000001
+0.000001
+
+-.a % 3
+{"a":6}
+0
+
+-(.a % 3)
+{"a":6}
+-0
+
+length
+-0
+0
+
+-.
+1e-3
+-0.001
+
+-.
+100
+-100
+
+-.
+-0
+0
+
+.[1e2]
+[10,20,30]
+null
+
+."café"
+{"café":9}
+9
+
+.[1:3]?
+[1,2,3,4]
+[2,3]
+
+.[:2]?
+[1,2,3,4]
+[1,2]
+
+.[2:]?
+[1,2,3,4]
+[3,4]
+
+.[1:3]?
+"abcd"
+"bc"
+
+.[1:3]?
+42
+
+.[1:3]?
+{"a":1}
+
+.[1:3]? // "nope"
+42
+"nope"
+
+(.a)?
+42
+
+(.[0])?
+42
+
+(.a)?
+{"a":1}
+1
+
+(1/0)?
+42
+
+(1, .a, 2)?
+42
+1
+
+(.a, 1)?
+42
+
+(.a) ?
+42
+
+((.a)?)?
+42
+
+(.a)? // "fallback"
+42
+"fallback"
+
+(.a)? | length
+{"a":[1,2]}
+2
+
+(.a)? | length
+42
+
+.[.5]
+[10,20]
+10
+
+{a,}
+{"a":7}
+{"a":7}
+
+.a as $x | $x, [$x]
+{"a":7}
+7
+[7]
+
+. as $x | . as $y | [$x,$y]
+1
+[1,1]
+
+.a as {b: $v} | $v
+{"a":{"b":3}}
+3
+
+. as [$a,$b,$c] | [$c,$b,$a]
+[1,2]
+[null,2,1]
+
+. as {a: [$x, {b: $y}]} | [$x,$y]
+{"a":[1,{"b":2}]}
+[1,2]
+
+. as {$a,$b} | [$a,$b]
+{"a":1,"b":2}
+[1,2]
+
+. as {a: $v, $b} | [$v,$b]
+{"a":1,"b":2}
+[1,2]
+
+.a as $x | .b as $x | $x
+{"a":1,"b":2}
+2
+
+. as $x | [$x, (1 as $x | $x), $x]
+7
+[7,1,7]
+
+.[] as $x | [$x, $x*2]
+[1,2]
+[1,2]
+[2,4]
+
+. as $x | {v: $x, w: [$x]}
+{"k":1}
+{"v":{"k":1},"w":[{"k":1}]}
+
+[.[] | . as $v | $v + 1]
+[1,2]
+[2,3]
+
+.a as $y | {$y}
+{"a":9}
+{"y":9}
+
+. as {a: $x} | $x
+{}
+null
+
+. as [$a] | $a
+[]
+null
+
+.[]? as $x | $x
+5
+
+. as $x | "v=\($x)"
+{"k":1}
+"v={\"k\":1}"
+
+reduce .[] as $x (0; .+$x)
+[1,2,3]
+6
+
+reduce .[] as [$a,$b] (0; .+$a+$b)
+[[1,2],[3,4]]
+10
+
+reduce .[] as $x ({}; . + {($x|tostring): $x})
+[1,2]
+{"1":1,"2":2}
+
+reduce .[] as {k: $k, v: $v} ({}; . + {($k): $v})
+[{"k":"a","v":1},{"k":"b","v":2}]
+{"a":1,"b":2}
+
+reduce .[] as $x (0; .+$x) | . * 2
+[1,2]
+6
+
+foreach .[] as $x (0; .+$x)
+[1,2,3]
+1
+3
+6
+
+foreach .[] as $x (0; .+$x; [$x, .])
+[1,2]
+[1,1]
+[2,3]
+
+foreach .[] as $x (0; .+$x) | select(. > 1)
+[1,2,3]
+3
+6
+
+[foreach .[] as $x (0; .+$x)]
+[1,2]
+[1,3]
+
+.a = 1 + 2 as $x | $x
+{"a":0}
+{"a":3}
+
+.a = 5
+{"a":1}
+{"a":5}
+
+.a = (5,6)
+{"a":1}
+{"a":5}
+{"a":6}
+
+.a = 5,6
+{"a":1}
+{"a":5}
+6
+
+.a |= .+1
+{"a":1}
+{"a":2}
+
+.a |= empty
+{"a":1}
+{}
+
+.a |= (1,2)
+{"a":1}
+{"a":1}
+
+.a |= (empty, 5)
+{"a":1}
+{"a":5}
+
+.a += 1
+{"a":1}
+{"a":2}
+
+.a += (1,2)
+{"a":10}
+{"a":11}
+{"a":12}
+
+.a -= 1
+{"a":5}
+{"a":4}
+
+.a *= 2
+{"a":5}
+{"a":10}
+
+.a /= 2
+{"a":5}
+{"a":2.5}
+
+.a %= 2
+{"a":5}
+{"a":1}
+
+.a //= 7
+{"a":null}
+{"a":7}
+
+.a //= (7,8)
+{"a":null}
+{"a":7}
+{"a":8}
+
+.a //= 9
+{"a":1}
+{"a":1}
+
+.a += "x"
+{"a":"y"}
+{"a":"yx"}
+
+.a += [1]
+{"a":[2]}
+{"a":[2,1]}
+
+.a += {b:1}
+{"a":{"c":2}}
+{"a":{"c":2,"b":1}}
+
+.a.b.c = 1
+{}
+{"a":{"b":{"c":1}}}
+
+.[2] = 1
+[]
+[null,null,1]
+
+.[-1] = 1
+[1,2]
+[1,1]
+
+(.a,.b) = 3
+{"a":1,"b":2}
+{"a":3,"b":3}
+
+(.a,.b) += 1
+{"a":1,"b":10}
+{"a":2,"b":11}
+
+(.a,.c) += (1,2)
+{"a":1,"b":10,"c":100}
+{"a":2,"b":10,"c":101}
+{"a":3,"b":10,"c":102}
+
+(.a,.c) //= (7,8)
+{"a":1,"c":null}
+{"a":1,"c":7}
+{"a":1,"c":8}
+
+.[] |= .+1
+[1,2]
+[2,3]
+
+.[] = 9
+[1,2]
+[9,9]
+
+.[] |= empty
+[1,2]
+[]
+
+.[] |= (if . == 2 then empty else . end)
+[1,2,3]
+[1,3]
+
+.a = .b
+{"a":1,"b":2}
+{"a":2,"b":2}
+
+.a = (.b,.c)
+{"a":1,"b":2,"c":3}
+{"a":2,"b":2,"c":3}
+{"a":3,"b":2,"c":3}
+
+.a = null
+{"a":1}
+{"a":null}
+
+empty = 1
+{"a":1}
+{"a":1}
+
+empty = (1,2)
+{"a":1}
+{"a":1}
+{"a":1}
+
+.a.b += 1
+{}
+{"a":{"b":1}}
+
+to_entries | .[] |= (.value *= 10)
+{"a":1}
+[{"key":"a","value":10}]
+
+.[1:2] = [9]
+[1,2,3]
+[1,9,3]
+
+.[1:3] |= map(. * 10)
+[1,2,3,4]
+[1,20,30,4]
+
+.a[1:2] = [9]
+{"a":[1,2,3]}
+{"a":[1,9,3]}
+
+.. |= (if type == "number" then . + 1 else . end)
+{"a":[1,2]}
+{"a":[2,3]}
+
+(.. | select(type == "number")) |= . * 2
+{"a":[1,2]}
+{"a":[2,4]}
+
+reduce .[] as $x ({}; .[$x] = true)
+["a","b"]
+{"a":true,"b":true}
+
+.[] |= (. + 1)
+[1,2,3]
+[2,3,4]
+
+.[] += 1
+[1,2,3]
+[2,3,4]
+
+.[] = 7
+[1,2]
+[7,7]
+
+.[] |= (. * 2) | length
+[1,2,3]
+3
+
+.[] |= empty
+[1,2,3]
+[]
+
+.[] |= empty | length
+[1,2,3]
+0
+
+.[] |= (., . + 10)
+[1,2]
+[1,2]
+
+del(.a)
+{"a":1,"b":2}
+{"b":2}
+
+del(.a,.b)
+{"a":1,"b":2,"c":3}
+{"c":3}
+
+del(.[0,2])
+[1,2,3]
+[2]
+
+del(.a[])
+{"a":[1,2]}
+{"a":[]}
+
+del(..)
+{"a":[1]}
+null
+
+del(.a[1])
+{"a":[1,2,3]}
+{"a":[1,3]}
+
+del(.a[-1])
+{"a":[1,2,3]}
+{"a":[1,2]}
+
+del(.[] | select(. == 2))
+[1,2,3]
+[1,3]
+
+del(.[0])
+[]
+[]
+
+del(.[1:3])
+[1,2,3,4]
+[1,4]
+
+del(.zz)
+{"a":1}
+{"a":1}
+
+del(.[] | select(. > 1))
+[1,2,3]
+[1]
+
+del(.a, .b.c)
+{"a":1,"b":{"c":2,"d":3}}
+{"b":{"d":3}}
+
+del(.[].a)
+[{"a":1,"b":2},{"a":3}]
+[{"b":2},{}]
+
+del(.[])
+[1,2]
+[]
+
+del(.a[] | select(. > 1))
+{"a":[1,2,3]}
+{"a":[1]}
+
+del(empty)
+{"a":1}
+{"a":1}
+
+.a[.k] = 9
+{"k":"x","a":{}}
+{"k":"x","a":{"x":9}}
+
+.a[.k] = 9
+{"k":"b","a":{"b":1}}
+{"k":"b","a":{"b":9}}
+
+del(.a.b)
+{}
+{}
+
+.a.b |= empty
+{}
+{}
+
+del(.a[0].b)
+{}
+{}
+
+del(.[0],.[0])
+[1,2,3]
+[2,3]
+
+del(.[-1],.[2])
+[1,2,3]
+[1,2]
+
+del(.[-1],.[-2])
+[1,2,3]
+[1]
+
+del(.[1],.[0],.[0])
+[1,2,3]
+[3]
+
+del(.[-5])
+[1,2,3]
+[1,2,3]
+
+del(.a[-1], .a[-1])
+{"a":[1,2,3]}
+{"a":[1,2]}
+
+del(.a[-3])
+{"a":[1,2,3]}
+{"a":[2,3]}
+
+(.[0],.[0]) |= .+1
+[1,2]
+[3,2]
+
+(.[0],.[1]) |= empty
+[1,2,3]
+[3]
+
+(.[1],.[0]) |= empty
+[1,2,3]
+[3]
+
+(.[0],.[1]) |= (if .==1 then empty else .+100 end)
+[1,2,3]
+[102,3]
+
+(.a, .a.b) |= null
+{"a":{"b":1}}
+{"a":{"b":null}}
+
+(.a.b, .a) |= null
+{"a":{"b":1}}
+{"a":null}
+
+(.[-1],.[-2]) |= empty
+[1,2,3]
+[1]
+
+(.[-1],.[-1]) |= .+10
+[1,2,3]
+[1,2,23]
+
+(.a,.a) |= .+1
+{"a":1}
+{"a":3}
+
+.[0]=9
+[1,2]
+[9,2]
+
+.[1:3][0]
+[1,2,3,4]
+2
+
+del(.[1:3][0])
+[1,2,3,4]
+[1,3,4]
+
+(.a,.a[-1]) |= (if .==null then [10,20] else empty end)
+{}
+{"a":[10]}
+
+del(.[1:3][-1])
+[1,2,3,4]
+[1,2,4]
+
+.[1:3][-1] |= empty
+[1,2,3,4]
+[1,2,4]
+
+del(.[1:3][-2])
+[1,2,3,4]
+[1,3,4]
+
+del(.[3:1])
+[1,2,3,4]
+[1,2,3,4]
+
+del(.[3:1][0])
+[1,2,3,4]
+[1,2,3,4]
+
+del(.[3:3])
+[1,2,3,4]
+[1,2,3,4]
+
+del(.[5:2])
+[1,2,3,4]
+[1,2,3,4]
+
+del(.[3], .[1:3])
+[10,20,30,40,50]
+[10,50]
+
+del(.[-2:], .[-4:-2])
+[10,20,30,40,50]
+[10]
+
+(. as $s | .[] |= (. + 1))
+[1,2,3]
+[2,3,4]
+
+(. as $s | .a.b |= (. + 1))
+{"a":{"b":1}}
+{"a":{"b":2}}
+
+(. as $s | .[] |= empty)
+[1,2]
+[]
+
+.a = empty
+5
+
+.a += empty
+5
+
+def inc(x): x |= .+1; inc(.[].a)
+[{"a":1,"b":2}]
+[{"a":2,"b":2}]
+
+def at(k): .[k]; at("a") = 7
+{"a":1,"b":2}
+{"a":7,"b":2}
+
+(.a as $k | .[$k]) = 9
+{"a":"b","b":1}
+{"a":"b","b":9}
+
+def x: .[1]; del(x)
+[1,2,3]
+[1,3]
+
+del((.a)?)
+{"a":1,"b":2}
+{"b":2}
+
+[path((.a)?)]
+1
+[]
+
+[path((.a.b)?,.c)]
+{"a":1,"c":2}
+[["c"]]
+
+[path(try (.a, error("x")) catch empty)]
+{}
+[["a"]]
+
+(.a?, .b?) |= . + 1
+{"a":1,"b":5}
+{"a":2,"b":6}
+
+@text
+"ab"
+"ab"
+
+@text
+{"a":1}
+"{\"a\":1}"
+
+@json
+{"a":[1,2]}
+"{\"a\":[1,2]}"
+
+@html
+"<a href=\"x\">&\u0027</a>"
+"&lt;a href=&quot;x&quot;&gt;&amp;&apos;&lt;/a&gt;"
+
+@html
+1
+"1"
+
+@html
+{"a":"<"}
+"{&quot;a&quot;:&quot;&lt;&quot;}"
+
+@uri
+"a b/c?d=e&f~g_.-*\u00e9"
+"a%20b%2Fc%3Fd%3De%26f~g_.-%2A%C3%A9"
+
+@uri
+1
+"1"
+
+@uri
+"a@b:$&+,;=!*()\u0027"
+"a%40b%3A%24%26%2B%2C%3B%3D%21%2A%28%29%27"
+
+@csv
+[1,"a b",null,true,false]
+"1,\"a b\",,true,false"
+
+@csv
+["a\"b","c,d","e\nf"]
+"\"a\"\"b\",\"c,d\",\"e\nf\""
+
+@csv
+[]
+""
+
+@tsv
+[1,"a\tb","c\nd","e\\f",null,true]
+"1\ta\\tb\tc\\nd\te\\\\f\t\ttrue"
+
+@tsv
+[1,"a\rb"]
+"1\ta\\rb"
+
+@tsv
+[]
+""
+
+@sh
+["a b","it\u0027s","c$d","e\\f",""]
+"'a b' 'it'\\''s' 'c$d' 'e\\f' ''"
+
+@sh
+"a b"
+"'a b'"
+
+@sh
+[1,null,true]
+"1 null true"
+
+@sh
+1.50
+"1.50"
+
+@base64
+"hello\u0000\u00ff"
+"aGVsbG8Aw78="
+
+@base64
+[1]
+"WzFd"
+
+@base64d
+"aGVsbG8="
+"hello"
+
+@base64d
+"/w=="
+"�"
+
+@text, @json
+"x"
+"x"
+"\"x\""
+
+@uri
+"\u00ff\u0100"
+"%C3%BF%C4%80"
+
+@base64d
+"aGk"
+"hi"
+
+@base64d
+"AB"
+"\u0000"
+
+@base64d
+"ABC"
+"\u0000\u0010"
+
+@base64d
+"AAAA="
+"\u0000\u0000\u0000"
+
+@base64d
+"AB=="
+"\u0000"
+
+@base64d
+"////"
+"���"
+
+@sh
+"a\u0001\u001fb"
+"'a\u0001\u001fb'"
+
+@sh
+"tab\tnl\ncr\r"
+"'tab\tnl\ncr\r'"
+
+@sh
+"x\u007fy"
+"'x\u007fy'"
+
+@sh | length
+"x\u007fy"
+5
+
+[scan("a*")]
+"banana"
+["","a","","a","","a",""]
+
+gsub("(a*)*";"x")
+"aaaa"
+"xx"
+
+[splits("a*")]
+"banana"
+["","b","","n","","n","",""]
+
+sub("a*";"x")
+"banana"
+"xbanana"
+
+gsub("a*";"x")
+"banana"
+"xbxxnxxnxx"
+
+test("( )*";"gn")
+"abc"
+false
+
+test("( )*";"n")
+"abc"
+false
+
+test("a*";"n")
+"banana"
+true
+
+[scan("a*";"n")]
+"banana"
+["a","a","a"]
+
+[match("( )*";"n")]
+"abc"
+[]
+
+[match("a*";"n")]
+"banana"
+[{"offset":1,"length":1,"string":"a","captures":[]}]
+
+sub("a*";"X";"n")
+"banana"
+"bXnana"
+
+capture("(?<x>a*)";"n")
+"banana"
+{"x":"a"}
+
+[match("(?<=a)"; "g") | .offset]
+"aé"
+[1]
+
+[[splits("a"; "i", "")], [split("a"; "i", "")], first(splits("a"; "i", "bad")), first(split("a"; "i", "bad"))]
+"éAé"
+[["é","é","éAé"],[["é","é"],["éAé"]],"é",["é","é"]]
+
+"aaaa" | sub("a";"b";"g")
+null
+"bbbb"
+
+"aaaa" | gsub("A";"b";"i")
+null
+"bbbb"
+
+"aaaa" | sub("a";"b";"i")
+null
+"baaa"
+
+"aaaa" | sub("a";"b";null)
+null
+"baaa"
+
+"a-b-c" | gsub("-";"_";null)
+null
+"a_b_c"
+
+"AbC" | [sub("a"; "X"; "i"), gsub("A"; "X"; "i")]
+null
+["XbC","XbC"]
+
+"abc" | test("B"; null)
+null
+false
+
+"abc" | test("b"; null)
+null
+true
+
+"abc" | match("b"; null) | .string
+null
+"b"
+
+[splits("b"; null)]
+"abc"
+["a","c"]
+
+[scan("b"; null)]
+"abc"
+["b"]
+
+"ab" | [sub("a"; "x", "y")]
+null
+["xb","yb"]
+
+"a" | [gsub("a"; "x", "y", "z")]
+null
+["x","y","z"]
+
+"aba" | [gsub("a"; "x", "y")]
+null
+["xbx","yby"]
+
+"aba" | [sub("a"; "x", "y"; "g")]
+null
+["xbx","yby"]
+
+"abc" | [gsub("a","b","c"; "x", "y")]
+null
+["xbc","ybc","axc","ayc","abx","aby"]
+
+"aX" | [gsub("(?<x>a)|(?<y>X)"; (if .x then "A","B" else "C" end))]
+null
+["AC","B"]
+
+"ab" | [sub("a"; empty)]
+null
+["ab"]
+
+"ab" | [gsub("q"; "x", "y")]
+null
+["ab"]
+
+"acb" | match("(a)(?<opt>c)?(b)")
+null
+{"offset":0,"length":3,"string":"acb","captures":[{"offset":0,"length":1,"string":"a","name":null},{"offset":1,"length":1,"string":"c","name":"opt"},{"offset":2,"length":1,"string":"b","name":null}]}
+
+"abc" | [match("(a)(?<n>b)")]
+null
+[{"offset":0,"length":2,"string":"ab","captures":[{"offset":0,"length":1,"string":"a","name":null},{"offset":1,"length":1,"string":"b","name":"n"}]}]
+
+"héllo" | match("l")
+null
+{"offset":2,"length":1,"string":"l","captures":[]}
+
+"abc" | [match("."; "g")] | map(.offset)
+null
+[0,1,2]
+
+"abc" | capture("(?<x>.)(?<y>.)")
+null
+{"x":"a","y":"b"}
+
+"abc" | capture("z")
+null
+
+"ab" | capture("(?<x>a)(?<y>z)?")
+null
+{"x":"a","y":null}
+
+"ÄBC" | test("äbc"; "i")
+null
+true
+
+"abc" | test("B"; "i")
+null
+true
+
+"a1b2" | [scan("([0-9])(x)?")]
+null
+[["1",null],["2",null]]
+
+"a,b,,c" | [splits(",")]
+null
+["a","b","","c"]
+
+"abc" | [splits("")]
+null
+["","a","b","c",""]
+
+"" | [splits(",")]
+null
+[""]
+
+"abc" | sub("b"; "X")
+null
+"aXc"
+
+"abc" | sub("(?<x>b)"; "\(.x)-\(.x)")
+null
+"ab-bc"
+
+"a-b-c" | gsub("-"; "_")
+null
+"a_b_c"
+
+"abc" | sub("b"; empty)
+null
+"abc"
+
+"abc" | gsub(""; "-")
+null
+"-a-b-c-"
+
+"x=12" | gsub("(?<d>[0-9])"; "<\(.d)>")
+null
+"x=<1><2>"
+
+test("a$")
+"a\n"
+true
+
+test("a$"; "s")
+"a\n"
+true
+
+test("a$"; "m")
+"a\n"
+true
+
+test("a$")
+"a\nb"
+false
+
+test("^b")
+"a\nb"
+false
+
+test("(?m)a$")
+"a\nb"
+true
+
+test("a[$]")
+"a\n"
+false
+
+test("a\\$")
+"a\n"
+false
+
+test("a\\z")
+"a\n"
+false
+
+test("a\\Z")
+"a\n"
+true
+
+test("a$")
+"a\n\n"
+false
+
+test("a$")
+"a\r\n"
+false
+
+test("^$")
+"\n"
+true
+
+match("a$")
+"a\n"
+{"offset":0,"length":1,"string":"a","captures":[]}
+
+[match("$"; "g")] | map(.offset)
+"a\n"
+[1,2]
+
+sub("a$"; "X")
+"a\n"
+"X\n"
+
+gsub("$"; "X")
+"a\n"
+"aX\nX"
+
+test("^[[:alpha:]]+$")
+"é"
+true
+
+test("^[[:alpha:]]+$")
+"Éñ日本"
+true
+
+test("[[:alpha:]]")
+"é"
+true
+
+test("a[[:alpha:]]")
+"aé"
+true
+
+test("^[[:alnum:]]+$")
+"é1"
+true
+
+test("^[[:lower:]]+$")
+"é"
+true
+
+test("^[[:upper:]]+$")
+"É"
+true
+
+test("^[[:digit:]]+$")
+"٣"
+true
+
+test("^[[:space:]]$")
+"\u00a0"
+true
+
+[scan("[[:alpha:]]+")] | length
+"1é2"
+1
+
+[scan("[[:alpha:]]+")]
+"1é2"
+["é"]
+
+gsub("[[:alpha:]]";"X")
+"aéb"
+"XXX"
+
+[splits("[[:alpha:]]")] | length
+"aé b"
+4
+
+test("^[[:^alpha:]]+$")
+"12"
+true
+
+test("^[[:^alpha:]]+$")
+"é"
+false
+
+test("^[[:ascii:]]$")
+"é"
+false
+
+test("^[[:ascii:]]$")
+"a"
+true
+
+test("^[[:alpha:]]+$")
+"abc"
+true
+
+test("^[[:alpha:]]+$")
+"ab1"
+false
+
+{"a":[1,{"b":2}]} | walk(if type == "number" then .+1 else . end)
+null
+{"a":[2,{"b":3}]}
+
+[1,2,3] | [limit(2; .[])]
+null
+[1,2]
+
+[limit(3; repeat(1))]
+null
+[1,1,1]
+
+[1,2,3] | nth(1)
+null
+2
+
+[1,2] | nth(5)
+null
+null
+
+[1,2,3] | [nth(2; .[])]
+null
+[3]
+
+[1] | [nth(5; .[])]
+null
+[]
+
+[isempty(empty), isempty(1)]
+null
+[true,false]
+
+1 | until(. > 10; . * 2)
+null
+16
+
+1 | [while(. < 5; . + 1)]
+null
+[1,2,3,4]
+
+limit(2; 1,2,3)
+null
+1
+2
+
+limit(1.5; 1,2,3)
+null
+1
+2
+
+limit(0; 1,2)
+null
+
+[limit(5; repeat(1))]
+null
+[1,1,1,1,1]
+
+[limit(3; while(true; . + 1))]
+null
+[null,1,2]
+
+[limit(2; until(. > 100; . + 1))]
+null
+[101]
+
+[first(repeat(1,2) | select(. == 2))]
+null
+[2]
+
+[limit(3; repeat(1) | . + 1)]
+null
+[2,2,2]
+
+[limit(3; repeat(1) | .+1 | .+1)]
+null
+[3,3,3]
+
+[limit(2; repeat(1) | ., . + 10)]
+null
+[1,11]
+
+[limit(3; while(true; . + 1))]
+0
+[0,1,2]
+
+[limit(2; [1,2,3] | combinations(2))]
+null
+[[1,1],[1,2]]
+
+[limit(2; ..)]
+{"a":{"b":1}}
+[{"a":{"b":1}},{"b":1}]
+
+[limit(0; repeat(1))]
+null
+[]
+
+[7,8,9] | [first(.[])]
+null
+[7]
+
+[first(repeat(1) | . + 1)]
+null
+[2]
+
+[first(1, (1/0))]
+null
+[1]
+
+[isempty(repeat(1))]
+null
+[false]
+
+[limit(2; def f: 1, f; f)]
+null
+[1,1]
+
+[limit(1.5;0,1,2),skip(1.5;0,1,2)]
+null
+[0,1,1,2]
+
+[limit(0;error("unused")),limit(1;42,error("unused"))]
+null
+[42]
+
+[limit((1,2);0,1,2)]
+null
+[0,0,1]
+
+[nth((0.5,1.5);10,20,error("unused"))]
+null
+[10,20]
+
+try nth(-1; empty) catch .
+null
+"nth doesn't support negative indices"
+
+try .a catch try .b catch "c"
+1
+"c"
+
+.?
+1
+1
+
+keys?
+1
+
+.a??
+1
+
+(.a)??
+1
+
+.a ?
+1
+
+. .a
+{"a":1}
+1
+
+. ["a"]
+{"a":1}
+1
+
+..
+{"a":[1,2]}
+{"a":[1,2]}
+[1,2]
+1
+2
+
+.
+"\udc00x"
+"�x"
+
+.
+"\ud800\udc00\udbff\udfff"
+"𐀀􏿿"
+
+"\ud800\udc00\udbff\udfff"
+null
+"𐀀􏿿"
+
+"\udc00\udfff"
+null
+"��"
+
+.
+"\udc00\ud83d\ude00"
+"�😀"
+
+.
+{"k":"\udfff"}
+{"k":"�"}
+
+.
+"\\ud800"
+"\\ud800"
+
+.a
+{"a":1,"b":"\\ud800"}
+1
+
+.a
+{"a":"\udc00"}
+"�"
+
+fromjson
+"\"\\udc00\""
+"�"
+
+fromjson
+"\"\\\\ud800\""
+"\\ud800"
+
+{"c d": 1}
+null
+{"c d":1}
+
+{"": 1}
+null
+{"":1}
+
+{a: (1,2)}
+null
+{"a":1}
+{"a":2}
+
+{a: (1,2), b: (3,4)}
+null
+{"a":1,"b":3}
+{"a":1,"b":4}
+{"a":2,"b":3}
+{"a":2,"b":4}
+
+{a: 1, b: 2, a: 3}
+null
+{"a":3,"b":2}
+
+if (true, false) then 1 elif false then 2 else 3 end
+null
+1
+3
+
+. // "fallback"
+null
+"fallback"
+
+null // false // 3
+null
+3
+
+(1,null,2) // 9
+null
+1
+2
+
+1, 2 | . + 10
+null
+11
+12
+
+1, 2, 3 | . * 10
+null
+10
+20
+30
+
+[1, 2 | . + 1]
+null
+[2,3]
+
+1 | ., . + 1 | . * 10
+null
+10
+20
+
+{a: 1, b: 2}
+null
+{"a":1,"b":2}
+
+{a: 1, b: 2} | .a, .b
+null
+1
+2
+
+{a: (1 | . + 1), b: 2}
+null
+{"a":2,"b":2}
+
+(1,2) + (10,20)
+null
+11
+12
+21
+22
+
+(1,2) + (10,20) + (100,200)
+null
+111
+112
+121
+122
+211
+212
+221
+222
+
+(1/0) + empty
+null
+
+(1/0) + 1 + empty
+null
+
+{a: empty, b: (1/0)}
+null
+
+{(empty): (1/0)}
+null
+
+{a: (1,2), b: empty, c: (1/0)}
+null
+
+1 < 2, 2 <= 2, "a" < "b", null < false
+null
+true
+true
+true
+true
+
+[] < {}, {} < []
+null
+true
+false
+
+1 == 1.0, 1.10 == 1.1
+null
+true
+true
+
+{"a":1,"b":2} == {"b":2,"a":1}
+null
+true
+
+true and false, true or false
+null
+false
+true
+
+false and (1/0)
+null
+false
+
+null and (1/0)
+null
+false
+
+true or (1/0)
+null
+true
+
+0 or (1/0)
+null
+true
+
+false and empty
+null
+false
+
+true or empty
+null
+true
+
+empty and (1/0)
+null
+
+empty or (1/0)
+null
+
+(false, true) and (true, false)
+null
+false
+true
+false
+
+(true, false) or (true, false)
+null
+true
+true
+false
+
+"a\(empty)b"
+null
+
+"outer \("a\(1+2)b") end"
+null
+"outer a3b end"
+
+nan | [. == ., . != .]
+null
+[false,true]
+
+[nan] as $a | [$a == $a, $a != $a, $a[0] == $a[0]]
+null
+[true,false,false]
+
+{x:[[nan]], y:[[nan]]} | [.x == .x, .x[0] == .x[0], .x == .y]
+null
+[true,true,false]
+
+[nan] | [(. | .) == ., ((. == .) == true) == true]
+null
+[true,true]
+
+[[nan] == [nan], {x:nan} == {x:nan}]
+null
+[false,false]
+
+[nan, 1] | [.[] == .[]]
+null
+[false,false,false,true]
+
+1 | [.x? == .x?]
+null
+[]
+
+(1/0 // 2) + empty
+null
+
+(1, 2) + (10, 20)
+null
+11
+12
+21
+22
+
+(null // 1, 2) + (10, 20)
+null
+11
+12
+21
+22
+
+((1/0 // 2) + empty) * 3
+null
+
+((1/0 // 2) + 3/0) + empty
+null
+
+((1/0 // 2) + empty) // 9
+null
+9
+
+(((1/0 // 2) + empty) // 9) + 100
+null
+109
+
+(((null // 2) + empty) // (8, 9)) + (10, 20)
+null
+18
+19
+28
+29
+
+((1/0 // 2) and empty) + empty
+null
+
+(((1, 2) // 99) * (10, 20)) + (100, 200)
+null
+110
+120
+120
+140
+210
+220
+220
+240
+
+(((1/0 // 2) + empty) and 5) // 99
+null
+99
+
+(((1/0 // 2) + empty) or 5) // 99
+null
+99
+
+(((false and (1/0)) or true) and empty) // 42
+null
+42
+
+[nan] as $a | (($a == $a) and true) and true
+null
+true
+
+1 | ((.x? == .x?) and true) // 42
+null
+42
+
+last(empty)
+null
+
+[last(empty)]
+null
+[]
+
+first(empty)
+null
+
+[first(empty)]
+null
+[]
+
+last(1,2,3)
+null
+3
+
+first(1,2,3)
+null
+1
+
+[1.10] | add
+null
+1.10
+
+[null, 1.10, null] | add
+null
+1.10
+
+[1.10, 0] | add
+null
+1.1
+
+[null, "ab", null, "cd"] | add
+null
+"abcd"
+
+[null, [1,2], null, [3]] | add
+null
+[1,2,3]
+
+[{"a":1,"b":2}, null, {"b":9,"c":3}] | add
+null
+{"a":1,"b":9,"c":3}
+
+[true] | add
+null
+true
+
+[null, null] | add
+null
+null
+
+first(1, (1/0))
+null
+1
+
+last(1, 2, 3)
+null
+3
+
+1 | in([10,20])
+null
+true
+
+[1] | inside([1,2])
+null
+true
+
+[last(last(empty))]
+null
+[]
+
+[last(null,empty)]
+null
+[null]
+
+[last(1,2,false)]
+null
+[false]
+
+[last(1,limit(0;2))]
+null
+[1]
+
+[last(foreach range(5) as $x (0; .+$x))]
+null
+[10]
+
+contains(null)
+null
+true
+
+"aaaa" | indices("aa")
+null
+[0,1,2]
+
+"héllo" | indices("l")
+null
+[2,3]
+
+"héllo" | [index("l"), rindex("l"), index("é"), rindex("o")]
+null
+[2,3,1,4]
+
+"😀😁😀😁😀" | [indices("😀😁"), index("😀😁"), rindex("😀😁")]
+null
+[[0,2],0,2]
+
+"ééé" | [indices("éé"), index("éé"), rindex("éé")]
+null
+[[0,1],0,1]
+
+"a\u0000b\u0000a" | [indices("a"), indices("\u0000"), index("b"), rindex("a")]
+null
+[[0,4],[1,3],2,4]
+
+[("abc" | indices("")), ("abc" | index("")), ("abc" | rindex(""))]
+null
+[[],null,null]
+
+[1,2,1] | indices(1)
+null
+[0,2]
+
+[1,2,3,1,2] | indices([1,2])
+null
+[0,3]
+
+[1,2,3] | index(3), rindex(3)
+null
+2
+2
+
+"abc" | index("z")
+null
+null
+
+"foo.rb" | ltrimstr("foo.")
+null
+"rb"
+
+"foo.rb" | rtrimstr(".rb")
+null
+"foo"
+
+"foo" | ltrimstr("x")
+null
+"foo"
+
+"  x  " | ltrim
+null
+"x  "
+
+"  x  " | rtrim
+null
+"  x"
+
+"  x  " | ltrim | rtrim
+null
+"x"
+
+tostring
+null
+"null"
+
+"nan" | tonumber
+null
+null
+
+"-nan" | tonumber
+null
+null
+
+"NaN" | tonumber | type
+null
+"number"
+
+"-Infinity" | tonumber
+null
+-1.7976931348623157e+308
+
+[{"k":"b"},{"k":"a"},{"k":"b"},{"k":"c"}] | group_by(.k) | map(map(.k))
+null
+[["a"],["b","b"],["c"]]
+
+[{"k":"b","n":1},{"k":"a","n":2},{"k":"b","n":3}] | group_by(.k) | map(map(.n))
+null
+[[2],[1,3]]
+
+[{"k":1},{"k":1.0},{"k":2}] | group_by(.k) | map(length)
+null
+[2,1]
+
+[{"k":"b"},{"x":1},{"k":"a"}] | group_by(.k)
+null
+[[{"x":1}],[{"k":"a"}],[{"k":"b"}]]
+
+[3,1,1,2] | group_by(.) | length
+null
+3
+
+[1,2] | group_by(empty) | length
+null
+1
+
+[{"k":"a","j":2},{"k":"a","j":1}] | group_by(.k, .j) | map(map(.j))
+null
+[[1],[2]]
+
+[] | group_by(.k)
+null
+[]
+
+[range(40) | {k: (. % 3)}] | group_by(.k) | map(length)
+null
+[14,13,13]
+
+[range(60) | {k: ("k" + ((. % 7) | tostring))}] | group_by(.k) | map(length)
+null
+[9,9,9,9,8,8,8]
+
+[range(50) | {k: (if . % 2 == 0 then null else "x" end)}] | group_by(.k) | map(length)
+null
+[25,25]
+
+[range(200) | {k: (. % 5), n: .}] | group_by(.k) | map(map(.n)) | length
+null
+5
+
+[range(200) | {k: (. % 5), n: .}] | group_by(.k) | map(map(.n)) | .[0] | .[0:4]
+null
+[0,5,10,15]
+
+[range(40) | {k: (. % 3)}] | sort_by(.k) | map(.k) | length
+null
+40
+
+[range(40) | {k: (. % 3)}] | unique_by(.k) | map(.k)
+null
+[0,1,2]
+
+[range(40) | {k: (. % 3)}] | sort_by(.k) | map(.k) | .[0:3]
+null
+[0,0,0]
+
+[{"k":"b"},{"k":"a"},{"k":"b"}] | unique_by(.k) | map(.k)
+null
+["a","b"]
+
+[{"k":"b"},{"k":"a"},{"k":"a"}] | sort_by(.k) | map(.k)
+null
+["a","a","b"]
+
+[{"k":2,"n":"x"},{"k":1,"n":"y"},{"k":2,"n":"z"}] | group_by(.k) | map(map(.n))
+null
+[["y"],["x","z"]]
+
+1 + 2 * 3, (1 + 2) * 3, 7 % 3, 7 / 2, -7 % 3, -7 / 2
+null
+7
+9
+1
+3.5
+-1
+-3.5
+
+1e30 % 3
+null
+1
+
+-1e30 % 3
+null
+-2
+
+-(1e30 % 3)
+null
+-1
+
+5 % 1e30
+null
+5
+
+(-6) % 3
+null
+0
+
+-6 % 3
+null
+0
+
+-(6 % 3)
+null
+-0
+
+1 / 3
+null
+0.3333333333333333
+
+0.1 + 0.2
+null
+0.30000000000000004
+
+1e16 * 1
+null
+1e+16
+
+([range(20)] + [20, 21]) - [range(20)]
+null
+[20,21]
+
+[0, 1.0, 1e0, -0, 1.5, 2, null, true, false, "a", "b", [1], {"k":1}, 99, 100, 101] - ([range(18)] + [null, true, "a"])
+null
+[1.5,false,"b",[1],{"k":1},99,100,101]
+
+[-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] - ([range(-5; 12; 2)] + [range(100; 108)])
+null
+[-4,-2,0,2,4,6,8,10]
+
+([range(30)] + [null, true, "foobar"]) | contains([range(0; 30; 2)] + [null, true, 1.0, -0])
+null
+true
+
+[range(30)] | contains([range(0; 30; 2)] + [999])
+null
+false
+
+[range(30)] | contains([range(0; 30; 2)] + [nan])
+null
+false
+
+([range(20)] + ["foobar"]) | contains([range(16)] + ["bar"])
+null
+true
+
+[9007199254740992,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15] | contains([9007199254740993,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15])
+null
+false
+
+([range(20)] + [1.5]) | contains([range(16)] + [1.5])
+null
+true
+
+-(-3)
+null
+3
+
+-(-3.5)
+null
+3.5
+
+(-3 | length)
+null
+3
+
+(-3.7 | length)
+null
+3.7
+
+-(-7) % 3
+null
+1
+
+-9223372036854775808 % -1
+null
+0
+
+"" * 1e20
+null
+""
+
+"x" * -1
+null
+null
+
+"x" * 0
+null
+""
+
+"ab" * 2
+null
+"abab"
+
+"" * 1e30
+null
+""
+
+"a" * 0.9
+null
+""
+
+"a" * -1e30
+null
+null
+
+16/4/2
+null
+2
+
+7 % 4 * 2
+null
+6
+
+6 / 3 * 2
+null
+4
+
+6 * 3 / 2
+null
+9
+
+12 / 2 % 4
+null
+2
+
+12 % 5 / 2
+null
+1
+
+6 / -3 / 2
+null
+-1
+
+6 * -3 / 2
+null
+-9
+
+-6 / 3 * 2
+null
+-4
+
+24 % 7 * 2
+null
+6
+
+9007199254740993 == 9007199254740992
+null
+false
+
+01
+null
+1
+
+00
+null
+0
+
+1e309 == 1e308 * 2
+null
+true
+
+5e-1147483647 == 1e-1147483646
+null
+true
+
+1e-1147483647 == 0
+null
+true
+
+-1e-1147483647 == 0
+null
+true
+
+-1e-1147483647 < 0
+null
+false
+
+-5e-1147483647 == -1e-1147483646
+null
+true
+
+6 / -3 * 2
+null
+-4
+
+6 / -(3 * 2)
+null
+-1
+
+6 / -3 % 2
+null
+0
+
+(-1e30) % 3
+null
+-2
+
+(-9223372036854775808) % 2
+null
+0
+
+(-9223372036854775808) % 3
+null
+-2
+
+(-9223372036854775808) % -1
+null
+0
+
+(1e309 - 1e309) % 1
+null
+null
+
+(1e309 - 1e309) % 1 | type
+null
+"number"
+
+(1e309 - 1e309) == (1e309 - 1e309)
+null
+false
+
+[1e309 - 1e309, 1e309 - 1e309, 1] | unique
+null
+[null,null,1]
+
+(-0) | length
+null
+0
+
+((0 * -1) | length)
+null
+0
+
+((-1e308 * 10) | length)
+null
+1.7976931348623157e+308
+
+(1e308 * 10) - (1e308 * 10)
+null
+null
+
+(1e308 * 10) + (-1e308 * 10)
+null
+null
+
+(1e308 * 10) * 0
+null
+null
+
+(1e308 * 10) / (1e308 * 10)
+null
+null
+
+1e309 == (1e309 * 1)
+null
+true
+
+(-1e309) == (-1e308 * 10)
+null
+true
+
+(1e308 * 10) == (1e308 * 100)
+null
+true
+
+(1e308 * 10) == 1.7976931348623157e+308
+null
+false
+
+1e309 > 1.7976931348623157e+308
+null
+true
+
+-1e309 < -1.7976931348623157e+308
+null
+true
+
+1e308 * 10
+null
+1.7976931348623157e+308
+
+-(1e308 * 10)
+null
+-1.7976931348623157e+308
+
+1 / (1e308 * 10)
+null
+0
+
+1 / (-1e308 * 10)
+null
+-0
+
+1 + 1 | -.
+null
+-2
+
+(1 - 1) | -.
+null
+-0
+
+1.
+null
+1
+
+0.
+null
+0
+
+1. + 2
+null
+3
+
+[1., 2.]
+null
+[1,2]
+
+"café"
+null
+"café"
+
+"😀x"
+null
+"😀x"
+
+.[1:3]?
+null
+null
+
+.5
+null
+0.5
+
+-.5
+null
+-0.5
+
+.50
+null
+0.50
+
+[.5, .25]
+null
+[0.5,0.25]
+
+{"a":1,}
+null
+{"a":1}
+
+{"a":1, "b":2, }
+null
+{"a":1,"b":2}
+
+"\uDC00\u0041"
+null
+"�A"
+
+"\uDC00\uD83D\uDE00"
+null
+"�😀"
+
+"\uDFFF"
+null
+"�"
+
+"\uDC00\(1)"
+null
+"�1"
+
+"\\uD800"
+null
+"\\uD800"
+
+1 as $x | 2 as $x | $x
+null
+2
+
+"a\(1 as $x | $x)b"
+null
+"a1b"
+
+reduce (1,2) as $x (0,100; .+$x)
+null
+3
+103
+
+reduce (1,2,3) as $x (0; ., .+100)
+null
+300
+
+reduce empty as $x (99; .+$x)
+null
+99
+
+reduce (1,2) as $x (0; empty)
+null
+null
+
+reduce (1,2) as $x (0; if $x==1 then empty else .+10 end)
+null
+10
+
+foreach (1,2) as $x (0,5; .+$x; .)
+null
+1
+3
+6
+8
+
+foreach (1,2) as $x (0; .+$x, .*10)
+null
+1
+0
+2
+0
+
+foreach empty as $x (0; .+$x)
+null
+
+1 + 2 as $x | $x * 10
+null
+30
+
+1, 2 as $x | $x * 10
+null
+1
+20
+
+[1+2 as $x | $x]
+null
+[3]
+
+("k"+"ey") as $x | $x
+null
+"key"
+
+10 as $x | reduce (1,2) as $x ($x; .+$x)
+null
+13
+
+10 as $x | foreach (1,2) as $x ($x; .+$x)
+null
+11
+13
+
+1 as $x | reduce (2,3) as $x ($x*10; .+$x)
+null
+15
+
+10 as $x | foreach (1,2) as $x ($x; .+$x; $x)
+null
+1
+2
+
+reduce 1+2 as $x (0; .+$x)
+null
+3
+
+reduce (1+2) as $x (0; .+$x)
+null
+3
+
+reduce 2*3 as $x (0; .+$x)
+null
+6
+
+reduce -1 as $x (0; .+$x)
+null
+-1
+
+foreach 1+2 as $x (0; .+$x)
+null
+3
+
+def fact: if . <= 1 then 1 else . * ((. - 1) | fact) end; 5 | fact
+null
+120
+
+def fact($n): if $n <= 1 then 1 else $n * fact($n - 1) end; 0 | fact(6)
+null
+720
+
+def add($x): . + $x; 10 | add(1,2)
+null
+11
+12
+
+def map2(f): [ .[] | f ]; [1,2,3] | map2(. * 2)
+null
+[2,4,6]
+
+def twice(f): (f), (f); 3 | twice(. + 1)
+null
+4
+4
+
+def sev: 7; def pick(f): f; 0 | pick(sev)
+null
+7
+
+1 as $x | (def f: $x; 2 as $x | f)
+null
+1
+
+[def f: 2; f, f]
+null
+[2,2]
+
+def f: 1; 2 | def g: . + f; g
+null
+3
+
+def a(f): def b: f; b; 5 | a(. + 1)
+null
+6
+
+def f(a; b): a | b; 5 | f(. + 1; . * 2)
+null
+12
+
+def f(g): [.[] | g]; [1,2,3] | f(select(. > 1))
+null
+[2,3]
+
+1 | def inc: . + 1; inc
+null
+2
+
+[1,2] | def arr: .; arr | length
+null
+2
+
+def f: 1; def f(x): x + 10; [f, f(5)]
+null
+[1,15]
+
+def f(x): x; def f: 1; [f, f(2)]
+null
+[1,2]
+
+def f(x): x; def f: 1; f(2)
+null
+2
+
+def first: 99; [first, first(10, 20)]
+null
+[99,10]
+
+def first(x): x; first
+null
+null
+
+.a[2] = 1
+null
+{"a":[null,null,1]}
+
+{"a":1,"b":2} | .[] |= (. + 1)
+null
+{"a":2,"b":3}
+
+{"z":1,"a":2} | .[] |= (. * 2)
+null
+{"z":2,"a":4}
+
+{"a":[1,2],"b":3} | .a[] |= (. * 2)
+null
+{"a":[2,4],"b":3}
+
+[] | .[] |= (. + 1)
+null
+[]
+
+{} | .[] |= (. + 1)
+null
+{}
+
+{"a":1,"b":2} | .[] |= empty
+null
+{}
+
+{"a":[1,2],"b":3} | .a[] |= empty
+null
+{"a":[],"b":3}
+
+{"a":1,"b":2} | .a |= empty
+null
+{"b":2}
+
+{"a":{"b":1,"c":2}} | .a.b |= empty
+null
+{"a":{"c":2}}
+
+[1,2,3] | .[1] |= empty
+null
+[1,3]
+
+[1,2,3] | (.[0],.[1]) |= empty
+null
+[3]
+
+{"a":1,"b":2} | (.a,.b) |= empty
+null
+{}
+
+[[1,2],[3]] | .[] |= (.[])
+null
+[1,3]
+
+[0] | .[] |= (empty, 1)
+null
+[1]
+
+{"a":[7]} | .a[0] |= (1,2)
+null
+{"a":[1]}
+
+{"count":9} | .count += 1
+null
+{"count":10}
+
+{"count":9} | .count |= . * 2
+null
+{"count":18}
+
+{"a":1,"b":2} | .a = 9
+null
+{"a":9,"b":2}
+
+{"a":{"b":1,"c":2},"d":3} | .a.b |= (. + 1)
+null
+{"a":{"b":2,"c":2},"d":3}
+
+{"list":[1,2]} | .list[0] = 9
+null
+{"list":[9,2]}
+
+[1,2,3] | .[1] |= (. + 1)
+null
+[1,3,3]
+
+[1,2,3] | .[-1] |= (. * 10)
+null
+[1,2,30]
+
+[1,2,3] | .[1:3] |= reverse
+null
+[1,3,2]
+
+{"a":null} | .a //= 5
+null
+{"a":5}
+
+{"a":1} | .a //= 5
+null
+{"a":1}
+
+del(.a)
+null
+null
+
+{} | .a.b = 9
+null
+{"a":{"b":9}}
+
+[3,1,2] | .[3] |= (. + 1)
+null
+[3,1,2,1]
+
+{"a":1} | .b = 2
+null
+{"a":1,"b":2}
+
+5 | .[]? |= (. + 1)
+null
+5
+
+null | .[]? |= (. + 1)
+null
+null
+
+1 | . |= (. + 1)
+null
+2
+
+[[1,2],[3,4]] | (.[][] = 9)
+null
+[[9,9],[9,9]]
+
+[[1,2],[3,4]] | (.[][] |= (. + 1))
+null
+[[2,3],[4,5]]
+
+{"a":[[1,2],[3]]} | (.a[][] |= (. * 10))
+null
+{"a":[[10,20],[30]]}
+
+42 | (.[]? |= . + 1)
+null
+42
+
+(. as $s | [{"k":"b"},{"k":"a"}] | group_by(.k) | map(map(.k)))
+null
+[["a"],["b"]]
+
+{} | .a = empty
+null
+
+empty = 1
+null
+null
+
+@text
+null
+"null"
+
+@base64
+null
+"bnVsbA=="
+
+@html "x\(@uri "a b")y"
+null
+"xa by"
+
+@uri "a\(@html "<b>")c"
+null
+"a%3Cb%3Ec"
+
+@html "a\(1)\(@uri "x y")\(2)b"
+null
+"a1x y2b"
+
+@csv "x=\(["\("hi")"])"
+null
+"x=\"hi\""
+
+@uri "x=\({"a b":99}|.["\("a b")"])"
+null
+"x=99"
+
+@uri "x=\("a b \("c d")")"
+null
+"x=a%20b%20c%20d"
+
+"eyJhIjoxfQ" | @base64d | fromjson
+null
+{"a":1}
+
+[range(5)]
+null
+[0,1,2,3,4]
+
+[range(2;5)]
+null
+[2,3,4]
+
+[range(-2;1)]
+null
+[-2,-1,0]
+
+[range(3)] | length
+null
+3
+
+[range(10;0;-2)]
+null
+[10,8,6,4,2]
+
+[range(0;6;2)]
+null
+[0,2,4]
+
+[range(0;3;0)]
+null
+[]
+
+[range(0;3;-1)]
+null
+[]
+
+[range(0;1;0.25)]
+null
+[0,0.25,0.5,0.75]
+
+[range((1,2);(4,5);1)]
+null
+[1,2,3,1,2,3,4,2,3,2,3,4]
+
+[range(0; 10; 3)]
+null
+[0,3,6,9]
+
+[[1],[2,3]] | transpose
+null
+[[1,2],[null,3]]
+
+[[1,2],[3,4],[5,6]] | transpose
+null
+[[1,3,5],[2,4,6]]
+
+[] | transpose
+null
+[]
+
+[[1,2],[3,4]] | combinations
+null
+[1,3]
+[1,4]
+[2,3]
+[2,4]
+
+[1,2] | combinations(2)
+null
+[1,1]
+[1,2]
+[2,1]
+[2,2]
+
+[] | combinations
+null
+[]
+
+[1,2,3,4] | bsearch(3)
+null
+2
+
+[1,2,3,4] | bsearch(2.5)
+null
+-3
+
+[1,5] | bsearch(4)
+null
+-2
+
+[1,3,5] | bsearch(0)
+null
+-1
+
+[1,3,5] | bsearch(9)
+null
+-4
+
+first([1,2,3])
+null
+[1,2,3]
+
+first([1,2,3] | map(. + 1))
+null
+[2,3,4]
+
+first(reduce (1,2,3) as $x (0; .+$x))
+null
+6
+
+first({a: (1,2,3)})
+null
+{"a":1}
+
+[limit(1; range(10) | select(. > 5))]
+null
+[6]
+
+[limit(3; range(10) | select(. > 5))]
+null
+[6,7,8]
+
+[first((1,2,3) | select(. > 1))]
+null
+[2]
+
+0 | [limit(3; while(true; . + 1))]
+null
+[0,1,2]
+
+first(last(1,2,3))
+null
+3
+
+first([1,2,3] | walk(.))
+null
+[1,2,3]
+
+first([range(5)] | length)
+null
+5
+
+first([{a:1,b:2},{a:1,b:1}] | sort_by(.a, .b))
+null
+[{"a":1,"b":1},{"a":1,"b":2}]
+
+first([10,20] | (.[0,1] = 9))
+null
+[9,9]
+
+[first((1,2) as $x | select($x > 1) | $x)]
+null
+[2]
+
+[limit(1; 10 | range(.) | select(. > 5))]
+null
+[6]
+
+[limit(2; 10 | range(.) | select(. > 5))]
+null
+[6,7]
+
+[first(0 | repeat(1,2) | select(. == 2))]
+null
+[2]
+
+[first(def g: 1,2; g | select(. > 1))]
+null
+[2]
+
+[first([1,2] | combinations(2) | select(.[0] == 2))]
+null
+[[2,1]]
+
+first([1/0]?, 2, (1/0))
+null
+2
+
+first(try [1/0] catch repeat(1))
+null
+1
+
+10 | range(.) | select(. > 5)
+null
+6
+7
+8
+9
+
+def g: 1,2; g | select(. > 1)
+null
+2
+
+def g: 1,2; 100 as $y | [first(g | .+$y)]
+null
+[101]
+
+def apply(f): 10 as $k | f | .+$k; [first(apply((1,2)))]
+null
+[11]
+
+def g: 1,2; def h: .+10; [first(g | h)]
+null
+[11]
+
+[first(repeat(1) as $x | $x)]
+null
+[1]
+
+[first((1, (1/0)) as $x | $x)]
+null
+[1]
+
+first(if true then repeat(1) else 0 end)
+null
+1
+
+first([[1,2],[3,4]] | combinations)
+null
+[1,3]
+
+[limit(2; [[1,2],[3,4]] | combinations)]
+null
+[[1,3],[1,4]]
+
+[first(if false then (1/0) else 1 end)]
+null
+[1]
+
+0 | [while(. < 3; . + 1, . + 2)]
+null
+[0,1,2,2]
+
+0 | [until(. >= 3; . + 1, . + 2)]
+null
+[3,4,3,3,4]
+
+0 | [while((. < 2, . == 0); . + 1)]
+null
+[0,1,0,1]
+
+0 | [until((. >= 2, . >= 1); . + 1)]
+null
+[2,2,1,2,2,1]
+
+0 | [until((. >= 2, . >= 1); . + 1, . + 2)]
+null
+[2,2,3,3,1,2,2,2,2,3,3,1,2,2]
+
+0 | [until((. >= 2, . >= 1, true); . + 1)]
+null
+[2,2,2,1,1,2,2,2,1,1,0]
+
+0 | [while(empty; . + 1)]
+null
+[]
+
+0 | [until(empty; . + 1)]
+null
+[]
+
+0 | [while(. < 2; empty)]
+null
+[0]
+
+0 | [until(. >= 2; empty)]
+null
+[]
+
+0 | [while((true, true); empty)]
+null
+[0,0]
+
+0 | [until((true, true); empty)]
+null
+[0,0]
+
+0 | [until((false, true); empty)]
+null
+[0]
+
+0 | [while((. < 2, . < 1); . + 1, . + 2)]
+null
+[0,1,0,1]
+
+0 | [while((. < 2, false, . < 2); . + 1)]
+null
+[0,1,1,0,1,1]
+
+0 | [while((true, true); if . == 0 then 1, 2 else empty end)]
+null
+[0,1,1,2,2,0,1,1,2,2]
+
+0 | [until((false, true); if . == 0 then 1 else empty end)]
+null
+[1,0]
+
+0 | [until((. >= 2, false); if . < 2 then . + 1 else empty end)]
+null
+[2,2,2,2]
+
+0 | [limit(2; while(. < 3; . + 1, . + 2))]
+null
+[0,1]
+
+0 | [limit(3; while(. < 3; . + 1, . + 2))]
+null
+[0,1,2]
+
+0 | [limit(4; while(. < 3; . + 1, . + 2))]
+null
+[0,1,2,2]
+
+0 | [limit(2; while((true, true); . + 1))]
+null
+[0,1]
+
+0 | [limit(3; while((. < 2, . == 0); . + 1))]
+null
+[0,1,0]
+
+0 | [limit(1; while(true; 1/0))]
+null
+[0]
+
+0 | [limit(1; while((true, false); 1/0))]
+null
+[0]
+
+0 | [limit(2; while((true, true); empty))]
+null
+[0,0]
+
+0 | [limit(1; while((true, true); empty))]
+null
+[0]
+
+0 | [limit(0; while(1/0; . + 1))]
+null
+[]
+
+0 | [limit(5; while(empty; . + 1))]
+null
+[]
+
+0 | [limit(5; while(. < 2; empty))]
+null
+[0]
+
+0 | [limit(4; while((true, true); if . == 0 then 1, 2 else empty end))]
+null
+[0,1,1,2]
+
+0 | [limit(2; until(. >= 3; . + 1, . + 2))]
+null
+[3,4]
+
+0 | [limit(3; until((. >= 2, . >= 1); . + 1))]
+null
+[2,2,1]
+
+0 | [limit(1; until((true, false); 1/0))]
+null
+[0]
+
+0 | [limit(1; until((true, false); 1/0) | . + 10)]
+null
+[10]
+
+0 | [limit(1; until((true, false); 1/0)) | . + 10]
+null
+[10]
+
+0 | first(until((. >= 2, . == 1); . + 1))
+null
+2
+
+0 | [limit(3; until((. >= 2, . == 1); . + 1))]
+null
+[2,3,4]
+
+0 | [limit(2; until((. >= 2, . == 1); . + 1) | select(. > 2))]
+null
+[3,4]
+
+0 | isempty(until((true, false); 1/0))
+null
+false
+
+0 | nth(0; until((true, false); 1/0))
+null
+0
+
+0 | [limit(0; until(1/0; 1/0))]
+null
+[]
+
+0 | [limit(4; until((. >= 2, false); (. + 1, . + 10)))]
+null
+[2,3,4,5]
+
+0 | [limit(4; while(. < 2 and (true, true); (. + 1, . + 10)))]
+null
+[0,1,1,0]
+
+0 | [limit(1; while((true, true); 1/0))]
+null
+[0]
+
+[range(0;5)] | [limit(2; until((true, true); 1/0))] | map(length)
+null
+[5,5]
+
+[range(0;10000)] | limit(1; while(range(0;5000); empty)) | length
+null
+10000
+
+[range(0;10000)] | limit(1; until((true, range(0;5000)); 1/0)) | length
+null
+10000
+
+"2023-01-02T03:04:05Z" | fromdateiso8601
+null
+1672628645
+
+"2023-01-02T03:04:05Z" | fromdate
+null
+1672628645
+
+1672628645 | todateiso8601
+null
+"2023-01-02T03:04:05Z"
+
+1672628645 | todate
+null
+"2023-01-02T03:04:05Z"
+
+0 | todateiso8601
+null
+"1970-01-01T00:00:00Z"
+
+-1 | todateiso8601
+null
+"1969-12-31T23:59:59Z"
+
+"2024-02-29T00:00:00Z" | fromdateiso8601 | todateiso8601
+null
+"2024-02-29T00:00:00Z"
+
+try error({"a":42}) catch .a
+null
+42
+
+try error(42) catch . + 1
+null
+43
+
+try error(null) catch . == null
+null
+true
+
+try error([1,2]) catch .[1]
+null
+2
+
+try (1/0) catch type
+null
+"string"
+
+try ((error({"a":1})?), (1/0)) catch type
+null
+"string"
+
+try (1/0) catch 42
+null
+42
+
+try (1, (1/0), 2) catch 99
+null
+1
+99
+
+try 1 catch 2 + 10
+null
+11
+
+try -"a" catch "ok"
+null
+"ok"
+
+1?
+null
+1
+
+[try error("boom") catch .]
+null
+["boom"]
+
+"v" | [try error catch .]
+null
+["v"]
+
+%%FAIL_INP
+{a: 1, 2}
+null
+
+%%FAIL_INP
+{a: . as $x | $x}
+null
+
+%%FAIL_INP
+{a: def f: 1; f}
+null
+
+%%FAIL_INP
+{a: 1 | def f: 2; f}
+null
+
+%%FAIL_INP
+{a: label $out | 1}
+null
+
+%%FAIL_INP
+1 == 1 == true
+null
+
+%%FAIL_INP
+1 < 2 < 3
+null
+
+%%FAIL_INP
+1 != 2 != true
+null
+
+%%FAIL_INP
+1 <= 2 >= 1
+null
+
+%%FAIL_INP
+1e+
+[10,20,30]
+
+%%FAIL_INP
+1e-
+[10,20,30]
+
+%%FAIL_INP
+1e
+[10,20,30]
+
+%%FAIL_INP
+1.e+
+[10,20,30]
+
+%%FAIL_INP
+1.a
+[10,20,30]
+
+%%FAIL_INP
+1abc
+[10,20,30]
+
+%%FAIL_INP
+.[-]
+[10,20,30]
+
+%%FAIL_INP
+.[:-]
+[10,20,30]
+
+%%FAIL_INP
+.[1:-]
+[10,20,30]
+
+%%FAIL_INP
+.[foo]
+[10,20,30]
+
+%%FAIL_INP
+{123:1}
+[10,20,30]
+
+%%FAIL_INP
+{0:1}
+[10,20,30]
+
+%%FAIL_INP
+{,}
+null
+
+%%FAIL_INP
+{"a":1,,}
+null
+
+%%FAIL_INP
+.5a
+null
+
+%%FAIL_INP
+.5e
+null
+
+%%FAIL_INP
+.5.6
+null
+
+%%FAIL_INP
+reduce (1,2) as $x ($x; .+$x)
+null
+
+%%FAIL_INP
+foreach (1,2) as $x ($x; .+$x)
+null
+
+%%FAIL_INP
+$nope
+null
+
+%%FAIL_INP
+reduce .[] as $x (0; .+$x
+null
+
+%%FAIL_INP
+foreach .[] as (0; .)
+null
+
+%%FAIL_INP
+try 1/0 catch .
+null
+
+%%FAIL_INP
+.?.a
+1
+
+%%FAIL_INP
+nosuch
+1
+
+%%FAIL_INP
+. ,
+1
+
+%%FAIL_INP
+empty + (1/0)
+null
+
+%%FAIL_INP
+1 + empty + (1/0)
+null
+
+%%FAIL_INP
+from_entries
+[{"key":0,"Key":"b","value":1}]
+
+%%FAIL_INP
+implode
+["a"]
+
+%%FAIL_INP
+tonumber
+" 2 "
+
+%%FAIL_INP
+" inf " | tonumber
+null
+
+%%FAIL_INP
+"sNaN1" | tonumber
+null
+
+%%FAIL_INP
+"1\u0000" | tonumber
+null
+
+%%FAIL_INP
+" 12 " | tonumber
+null
+
+%%FAIL_INP
+"12\n" | tonumber
+null
+
+%%FAIL_INP
+"1 2" | tonumber
+null
+
+%%FAIL_INP
+"infx" | tonumber
+null
+
+%%FAIL_INP
+"0x10" | tonumber
+null
+
+%%FAIL_INP
+startswith(123)
+"abc"
+
+%%FAIL_INP
+endswith(null)
+"abc"
+
+%%FAIL_INP
+split(123)
+"a,b"
+
+%%FAIL_INP
+join(123)
+["a","b"]
+
+%%FAIL_INP
+contains(null)
+1
+
+%%FAIL_INP
+contains(null)
+"a"
+
+%%FAIL_INP
+contains(null)
+true
+
+%%FAIL_INP
+contains(null)
+[]
+
+%%FAIL_INP
+contains(null)
+{}
+
+%%FAIL_INP
+5 % 0
+null
+
+%%FAIL_INP
+5 % 0.5
+null
+
+%%FAIL_INP
+(-5) % 0.5
+null
+
+%%FAIL_INP
+[true, false] | add
+null
+
+%%FAIL_INP
+[1, "a"] | add
+null
+
+%%FAIL_INP
+"a" * 1e30
+null
+
+%%FAIL_INP
+"a" * (1e308 * 10)
+null
+
+%%FAIL_INP
+tonumber
+" 1e2 "
+
+%%FAIL_INP
+tonumber
+"+-1"
+
+%%FAIL_INP
+tonumber
+"-+1"
+
+%%FAIL_INP
+-"a"
+null
+
+%%FAIL_INP
+(false, true) and (1/0)
+null
+
+%%FAIL_INP
+(true, false) or (1/0)
+null
+
+%%FAIL_INP
+error("x")
+null
+
+%%FAIL_INP
+range("a")
+null
+
+%%FAIL_INP
+5 | .a = 1
+null
+
+%%FAIL_INP
+[1] | .[] |= error("boom")
+null
+
+%%FAIL_INP
+5 | .[] |= (. + 1)
+null
+
+%%FAIL_INP
+{"a":{"b":1}} | .a |= . + 1
+null
+
+%%FAIL_INP
+.a |= empty
+5
+
+%%FAIL_INP
+.a = 1
+5
+
+%%FAIL_INP
+(1+1) = 2
+null
+
+%%FAIL_INP
+def f: 1+1; f = 2
+null
+
+%%FAIL_INP
+def f: f; f = 1
+null
+
+%%FAIL_INP
+.a = 1
+[1,2]
+
+%%FAIL_INP
+.[-3] = 1
+[1,2]
+
+%%FAIL_INP
+1 = 2
+null
+
+%%FAIL_INP
+del(.a.b)
+{"a":1}
+
+%%FAIL_INP
+.a[0] = 1
+{"a":{}}
+
+%%FAIL_INP
+.a |= .+1
+[1]
+
+%%FAIL_INP
+.[] = 1
+"str"
+
+%%FAIL_INP
+.a *= "x"
+{"a":"ab"}
+
+%%FAIL_INP
+@csv
+"abc"
+
+%%FAIL_INP
+1 as [$a] | $a
+null
+
+%%FAIL_INP
+1 as {a: $v} | $v
+null
+
+%%FAIL_INP
+.[1:2] = 9
+[1,2,3]
+
+%%FAIL_INP
+@tsv
+[[1],{"a":1}]
+
+%%FAIL_INP
+@sh
+{"a":1}
+
+%%FAIL_INP
+@base64d
+"!!!"
+
+%%FAIL_INP
+@base64d
+1
+
+%%FAIL_INP
+@nope
+null
+
+%%FAIL_INP
+1 //= 2
+null
+
+%%FAIL_INP
+@base64d
+"A"
+
+%%FAIL_INP
+@base64d
+"A==="
+
+%%FAIL_INP
+@base64d
+"e y J h"
+
+%%FAIL_INP
+"abc" | sub("a";"b";"q")
+null
+
+%%FAIL_INP
+range("a";3)
+null
+
+%%FAIL_INP
+limit(-1; 1)
+null
+
+%%FAIL_INP
+[limit(null; 1,2,3)]
+null
+
+%%FAIL_INP
+[3,1,2] | group_by(.k)
+null
+
+%%FAIL_INP
+try 1/0
+null
+
+%%FAIL_INP
+. / 0
+1
+
+%%FAIL_INP
+. % 0
+1
+
+%%FAIL_INP
+.[]
+1
+
+%%FAIL_INP
+.a
+"s"
+
+%%FAIL_INP
+limit(-1e-400;empty)
+null
+
+%%FAIL_INP
+limit(nan;empty)
+null
+
+%%FAIL_INP
+1 | .x == .x
+null
+
+%%FAIL_INP
+(1/0 // 2) + 1
+null
+
+%%FAIL_INP
+empty + (1/0 // 2)
+null
+
+%%FAIL_INP
+(1/0 // 2) and empty
+null
+
+%%FAIL_INP
+(((1/0) + empty) + (2/0)) // 7
+null
+
+%%FAIL_INP
+0 | [limit(2; while((true, true); 1/0))]
+null
+
+%%FAIL_INP
+0 | [limit(2; until((true, false); 1/0))]
+null
+
+%%FAIL_INP
+.
+"\ud800\udc0Z"
+
+%%FAIL_INP
+.a
+5
+
+%%FAIL_INP
+.[]
+null
+
+%%FAIL_INP
+keys
+null
+
+%%FAIL_INP
+length
+true
+
+%%FAIL_INP
+to_entries | from_entries
+["x","y"]
+
+%%FAIL_INP
+reverse
+"abc"
+
+%%FAIL_INP
+tonumber
+"0x10"
+
+%%FAIL_INP
+"x" * 1e20
+null
+
+%%FAIL_INP
+foreach (1,2) as $x (10; if $x==1 then empty else .*2 end; .)
+null
+
+%%FAIL_INP
+def f($x): $x; f(1; 2)
+null
+
+%%FAIL_INP
+def f(f): f; f
+null
+
+%%FAIL_INP
+def f: 1; f(2)
+null
+
+%%FAIL_INP
+def f(x): x; f
+null
+
+%%FAIL_INP
+test("["; "")
+"abc"
+
+%%FAIL_INP
+test("a"; "q")
+"abc"
+
+%%FAIL_INP
+fromdateiso8601
+"abc"
+
+%%FAIL_INP
+todateiso8601
+"x"
+
+{a: 1 | . + 1, b: 2}
+null
+{"a":2,"b":2}
+
+{a: 1 + 2 | . * 3, b: .x // 4}
+null
+{"a":9,"b":4}
+
+{a: if . then 1 else 2 end, b: try error(3) catch .}
+null
+{"a":2,"b":3}
+
+{a: reduce (1,2) as $i (0; . + $i)}
+null
+{"a":3}
+
+[{a: foreach (1,2) as $i (0; . + $i)}]
+null
+[{"a":1},{"a":3}]
+
+{a: .x |= 1, b: 2?}
+null
+{"a":{"x":1},"b":2}
+
+{total: .price * .qty, ok: .qty > 0}
+{"price":2,"qty":3}
+{"total":6,"ok":true}
+
+1 #\
+null
+1
+
+.x = .missing // "default"
+{}
+{"x":null}
+
+.x = (.missing // "default")
+{}
+{"x":"default"}
+
+.x // .y = 2
+{"x":null}
+{"x":null,"y":2}
+
+null // 3 as $x | $x
+null
+3
+
+.x = null // .y = 1
+{}
+{"x":null}
+
+null // (false, 1, 2) // error
+null
+1
+2
+
+null // false // (false, null)
+null
+false
+null
+
+reduce null // 3 as $x (0; . + $x)
+null
+3
+
+foreach null // 3 as $x (0; . + $x)
+null
+3
+
+try [path((try error("x") catch .) | empty)] catch .
+null
+[]
+
+try del((try error("x") catch .) | empty) catch .
+{"a":1}
+{"a":1}
+
+try (((try error("x") catch .) | empty) |= 9) catch .
+{"a":1}
+{"a":1}
+
+try (((try error("x") catch .) | empty) = 9) catch .
+{"a":1}
+{"a":1}
+
+try (((try error("x") catch .) | empty) += 9) catch .
+{"a":1}
+{"a":1}
+
+try pick(.a, ((try error("x") catch .) | empty)) catch .
+{"a":1,"b":2}
+{"a":1}
+
+try [path({"c":9} | empty)] catch .
+null
+[]
+
+try [path(1 | select(false))] catch .
+null
+[]
+
+try del(("x" | empty), (1 | select(false))) catch .
+{"a":1}
+{"a":1}
+
+try del(.a, ((try error("x") catch .) | empty)) catch .
+{"a":1,"b":2}
+{"b":2}
+
+try ((.a, ((try error("x") catch .) | empty)) |= (. + 10)) catch .
+{"a":1,"b":2}
+{"a":11,"b":2}
+
+try ((.a, ({"c":9} | empty)) = 7) catch .
+{"a":1,"b":2}
+{"a":7,"b":2}
+
+try ((.a, ({"c":9} | empty)) += 7) catch .
+{"a":1,"b":2}
+{"a":8,"b":2}
+
+[path((1, .) | select(type == "object") | .a)]
+{"a":1}
+[["a"]]
+
+((.a[] | (if . == 1 then . else 99 end) | select(. == 1)) |= 10)
+{"a":[1,2]}
+{"a":[10,2]}
+
+del(if .a == 1 then .a else (99 | empty) end)
+{"a":1,"b":2}
+{"b":2}
+
+(if .a == 2 then .a else (99 | select(false)) end) |= 99
+{"a":1,"b":2}
+{"a":1,"b":2}
+
+[[path((.a // 99) | empty)], [path((1 // 2) | empty)], [path((false // 2) | empty)]]
+{"a":false}
+[[],[],[]]
+
+[[path(1 | (99 as $x | empty))], [path(def f: 1; f | empty)], [path(def f(g): g | empty; f(1))]]
+{"a":1}
+[[],[],[]]
+
+[[path(1 | nulls)], [path(1 | arrays)]]
+null
+[[],[]]
+
+[path(try error(null) catch .a)]
+null
+[["a"]]
+
+[[path((1 | .a)?)], [path((1 | .[])?)], [path((1)? | empty)]]
+null
+[[],[],[]]
+
+[path(1 | .[empty])]
+null
+[]
+
+first(path(.a, (1 | .b)))
+{"a":1}
+["a"]
+
+[limit(1; path(.a, error("boom")))]
+{"a":1}
+[["a"]]
+
+[isempty(path(empty)), isempty(path(.a, (1 | .b)))]
+{"a":1}
+[true,false]
+
+label $out | path(.a, (1 | .b)) | ., break $out
+{"a":1}
+["a"]
+
+[[path(first(.[] | .a))], [path(limit(1; .[] | .a))]]
+[{"a":1}, 2]
+[[[0,"a"]],[[0,"a"]]]
+
+[path(skip(1; .[]) | .a)]
+[2, {"a":1}]
+[[1,"a"]]
+
+[[path(limit(0.5; .a, .b))], [path(skip(0.5; .a, .b))], [path(skip(1.5; .a, .b))], [path(nth(0.5; .a, .b))], [path(nth(1.5; .a, .b))]]
+{"a":1,"b":2}
+[[["a"]],[["a"],["b"]],[["b"]],[["a"]],[["b"]]]
+
+[[path(1 | while(. < 1; . + 1))], [path(1 | until(true; .a) | empty)]]
+null
+[[],[]]
+
+[path(getpath(path(.a.b)))]
+{"a":{"b":1}}
+[["a","b"]]
+
+[((1 | .a) = empty)]
+{"a":1}
+[]
+
+[((.a, (1 | empty)) |= (10, 20))]
+{"a":1,"b":2}
+[{"a":10,"b":2}]
+
+[((.a, (1 | empty)) = (10, 20))]
+{"a":1,"b":2}
+[{"a":10,"b":2},{"a":20,"b":2}]
+
+first(path(.["x", error("boom")].y))
+{"x":{"y":1}}
+["x","y"]
+
+first(path(.["x", error("boom")]?))
+{"x":1}
+["x"]
+
+first(path(.a["x", error("boom")]))
+{"a":{"x":1}}
+["a","x"]
+
+first(path(("a", error("boom")) as $k | .[$k]))
+{"a":1}
+["a"]
+
+first(path(.a[0, error("inner")][0, error("outer")]))
+{"a":[[10,20],[30,40]]}
+["a",0,0]
+
+first(path(.["bad", 0, error("boom")]?))
+[10]
+[0]
+
+del(first(.["a", error("boom")]))
+{"a":1,"b":2}
+{"b":2}
+
+(first(.["a", error("boom")]) |= 99)
+{"a":1,"b":2}
+{"a":99,"b":2}
+
+first(path(.a | select(false, true, error("boom"))))
+{"a":1}
+["a"]
+
+first(path(if (true, error("boom")) then .a else .b end))
+{"a":1,"b":2}
+["a"]
+
+[limit(2; path(if (true, false, error("boom")) then .a else .b end))]
+{"a":1,"b":2}
+[["a"],["b"]]
+
+first(path((path(.a, error("inner_unused")), error("outer_unused")) as $p | getpath($p)))
+{"a":1}
+["a"]
+
+[path(.[{"a":"x","b":"y"} as {("a","b"): $k} | $k])]
+{"x":1,"y":2}
+[["x"],["y"]]
+
+del(.[{"a":"x","b":"y"} as {("a","b"): $k} | $k])
+{"x":1,"y":2}
+{}
+
+[path(.d[{"a":"x","b":"y"} as {("a","b"): $k} | $k])]
+{"d":{"x":1,"y":2}}
+[["d","x"],["d","y"]]
+
+[path(.[({"a":0,"b":1} as {("a","b"): $i} | $i) : 2])]
+[10,20,30]
+[[{"start":0,"end":2}],[{"start":1,"end":2}]]
+
+[path(.[2 : ({"a":2,"b":3} as {("a","b"): $i} | $i)])]
+[10,20,30]
+[[{"start":2,"end":2}],[{"start":2,"end":3}]]
+
+[path(({"a":"x","b":"y"} as {("a","b"): $k} | $k) as $p | .[$p])]
+{"x":1,"y":2}
+[["x"],["y"]]
+
+[path(.[[{"a":"x","b":"y"}] as [{("a","b"): $k}] | $k])]
+{"x":1,"y":2}
+[["x"],["y"]]
+
+[path(.[{"a":"x","b":"y"} as [$k] ?// {("a","b"): $k} | $k])]
+{"x":1,"y":2}
+[["x"],["y"]]
+
+first(path(.[{"a":"x","b":"y"} as {("a","b"): $k} | if $k == "x" then $k else error("boom") end]))
+{"x":1,"y":2}
+["x"]
+
+[label $out | (try path((try ("a", "b") catch "sub") as $k | .[$k]) catch ["mid"]) | ., break $out]
+{"a":1,"b":2}
+[["a"]]
+
+[getpath([nan, {"a":1}]), getpath([nan, {"start":0,"end":1}]), getpath([nan, 0]), getpath([nan, "a"])]
+[0]
+[null,null,null,null]
+
+[.[0]?, .[1.5]?, .[nan]?, .[0:1]?, .["a":1]?, path(.[0]?), ([.[0]?] | length)]
+{}
+[0]
+
+def p: .a | .[0]; p = 9
+{"a":[1]}
+{"a":[9]}
+
+def p: .a | .[0]; p |= . + 1
+{"a":[1]}
+{"a":[2]}
+
+def p: .a | .[0] | .x; p = 9
+{"a":[{"x":1}]}
+{"a":[{"x":9}]}
+
+def p: .a | .[0]; del(p)
+{"a":[1,2]}
+{"a":[2]}
+
+(.a | .[0]) = 9
+{"a":[1]}
+{"a":[9]}
+
+[1] | .[3] = 9
+null
+[1,null,null,9]
+
+[1,2] | .[5] |= empty
+null
+[1,2]
+
+.[] as $x | $x.id
+[{"id":1},{"id":2}]
+1
+2
+
+[.[] as $x | [., $x.id]]
+[{"id":1},{"id":2}]
+[[[{"id":1},{"id":2}],1],[[{"id":1},{"id":2}],2]]
+
+[.[] as $x | [., $x.id]]
+[{"id":1}]
+[[[{"id":1}],1]]
+
+[nan] | . == .
+null
+true
+
+[nan] | . != .
+null
+false
+
+[nan] | .[0] == .[0]
+null
+false
+
+[nan] | .[0] != .[0]
+null
+true
+
+{"a":[nan]} | .a == .a
+null
+true
+
+.[] | .id?
+[1,{"id":2}]
+2
+
+[1,2] | .[-1]
+null
+2
+
+{"a":{"b":[10,20]}} | .a.b[1]
+null
+20
+
+{"a":[0,1,2,3,4]} | .a[1:3]
+null
+[1,2]
+
+[{"id":1},{"id":2}] | .[] | "x"
+null
+"x"
+"x"
+
+first(.[] as $x | $x.id)
+[{"id":1},{"id":2}]
+1
+
+limit(2; .[] as $x | $x.id)
+[{"id":1},{"id":2},{"id":3}]
+1
+2
+
+.[] as $x | {all: ., id: $x.id}
+[{"id":1}]
+{"all":[{"id":1}],"id":1}
+
+. as $root | .[] | {id, n: ($root | length)}
+[{"id":1},{"id":2}]
+{"id":1,"n":2}
+{"id":2,"n":2}
+
+. as $r | ($r.a.b | length)
+{"a":{"b":[10,20,30]}}
+3
+
+. as $r | ($r.missing? | length)
+{}
+0
+
+1 as $r | ($r.missing? | length)
+null
+
+1 as $r | ($r[0]? | length)
+null
+
+. as $r | ($r.a[1] | length)
+{"a":["x","hello"]}
+5
+
+. as $r | ($r | keys)
+{"b":1,"a":2}
+["a","b"]
+
+. as $r | ($r | keys_unsorted)
+{"b":1,"a":2}
+["b","a"]
+
+. as $r | ($r | type)
+{"a":1}
+"object"
+
+. as $r | ($r | utf8bytelength)
+"é"
+2
+
+. as $r | ($r | not)
+false
+true
+
+. as $r | ($r | tonumber)
+"42"
+42
+
+. as $r | ($r | tostring)
+42
+"42"
+
+. as $r | ($r | ascii_upcase)
+"Ab"
+"AB"
+
+. as $r | ($r | ascii_downcase)
+"Ab"
+"ab"
+
+. as $r | [$r | empty | .a]
+{"a":1}
+[]
+
+. as $r | ($r.a + 1)
+{"a":4}
+5
+
+. as $r | ($r | length) + 1
+[1,2,3]
+4
+
+. as $r | [1,2] | .[] | select(. > 1) | $r | length
+[10,20,30]
+3
+
+. as $r | {x: ($r | length), y: ($r | type)} | .x
+[1,2]
+2
+
+try (1 as $r | $r.a) catch "err"
+null
+"err"
+
+try (true as $r | ($r | length)) catch "err"
+null
+"err"
+
+.[] as $x | $x
+[1,2]
+1
+2
+
+.[] as $x | . | length
+[{"id":1},{"id":2}]
+2
+2
+
+. as $x | .[] as $x | $x.id
+[{"id":1},{"id":2}]
+1
+2
+
+.[] as $x | . as $y | [$x.id, ($y | length)]
+[{"id":1},{"id":2}]
+[1,2]
+[2,2]
+
+.[] as [$a] ?// $a | $a
+[[1],2]
+1
+2
+
+. as $root | .[] | {id, n: ($root | length), x: (.id + 1)}
+[{"id":1},{"id":2}]
+{"id":1,"n":2,"x":2}
+{"id":2,"n":2,"x":3}
+
+. as $r | .[] | {id, x: (.id + 1)}
+[{"id":1},{"id":2}]
+{"id":1,"x":2}
+{"id":2,"x":3}
+
+. as $r | .[] | {id, t: ($r | type), n: ($r | length)}
+[{"id":1},{"id":2}]
+{"id":1,"t":"array","n":2}
+{"id":2,"t":"array","n":2}
+
+. as $r | [($r | utf8bytelength), ($r | length), ($r | type)]
+"é"
+[2,1,"string"]
+
+. as $r | $r | length
+[1,2,3]
+3
+
+. as $r | [length, ($r | length)]
+[1,2,3]
+[3,3]
+
+. as $r | ($r | length) as $n | .[] | {id, n: $n}
+[{"id":1},{"id":2}]
+{"id":1,"n":2}
+{"id":2,"n":2}
+
+true as $r | empty | ($r | length)
+null
+
+. as $r | empty | ($r | length)
+true
+
+. as $r | empty | ($r | utf8bytelength)
+[1,2]
+
+def f: . as $r | if length == 0 then 0 else ($r | length) + (.[1:] | f) end; f
+[1,2,3]
+6
+
+def f: . as $r | (if length == 0 then 0 else .[1:] | f end) | . + ($r | length); f
+[1,2,3]
+6
+
+def f(k): . as $r | if length == 0 then k else .[1:] | f(($r | length) + k) end; f(0)
+[1,2,3]
+6
+
+. as $r | def g: $r | length; g
+[1,2,3]
+3
+
+. as $r | . as $y | [($r | length), ($y | type)]
+[1,2]
+[2,"array"]
+
+. as $r | .a as $r | ($r | length)
+{"a":[1,2,3]}
+3
+
+. as $r | reverse | ($r | length)
+[10,20,30]
+3
+
+. as $r | reverse | ($r | type)
+[10,20,30]
+"array"
+
+. as $r | ascii_upcase | ($r | utf8bytelength)
+"é"
+2
+
+. as $r | [., (($r | length) | ($r | length))]
+[10,20,30]
+[[10,20,30],3]
+
+. as $r | reverse | ($r | length) | . + 1
+[10,20,30]
+4
+
+. as $r | reverse | empty | ($r | length)
+[10,20,30]
+
+try (. as $r | [.] | pick($r | length)) catch .
+[10,20]
+"Invalid path expression with result 2"
+
+try (. as $r | [.] | pick($r | utf8bytelength)) catch .
+"é"
+"Invalid path expression with result 2"
+
+%%FAIL_INP
+1 as $r | $r.a
+null
+
+%%FAIL_INP
+true as $r | ($r | length)
+null
+
+%%FAIL_INP
+. as $root | .[] | {id, n: ($root | length)}
+{"a":1}
+
+%%FAIL_INP
+. as $root | .[] | {id, n: ($root | length)}
+[1,2]
+
+%%FAIL_INP
+. as $root | .[] | {id, n: ($root | length)}
+true
+
+%%FAIL_INP
+. as $root | .[] | {id, n: ($root | length)}
+123
+
+%%FAIL_INP
+. as $root | .[] | {id, n: ($root | length)}
+"abc"
+
+%%FAIL_INP
+. as $root | .[] | {id, n: ($root | length)}
+null
+
+%%FAIL_INP
+true | . as $r | ($r | length)
+null
+
+%%FAIL_INP
+. as $r | ($r | length)
+true
+
+%%FAIL_INP
+. as $r | path($r | length)
+[1,2]
+
+%%FAIL_INP
+. as $r | .[]
+[{"id":1}] 123
+
+[path(.a | stderr)]
+{"a":1}
+[["a"]]
+
+[nan] | . as $x | [. == $x, $x == ., .[0] == $x[0]]
+null
+[true,true,false]
+
+[[nan],[nan]] | .[0] as $x | [.[0] == $x, .[1] == $x]
+null
+[true,false]
+
+[1,1,1,1] | bsearch(1)
+null
+2
+
+[nan] | . as $x | [(try . catch .) == $x]
+null
+[true]
+
+[nan] | . as $x | [(try .bad catch [nan]) == $x]
+null
+[false]
+
+bsearch(1)
+[1,1]
+1
+
+. as $x | [$x.a == .a, .a == $x.a, $x.a == $x.a]
+{"a":[nan]}
+[true,true,true]
+
+.a as $x | [$x.b == .a.b, .a.b == $x.b]
+{"a":{"b":[nan]}}
+[true,true]
+
+.a as $x | [$x.b == .b, .b == $x.b]
+{"a":{"b":[nan]},"b":[nan]}
+[false,false]
+
+. as $x | [(try $x catch null).a == .a, (. | $x) == .]
+{"a":[nan]}
+[true,true]
+
+.a as $x | (.eq = ($x == .a))
+{"a":[nan],"eq":false}
+{"a":[null],"eq":true}
+
+.a as $x | (.eq |= ($x == .))
+{"a":[nan],"eq":[nan]}
+{"a":[null],"eq":false}
+
+{a:[nan]} | [.a? == .a, .a == .a?, .a? == .a?, .a? != .a, .a != .a?]
+null
+[true,true,true,false,false]
+
+{a:{b:nan}} | [.a? == .a, .a == .a?, .a.b? == .a.b, .a.b == .a.b?]
+null
+[true,true,false,false]
+
+{a:[nan]} | [(.a)? == .a, .a == (.a)?, .a? == (.a)?, (try .a) == .a]
+null
+[true,true,true,true]
+
+{a:[nan]} | [.["a"]? == .a, .a == .["a"]?, .["a"] == .a?]
+null
+[true,true,true]
+
+[[nan]] | [.[0]? == .[0], .[0] == .[0]?, .[0]? == .[0]?, .[0]? != .[0], .[0] != .[0]?]
+null
+[true,true,true,false,false]
+
+[[nan]] | [.[-1]? == .[-1], .[-1] == .[-1]?, (.[0])? == .[0], .[0] == (.[0])?]
+null
+[true,true,true,true]
+
+[nan] | [.[0]? == .[0], .[0] == .[0]?, .[0]? != .[0], .[0] != .[0]?]
+null
+[false,false,true,true]
+
+{a:[[nan]]} | [.a?[0] == .a[0]?, .a[0]? == .a?[0], .a?[0]? == .a[0], .a[0] == .a?[0]?]
+null
+[true,true,true,true]
+
+{a:[{b:[nan]}]} | [.a?[0].b? == .a[0]?.b, .a[0]?.b == .a?[0].b?, (.a[0].b)? == .a[0].b, .a[0].b == (.a[0].b)?]
+null
+[true,true,true,true]
+
+. as $x | [$x.a? == .a, .a == $x.a?, .a? == $x.a, $x.a == .a?]
+{"a":[nan]}
+[true,true,true,true]
+
+.a? as $x | [$x == .a, .a == $x, (.a | . == $x)]
+{"a":[nan]}
+[true,true,true]
+
+.a as $x | [$x == .a?, .a? == $x, (.a? | . == $x)]
+{"a":[nan]}
+[true,true,true]
+
+{a:[nan]} | [((.a? == .a) == true) == true, ((.a == .a?) == true) == true]
+null
+[true,true]
+
+1 | (try .a catch [nan]) == (try .a catch [nan])
+null
+false
+
+null | [.a? == .a, .a == .a?, .[0]? == .[0], .[0] == .[0]?]
+null
+[true,true,true,true]
+
+{} | [.a? == .a, .a == .a?]
+null
+[true,true]
+
+[1] | [.[5]? == .[5], .[5] == .[5]?]
+null
+[true,true]
+
+.a == .a?
+1
+
+.a != .a?
+1
+
+.a? == .a?
+1
+
+.a == .a?
+[1]
+
+.a == .a?
+"hi"
+
+.[0] == .[0]?
+1
+
+.[0] != .[0]?
+1
+
+.[0]? == .[0]?
+1
+
+.[0] == .[0]?
+{"a":1}
+
+.[0] == .[0]?
+"hi"
+
+.a == (.a)?
+1
+
+.[0] == (.[0])?
+1
+
+.a.b == (.a.b)?
+{"a":1}
+
+.a?[0] == .a[0]?
+{"a":1}
+
+.a[0]? == .a?[0]
+1
+
+.a.b? == .a?.b
+1
+
+.a?.b == .a.b?
+{"a":1}
+
+((.a == .a?) == true) == true
+1
+
+. as $x | .a == $x.a?
+1
+
+.a? as $x | $x == .a
+1
+
+.a? as $x | .a.b == $x.b?
+{"a":1}
+
+[false,null,true] | any
+null
+true
+
+[1,2,3] | any(. > 2)
+null
+true
+
+[1,2,3] | any(.[]; . > 2)
+null
+true
+
+[true,1] | all
+null
+true
+
+[1,2,3] | all(. > 0)
+null
+true
+
+[1,2,3] | all(.[]; . > 0)
+null
+true
+
+{"a":false,"b":true} | any, all
+null
+true
+false
+
+[] | any, all
+null
+false
+true
+
+[1,[2,[3]],4] | flatten
+null
+[1,2,3,4]
+
+[1,[2,[3]],4] | flatten(1)
+null
+[1,2,[3],4]
+
+[1,[2,[3]]] | flatten(10)
+null
+[1,2,3]
+
+{"a":1,"b":[2]} | flatten
+null
+[1,2]
+
+{"a":1} | with_entries(.)
+null
+{"a":1}
+
+{"a":1,"b":2} | with_entries(if .key == "a" then .key = "z" else empty end)
+null
+{"z":1}
+
+{"a":1,"b":2} | with_entries(.key |= . + "!")
+null
+{"a!":1,"b!":2}
+
+{"a":1} | with_entries(empty)
+null
+{}
+
+map(arrays)
+[null,true,1,"s",[],{}]
+[[]]
+
+map(objects)
+[null,true,1,"s",[],{}]
+[{}]
+
+map(iterables)
+[null,true,1,"s",[],{}]
+[[],{}]
+
+map(booleans)
+[null,true,1,"s",[],{}]
+[true]
+
+map(numbers)
+[null,true,1,"s",[],{}]
+[1]
+
+map(strings)
+[null,true,1,"s",[],{}]
+["s"]
+
+map(nulls)
+[null,true,1,"s",[],{}]
+[null]
+
+map(scalars)
+[null,true,1,"s",[],{}]
+[null,true,1,"s"]
+
+[0,1,1.5,nan,infinite,"x"] | map(normals)
+null
+[1,1.5]
+
+2 | IN(1,2,3)
+null
+true
+
+2 | IN(empty)
+null
+false
+
+["a","b"] | INDEX(.)
+null
+{"a":"a","b":"b"}
+
+[{"id":"a","v":1},{"id":"b","v":2}] | INDEX(.[]; .id)
+null
+{"a":{"id":"a","v":1},"b":{"id":"b","v":2}}
+
+({"1":{"x":9}}) as $i | [{"id":"1"},{"id":"2"}] | JOIN($i; .id)
+null
+[[{"id":"1"},{"x":9}],[{"id":"2"},null]]
+
+({"1":{"x":9}}) as $i | [{"id":"1"},{"id":"2"}] | JOIN($i; .[]; .id)
+null
+[{"id":"1"},{"x":9}]
+[{"id":"2"},null]
+
+({"1":{"x":9}}) as $i | [{"id":"1"},{"id":"2"}] | JOIN($i; .[]; .id; .[0] + .[1])
+null
+{"id":"1","x":9}
+{"id":"2"}
+
+{"a":1,"b":{"c":2,"d":3}} | pick(.a,.b.c)
+null
+{"a":1,"b":{"c":2}}
+
+{"a":1} | pick(.b)
+null
+{"b":null}
+
+[1,2] | pick(.[])
+null
+[1,2]
+
+{"a":1} | pick(.)
+null
+{"a":1}
+
+{"a":[1,2]} | [recurse]
+null
+[{"a":[1,2]},[1,2],1,2]
+
+5 | [recurse]
+null
+[5]
+
+1 | [recurse(. + 1; . < 4)]
+null
+[1,2,3]
+
+1 | first(recurse(. + 1))
+null
+1
+
+[limit(3; recurse(. + [0]))]
+null
+[null,[0],[0,0]]
+
+{"a":[10,20]} | getpath(["a",1]), getpath(["z",0])
+null
+20
+null
+
+{"a":1} | getpath([])
+null
+{"a":1}
+
+[1,2] | getpath([1.7])
+null
+2
+
+null | setpath(["a",0,"b"];5)
+null
+{"a":[{"b":5}]}
+
+null | setpath([0];9)
+null
+[9]
+
+[1,2] | setpath([-1];9)
+null
+[1,9]
+
+{"a":{"b":1,"c":2}} | delpaths([["a","b"]])
+null
+{"a":{"c":2}}
+
+[[1,2,3],[4,5]] | delpaths([[0],[1,0]])
+null
+[[5]]
+
+[1,2,3] | delpaths([[0],[2]])
+null
+[2]
+
+{"a":1} | delpaths(empty)
+null
+
+{"a":1} | setpath(empty;9)
+null
+
+[1,[2],{"a":3}] | [paths]
+null
+[[0],[1],[1,0],[2],[2,"a"]]
+
+[1,[2],{"a":3}] | [paths(numbers)]
+null
+[[0],[1,0],[2,"a"]]
+
+[1,[2],{"a":3}] | [leaf_paths]
+null
+[[0],[1,0],[2,"a"]]
+
+1 | [paths]
+null
+[]
+
+[skip(0; 1,2,3)]
+null
+[1,2,3]
+
+[skip(5; 1,2)]
+null
+[]
+
+builtins | index("any/0") != null and index("any/1") != null and index("any/2") != null
+null
+true
+
+builtins | index("IN/2") != null and index("INDEX/1") != null and index("JOIN/4") != null
+null
+true
+
+builtins | index("flatten/0") != null and index("flatten/1") != null
+null
+true
+
+builtins | index("with_entries/1") != null and index("builtins/0") != null
+null
+true
+
+[true, false, "true", "false"] | map(toboolean)
+null
+[true,false,true,false]
+
+[null, 0, 1, "TRUE", "tru", "truee", "fals", "falsee", " true ", "true\u0000x", [], {}] | map(try toboolean catch .)
+null
+["null (null) cannot be parsed as a boolean","number (0) cannot be parsed as a boolean","number (1) cannot be parsed as a boolean","string (\"TRUE\") cannot be parsed as a boolean","string (\"tru\") cannot be parsed as a boolean","string (\"truee\") cannot be parsed as a boolean","string (\"fals\") cannot be parsed as a boolean","string (\"falsee\") cannot be parsed as a boolean","string (\" true \") cannot be parsed as a boolean","string (\"true\\u0000x\") cannot be parsed as a boolean","array ([]) cannot be parsed as a boolean","object ({}) cannot be parsed as a boolean"]
+
+["fo", "foo", "barfoo", "foobarfoo", "foob"] | map(trimstr("foo"))
+null
+["fo","","bar","bar","b"]
+
+"abhelloab" | [ltrimstr("ab"), rtrimstr("ab"), trimstr("ab"), trimstr("a")]
+null
+["helloab","abhello","hello","bhelloab"]
+
+[("aaa" | trimstr("aa")), ("aa" | trimstr("aa")), ("aba" | trimstr("ab")), ("abab" | trimstr("ab")), ("abc" | trimstr("")), ("abc" | rtrimstr("")), ("" | trimstr("a"))]
+null
+["a","","a","","abc","abc",""]
+
+"h\u00e9ll\u00f6" | [ltrimstr("h\u00e9"), rtrimstr("l\u00f6"), trimstr("h")]
+null
+["llö","hél","éllö"]
+
+[["hi",1],[1,"hi"],["hi","hi"],[1,1]] | map(. as [$x, $y] | try ["ok", ($x | ltrimstr($y))] catch ["ko", .])
+null
+[["ko","startswith() requires string inputs"],["ko","startswith() requires string inputs"],["ok",""],["ko","startswith() requires string inputs"]]
+
+[["hi",1],[1,"hi"],["hi","hi"],[1,1]] | map(. as [$x, $y] | try ["ok", ($x | rtrimstr($y))] catch ["ko", .])
+null
+[["ko","endswith() requires string inputs"],["ko","endswith() requires string inputs"],["ok",""],["ko","endswith() requires string inputs"]]
+
+[["hi",1],[1,"hi"],["hi","hi"],[1,1]] | map(. as [$x, $y] | try ["ok", ($x | trimstr($y))] catch ["ko", .])
+null
+[["ko","startswith() requires string inputs"],["ko","startswith() requires string inputs"],["ok",""],["ko","startswith() requires string inputs"]]
+
+[(1 | ltrimstr(empty)), (1 | rtrimstr(empty)), (1 | trimstr(empty))]
+null
+[]
+
+first("abca" | trimstr("a", 1/0))
+null
+"bc"
+
+"\u0008\u000e\u180e\u200b\u2060\ufeff" | [trim == ., ltrim == ., rtrim == .]
+null
+[true,true,true]
+
+" \u0000 " | [trim, ltrim, rtrim]
+null
+["\u0000","\u0000 "," \u0000"]
+
+[null, 123, true, [], {}] | map([try trim catch ., try ltrim catch ., try rtrim catch .] | unique)
+null
+[["trim input must be a string"],["trim input must be a string"],["trim input must be a string"],["trim input must be a string"],["trim input must be a string"]]
+
+add(.[].a)
+[{"a":1},{"a":2},{"a":3}]
+6
+
+{x: 10, arr: [1, 2, 3]} | add(.x + .arr[])
+null
+36
+
+[add(empty), add((null, null)), (add((null, 1.50, null)) | tojson), (add((9007199254740993, null)) | tojson), add((null, true, null))]
+null
+[null,null,"1.50","9007199254740993",true]
+
+[(add(nan) | isnan), (add((null, nan)) | isnan), (add((1, nan)) | isnan), (add((nan, 1)) | isnan)]
+null
+[true,true,true,true]
+
+[(add(range(200) | "a") | length), (add(range(200) | [.]) | length), (add(range(200) | {("k\(.)"): .}) | length)]
+null
+[200,200,200]
+
+[try add((1, "bad", (1/0))) catch ., try add((true, false)) catch .]
+null
+["number (1) and string (\"bad\") cannot be added","boolean (true) and boolean (false) cannot be added"]
+
+[[label $out | add((1, 2, break $out))], [add(label $out | (1, 2, break $out))]]
+null
+[[],[3]]
+
+[[skip(0.5; 1,2,3)], [skip(1.5; 1,2,3)], [skip(-0.0; 1,2,3)], [skip(1e-400; 1,2)], [skip(infinite; 1,2)], [skip((1,2); 10,20,30)]]
+null
+[[1,2,3],[2,3],[1,2,3],[1,2],[],[20,30,30]]
+
+first(skip((1, 1/0); (10, 20)))
+null
+20
+
+[skip("a"; empty), skip([]; empty), skip({}; empty)]
+null
+[]
+
+[skip(.; 1,2)]
+1e-400
+[1,2]
+
+["a", [], {}] | map(try [skip(.; 1)] catch .)
+null
+["string (\"a\") and number (1) cannot be subtracted","array ([]) and number (1) cannot be subtracted","object ({}) and number (1) cannot be subtracted"]
+
+nan
+null
+null
+
+infinite
+null
+1.7976931348623157e+308
+
+nan | isnan
+null
+true
+
+[nan,1,"x",null] | map(isnan)
+null
+[true,false,false,false]
+
+[infinite,1,"x"] | map(isinfinite)
+null
+[true,false,false]
+
+[0,1,1e-310,infinite,nan,"x"] | map(isnormal)
+null
+[false,true,false,false,false,false]
+
+[-3.7,-0.5,2] | map(abs)
+null
+[3.7,0.5,2]
+
+[-3.7,-0.5,2] | map(fabs)
+null
+[3.7,0.5,2]
+
+[-3.7,-0.5,0.9,2] | map(trunc)
+null
+[-3,-0,0,2]
+
+[0,4,9] | map(sqrt)
+null
+[0,2,3]
+
+pow(2;10), pow(9;0.5)
+null
+1024
+3
+
+(1 | log), (8 | log2), (100 | log10)
+null
+0
+3
+2
+
+(0 | exp), (3 | exp2)
+null
+1
+8
+
+atan2(1;1)
+null
+0.7853981633974483
+
+hypot(3;4)
+null
+5
+
+fmax(1;2), fmin(1;2)
+null
+2
+1
+
+fmod(7;3), fmod(-7;3), fmod(1;0)
+null
+1
+-1
+null
+
+[1970,0,1,0,0,0,4,0] | mktime
+null
+0
+
+0 | strftime("%Y-%m-%dT%H:%M:%SZ")
+null
+"1970-01-01T00:00:00Z"
+
+[1970,1,15,0,0,0,0,0] | strftime("%F %T")
+null
+"1970-02-15 00:00:00"
+
+(0 | todate), (0 | todateiso8601)
+null
+"1970-01-01T00:00:00Z"
+"1970-01-01T00:00:00Z"
+
+"1970-01-01T00:00:00Z" | fromdate
+null
+0
+
+now | type
+null
+"number"
+
+-62135596800 | todate
+null
+"0001-01-01T00:00:00Z"
+
+253402300799 | todate
+null
+"9999-12-31T23:59:59Z"
+
+1 | debug
+null
+1
+
+5 | debug(. + 1)
+null
+5
+
+"hi" | stderr
+null
+"hi"
+
+try with_entries(null) catch .
+{"a":1,"b":2}
+"Cannot use null (null) as object key"
+
+try with_entries(1) catch .
+{"a":1,"b":2}
+"Cannot index number with string (\"key\")"
+
+try with_entries({key:2}) catch .
+{"a":1,"b":2}
+"Cannot use number (2) as object key"
+
+try with_entries(if .key == "a" then 0 else error("second") end) catch .
+{"a":1,"b":2}
+"second"
+
+%%FAIL_INP
+5 | any
+null
+
+%%FAIL_INP
+null | any
+null
+
+%%FAIL_INP
+[[1]] | flatten(-1)
+null
+
+%%FAIL_INP
+"abc" | flatten
+null
+
+%%FAIL_INP
+{"a":1} | getpath(["a","b"])
+null
+
+%%FAIL_INP
+skip(-1; 1,2)
+null
+
+%%FAIL_INP
+"x" | fabs
+null
+
+%%FAIL_INP
+[[1]] | combinations(1, error("stop"))
+null
+
