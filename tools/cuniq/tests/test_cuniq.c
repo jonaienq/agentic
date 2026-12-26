@@ -680,6 +680,178 @@ static void test_fuzz_edge_cases(void) {
     check_both(&cfg, ic, strlen(ic), ic_exp, strlen(ic_exp));
 }
 
+static void test_chunked_streaming_boundaries(void) {
+    // 1. >600 KiB regular file (exercises 256 KiB chunked streaming without parallel threshold)
+    //    with duplicate runs specifically crafted to straddle 256 KiB and 512 KiB boundaries,
+    //    plus a >280 KiB single line duplicated across chunk boundaries.
+    {
+        ag_buf_t data;
+        ag_buf_init(&data);
+
+        // Fill up to ~254 KiB with mixed unique + duplicate runs
+        for (int i = 0; i < 6500; ++i) {
+            char line[64];
+            int n = snprintf(line, sizeof(line), "f%d key_%05d payload_chunk1\n", i % 5, i / 2);
+            (void)ag_buf_append(&data, line, (size_t)n);
+            if ((i % 9) == 0) {
+                n = snprintf(line, sizeof(line), "F%d KEY_%05d PAYLOAD_CHUNK1\n", i % 5, i / 2);
+                (void)ag_buf_append(&data, line, (size_t)n);
+            }
+        }
+        // Duplicate run spanning the 256 KiB boundary (200 identical lines = ~8 KiB)
+        for (int r = 0; r < 200; ++r) {
+            (void)ag_buf_append_str(&data, "f1 boundary_256k_run same_key_across_chunk\n");
+        }
+        // Single >280 KiB line duplicated twice (straddles 512 KiB boundary!)
+        size_t giant_len = 290u * 1024u;
+        char *giant = (char *)malloc(giant_len);
+        CHECK(giant != nullptr);
+        if (giant != nullptr) {
+            memset(giant, 'G', giant_len);
+            memcpy(giant, "f2 ", 3u);
+            giant[giant_len - 1u] = 'Z';
+            (void)ag_buf_append(&data, giant, giant_len);
+            (void)ag_buf_append_ch(&data, '\n');
+            (void)ag_buf_append(&data, giant, giant_len);
+            (void)ag_buf_append_ch(&data, '\n');
+            // Case-variant of the giant line to exercise -i across >256 KiB lines
+            giant[giant_len - 1u] = 'z';
+            (void)ag_buf_append(&data, giant, giant_len);
+            (void)ag_buf_append_ch(&data, '\n');
+            free(giant);
+        }
+        // Trailing unique line without final newline
+        (void)ag_buf_append_str(&data, "f9 trailing_no_newline");
+        CHECK(data.len > 600u * 1024u && data.len < 4u * 1024u * 1024u);
+
+        const cuniq_cfg_t cfgs[] = {
+            {.count = false},
+            {.count = true},
+            {.repeated = true},
+            {.unique = true},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_NONE},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_PREPEND},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE, .unique = true},
+            {.ignore_case = true, .count = true},
+            {.skip_fields = 1u, .count = true},
+            {.skip_chars = 3u, .has_check_chars = true, .check_chars = 12u, .count = true},
+        };
+
+        for (size_t k = 0; k < sizeof(cfgs) / sizeof(cfgs[0]); ++k) {
+            ag_buf_t out_f, out_p;
+            ag_buf_init(&out_f);
+            ag_buf_init(&out_p);
+            int rc_f = run_mmap(&cfgs[k], data.data, data.len, &out_f);
+            int rc_p = run_pipe(&cfgs[k], data.data, data.len, &out_p);
+            CHECK(rc_f == 0 && rc_p == 0);
+            CHECK(out_f.len == out_p.len);
+            if (out_f.len == out_p.len && out_f.len > 0u) {
+                CHECK(memcmp(out_f.data, out_p.data, out_f.len) == 0);
+            }
+            ag_buf_destroy(&out_f);
+            ag_buf_destroy(&out_p);
+        }
+        ag_buf_destroy(&data);
+    }
+
+    // 2. >650 KiB NUL-delimited (-z) file with embedded newlines & runs across 256 KiB boundaries
+    {
+        ag_buf_t zdata;
+        ag_buf_init(&zdata);
+        for (int i = 0; i < 32000; ++i) {
+            char rec[64];
+            int n = snprintf(rec, sizeof(rec), "rec_%05d\nline2_%05d", i / 3, i / 3);
+            (void)ag_buf_append(&zdata, rec, (size_t)n);
+            (void)ag_buf_append_ch(&zdata, '\0');
+        }
+        CHECK(zdata.len > 600u * 1024u);
+
+        const cuniq_cfg_t zcfgs[] = {
+            {.zero_terminated = true},
+            {.zero_terminated = true, .count = true},
+            {.zero_terminated = true, .repeated = true},
+            {.zero_terminated = true, .unique = true},
+            {.zero_terminated = true, .all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE},
+        };
+        for (size_t k = 0; k < sizeof(zcfgs) / sizeof(zcfgs[0]); ++k) {
+            ag_buf_t out_f, out_p;
+            ag_buf_init(&out_f);
+            ag_buf_init(&out_p);
+            int rc_f = run_mmap(&zcfgs[k], zdata.data, zdata.len, &out_f);
+            int rc_p = run_pipe(&zcfgs[k], zdata.data, zdata.len, &out_p);
+            CHECK(rc_f == 0 && rc_p == 0);
+            CHECK(out_f.len == out_p.len);
+            if (out_f.len == out_p.len && out_f.len > 0u) {
+                CHECK(memcmp(out_f.data, out_p.data, out_f.len) == 0);
+            }
+            ag_buf_destroy(&out_f);
+            ag_buf_destroy(&out_p);
+        }
+        ag_buf_destroy(&zdata);
+    }
+
+    // 3. >= 4.5 MiB parallel pread() file containing >550 KiB giant lines (spanning 2+ slices,
+    //    creating empty intermediate slices!) + NUL-delimited (-z) parallel test.
+    {
+        ag_buf_t pdata;
+        ag_buf_init(&pdata);
+
+        size_t giant_len = 560u * 1024u;
+        char *giant = (char *)malloc(giant_len);
+        CHECK(giant != nullptr);
+        if (giant != nullptr) {
+            memset(giant, 'X', giant_len);
+            giant[0] = 'A';
+            giant[giant_len - 1u] = '1';
+
+            // 8 copies of giant line (4.48 MiB) interleaved with short unique/dup lines
+            for (int r = 0; r < 3; ++r) {
+                (void)ag_buf_append(&pdata, giant, giant_len);
+                (void)ag_buf_append_ch(&pdata, '\n');
+            }
+            for (int i = 0; i < 4000; ++i) {
+                char line[48];
+                int n = snprintf(line, sizeof(line), "short_%04d\n", i / 2);
+                (void)ag_buf_append(&pdata, line, (size_t)n);
+            }
+            giant[giant_len - 1u] = '2';
+            for (int r = 0; r < 6; ++r) {
+                (void)ag_buf_append(&pdata, giant, giant_len);
+                (void)ag_buf_append_ch(&pdata, '\n');
+            }
+            // Strip final newline to test EOF boundary on a giant line
+            pdata.len--;
+            free(giant);
+        }
+        CHECK(pdata.len > 4u * 1024u * 1024u);
+
+        const cuniq_cfg_t pcfgs[] = {
+            {.count = false},
+            {.count = true},
+            {.repeated = true},
+            {.unique = true},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE, .unique = true},
+        };
+        for (size_t k = 0; k < sizeof(pcfgs) / sizeof(pcfgs[0]); ++k) {
+            ag_buf_t out_f, out_p;
+            ag_buf_init(&out_f);
+            ag_buf_init(&out_p);
+            int rc_f = run_mmap(&pcfgs[k], pdata.data, pdata.len, &out_f);
+            int rc_p = run_pipe(&pcfgs[k], pdata.data, pdata.len, &out_p);
+            CHECK(rc_f == 0 && rc_p == 0);
+            CHECK(out_f.len == out_p.len);
+            if (out_f.len == out_p.len && out_f.len > 0u) {
+                CHECK(memcmp(out_f.data, out_p.data, out_f.len) == 0);
+            }
+            ag_buf_destroy(&out_f);
+            ag_buf_destroy(&out_p);
+        }
+        ag_buf_destroy(&pdata);
+    }
+}
+
 int main(void) {
     test_simd_icase_and_hash();
     test_fmt_count();
@@ -691,6 +863,7 @@ int main(void) {
     test_same_file_inplace();
     test_parallel_chunk_stitching();
     test_fuzz_edge_cases();
+    test_chunked_streaming_boundaries();
 
     printf("cuniq_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

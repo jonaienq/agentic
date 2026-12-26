@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint64_t g_checks = 0;
 static uint64_t g_fails = 0;
@@ -343,6 +344,188 @@ static void test_json_stream_parse(void) {
     cjq_arena_destroy(&ea);
 }
 
+static FILE *make_tmp_with_bytes(const char *data, size_t len) {
+    FILE *fp = tmpfile();
+    if (fp == nullptr) {
+        return nullptr;
+    }
+    if (len > 0 && fwrite(data, 1, len, fp) != len) {
+        fclose(fp);
+        return nullptr;
+    }
+    if (fflush(fp) != 0 || lseek(fileno(fp), 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return nullptr;
+    }
+    return fp;
+}
+
+static void test_json_stream_parse_fd(void) {
+    cjq_arena_t ea;
+    cjq_arena_init(&ea, 4096);
+    char err[256];
+
+    // Build a multi-document payload exercising BOM, escapes, surrogates, edge numbers,
+    // literals, concatenated docs, long (>48B and >5000B) keys, and empty containers.
+    cjq_buf_t doc;
+    cjq_buf_init(&doc);
+    (void)cjq_buf_append(&doc, "\xEF\xBB\xBF", 3);
+    const char *core_prefix =
+        "{\"a\\nb\":\"c\\td\\\"e\\\\f\\/g\\b\\f\\r\",\"emoji\":\"\\uD83D\\uDE00\","
+        "\"lone_hi\":\"\\uD83D\",\"lone_lo\":\"\\uDC00\",\"hi_then_a\":\"\\uD83D\\u0041\","
+        "\"hi_then_nl\":\"\\uD83D\\n\",\"nums\":[0,-0,42,-42,9223372036854775807,"
+        "-9223372036854775808,18446744073709551616,3.141592653589793,-1.25e-10,1E+20],"
+        "\"lits\":[true,false,null,NaN,Infinity,-Infinity],\"empties\":[{},[]],\"";
+    (void)cjq_buf_append(&doc, core_prefix, strlen(core_prefix));
+    // 64-byte key (heap path)
+    for (int i = 0; i < 64; ++i) {
+        (void)cjq_buf_append_ch(&doc, (char)('a' + (i % 26)));
+    }
+    (void)cjq_buf_append(&doc, "\":\"med_key\",\"", 13);
+    // 5000-byte key (heap shrink path)
+    for (int i = 0; i < 5000; ++i) {
+        (void)cjq_buf_append_ch(&doc, (char)('A' + (i % 26)));
+    }
+    (void)cjq_buf_append(&doc, "\":\"big_key\"}{\"concat\":1}[2][3]\"s1\"\"s2\" 99 100\n", 46);
+
+    // Reference output from in-memory cjq_json_stream_parse_one (skipping 3-byte BOM)
+    stream_fmt_col_t ref = {.ev_arena = &ea, .count = 0, .stop_after = 0};
+    cjq_buf_init(&ref.out);
+    const char *rp = doc.data + 3;
+    const char *rend = doc.data + doc.len;
+    while (rp < rend) {
+        cjq_parse_status_t st =
+            cjq_json_stream_parse_one(&ea, &rp, rend, stream_fmt_cb, &ref, err, sizeof(err));
+        if (st == CJQ_PARSE_EOF) {
+            break;
+        }
+        CHECK(st == CJQ_PARSE_OK);
+    }
+    CHECK(ref.count > 20);
+
+    // Test across tiny and large chunk sizes to force splits at every token offset
+    static const size_t k_chunks[] = {1, 2, 3, 5, 7, 13, 64, 262144};
+    FILE *fp = make_tmp_with_bytes(doc.data, doc.len);
+    CHECK(fp != nullptr);
+    if (fp != nullptr) {
+        for (size_t ci = 0; ci < sizeof(k_chunks) / sizeof(k_chunks[0]); ++ci) {
+            CHECK(lseek(fileno(fp), 0, SEEK_SET) == 0);
+            stream_fmt_col_t got = {.ev_arena = &ea, .count = 0, .stop_after = 0};
+            cjq_buf_init(&got.out);
+            bool is_rerr = false;
+            cjq_parse_status_t st = cjq_json_stream_parse_fd_ex(
+                fileno(fp), k_chunks[ci], &ea, stream_fmt_cb, &got, err, sizeof(err), &is_rerr);
+            CHECK(st == CJQ_PARSE_OK && !is_rerr);
+            CHECK(got.count == ref.count && got.out.len == ref.out.len &&
+                  memcmp(got.out.data, ref.out.data, ref.out.len) == 0);
+            cjq_buf_destroy(&got.out);
+        }
+
+        // Early stop at tiny chunk size
+        CHECK(lseek(fileno(fp), 0, SEEK_SET) == 0);
+        stream_fmt_col_t stop_col = {.ev_arena = &ea, .count = 0, .stop_after = 3};
+        cjq_buf_init(&stop_col.out);
+        bool is_rerr = false;
+        CHECK(cjq_json_stream_parse_fd_ex(fileno(fp), 3, &ea, stream_fmt_cb, &stop_col, err,
+                                          sizeof(err), &is_rerr) == CJQ_PARSE_STOPPED);
+        CHECK(!is_rerr && stop_col.count == 3);
+        cjq_buf_destroy(&stop_col.out);
+        fclose(fp);
+    }
+
+    // > 600 KiB regular file with > 280 KiB string spanning multiple 256 KiB chunks
+    cjq_buf_t huge;
+    cjq_buf_init(&huge);
+    (void)cjq_buf_append(&huge, "{\"pad\":\"", 8);
+    for (size_t i = 0; i < 200000; ++i) {
+        (void)cjq_buf_append_ch(&huge, (char)('a' + (i % 26)));
+    }
+    (void)cjq_buf_append(&huge, "\",\"giant\":\"", 11);
+    for (size_t i = 0; i < 290000; ++i) {
+        if (i == 62000 || i == 262140) {
+            (void)cjq_buf_append(&huge, "\\uD83D\\uDE00\\n\\\"\\\\", 18);
+        } else {
+            (void)cjq_buf_append_ch(&huge, (char)('0' + (i % 10)));
+        }
+    }
+    (void)cjq_buf_append(&huge, "\"}\n", 3);
+    for (int i = 0; i < 2000; ++i) {
+        char line[96];
+        int ln = snprintf(line, sizeof(line),
+                          "{\"idx\":%d,\"val\":%d.%03d,\"ok\":%s,\"msg\":\"item_%04d\"}\n", i, i,
+                          i % 1000, (i & 1) ? "true" : "false", i);
+        (void)cjq_buf_append(&huge, line, (size_t)ln);
+    }
+    CHECK(huge.len > 600000);
+
+    ref.out.len = 0;
+    ref.count = 0;
+    rp = huge.data;
+    rend = huge.data + huge.len;
+    while (rp < rend) {
+        cjq_parse_status_t st =
+            cjq_json_stream_parse_one(&ea, &rp, rend, stream_fmt_cb, &ref, err, sizeof(err));
+        if (st == CJQ_PARSE_EOF) {
+            break;
+        }
+        CHECK(st == CJQ_PARSE_OK);
+    }
+
+    FILE *hfp = make_tmp_with_bytes(huge.data, huge.len);
+    CHECK(hfp != nullptr);
+    if (hfp != nullptr) {
+        stream_fmt_col_t got = {.ev_arena = &ea, .count = 0, .stop_after = 0};
+        cjq_buf_init(&got.out);
+        bool is_rerr = false;
+        cjq_parse_status_t st = cjq_json_stream_parse_fd(fileno(hfp), &ea, stream_fmt_cb, &got, err,
+                                                         sizeof(err), &is_rerr);
+        CHECK(st == CJQ_PARSE_OK && !is_rerr);
+        CHECK(got.count == ref.count && got.out.len == ref.out.len &&
+              memcmp(got.out.data, ref.out.data, ref.out.len) == 0);
+        cjq_buf_destroy(&got.out);
+        fclose(hfp);
+    }
+
+    // Empty / BOM-only / whitespace-only / invalid inputs with tiny chunk size = 2
+    struct {
+        const char *input;
+        size_t len;
+        cjq_parse_status_t want;
+        size_t want_events;
+    } edge_cases[] = {
+        {"", 0, CJQ_PARSE_OK, 0},
+        {"   \t\r\n  ", 8, CJQ_PARSE_OK, 0},
+        {"\xEF\xBB\xBF", 3, CJQ_PARSE_OK, 0},
+        {"\xEF\xBB", 2, CJQ_PARSE_ERR, 0},
+        {"truex", 5, CJQ_PARSE_ERR, 0},
+        {"01", 2, CJQ_PARSE_ERR, 0},
+        {"1.", 2, CJQ_PARSE_ERR, 0},
+        {"1e+", 3, CJQ_PARSE_ERR, 0},
+        {"\"\\u12\"", 6, CJQ_PARSE_ERR, 0},
+        {"\"\\uD83D\\u12\"", 12, CJQ_PARSE_ERR, 0},
+        {"{\"a\":[1,2],\"b\":bad}", 19, CJQ_PARSE_ERR, 3},
+    };
+    for (size_t i = 0; i < sizeof(edge_cases) / sizeof(edge_cases[0]); ++i) {
+        FILE *efp = make_tmp_with_bytes(edge_cases[i].input, edge_cases[i].len);
+        CHECK(efp != nullptr);
+        if (efp != nullptr) {
+            stream_fmt_col_t got = {.ev_arena = &ea, .count = 0, .stop_after = 0};
+            cjq_buf_init(&got.out);
+            bool is_rerr = false;
+            cjq_parse_status_t st = cjq_json_stream_parse_fd_ex(
+                fileno(efp), 2, &ea, stream_fmt_cb, &got, err, sizeof(err), &is_rerr);
+            CHECK(st == edge_cases[i].want && !is_rerr && got.count == edge_cases[i].want_events);
+            cjq_buf_destroy(&got.out);
+            fclose(efp);
+        }
+    }
+
+    cjq_buf_destroy(&huge);
+    cjq_buf_destroy(&ref.out);
+    cjq_buf_destroy(&doc);
+    cjq_arena_destroy(&ea);
+}
+
 static void test_fuzz_regressions(void) {
     cjq_arena_t ast_a;
     cjq_arena_t ev_a;
@@ -466,6 +649,7 @@ int main(void) {
     test_fast_path_planner();
     test_eval_basics();
     test_json_stream_parse();
+    test_json_stream_parse_fd();
     test_fuzz_regressions();
 
     if (g_fails > 0) {

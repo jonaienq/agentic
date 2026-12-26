@@ -2,15 +2,24 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
-#include <pthread/qos.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
 #endif
+
+static void advise_sequential_fd(int fd) {
+#if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#elif defined(__APPLE__) && defined(F_RDAHEAD)
+    (void)fcntl(fd, F_RDAHEAD, 1);
+#else
+    (void)fd;
+#endif
+}
 
 typedef enum {
     FAST_NONE = 0,
@@ -51,11 +60,6 @@ typedef struct {
     bool quit_silent;
     int quit_code;
 } fast_plan_t;
-
-static bool plan_is_parallel_stateless(fast_kind_t k) {
-    return k == FAST_SUBST_LIT_G || k == FAST_SUBST_REGEX || k == FAST_TRANSLIT ||
-           k == FAST_LIT_FILTER || k == FAST_REGEX_FILTER;
-}
 
 static fast_plan_t analyze_fast_path(const csed_prog_t *prog, const csed_run_opts_t *opts,
                                      size_t input_count) {
@@ -282,8 +286,8 @@ static size_t find_prev_delim(const char *data, size_t floor_off, size_t pos, ch
     return floor_off;
 }
 
-static bool fast_subst_buf(const fast_plan_t *plan, const char *data, size_t len, csed_writer_t *w,
-                           bool *passthrough_out) {
+static bool fast_subst_buf(const fast_plan_t *plan, const char *data, size_t len,
+                           csed_writer_t *w) {
     const char *lit = plan->lit;
     size_t lit_len = plan->lit_len;
     const char *repl = plan->repl;
@@ -292,14 +296,7 @@ static bool fast_subst_buf(const fast_plan_t *plan, const char *data, size_t len
 
     const char *hit = simd_find_maybe_ci(data, len, lit, lit_len, icase);
     if (hit == nullptr) {
-        if (passthrough_out != nullptr) {
-            *passthrough_out = true;
-            return true;
-        }
         return len == 0 || csed_writer_write(w, data, len);
-    }
-    if (passthrough_out != nullptr) {
-        *passthrough_out = false;
     }
     if (w->mem_out != nullptr) {
         size_t est = len + (repl_len > lit_len ? (repl_len - lit_len) * 8 : 0);
@@ -422,9 +419,8 @@ static bool subst_single_line(const csed_subst_t *sub, csed_re_ctx_t *rctx, cons
 }
 
 static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, const char *data,
-                                 size_t len, csed_writer_t *w, bool *passthrough_out) {
+                                 size_t len, csed_writer_t *w) {
     if (len == 0) {
-        if (passthrough_out != nullptr) *passthrough_out = true;
         return true;
     }
 
@@ -484,15 +480,8 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
             scan = (me > ms) ? me : (me + 1);
         }
 
-        if (ok) {
-            if (!any_change && passthrough_out != nullptr) {
-                *passthrough_out = true;
-            } else {
-                if (passthrough_out != nullptr) *passthrough_out = false;
-                if (emit < len) {
-                    ok = csed_writer_write(w, data + emit, len - emit);
-                }
-            }
+        if (ok && emit < len) {
+            ok = csed_writer_write(w, data + emit, len - emit);
         }
         ag_buf_destroy(&repl_tmp);
         return ok;
@@ -527,7 +516,6 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
                 break;
             }
             if (replaced) {
-                any_change = true;
                 if (line_start > emit && !csed_writer_write(w, data + emit, line_start - emit)) {
                     ok = false;
                     break;
@@ -547,15 +535,8 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
             floor_off = scan;
         }
 
-        if (ok) {
-            if (!any_change && passthrough_out != nullptr) {
-                *passthrough_out = true;
-            } else {
-                if (passthrough_out != nullptr) *passthrough_out = false;
-                if (emit < len) {
-                    ok = csed_writer_write(w, data + emit, len - emit);
-                }
-            }
+        if (ok && emit < len) {
+            ok = csed_writer_write(w, data + emit, len - emit);
         }
         ag_buf_destroy(&repl_tmp);
         return ok;
@@ -576,7 +557,6 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
             break;
         }
         if (replaced) {
-            any_change = true;
             if (pos > emit && !csed_writer_write(w, data + emit, pos - emit)) {
                 ok = false;
                 break;
@@ -594,43 +574,60 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
         pos = has_delim ? (line_end + 1) : line_end;
     }
 
-    if (ok) {
-        if (!any_change && passthrough_out != nullptr) {
-            *passthrough_out = true;
-        } else {
-            if (passthrough_out != nullptr) *passthrough_out = false;
-            if (emit < len) {
-                ok = csed_writer_write(w, data + emit, len - emit);
-            }
-        }
+    if (ok && emit < len) {
+        ok = csed_writer_write(w, data + emit, len - emit);
     }
     ag_buf_destroy(&repl_tmp);
     return ok;
 }
 
-static bool fast_translit_buf(const fast_plan_t *plan, const char *data, size_t len,
-                              csed_writer_t *w, bool *passthrough_out) {
-    if (passthrough_out != nullptr) {
-        *passthrough_out = false;
+static void translit_bytes(unsigned char *dst, const unsigned char *src, size_t len,
+                           const uint8_t *lut) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    if (len >= 16) {
+        uint8x16x4_t t0 = {
+            {vld1q_u8(lut), vld1q_u8(lut + 16), vld1q_u8(lut + 32), vld1q_u8(lut + 48)}};
+        uint8x16x4_t t1 = {
+            {vld1q_u8(lut + 64), vld1q_u8(lut + 80), vld1q_u8(lut + 96), vld1q_u8(lut + 112)}};
+        uint8x16x4_t t2 = {
+            {vld1q_u8(lut + 128), vld1q_u8(lut + 144), vld1q_u8(lut + 160), vld1q_u8(lut + 176)}};
+        uint8x16x4_t t3 = {
+            {vld1q_u8(lut + 192), vld1q_u8(lut + 208), vld1q_u8(lut + 224), vld1q_u8(lut + 240)}};
+        uint8x16_t c64 = vdupq_n_u8(64);
+        uint8x16_t c128 = vdupq_n_u8(128);
+        uint8x16_t c192 = vdupq_n_u8(192);
+        for (; i + 16 <= len; i += 16) {
+            uint8x16_t v = vld1q_u8(src + i);
+            uint8x16_t r0 = vqtbl4q_u8(t0, v);
+            uint8x16_t r1 = vqtbl4q_u8(t1, vsubq_u8(v, c64));
+            uint8x16_t r2 = vqtbl4q_u8(t2, vsubq_u8(v, c128));
+            uint8x16_t r3 = vqtbl4q_u8(t3, vsubq_u8(v, c192));
+            vst1q_u8(dst + i, vorrq_u8(vorrq_u8(r0, r1), vorrq_u8(r2, r3)));
+        }
     }
+#endif
+    for (; i + 4 <= len; i += 4) {
+        dst[i] = lut[src[i]];
+        dst[i + 1] = lut[src[i + 1]];
+        dst[i + 2] = lut[src[i + 2]];
+        dst[i + 3] = lut[src[i + 3]];
+    }
+    for (; i < len; ++i) {
+        dst[i] = lut[src[i]];
+    }
+}
+
+static bool fast_translit_buf(const fast_plan_t *plan, const char *data, size_t len,
+                              csed_writer_t *w) {
     const uint8_t *lut = plan->lut;
     if (w->mem_out != nullptr) {
         if (!ag_buf_reserve(w->mem_out, len)) {
             w->write_err = true;
             return false;
         }
-        char *dst = w->mem_out->data + w->mem_out->len;
-        const unsigned char *src = (const unsigned char *)data;
-        size_t i = 0;
-        for (; i + 4 <= len; i += 4) {
-            dst[i] = (char)lut[src[i]];
-            dst[i + 1] = (char)lut[src[i + 1]];
-            dst[i + 2] = (char)lut[src[i + 2]];
-            dst[i + 3] = (char)lut[src[i + 3]];
-        }
-        for (; i < len; ++i) {
-            dst[i] = (char)lut[src[i]];
-        }
+        translit_bytes((unsigned char *)(w->mem_out->data + w->mem_out->len),
+                       (const unsigned char *)data, len, lut);
         w->mem_out->len += len;
         w->mem_out->data[w->mem_out->len] = '\0';
         return true;
@@ -643,17 +640,7 @@ static bool fast_translit_buf(const fast_plan_t *plan, const char *data, size_t 
         if (n > sizeof(tmp)) {
             n = sizeof(tmp);
         }
-        const unsigned char *src = (const unsigned char *)(data + off);
-        size_t i = 0;
-        for (; i + 4 <= n; i += 4) {
-            tmp[i] = (char)lut[src[i]];
-            tmp[i + 1] = (char)lut[src[i + 1]];
-            tmp[i + 2] = (char)lut[src[i + 2]];
-            tmp[i + 3] = (char)lut[src[i + 3]];
-        }
-        for (; i < n; ++i) {
-            tmp[i] = (char)lut[src[i]];
-        }
+        translit_bytes((unsigned char *)tmp, (const unsigned char *)(data + off), n, lut);
         if (!csed_writer_write(w, tmp, n)) {
             return false;
         }
@@ -663,14 +650,13 @@ static bool fast_translit_buf(const fast_plan_t *plan, const char *data, size_t 
 }
 
 static bool fast_filter_buf(const fast_plan_t *plan, const char *data, size_t len,
-                            csed_writer_t *w, bool *passthrough_out) {
+                            csed_writer_t *w) {
     const char *lit = plan->lit;
     size_t lit_len = plan->lit_len;
     bool icase = plan->lit_icase;
     char delim = plan->delim;
 
     if (plan->keep_matching) {
-        if (passthrough_out != nullptr) *passthrough_out = false;
         size_t scan = 0;
         size_t floor_off = 0;
         while (scan < len) {
@@ -696,13 +682,8 @@ static bool fast_filter_buf(const fast_plan_t *plan, const char *data, size_t le
     // Drop matching lines
     const char *first_hit = simd_find_maybe_ci(data, len, lit, lit_len, icase);
     if (first_hit == nullptr) {
-        if (passthrough_out != nullptr) {
-            *passthrough_out = true;
-            return true;
-        }
         return len == 0 || csed_writer_write(w, data, len);
     }
-    if (passthrough_out != nullptr) *passthrough_out = false;
 
     size_t emit = 0;
     const char *hit = first_hit;
@@ -728,7 +709,7 @@ static bool fast_filter_buf(const fast_plan_t *plan, const char *data, size_t le
 }
 
 static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, const char *data,
-                                  size_t len, csed_writer_t *w, bool *passthrough_out) {
+                                  size_t len, csed_writer_t *w) {
     char delim = plan->delim;
     const csed_regex_t *re = plan->re;
 
@@ -738,7 +719,6 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
         bool pf_ci = plan->pf_icase;
 
         if (plan->keep_matching) {
-            if (passthrough_out != nullptr) *passthrough_out = false;
             size_t scan = 0;
             size_t floor_off = 0;
             while (scan < len) {
@@ -769,7 +749,6 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
         size_t emit = 0;
         size_t scan = 0;
         size_t floor_off = 0;
-        bool dropped_any = false;
         while (scan < len) {
             const char *hit = simd_find_maybe_ci(data + scan, len - scan, pf, pf_len, pf_ci);
             if (hit == nullptr) {
@@ -784,7 +763,6 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
 
             if (csed_regex_match_ctx(re, rctx, data + line_start, line_body_end - line_start, 0,
                                      nullptr)) {
-                dropped_any = true;
                 if (line_start > emit && !csed_writer_write(w, data + emit, line_start - emit)) {
                     return false;
                 }
@@ -793,11 +771,6 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
             scan = next_pos;
             floor_off = next_pos;
         }
-        if (!dropped_any && passthrough_out != nullptr) {
-            *passthrough_out = true;
-            return true;
-        }
-        if (passthrough_out != nullptr) *passthrough_out = false;
         if (emit < len) {
             return csed_writer_write(w, data + emit, len - emit);
         }
@@ -807,9 +780,7 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
     // No prefilter: tight line scan with coalesced bulk writes
     size_t emit = 0;
     size_t pos = 0;
-    bool all_kept = true;
     if (plan->keep_matching) {
-        if (passthrough_out != nullptr) *passthrough_out = false;
         size_t keep_start = SIZE_MAX;
         while (pos < len) {
             const char *nl = ag_simd_memchr(data + pos, (uint8_t)delim, len - pos);
@@ -836,7 +807,6 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
         size_t body_end = nl != nullptr ? (size_t)(nl - data) : len;
         size_t next_pos = nl != nullptr ? body_end + 1 : len;
         if (csed_regex_match_ctx(re, rctx, data + pos, body_end - pos, 0, nullptr)) {
-            all_kept = false;
             if (pos > emit && !csed_writer_write(w, data + emit, pos - emit)) {
                 return false;
             }
@@ -844,11 +814,6 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
         }
         pos = next_pos;
     }
-    if (all_kept && passthrough_out != nullptr) {
-        *passthrough_out = true;
-        return true;
-    }
-    if (passthrough_out != nullptr) *passthrough_out = false;
     if (emit < len) {
         return csed_writer_write(w, data + emit, len - emit);
     }
@@ -910,21 +875,19 @@ static bool fast_line_range_buf(const fast_plan_t *plan, const char *data, size_
 }
 
 static bool run_fast_on_buffer(const fast_plan_t *plan, csed_re_ctx_t *rctx, const char *data,
-                               size_t len, csed_writer_t *w, int *exit_code_out,
-                               bool *passthrough_out) {
+                               size_t len, csed_writer_t *w, int *exit_code_out) {
     switch (plan->kind) {
     case FAST_SUBST_LIT_G:
-        return fast_subst_buf(plan, data, len, w, passthrough_out);
+        return fast_subst_buf(plan, data, len, w);
     case FAST_SUBST_REGEX:
-        return fast_subst_regex_buf(plan, rctx, data, len, w, passthrough_out);
+        return fast_subst_regex_buf(plan, rctx, data, len, w);
     case FAST_TRANSLIT:
-        return fast_translit_buf(plan, data, len, w, passthrough_out);
+        return fast_translit_buf(plan, data, len, w);
     case FAST_LIT_FILTER:
-        return fast_filter_buf(plan, data, len, w, passthrough_out);
+        return fast_filter_buf(plan, data, len, w);
     case FAST_REGEX_FILTER:
-        return fast_regex_filter_buf(plan, rctx, data, len, w, passthrough_out);
+        return fast_regex_filter_buf(plan, rctx, data, len, w);
     case FAST_LINE_RANGE:
-        if (passthrough_out != nullptr) *passthrough_out = false;
         return fast_line_range_buf(plan, data, len, w, exit_code_out);
     default:
         return false;
@@ -932,244 +895,16 @@ static bool run_fast_on_buffer(const fast_plan_t *plan, csed_re_ctx_t *rctx, con
 }
 
 // ============================================================================
-// Bounded-Ring Multi-Threaded Parallel Chunk Pipeline (>= 4 MiB Regular Files)
-// ============================================================================
-
-constexpr size_t CSED_PARALLEL_MIN_SIZE = 4u * 1024u * 1024u;
-constexpr size_t CSED_PARALLEL_CHUNK_SIZE = 1024u * 1024u;
-
-typedef struct {
-    size_t start;
-    size_t end;
-} csed_chunk_span_t;
-
-typedef struct {
-    ag_buf_t out;
-    bool passthrough;
-    bool ready;
-    bool ok;
-} csed_ring_slot_t;
-
-typedef struct {
-    const fast_plan_t *plan;
-    const char *data;
-    const csed_chunk_span_t *spans;
-    size_t num_chunks;
-    csed_ring_slot_t *slots;
-    size_t ring_size;
-
-    pthread_mutex_t mu;
-    pthread_cond_t cv_space;
-    pthread_cond_t cv_ready;
-    size_t next_chunk;
-    size_t written_chunk;
-    bool abort_flag;
-} csed_parallel_ctx_t;
-
-static void *csed_parallel_worker(void *arg) {
-#if defined(__APPLE__)
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
-    csed_parallel_ctx_t *ctx = (csed_parallel_ctx_t *)arg;
-    csed_re_ctx_t *rctx =
-        ctx->plan->re != nullptr ? csed_re_ctx_create(ctx->plan->re) : nullptr;
-
-    for (;;) {
-        (void)pthread_mutex_lock(&ctx->mu);
-        if (ctx->abort_flag || ctx->next_chunk >= ctx->num_chunks) {
-            (void)pthread_mutex_unlock(&ctx->mu);
-            break;
-        }
-        size_t cid = ctx->next_chunk++;
-        while (!ctx->abort_flag && cid >= ctx->written_chunk + ctx->ring_size) {
-            (void)pthread_cond_wait(&ctx->cv_space, &ctx->mu);
-        }
-        bool aborted = ctx->abort_flag;
-        (void)pthread_mutex_unlock(&ctx->mu);
-        if (aborted) {
-            break;
-        }
-
-        csed_ring_slot_t *slot = &ctx->slots[cid % ctx->ring_size];
-        csed_chunk_span_t sp = ctx->spans[cid];
-        slot->out.len = 0;
-
-        csed_writer_t mem_w;
-        csed_writer_init_mem(&mem_w, &slot->out);
-        int dummy_code = 0;
-        bool passthrough = false;
-        bool ok = run_fast_on_buffer(ctx->plan, rctx, ctx->data + sp.start, sp.end - sp.start,
-                                     &mem_w, &dummy_code, &passthrough);
-        slot->passthrough = passthrough;
-        slot->ok = ok && !mem_w.write_err;
-
-        (void)pthread_mutex_lock(&ctx->mu);
-        slot->ready = true;
-        if (!slot->ok) {
-            ctx->abort_flag = true;
-            (void)pthread_cond_broadcast(&ctx->cv_space);
-        }
-        (void)pthread_cond_signal(&ctx->cv_ready);
-        (void)pthread_mutex_unlock(&ctx->mu);
-    }
-
-    csed_re_ctx_destroy(rctx);
-    return nullptr;
-}
-
-static size_t build_delim_chunks(const char *data, size_t len, char delim, size_t target_chunk,
-                                 csed_chunk_span_t **spans_out) {
-    size_t max_chunks = (len / target_chunk) + 2;
-    csed_chunk_span_t *spans = (csed_chunk_span_t *)malloc(max_chunks * sizeof(csed_chunk_span_t));
-    if (spans == nullptr) {
-        return 0;
-    }
-    size_t count = 0;
-    size_t pos = 0;
-    while (pos < len) {
-        size_t end = pos + target_chunk;
-        if (end >= len) {
-            end = len;
-        } else {
-            const char *dl = ag_simd_memchr(data + end, (uint8_t)delim, len - end);
-            end = dl != nullptr ? (size_t)(dl - data) + 1 : len;
-        }
-        spans[count].start = pos;
-        spans[count].end = end;
-        count++;
-        pos = end;
-    }
-    *spans_out = spans;
-    return count;
-}
-
-static bool run_fast_parallel_mapped(const fast_plan_t *plan, const char *mapped, size_t fsize,
-                                     csed_writer_t *writer) {
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    size_t nthreads = cpus > 0 ? (size_t)cpus : 4;
-    if (nthreads > 16) nthreads = 16;
-
-    csed_chunk_span_t *spans = nullptr;
-    size_t num_chunks =
-        build_delim_chunks(mapped, fsize, plan->delim, CSED_PARALLEL_CHUNK_SIZE, &spans);
-    if (num_chunks <= 1 || nthreads < 2) {
-        free(spans);
-        int dummy_code = 0;
-        return run_fast_on_buffer(plan, nullptr, mapped, fsize, writer, &dummy_code, nullptr);
-    }
-
-    if (nthreads > num_chunks) {
-        nthreads = num_chunks;
-    }
-    size_t ring_size = nthreads * 2;
-    if (ring_size > num_chunks) {
-        ring_size = num_chunks;
-    }
-
-    csed_ring_slot_t *slots = (csed_ring_slot_t *)calloc(ring_size, sizeof(csed_ring_slot_t));
-    pthread_t *tids = (pthread_t *)malloc(nthreads * sizeof(pthread_t));
-    if (slots == nullptr || tids == nullptr) {
-        free(slots);
-        free(tids);
-        free(spans);
-        int dummy_code = 0;
-        return run_fast_on_buffer(plan, nullptr, mapped, fsize, writer, &dummy_code, nullptr);
-    }
-
-    csed_parallel_ctx_t ctx = {
-        .plan = plan,
-        .data = mapped,
-        .spans = spans,
-        .num_chunks = num_chunks,
-        .slots = slots,
-        .ring_size = ring_size,
-    };
-    (void)pthread_mutex_init(&ctx.mu, nullptr);
-    (void)pthread_cond_init(&ctx.cv_space, nullptr);
-    (void)pthread_cond_init(&ctx.cv_ready, nullptr);
-
-    size_t spawned = 0;
-    for (size_t t = 0; t < nthreads; ++t) {
-        if (pthread_create(&tids[t], nullptr, csed_parallel_worker, &ctx) != 0) {
-            break;
-        }
-        spawned++;
-    }
-    if (spawned == 0) {
-        (void)pthread_cond_destroy(&ctx.cv_ready);
-        (void)pthread_cond_destroy(&ctx.cv_space);
-        (void)pthread_mutex_destroy(&ctx.mu);
-        free(slots);
-        free(tids);
-        free(spans);
-        int dummy_code = 0;
-        return run_fast_on_buffer(plan, nullptr, mapped, fsize, writer, &dummy_code, nullptr);
-    }
-
-    bool ok = true;
-    for (size_t w = 0; w < num_chunks; ++w) {
-        csed_ring_slot_t *slot = &slots[w % ring_size];
-        (void)pthread_mutex_lock(&ctx.mu);
-        while (!slot->ready && !ctx.abort_flag) {
-            (void)pthread_cond_wait(&ctx.cv_ready, &ctx.mu);
-        }
-        bool ready = slot->ready;
-        (void)pthread_mutex_unlock(&ctx.mu);
-
-        if (!ready || !slot->ok) {
-            ok = false;
-            (void)pthread_mutex_lock(&ctx.mu);
-            ctx.abort_flag = true;
-            (void)pthread_cond_broadcast(&ctx.cv_space);
-            (void)pthread_mutex_unlock(&ctx.mu);
-            break;
-        }
-
-        csed_chunk_span_t sp = spans[w];
-        const char *wdata = slot->passthrough ? (mapped + sp.start) : slot->out.data;
-        size_t wlen = slot->passthrough ? (sp.end - sp.start) : slot->out.len;
-        if (wlen > 0 && !csed_writer_write(writer, wdata, wlen)) {
-            ok = false;
-        }
-
-        slot->ready = false;
-        slot->out.len = 0;
-
-        (void)pthread_mutex_lock(&ctx.mu);
-        ctx.written_chunk = w + 1;
-        if (!ok) {
-            ctx.abort_flag = true;
-        }
-        (void)pthread_cond_broadcast(&ctx.cv_space);
-        (void)pthread_mutex_unlock(&ctx.mu);
-
-        if (!ok) {
-            break;
-        }
-    }
-
-    for (size_t t = 0; t < spawned; ++t) {
-        (void)pthread_join(tids[t], nullptr);
-    }
-    for (size_t s = 0; s < ring_size; ++s) {
-        ag_buf_destroy(&slots[s].out);
-    }
-    (void)pthread_cond_destroy(&ctx.cv_ready);
-    (void)pthread_cond_destroy(&ctx.cv_space);
-    (void)pthread_mutex_destroy(&ctx.mu);
-    free(slots);
-    free(tids);
-    free(spans);
-    return ok;
-}
-
-// ============================================================================
-// Streaming fd Fast Paths (for stdin / pipes / non-mmap files)
+// Streaming fd Fast Paths (bounded 256 KiB chunks for large files & stdin)
 // ============================================================================
 
 static bool fast_subst_stream(const fast_plan_t *plan, int fd, csed_writer_t *w, bool *read_err) {
     size_t lit_len = plan->lit_len;
-    size_t buf_cap = CSED_IO_BUF_SIZE + lit_len;
+    size_t buf_cap = 0;
+    if (ckd_add(&buf_cap, (size_t)CSED_IO_BUF_SIZE, lit_len)) {
+        *read_err = true;
+        return false;
+    }
     char *buf = (char *)malloc(buf_cap);
     if (buf == nullptr) {
         *read_err = true;
@@ -1178,7 +913,7 @@ static bool fast_subst_stream(const fast_plan_t *plan, int fd, csed_writer_t *w,
 
     size_t carry = 0;
     for (;;) {
-        ssize_t n = read(fd, buf + carry, buf_cap - carry);
+        ssize_t n = read(fd, buf + carry, CSED_IO_BUF_SIZE);
         if (n < 0) {
             if (errno == EINTR) continue;
             *read_err = true;
@@ -1186,7 +921,7 @@ static bool fast_subst_stream(const fast_plan_t *plan, int fd, csed_writer_t *w,
             return false;
         }
         if (n == 0) {
-            bool ok = (carry == 0) || fast_subst_buf(plan, buf, carry, w, nullptr);
+            bool ok = (carry == 0) || fast_subst_buf(plan, buf, carry, w);
             free(buf);
             return ok;
         }
@@ -1245,7 +980,8 @@ static bool fast_translit_stream(const fast_plan_t *plan, int fd, csed_writer_t 
             free(buf);
             return true;
         }
-        if (!fast_translit_buf(plan, buf, (size_t)n, w, nullptr)) {
+        translit_bytes((unsigned char *)buf, (const unsigned char *)buf, (size_t)n, plan->lut);
+        if (!csed_writer_write(w, buf, (size_t)n)) {
             free(buf);
             return false;
         }
@@ -1254,23 +990,32 @@ static bool fast_translit_stream(const fast_plan_t *plan, int fd, csed_writer_t 
 
 static bool fast_line_chunk_stream(const fast_plan_t *plan, int fd, csed_writer_t *w,
                                    bool *read_err) {
+    constexpr size_t INIT_CAP = CSED_IO_BUF_SIZE + 1;
     ag_buf_t buf;
     ag_buf_init(&buf);
-    if (!ag_buf_reserve(&buf, CSED_IO_BUF_SIZE)) {
+    buf.data = (char *)malloc(INIT_CAP);
+    if (buf.data == nullptr) {
         *read_err = true;
         return false;
     }
+    buf.cap = INIT_CAP;
+    buf.data[0] = '\0';
+
     char delim = plan->delim;
 
     for (;;) {
-        if (buf.cap - buf.len < 65536) {
+        size_t avail = buf.cap - 1 - buf.len;
+        if (avail == 0) {
             if (!ag_buf_reserve(&buf, CSED_IO_BUF_SIZE)) {
                 ag_buf_destroy(&buf);
                 *read_err = true;
                 return false;
             }
+            avail = buf.cap - 1 - buf.len;
         }
-        ssize_t n = read(fd, buf.data + buf.len, buf.cap - buf.len - 1);
+        size_t to_read = avail < CSED_IO_BUF_SIZE ? avail : CSED_IO_BUF_SIZE;
+        size_t prev_len = buf.len;
+        ssize_t n = read(fd, buf.data + buf.len, to_read);
         if (n < 0) {
             if (errno == EINTR) continue;
             ag_buf_destroy(&buf);
@@ -1280,19 +1025,21 @@ static bool fast_line_chunk_stream(const fast_plan_t *plan, int fd, csed_writer_
         if (n == 0) {
             int dummy = 0;
             bool ok = (buf.len == 0) ||
-                      run_fast_on_buffer(plan, nullptr, buf.data, buf.len, w, &dummy, nullptr);
+                      run_fast_on_buffer(plan, nullptr, buf.data, buf.len, w, &dummy);
             ag_buf_destroy(&buf);
             return ok;
         }
         buf.len += (size_t)n;
+        buf.data[buf.len] = '\0';
 
+        // Only scan the newly read region [prev_len..buf.len) for the last delimiter
         size_t cut = buf.len;
-        while (cut > 0 && buf.data[cut - 1] != delim) {
+        while (cut > prev_len && buf.data[cut - 1] != delim) {
             cut--;
         }
-        if (cut > 0) {
+        if (cut > prev_len) {
             int dummy = 0;
-            if (!run_fast_on_buffer(plan, nullptr, buf.data, cut, w, &dummy, nullptr)) {
+            if (!run_fast_on_buffer(plan, nullptr, buf.data, cut, w, &dummy)) {
                 ag_buf_destroy(&buf);
                 return false;
             }
@@ -1301,6 +1048,10 @@ static bool fast_line_chunk_stream(const fast_plan_t *plan, int fd, csed_writer_
                 memmove(buf.data, buf.data + cut, rem);
             }
             buf.len = rem;
+            buf.data[rem] = '\0';
+            if (buf.cap > INIT_CAP && rem <= CSED_IO_BUF_SIZE / 2) {
+                csed_buf_shrink(&buf, INIT_CAP);
+            }
         }
     }
 }
@@ -1470,7 +1221,7 @@ bool csed_fast_try_buffer(const csed_prog_t *prog, const csed_run_opts_t *opts, 
         return false;
     }
     *exit_code_out = 0;
-    (void)run_fast_on_buffer(&plan, nullptr, input, input_len, writer, exit_code_out, nullptr);
+    (void)run_fast_on_buffer(&plan, nullptr, input, input_len, writer, exit_code_out);
     return true;
 }
 
@@ -1503,8 +1254,8 @@ bool csed_fast_try_files(const csed_prog_t *prog, const csed_run_opts_t *opts,
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
             if (st.st_size == 0) {
                 did_mmap = true;
-                (void)run_fast_on_buffer(&plan, nullptr, "", 0, writer, exit_code_out, nullptr);
-            } else {
+                (void)run_fast_on_buffer(&plan, nullptr, "", 0, writer, exit_code_out);
+            } else if ((size_t)st.st_size < CSED_IO_BUF_SIZE) {
                 size_t fsize = (size_t)st.st_size;
                 void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
                 if (mapped != MAP_FAILED) {
@@ -1512,19 +1263,14 @@ bool csed_fast_try_files(const csed_prog_t *prog, const csed_run_opts_t *opts,
 #ifdef MADV_SEQUENTIAL
                     (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
 #endif
-                    bool ok;
-                    if (fsize >= CSED_PARALLEL_MIN_SIZE &&
-                        plan_is_parallel_stateless(plan.kind)) {
-                        ok = run_fast_parallel_mapped(&plan, (const char *)mapped, fsize, writer);
-                    } else {
-                        ok = run_fast_on_buffer(&plan, nullptr, (const char *)mapped, fsize, writer,
-                                                exit_code_out, nullptr);
-                    }
-                    if (!ok) {
+                    if (!run_fast_on_buffer(&plan, nullptr, (const char *)mapped, fsize, writer,
+                                            exit_code_out)) {
                         *io_err_out = true;
                     }
                     (void)munmap(mapped, fsize);
                 }
+            } else {
+                advise_sequential_fd(fd);
             }
         }
 

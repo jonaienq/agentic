@@ -304,6 +304,298 @@ static void test_fast_vs_vm_parity(void) {
     check_fast_matches_vm("parity_lit_ci_g", "s/status/ST/gi", def, log_sample, llen);
 }
 
+static void check_file_matches_stdin_and_vm(const char *name, const char *script,
+                                          csed_run_opts_t opts, const char *in_path,
+                                          const char *in_data, size_t in_len, const char *out_path) {
+    csed_prog_t prog;
+    char err[256] = {};
+    if (!csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err))) {
+        g_fail++;
+        fprintf(stderr, "FAIL [%s]: parse failed: %s\n", name, err);
+        return;
+    }
+
+    // 1. Reference via in-memory unbuffered VM
+    csed_run_opts_t vm_opts = opts;
+    vm_opts.unbuffered = true;
+    ag_buf_t exp;
+    ag_buf_init(&exp);
+    int exp_code = 0;
+    bool ok_vm = csed_exec_buffer(&prog, &vm_opts, in_data, in_len, &exp, &exp_code, err,
+                                  sizeof(err));
+    check_true(name, ok_vm);
+
+    // 2. Execute on regular file path (256 KiB streaming path)
+    int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const char *inputs[1] = {in_path};
+    int file_code = 0;
+    bool ok_file = ofd >= 0 &&
+                   csed_exec_files(&prog, &opts, inputs, 1, ofd, &file_code, err, sizeof(err));
+    if (ofd >= 0) close(ofd);
+    check_true(name, ok_file && file_code == exp_code);
+
+    ag_buf_t got_file;
+    ag_buf_init(&got_file);
+    check_true(name, ag_read_file(out_path, &got_file));
+    check_true(name, got_file.len == exp.len &&
+                         (exp.len == 0 || memcmp(got_file.data, exp.data, exp.len) == 0));
+
+    // 3. Execute via stdin pipe streaming and verify byte-for-byte parity
+    int in_pipe[2];
+    int out_pipe[2];
+    check_true(name, pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        (void)dup2(in_pipe[0], STDIN_FILENO);
+        close(in_pipe[0]);
+        int code = 0;
+        bool ok = csed_exec_files(&prog, &opts, nullptr, 0, out_pipe[1], &code, err, sizeof(err));
+        close(out_pipe[1]);
+        _exit(ok ? code : 99);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    pid_t feeder = fork();
+    if (feeder == 0) {
+        close(out_pipe[0]);
+        (void)ag_write_all_fd(in_pipe[1], in_data, in_len);
+        close(in_pipe[1]);
+        _exit(0);
+    }
+    close(in_pipe[1]);
+
+    ag_buf_t got_pipe;
+    ag_buf_init(&got_pipe);
+    check_true(name, ag_read_all_fd(out_pipe[0], &got_pipe));
+    close(out_pipe[0]);
+
+    int st1 = 0, st2 = 0;
+    (void)waitpid(pid, &st1, 0);
+    (void)waitpid(feeder, &st2, 0);
+    int pipe_code = WIFEXITED(st1) ? WEXITSTATUS(st1) : -1;
+    check_int(name, pipe_code, exp_code);
+    check_true(name, got_pipe.len == exp.len &&
+                         (exp.len == 0 || memcmp(got_pipe.data, exp.data, exp.len) == 0));
+
+    ag_buf_destroy(&got_pipe);
+    ag_buf_destroy(&got_file);
+    ag_buf_destroy(&exp);
+    csed_prog_destroy(&prog);
+}
+
+static void test_streaming_large_regular_files(void) {
+    char tmp_dir[] = "/tmp/csed_stream_XXXXXX";
+    if (mkdtemp(tmp_dir) == nullptr) {
+        g_fail++;
+        return;
+    }
+
+    char reg_path[256];
+    char nul_path[256];
+    char long_path[256];
+    char part2_path[256];
+    char empty_path[256];
+    char out_path[256];
+    char w_path[256];
+    (void)snprintf(reg_path, sizeof(reg_path), "%s/reg.txt", tmp_dir);
+    (void)snprintf(nul_path, sizeof(nul_path), "%s/nul.bin", tmp_dir);
+    (void)snprintf(long_path, sizeof(long_path), "%s/longline.txt", tmp_dir);
+    (void)snprintf(part2_path, sizeof(part2_path), "%s/part2.txt", tmp_dir);
+    (void)snprintf(empty_path, sizeof(empty_path), "%s/empty.txt", tmp_dir);
+    (void)snprintf(out_path, sizeof(out_path), "%s/out.txt", tmp_dir);
+    (void)snprintf(w_path, sizeof(w_path), "%s/w.txt", tmp_dir);
+
+    // 1. > 650 KiB regular file with lines crossing multiple 256 KiB chunks
+    ag_buf_t reg;
+    ag_buf_init(&reg);
+    for (int i = 1; i <= 18000; ++i) {
+        char line[96];
+        int n = snprintf(line, sizeof(line), "line=%05d fn item_%d status=%d abc %s\n", i, i,
+                         200 + (i % 7), (i % 50 == 0) ? "NEEDLE" : "plain");
+        (void)ag_buf_append(&reg, line, (size_t)n);
+    }
+    check_true("stream_reg_size", reg.len > 650u * 1024u);
+    int fd = open(reg_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("stream_write_reg", fd >= 0 && ag_write_all_fd(fd, reg.data, reg.len));
+    if (fd >= 0) close(fd);
+
+    struct {
+        const char *name;
+        const char *script;
+        csed_run_opts_t opts;
+    } reg_cases[] = {
+        {"stream_fast_subst_g", "s/fn /func /g", {}},
+        {"stream_fast_regex_subst", "s/status=([0-9]+)/code=\\1/g", {.extended = true}},
+        {"stream_fast_translit", "y/abc/ABC/", {}},
+        {"stream_fast_del", "/NEEDLE/d", {}},
+        {"stream_fast_range_p", "100,200p", {.quiet = true}},
+        {"stream_fast_range_d", "100,200d", {}},
+        {"stream_fast_quit", "500q 7", {}},
+        {"stream_fast_quit_silent", "500Q 9", {}},
+        {"stream_vm_dollar_d", "$d", {}},
+        {"stream_vm_dollar_p", "$p", {.quiet = true}},
+        {"stream_vm_1_5p", "1,5p;10p", {.quiet = true}},
+        {"stream_vm_N_join", "N;s/\\n/ | /", {}},
+        {"stream_vm_N_P_D", "1,2000{N;P;D}", {.quiet = true}},
+        {"stream_vm_q_code", "1000{s/fn /FUNC /;q 5}", {}},
+        {"stream_vm_Q_code", "1000{s/fn /FUNC /;Q 6}", {}},
+    };
+    for (size_t i = 0; i < sizeof(reg_cases) / sizeof(reg_cases[0]); ++i) {
+        check_file_matches_stdin_and_vm(reg_cases[i].name, reg_cases[i].script, reg_cases[i].opts,
+                                        reg_path, reg.data, reg.len, out_path);
+    }
+
+    // Verify `w` command in VM on > 650 KiB regular file
+    {
+        char wscript[320];
+        (void)snprintf(wscript, sizeof(wscript), "/NEEDLE/w %s", w_path);
+        csed_prog_t prog;
+        csed_run_opts_t opts = {};
+        char err[256] = {};
+        check_true("stream_w_parse",
+                   csed_parse_program(&prog, wscript, strlen(wscript), opts, err, sizeof(err)));
+        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const char *inputs[1] = {reg_path};
+        int code = 0;
+        bool ok = ofd >= 0 &&
+                  csed_exec_files(&prog, &opts, inputs, 1, ofd, &code, err, sizeof(err));
+        if (ofd >= 0) close(ofd);
+        check_true("stream_w_exec", ok && code == 0);
+
+        ag_buf_t got_w;
+        ag_buf_init(&got_w);
+        check_true("stream_w_read", ag_read_file(w_path, &got_w));
+        size_t nl_count = ag_simd_count_nl(got_w.data, got_w.len);
+        check_true("stream_w_lines", nl_count == 18000u / 50u);
+        ag_buf_destroy(&got_w);
+        csed_prog_destroy(&prog);
+    }
+
+    // 2. > 650 KiB NUL-delimited (-z) regular file
+    ag_buf_t nul;
+    ag_buf_init(&nul);
+    for (int i = 1; i <= 22000; ++i) {
+        char rec[96];
+        int n = snprintf(rec, sizeof(rec), "rec=%05d fn item_%d abc %s", i, i,
+                         (i % 60 == 0) ? "NEEDLE" : "plain");
+        (void)ag_buf_append(&nul, rec, (size_t)n);
+        (void)ag_buf_append_ch(&nul, '\0');
+    }
+    check_true("stream_nul_size", nul.len > 650u * 1024u);
+    fd = open(nul_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("stream_write_nul", fd >= 0 && ag_write_all_fd(fd, nul.data, nul.len));
+    if (fd >= 0) close(fd);
+
+    csed_run_opts_t zopts = {.null_data = true};
+    csed_run_opts_t zqopts = {.null_data = true, .quiet = true};
+    check_file_matches_stdin_and_vm("stream_z_subst", "s/fn /func /g", zopts, nul_path, nul.data,
+                                    nul.len, out_path);
+    check_file_matches_stdin_and_vm("stream_z_del", "/NEEDLE/d", zopts, nul_path, nul.data, nul.len,
+                                    out_path);
+    check_file_matches_stdin_and_vm("stream_z_range", "100,200p", zqopts, nul_path, nul.data,
+                                    nul.len, out_path);
+    check_file_matches_stdin_and_vm("stream_z_dollar_d", "$d", zopts, nul_path, nul.data, nul.len,
+                                    out_path);
+    check_file_matches_stdin_and_vm("stream_z_dollar_p", "$p", zqopts, nul_path, nul.data, nul.len,
+                                    out_path);
+
+    // 3. > 650 KiB regular file with a > 280 KiB single line (grow then shrink back)
+    ag_buf_t longf;
+    ag_buf_init(&longf);
+    for (int i = 1; i <= 8000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "pre=%05d fn alpha abc\n", i);
+        (void)ag_buf_append(&longf, line, (size_t)n);
+    }
+    // Single 300 KiB line containing markers at start, middle, and end
+    (void)ag_buf_append_str(&longf, "BIGLINE_START fn status=201 ");
+    for (int i = 0; i < 15000; ++i) {
+        (void)ag_buf_append_str(&longf, "0123456789abcdefghij");
+    }
+    (void)ag_buf_append_str(&longf, " fn status=404 BIGLINE_END\n");
+    for (int i = 1; i <= 9000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "post=%05d fn omega abc\n", i);
+        (void)ag_buf_append(&longf, line, (size_t)n);
+    }
+    check_true("stream_long_size", longf.len > 650u * 1024u);
+    fd = open(long_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("stream_write_long", fd >= 0 && ag_write_all_fd(fd, longf.data, longf.len));
+    if (fd >= 0) close(fd);
+
+    csed_run_opts_t def_opts = {};
+    csed_run_opts_t ere_opts = {.extended = true};
+    csed_run_opts_t q_opts = {.quiet = true};
+    check_file_matches_stdin_and_vm("stream_long_subst", "s/fn /func /g", def_opts, long_path,
+                                    longf.data, longf.len, out_path);
+    check_file_matches_stdin_and_vm("stream_long_regex_subst", "s/status=([0-9]+)/code=\\1/g",
+                                    ere_opts, long_path, longf.data, longf.len, out_path);
+    check_file_matches_stdin_and_vm("stream_long_translit", "y/abc/ABC/", def_opts, long_path,
+                                    longf.data, longf.len, out_path);
+    check_file_matches_stdin_and_vm("stream_long_del", "/BIGLINE_START/d", def_opts, long_path,
+                                    longf.data, longf.len, out_path);
+    check_file_matches_stdin_and_vm("stream_long_range", "8000,8002p", q_opts, long_path,
+                                    longf.data, longf.len, out_path);
+    check_file_matches_stdin_and_vm("stream_long_vm_dollar_d", "$d", def_opts, long_path,
+                                    longf.data, longf.len, out_path);
+    check_file_matches_stdin_and_vm("stream_long_vm_subst", "s/BIGLINE_START/HUGE/;s/fn /FN /g",
+                                    def_opts, long_path, longf.data, longf.len, out_path);
+    check_file_matches_stdin_and_vm("stream_long_vm_N", "8001{N;s/\\n/ /}", def_opts, long_path,
+                                    longf.data, longf.len, out_path);
+
+    // 4. Multi-file `$` detection across two > 300 KiB files + trailing empty file
+    ag_buf_t part2;
+    ag_buf_init(&part2);
+    for (int i = 1; i <= 10000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "part2_line_%05d\n", i);
+        (void)ag_buf_append(&part2, line, (size_t)n);
+    }
+    fd = open(part2_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("stream_write_p2", fd >= 0 && ag_write_all_fd(fd, part2.data, part2.len));
+    if (fd >= 0) close(fd);
+    fd = open(empty_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("stream_write_empty", fd >= 0);
+    if (fd >= 0) close(fd);
+
+    {
+        csed_prog_t prog;
+        csed_run_opts_t opts = {.quiet = true};
+        char err[256] = {};
+        check_true("stream_multi_parse", csed_parse_program(&prog, "$p", 2, opts, err, sizeof(err)));
+        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const char *inputs[3] = {reg_path, part2_path, empty_path};
+        int code = 0;
+        bool ok = ofd >= 0 &&
+                  csed_exec_files(&prog, &opts, inputs, 3, ofd, &code, err, sizeof(err));
+        if (ofd >= 0) close(ofd);
+        check_true("stream_multi_exec", ok && code == 0);
+        ag_buf_t got;
+        ag_buf_init(&got);
+        check_true("stream_multi_read", ag_read_file(out_path, &got));
+        const char *exp_last = "part2_line_10000\n";
+        check_eq_bytes("stream_multi_dollar", got.data, got.len, exp_last, strlen(exp_last));
+        ag_buf_destroy(&got);
+        csed_prog_destroy(&prog);
+    }
+
+    ag_buf_destroy(&part2);
+    ag_buf_destroy(&longf);
+    ag_buf_destroy(&nul);
+    ag_buf_destroy(&reg);
+    (void)unlink(reg_path);
+    (void)unlink(nul_path);
+    (void)unlink(long_path);
+    (void)unlink(part2_path);
+    (void)unlink(empty_path);
+    (void)unlink(out_path);
+    (void)unlink(w_path);
+    (void)rmdir(tmp_dir);
+}
+
 static void test_parallel_large_file(void) {
     char tmp_dir[] = "/tmp/csed_par_XXXXXX";
     if (mkdtemp(tmp_dir) == nullptr) {
@@ -678,6 +970,7 @@ int main(void) {
     test_commands();
     test_null_data();
     test_fast_vs_vm_parity();
+    test_streaming_large_regular_files();
     test_parallel_large_file();
     test_files_r_w_and_streaming();
     test_streaming_pipes();

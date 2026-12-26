@@ -138,8 +138,9 @@ typedef enum {
     CSD_FAST_CHECK,
 } csd_fast_mode_t;
 
-// High-speed single-file processor using mmap + bounded-ring multi-threaded parallel chunking
-// for large files (>= 4 MiB) when safe, falling back cleanly to serial mmap/read.
+// High-speed single-file processor using bounded 256 KiB streaming for large (>= 256 KiB)
+// line-safe inputs (O(1) RSS for stdout, lazy-open atomic in-place, and check modes),
+// falling back cleanly to mmap/read for small files or cross-line/across patterns.
 [[nodiscard]] bool csd_process_file_fast(const csd_engine_t *eng,
                                          const char *path,
                                          csd_fast_mode_t mode,

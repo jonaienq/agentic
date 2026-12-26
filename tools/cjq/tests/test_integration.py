@@ -835,6 +835,124 @@ def suite_stream(binary, tmp):
     assert rc == 0 and got == b'[["a",0],1]\n[["a",1],2]\n[["a",1]]\n[["a"]]\n', f"pipe stream: rc={rc} got={got!r}"
     checks += 1
 
+    # > 600 KiB single JSON document with > 280 KiB string spanning multiple 256 KiB chunks,
+    # escapes/surrogates near chunk boundaries, and regular-file vs stdin byte-for-byte parity.
+    giant_str_raw = (
+        ("a" * 60000)
+        + "\\uD83D\\uDE00\\n\\\"\\\\"
+        + ("b" * 195000)
+        + "\\uD83D\\uDE00\\t\\r"
+        + ("c" * 35000)
+    )
+    assert len(giant_str_raw) > 280 * 1024
+    big_items = [
+        '{"id":0,"giant":"' + giant_str_raw + '","ok":true,"n":-1.25E-10,"z":-0}',
+    ]
+    for idx in range(1, 5200):
+        big_items.append(
+            f'{{"id":{idx},"k_{idx:05d}":"val_{idx:05d}\\n\\u0041","score":{idx}.{(idx * 37) % 1000:03d},"arr":[{idx},null,false]}}'
+        )
+    big_json_bytes = ("[" + ",".join(big_items) + "]\n").encode("utf-8")
+    assert len(big_json_bytes) > 600 * 1024
+    big_json_path = d / "big_single.json"
+    big_json_path.write_bytes(big_json_bytes)
+
+    for tag, flt_args in [
+        ("big_single_dot", ["-c", "--stream", "."]),
+        ("big_single_leaves", ["-c", "--stream", "select(length==2) | .[1]"]),
+    ]:
+        p_file = subprocess.run(
+            [binary, *flt_args, str(big_json_path)],
+            capture_output=True,
+            timeout=30,
+        )
+        p_stdin = subprocess.run(
+            [binary, *flt_args],
+            input=big_json_bytes,
+            capture_output=True,
+            timeout=30,
+        )
+        assert p_file.returncode == 0 and p_file.stderr == b"", f"{tag} file: rc={p_file.returncode} err={p_file.stderr!r}"
+        assert p_stdin.returncode == 0 and p_stdin.stderr == b"", f"{tag} stdin: rc={p_stdin.returncode} err={p_stdin.stderr!r}"
+        assert p_file.stdout == p_stdin.stdout, f"{tag}: regular file vs stdin mismatch"
+        if JQ:
+            p_jq = subprocess.run(
+                [JQ, *flt_args, str(big_json_path)],
+                capture_output=True,
+                timeout=30,
+            )
+            assert p_jq.returncode == 0 and p_file.stdout == p_jq.stdout, f"{tag}: cjq vs jq mismatch"
+        checks += 1
+
+    # > 600 KiB JSONL / multi-doc regular file (with UTF-8 BOM + > 280 KiB string + concatenated docs)
+    jsonl_lines = [
+        '{"seq":0,"payload":"' + giant_str_raw + '","long_' + ("x" * 60) + '":1234567890123456789}\n',
+    ]
+    for idx in range(1, 5500):
+        sep = "" if (idx % 17 == 0) else "\n"
+        jsonl_lines.append(
+            f'{{"seq":{idx},"msg":"line_{idx:05d}\\t\\uD83D\\uDE00","val":-{idx}.{(idx * 13) % 100:02d},"e":{{}}}}{sep}'
+        )
+    big_jsonl_bytes = b"\xef\xbb\xbf" + "".join(jsonl_lines).encode("utf-8")
+    assert len(big_jsonl_bytes) > 600 * 1024
+    big_jsonl_path = d / "big_multi.jsonl"
+    big_jsonl_path.write_bytes(big_jsonl_bytes)
+
+    for tag, flt_args in [
+        ("big_jsonl_dot", ["-c", "--stream", "."]),
+        ("big_jsonl_leaves", ["-c", "--stream", "select(length==2) | .[1]"]),
+        ("big_jsonl_raw", ["-r", "--stream", 'select(length==2 and (.[1] | type) == "string") | .[1]']),
+    ]:
+        p_file = subprocess.run(
+            [binary, *flt_args, str(big_jsonl_path)],
+            capture_output=True,
+            timeout=30,
+        )
+        p_stdin = subprocess.run(
+            [binary, *flt_args],
+            input=big_jsonl_bytes,
+            capture_output=True,
+            timeout=30,
+        )
+        assert p_file.returncode == 0 and p_file.stderr == b"", f"{tag} file: rc={p_file.returncode} err={p_file.stderr!r}"
+        assert p_stdin.returncode == 0 and p_stdin.stderr == b"", f"{tag} stdin: rc={p_stdin.returncode} err={p_stdin.stderr!r}"
+        assert p_file.stdout == p_stdin.stdout, f"{tag}: regular file vs stdin mismatch"
+        if JQ:
+            p_jq = subprocess.run(
+                [JQ, *flt_args, str(big_jsonl_path)],
+                capture_output=True,
+                timeout=30,
+            )
+            assert p_jq.returncode == 0 and p_file.stdout == p_jq.stdout, f"{tag}: cjq vs jq mismatch"
+        checks += 1
+
+    # Regular-file edge cases: empty, BOM-only, invalid JSON past 256 KiB boundary, -n / -s
+    empty_path = d / "empty.json"
+    empty_path.write_bytes(b"")
+    rc, out, err = run_cmd(binary, ["-c", "--stream", ".", str(empty_path)])
+    assert rc == 0 and out == "" and err == "", f"empty reg stream: rc={rc} out={out!r} err={err!r}"
+    rc, out, err = run_cmd(binary, ["-ce", "--stream", ".", str(empty_path)])
+    assert rc == 4 and out == "" and err == "", f"empty reg stream -e: rc={rc}"
+    checks += 2
+
+    bom_only_path = d / "bom_only.json"
+    bom_only_path.write_bytes(b"\xef\xbb\xbf")
+    rc, out, err = run_cmd(binary, ["-c", "--stream", ".", str(bom_only_path)])
+    assert rc == 0 and out == "" and err == "", f"bom-only reg stream: rc={rc} out={out!r} err={err!r}"
+    checks += 1
+
+    bad_big_path = d / "bad_after_256k.jsonl"
+    bad_big_path.write_bytes((('{"ok":1}\n' * 30000) + '{"broken": nope}\n').encode("utf-8"))
+    rc, out, err = run_cmd(binary, ["-c", "--stream", "select(length==2) | .[1]", str(bad_big_path)])
+    assert rc == 5 and out == ("1\n" * 30000) and "parse error" in err, (
+        f"bad after 256k: rc={rc} lines={out.count(chr(10))} err={err!r}"
+    )
+    checks += 1
+
+    rc, out, err = run_cmd(binary, ["-cn", "--stream", ".", str(big_jsonl_path)])
+    assert rc == 0 and out == "null\n" and err == "", f"-n --stream reg: rc={rc} out={out!r}"
+    checks += 1
+
     return f"{checks} --stream parity checks"
 
 

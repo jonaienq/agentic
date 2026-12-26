@@ -197,6 +197,27 @@ typedef struct {
 
 #define CSED_IO_BUF_SIZE (256u * 1024u)
 
+static inline void csed_buf_shrink(ag_buf_t *b, size_t target_cap) {
+    if (b->cap <= target_cap) {
+        return;
+    }
+    size_t need = 0;
+    if (ckd_add(&need, b->len, (size_t)1) || need > target_cap) {
+        return;
+    }
+    char *nb = (char *)malloc(target_cap);
+    if (nb == nullptr) {
+        return;
+    }
+    if (b->len > 0) {
+        memcpy(nb, b->data, b->len);
+    }
+    nb[b->len] = '\0';
+    free(b->data);
+    b->data = nb;
+    b->cap = target_cap;
+}
+
 typedef struct {
     int fd;
     bool unbuffered;

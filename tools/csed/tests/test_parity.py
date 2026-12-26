@@ -267,6 +267,106 @@ def main():
                 g_rc, g_out, _ = run_cmd([gsed_bin] + pargs + [big_path])
                 check(f"{pname}:diff_gsed", g_rc == 0 and g_out == out, f"len={len(out)} vs gsed={len(g_out)}")
 
+        # 15. > 600 KiB regular files: streaming 256 KiB chunks parity vs stdin streaming and GNU sed
+        reg600_path = os.path.join(td, "reg600.txt")
+        reg600_bytes = "".join(
+            f"line={i:05d} fn item_{i} status={200 + (i % 7)} abc {'NEEDLE' if i % 50 == 0 else 'plain'}\n"
+            for i in range(1, 18001)
+        ).encode("utf-8")
+        assert len(reg600_bytes) > 650 * 1024
+        with open(reg600_path, "wb") as f:
+            f.write(reg600_bytes)
+
+        def check_file_vs_stdin_and_gsed(cname, cargs, fpath, fbytes, exp_rc=0):
+            rc_f, out_f, err_f = run_cmd([csed_bin] + cargs + [fpath])
+            rc_s, out_s, err_s = run_cmd([csed_bin] + cargs, stdin_bytes=fbytes)
+            check(
+                f"{cname}:file_vs_stdin",
+                rc_f == exp_rc and rc_s == exp_rc and out_f == out_s,
+                f"file=({rc_f}, len={len(out_f)}, err={err_f!r}) vs stdin=({rc_s}, len={len(out_s)}, err={err_s!r})",
+            )
+            if gsed_bin:
+                g_rc, g_out, g_err = run_cmd([gsed_bin] + cargs + [fpath])
+                check(
+                    f"{cname}:diff_gsed",
+                    g_rc == rc_f and g_out == out_f,
+                    f"csed=({rc_f}, len={len(out_f)}) vs gsed=({g_rc}, len={len(g_out)}, gerr={g_err!r})",
+                )
+
+        stream_cases = [
+            ("reg600_subst_g", ["s/fn /func /g"], 0),
+            ("reg600_re_subst_g", ["-E", r"s/status=([0-9]+)/code=\1/g"], 0),
+            ("reg600_translit", ["y/abc/ABC/"], 0),
+            ("reg600_del", ["/NEEDLE/d"], 0),
+            ("reg600_range_p", ["-n", "100,200p"], 0),
+            ("reg600_vm_dollar_d", ["$d"], 0),
+            ("reg600_vm_1_5p", ["-n", "1,5p;10p"], 0),
+            ("reg600_vm_N", ["N;s/\\n/ /"], 0),
+            ("reg600_vm_q", ["1000{s/fn /FUNC /;q 5}"], 5),
+            ("reg600_vm_Q", ["1000Q 6"], 6),
+            ("reg600_vm_NPD", ["-n", "1,500{N;P;D}"], 0),
+        ]
+        for cname, cargs, crc in stream_cases:
+            check_file_vs_stdin_and_gsed(cname, cargs, reg600_path, reg600_bytes, exp_rc=crc)
+
+        # -z NUL-delimited > 650 KiB regular file
+        nul600_path = os.path.join(td, "nul600.bin")
+        nul600_bytes = b"".join(
+            f"rec={i:05d} fn item_{i} abc {'NEEDLE' if i % 60 == 0 else 'plain'}\0".encode("utf-8")
+            for i in range(1, 22001)
+        )
+        assert len(nul600_bytes) > 650 * 1024
+        with open(nul600_path, "wb") as f:
+            f.write(nul600_bytes)
+
+        for cname, cargs in [
+            ("nul600_subst_g", ["-z", "s/fn /func /g"]),
+            ("nul600_del", ["-z", "/NEEDLE/d"]),
+            ("nul600_range_p", ["-z", "-n", "100,200p"]),
+            ("nul600_dollar_d", ["-z", "$d"]),
+        ]:
+            check_file_vs_stdin_and_gsed(cname, cargs, nul600_path, nul600_bytes)
+
+        # > 280 KiB single line inside a > 650 KiB regular file (grow then shrink back)
+        long600_path = os.path.join(td, "long600.txt")
+        long600_bytes = (
+            "".join(f"pre={i:05d} fn alpha abc\n" for i in range(1, 8001))
+            + "BIGLINE_START fn status=201 "
+            + ("0123456789abcdefghij" * 15000)
+            + " fn status=404 BIGLINE_END\n"
+            + "".join(f"post={i:05d} fn omega abc\n" for i in range(1, 9001))
+        ).encode("utf-8")
+        assert len(long600_bytes) > 650 * 1024
+        with open(long600_path, "wb") as f:
+            f.write(long600_bytes)
+
+        for cname, cargs in [
+            ("long600_subst_g", ["s/fn /func /g"]),
+            ("long600_re_subst", ["-E", r"s/status=([0-9]+)/code=\1/g"]),
+            ("long600_translit", ["y/abc/ABC/"]),
+            ("long600_del", ["/BIGLINE_START/d"]),
+            ("long600_range_p", ["-n", "8000,8002p"]),
+            ("long600_vm_dollar_d", ["$d"]),
+            ("long600_vm_subst", ["s/BIGLINE_START/HUGE/;s/fn /FN /g"]),
+        ]:
+            check_file_vs_stdin_and_gsed(cname, cargs, long600_path, long600_bytes)
+
+        # -i in-place on > 650 KiB regular file (fast path + general VM)
+        ip_big = os.path.join(td, "ip_big.txt")
+        with open(ip_big, "wb") as f:
+            f.write(reg600_bytes)
+        rc, out, err = run_cmd([csed_bin, "-i", "s/fn /func /g", ip_big])
+        with open(ip_big, "rb") as f:
+            got_ip = f.read()
+        exp_ip = reg600_bytes.replace(b"fn ", b"func ")
+        check("reg600_inplace_fast", rc == 0 and out == b"" and got_ip == exp_ip, f"rc={rc} err={err!r}")
+
+        rc, out, err = run_cmd([csed_bin, "-i", "$d", ip_big])
+        with open(ip_big, "rb") as f:
+            got_ip2 = f.read()
+        exp_ip2 = b"".join(exp_ip.splitlines(True)[:-1])
+        check("reg600_inplace_vm_dollar_d", rc == 0 and out == b"" and got_ip2 == exp_ip2, f"rc={rc} err={err!r}")
+
     gsed_note = f" (diff vs {gsed_bin})" if gsed_bin else " (standalone)"
     print(f"csed_parity_tests{gsed_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

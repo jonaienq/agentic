@@ -311,6 +311,111 @@ def run_large_parallel_stitch_tests(r: Runner) -> None:
             rf = r._run(r.cuniq, [*flags, p_same], None)
             r.check(rf.returncode == 0 and rf.stdout == exp, f"parallel_all_same_{label}", f"got={rf.stdout[:80]!r}")
 
+        # 3. >650 KiB regular file (256 KiB chunked streaming) with runs spanning 256 KiB
+        #    and 512 KiB boundaries + >280 KiB single line duplicated across boundaries
+        p_chunked = os.path.join(d, "chunked_700k.txt")
+        cparts: list[bytes] = []
+        for i in range(6500):
+            g = i // 2
+            cparts.append(f"f{g % 5} key_{g:05d} payload_chunk_boundary\n".encode())
+            if i % 9 == 0:
+                cparts.append(f"F{g % 5} KEY_{g:05d} PAYLOAD_CHUNK_BOUNDARY\n".encode())
+        cparts.extend([b"f1 straddle_256k_boundary_run_line\n"] * 200)
+        giant_290k = b"f2 " + (b"Q" * (290 * 1024)) + b"X"
+        cparts.append(giant_290k + b"\n")
+        cparts.append(giant_290k + b"\n")
+        cparts.append(giant_290k[:-1] + b"x\n")
+        cparts.append(b"f9 tail_without_newline")
+        raw_chunked = b"".join(cparts)
+        assert 600 * 1024 < len(raw_chunked) < 4 * 1024 * 1024
+        with open(p_chunked, "wb") as f:
+            f.write(raw_chunked)
+
+        for flags in [
+            [],
+            ["-c"],
+            ["-d"],
+            ["-u"],
+            ["-D"],
+            ["--all-repeated=prepend"],
+            ["--all-repeated=separate"],
+            ["-D", "-u"],
+            ["-i", "-c"],
+            ["-f", "1", "-c"],
+            ["-s", "3", "-w", "10", "-c"],
+        ]:
+            label = " ".join(flags) if flags else "default"
+            rf = r._run(r.cuniq, [*flags, p_chunked], None)
+            rp = r._run(r.cuniq, flags, raw_chunked)
+            r.check(
+                rf.returncode == 0 and rp.returncode == 0 and rf.stdout == rp.stdout,
+                f"chunked_700k_{label} [file vs pipe]",
+                f"rc={rf.returncode}/{rp.returncode} len={len(rf.stdout)}/{len(rp.stdout)}",
+            )
+            if r.guniq is not None:
+                rg = r._run(r.guniq, [*flags, p_chunked], None)
+                r.diff_checks += 1
+                r.check(
+                    rg.returncode == 0 and rf.stdout == rg.stdout,
+                    f"chunked_700k_{label} [vs guniq]",
+                    f"len={len(rf.stdout)}/{len(rg.stdout)}",
+                )
+
+        # 4. >650 KiB and >4.5 MiB NUL-delimited (-z) files spanning 256 KiB boundaries
+        p_z700 = os.path.join(d, "zero_700k.bin")
+        zraw = b"".join(
+            f"rec_{i // 3:05d}\nmulti_line_{i // 3:05d}\x00".encode() for i in range(30000)
+        )
+        assert len(zraw) > 650 * 1024
+        with open(p_z700, "wb") as f:
+            f.write(zraw)
+
+        for flags in [["-z"], ["-z", "-c"], ["-z", "-d"], ["-z", "-u"], ["-z", "--all-repeated=separate"]]:
+            label = " ".join(flags)
+            rf = r._run(r.cuniq, [*flags, p_z700], None)
+            rp = r._run(r.cuniq, flags, zraw)
+            r.check(
+                rf.returncode == 0 and rp.returncode == 0 and rf.stdout == rp.stdout,
+                f"zero_700k_{label} [file vs pipe]",
+                f"len={len(rf.stdout)}/{len(rp.stdout)}",
+            )
+            if r.guniq is not None:
+                rg = r._run(r.guniq, [*flags, p_z700], None)
+                r.diff_checks += 1
+                r.check(
+                    rg.returncode == 0 and rf.stdout == rg.stdout,
+                    f"zero_700k_{label} [vs guniq]",
+                    f"len={len(rf.stdout)}/{len(rg.stdout)}",
+                )
+
+        # 5. >4.5 MiB parallel pread() file with >560 KiB giant lines (empty intermediate slices)
+        p_giant_par = os.path.join(d, "giant_parallel_5m.txt")
+        g1 = b"A" + (b"M" * (560 * 1024)) + b"1\n"
+        g2 = b"A" + (b"M" * (560 * 1024)) + b"2\n"
+        short_block = b"".join(f"mid_{i // 2:04d}\n".encode() for i in range(4000))
+        raw_gp = (g1 * 3) + short_block + (g2 * 6)[:-1]
+        assert len(raw_gp) > 4 * 1024 * 1024
+        with open(p_giant_par, "wb") as f:
+            f.write(raw_gp)
+
+        for flags in [[], ["-c"], ["-d"], ["-u"], ["--all-repeated=separate"]]:
+            label = " ".join(flags) if flags else "default"
+            rf = r._run(r.cuniq, [*flags, p_giant_par], None)
+            rp = r._run(r.cuniq, flags, raw_gp)
+            r.check(
+                rf.returncode == 0 and rp.returncode == 0 and rf.stdout == rp.stdout,
+                f"parallel_giant_5m_{label} [file vs pipe]",
+                f"len={len(rf.stdout)}/{len(rp.stdout)}",
+            )
+            if r.guniq is not None:
+                rg = r._run(r.guniq, [*flags, p_giant_par], None)
+                r.diff_checks += 1
+                r.check(
+                    rg.returncode == 0 and rf.stdout == rg.stdout,
+                    f"parallel_giant_5m_{label} [vs guniq]",
+                    f"len={len(rf.stdout)}/{len(rg.stdout)}",
+                )
+
 
 def run_unsorted_and_top_tests(r: Runner) -> None:
     """Test agentic -U/--unsorted (SwissTable) and --top N extensions."""

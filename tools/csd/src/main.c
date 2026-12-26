@@ -807,21 +807,36 @@ int main(int argc, char **argv) {
         return had_collect_err ? 2 : 0;
     }
 
-    // Fast single-file path: mmap + bounded-ring multi-threaded parallel chunking for >= 4 MiB!
-    if (files.len == 1 && opts.out_mode != CSD_OUT_PREVIEW) {
-        csd_fast_mode_t fmode = CSD_FAST_IN_PLACE;
-        bool skip_bin = true;
-        if (opts.out_mode == CSD_OUT_STDOUT) {
-            fmode = CSD_FAST_STDOUT;
-            skip_bin = false;
-        } else if (opts.out_mode == CSD_OUT_CHECK) {
-            fmode = CSD_FAST_CHECK;
-            skip_bin = true;
+    // Bounded streaming stdout path (single or multi-file): emit directly in order with O(1) RSS
+    if (opts.out_mode == CSD_OUT_STDOUT) {
+        bool had_err = had_collect_err;
+        for (size_t i = 0; i < files.len; ++i) {
+            size_t count = 0;
+            bool skipped_bin = false;
+            err_buf[0] = '\0';
+            bool ok = csd_process_file_fast(&eng, files.items[i], CSD_FAST_STDOUT, false,
+                                            STDOUT_FILENO, opts.threads, &count, &skipped_bin,
+                                            err_buf, sizeof(err_buf));
+            if (!ok) {
+                fprintf(stderr, "csd: %s\n",
+                        err_buf[0] != '\0' ? err_buf : "file processing failed");
+                had_err = true;
+            }
         }
+        path_vec_destroy(&files);
+        csd_engine_destroy(&eng);
+        return had_err ? 2 : 0;
+    }
+
+    // Fast single-file path: bounded 256 KiB streaming for >= 256 KiB line-safe patterns,
+    // falling back cleanly to serial/parallel mmap for small or multiline/across inputs.
+    if (files.len == 1 && opts.out_mode != CSD_OUT_PREVIEW) {
+        csd_fast_mode_t fmode =
+            opts.out_mode == CSD_OUT_CHECK ? CSD_FAST_CHECK : CSD_FAST_IN_PLACE;
         size_t count = 0;
         bool skipped_bin = false;
         err_buf[0] = '\0';
-        bool ok = csd_process_file_fast(&eng, files.items[0], fmode, skip_bin, STDOUT_FILENO,
+        bool ok = csd_process_file_fast(&eng, files.items[0], fmode, true, STDOUT_FILENO,
                                         opts.threads, &count, &skipped_bin, err_buf,
                                         sizeof(err_buf));
         if (!ok) {

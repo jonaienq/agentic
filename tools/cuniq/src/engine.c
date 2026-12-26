@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +17,23 @@
 
 #define CUNIQ_IO_BUF_SIZE (256u * 1024u)
 static constexpr size_t CUNIQ_MT_THRESHOLD = 4u * 1024u * 1024u;
-static constexpr size_t CUNIQ_MIN_CHUNK_SIZE = 1u * 1024u * 1024u;
-static constexpr size_t CUNIQ_ZC_SPAN_MIN = 64u * 1024u;
-static constexpr uint32_t CUNIQ_MAX_AUTO_THREADS = 12u;
+static constexpr size_t CUNIQ_WAVE_SLICE_SIZE = 256u * 1024u;
+static constexpr size_t CUNIQ_WAVE_OVERLAP = 4096u;
+static constexpr size_t CUNIQ_ZC_SPAN_MIN = 32u * 1024u;
+static constexpr uint32_t CUNIQ_MAX_RING_WORKERS = 4u;
+static constexpr size_t CUNIQ_RING_SLOTS = 8u;
+static constexpr size_t CUNIQ_RING_MASK = CUNIQ_RING_SLOTS - 1u;
+static constexpr size_t CUNIQ_WAVE_SHRINK_LIMIT = 1024u * 1024u;
+
+AG_INLINE void cuniq_cpu_pause(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#else
+    (void)0;
+#endif
+}
 
 static const char k_digits200[201] =
     "0001020304050607080910111213141516171819"
@@ -221,6 +236,30 @@ AG_INLINE bool fast_bytes_eq(const char *a, const char *b, size_t len) {
     return memcmp(a, b, len) == 0;
 }
 
+AG_INLINE uint8_t ascii_lo_u8(uint8_t c) {
+    return (uint8_t)(c + ((uint8_t)((uint8_t)(c - (uint8_t)'A') <= 25u) << 5));
+}
+
+AG_INLINE bool fast_icase_eq(const char *a, const char *b, size_t len) {
+    if (len == 0u) {
+        return true;
+    }
+    uint8_t la = (uint8_t)a[len - 1u];
+    uint8_t lb = (uint8_t)b[len - 1u];
+    if (la != lb && ascii_lo_u8(la) != ascii_lo_u8(lb)) {
+        return false;
+    }
+    if (len == 1u) {
+        return true;
+    }
+    uint8_t fa = (uint8_t)a[0];
+    uint8_t fb = (uint8_t)b[0];
+    if (fa != fb && ascii_lo_u8(fa) != ascii_lo_u8(fb)) {
+        return false;
+    }
+    return cuniq_eq_icase(a, b, len);
+}
+
 AG_INLINE bool keys_equal(const char *a, size_t alen, const char *b, size_t blen,
                           bool ignore_case) {
     if (alen != blen) {
@@ -229,134 +268,11 @@ AG_INLINE bool keys_equal(const char *a, size_t alen, const char *b, size_t blen
     if (alen == 0u) {
         return true;
     }
-    return ignore_case ? cuniq_eq_icase(a, b, alen) : fast_bytes_eq(a, b, alen);
-}
-
-// Fast mmap adjacent path: full-line key, case-sensitive, no -D.
-// Eliminates double-memcmp on same-length non-duplicates and uses zero-copy span emission for plain dedup.
-static bool run_adjacent_mmap_fast(const cuniq_cfg_t *cfg, const char *data, size_t size,
-                                   cuniq_out_t *out) {
-    uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
-    bool show_count = cfg->count;
-    bool plain_dedup = (!cfg->count && !cfg->repeated && !cfg->unique);
-    const char *p = data;
-    const char *end = data + size;
-
-    const char *nl = cuniq_find_delim(p, end, delim);
-    const char *prev = p;
-    size_t prev_len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
-    uint64_t count = 1u;
-    p = (nl != nullptr) ? (nl + 1) : end;
-
-    const char *span_start = nullptr;
-    const char *span_end = nullptr;
-
-    while (p < end) {
-        if (AG_LIKELY((size_t)(end - p) > prev_len)) {
-            if ((uint8_t)p[prev_len] == delim) {
-                if (fast_bytes_eq(p, prev, prev_len)) {
-                    count++;
-                    p += prev_len + 1u;
-                    continue;
-                }
-                // Guaranteed != prev: search bounded [p, p + prev_len) for an earlier delim
-                nl = cuniq_find_delim(p, p + prev_len, delim);
-                if (nl == nullptr) {
-                    nl = p + prev_len;
-                }
-            } else {
-                // p[prev_len] != delim and (end - p) > prev_len => guaranteed len != prev_len
-                nl = cuniq_find_delim(p, end, delim);
-            }
-            size_t len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
-            if (plain_dedup) {
-                if (count == 1u) {
-                    if (span_end == prev) {
-                        span_end = prev + prev_len + 1u;
-                    } else {
-                        if (span_start != nullptr &&
-                            !out_write_bytes(out, span_start, (size_t)(span_end - span_start))) {
-                            return false;
-                        }
-                        span_start = prev;
-                        span_end = prev + prev_len + 1u;
-                    }
-                } else {
-                    if (span_end == prev) {
-                        span_end = prev + prev_len + 1u;
-                    } else {
-                        if (span_start != nullptr &&
-                            !out_write_bytes(out, span_start, (size_t)(span_end - span_start))) {
-                            return false;
-                        }
-                        span_start = prev;
-                        span_end = prev + prev_len + 1u;
-                    }
-                    if (!out_write_bytes(out, span_start, (size_t)(span_end - span_start))) {
-                        return false;
-                    }
-                    span_start = nullptr;
-                    span_end = nullptr;
-                }
-            } else if (should_emit_group(cfg, count)) {
-                if (!out_emit_line(out, prev, prev_len, delim, show_count, count)) {
-                    return false;
-                }
-            }
-            prev = p;
-            prev_len = len;
-            count = 1u;
-            p = (nl != nullptr) ? (nl + 1) : end;
-            continue;
-        }
-
-        // EOF tail: remaining bytes <= prev_len
-        nl = cuniq_find_delim(p, end, delim);
-        size_t len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
-        if (len == prev_len && fast_bytes_eq(p, prev, len)) {
-            count++;
-        } else {
-            if (plain_dedup) {
-                if (span_start != nullptr) {
-                    if (!out_write_bytes(out, span_start, (size_t)(span_end - span_start))) {
-                        return false;
-                    }
-                    span_start = nullptr;
-                    span_end = nullptr;
-                }
-                if (!out_emit_line(out, prev, prev_len, delim, false, 0u)) {
-                    return false;
-                }
-            } else if (should_emit_group(cfg, count)) {
-                if (!out_emit_line(out, prev, prev_len, delim, show_count, count)) {
-                    return false;
-                }
-            }
-            prev = p;
-            prev_len = len;
-            count = 1u;
-        }
-        p = (nl != nullptr) ? (nl + 1) : end;
-    }
-
-    if (plain_dedup) {
-        if (span_start != nullptr &&
-            !out_write_bytes(out, span_start, (size_t)(span_end - span_start))) {
-            return false;
-        }
-        if (!out_emit_line(out, prev, prev_len, delim, false, 0u)) {
-            return false;
-        }
-    } else if (should_emit_group(cfg, count)) {
-        if (!out_emit_line(out, prev, prev_len, delim, show_count, count)) {
-            return false;
-        }
-    }
-    return true;
+    return ignore_case ? fast_icase_eq(a, b, alen) : fast_bytes_eq(a, b, alen);
 }
 
 // ---------------------------------------------------------------------------
-// Parallel multi-threaded single-file chunked dedup with exact O(T) stitching
+// Bounded-memory wave-parallel pread() adjacent dedup with O(1) line carry
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -366,14 +282,26 @@ typedef struct {
 } cuniq_zc_span_t;
 
 typedef struct {
+    alignas(AG_CACHE_LINE) _Atomic size_t ready_idx;
+    alignas(AG_CACHE_LINE) _Atomic size_t free_idx;
     alignas(AG_CACHE_LINE) const cuniq_cfg_t *cfg;
+    int fd;
+    size_t fsize;
+    size_t raw_start;
+    size_t raw_end;
+    uint8_t delim;
+
+    // Reusable per-worker read buffer (~256 KiB, grows only for lines > 256 KiB)
+    char *in_buf;
+    size_t in_cap;
     const char *base;
     size_t len;
-    uint8_t delim;
 
     bool empty;
     bool single_group;
     bool oom;
+    bool io_err;
+    int err_no;
 
     // First group
     const char *first_line;
@@ -383,7 +311,7 @@ typedef struct {
     uint64_t first_count;
     const char *first_end;
 
-    // Middle groups (100% self-contained)
+    // Middle groups (100% self-contained within this 256 KiB slice)
     ag_buf_t mid_buf;
     cuniq_zc_span_t *mid_spans;
     size_t mid_span_len;
@@ -405,8 +333,8 @@ static uint32_t cuniq_detect_threads(void) {
     if (n <= 1) {
         return 1u;
     }
-    if ((uint64_t)n > (uint64_t)CUNIQ_MAX_AUTO_THREADS) {
-        return CUNIQ_MAX_AUTO_THREADS;
+    if ((uint64_t)n > (uint64_t)CUNIQ_MAX_RING_WORKERS) {
+        return CUNIQ_MAX_RING_WORKERS;
     }
     return (uint32_t)n;
 }
@@ -681,12 +609,43 @@ static void chunk_worker_general(cuniq_chunk_t *c) {
     bool in_first = true;
 
     while (p < end) {
-        if (fast_key && !all_dup && (size_t)(end - p) > prev_len &&
-            (uint8_t)p[prev_len] == delim &&
-            (prev_len == 0u ||
-             (icase ? cuniq_eq_icase(p, prev, prev_len) : fast_bytes_eq(p, prev, prev_len)))) {
-            count++;
-            p += prev_len + 1u;
+        if (fast_key && !all_dup && (size_t)(end - p) > prev_len) {
+            if ((uint8_t)p[prev_len] == delim) {
+                if (prev_len == 0u ||
+                    (icase ? fast_icase_eq(p, prev, prev_len) : fast_bytes_eq(p, prev, prev_len))) {
+                    count++;
+                    p += prev_len + 1u;
+                    continue;
+                }
+                nl = cuniq_find_delim(p, p + prev_len, delim);
+                if (nl == nullptr) {
+                    nl = p + prev_len;
+                }
+            } else {
+                nl = cuniq_find_delim(p, end, delim);
+            }
+            size_t len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
+            if (in_first) {
+                c->first_line = prev;
+                c->first_len = prev_len;
+                c->first_key = prev_key;
+                c->first_klen = prev_klen;
+                c->first_count = count;
+                c->first_end = p;
+                in_first = false;
+            } else if (should_emit_group(cfg, count)) {
+                if (!buf_emit_line(&c->mid_buf, prev, prev_len, delim, show_count, count)) {
+                    c->oom = true;
+                    return;
+                }
+            }
+            group_start = p;
+            prev = p;
+            prev_len = len;
+            prev_key = p;
+            prev_klen = len;
+            count = 1u;
+            p = (nl != nullptr) ? (nl + 1) : end;
             continue;
         }
 
@@ -762,11 +721,158 @@ static void chunk_worker_general(cuniq_chunk_t *c) {
     }
 }
 
-static void *chunk_worker_entry(void *arg) {
-    cuniq_chunk_t *c = (cuniq_chunk_t *)arg;
-    if (c->empty) {
-        return nullptr;
+static bool pread_exact(int fd, char *buf, size_t len, off_t off, size_t *got_out, int *err_out) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = 0;
+        do {
+            n = pread(fd, buf + got, len - got, off + (off_t)got);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            *err_out = errno;
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
     }
+    *got_out = got;
+    return true;
+}
+
+static void chunk_worker_pread(cuniq_chunk_t *c) {
+    c->single_group = false;
+    c->oom = false;
+    c->io_err = false;
+    c->err_no = 0;
+    c->mid_buf.len = 0;
+    c->mid_span_len = 0;
+    c->mid_has_dup_group = false;
+
+    if (c->empty || c->raw_start >= c->raw_end) {
+        c->empty = true;
+        return;
+    }
+
+    size_t read_from = (c->raw_start > 0u) ? (c->raw_start - 1u) : 0u;
+    size_t extra = 0u;
+    if (c->raw_end < c->fsize) {
+        size_t rem_file = c->fsize - c->raw_end;
+        extra = (rem_file < CUNIQ_WAVE_OVERLAP) ? rem_file : CUNIQ_WAVE_OVERLAP;
+    }
+    size_t init_want = (c->raw_end - read_from) + extra;
+
+    if (c->in_cap < init_want) {
+        size_t min_cap = CUNIQ_WAVE_SLICE_SIZE + CUNIQ_WAVE_OVERLAP + 1u;
+        size_t ncap = (init_want < min_cap) ? min_cap : init_want;
+        free(c->in_buf);
+        c->in_buf = (char *)malloc(ncap);
+        if (c->in_buf == nullptr) {
+            c->in_cap = 0;
+            c->oom = true;
+            return;
+        }
+        c->in_cap = ncap;
+    }
+
+    size_t got = 0;
+    if (!pread_exact(c->fd, c->in_buf, init_want, (off_t)read_from, &got, &c->err_no)) {
+        c->io_err = true;
+        return;
+    }
+    if (got == 0u) {
+        c->empty = true;
+        return;
+    }
+
+    // 1. Line-aligned start: boundary(raw_start) - read_from.
+    //    For raw_start > 0, this slice is non-empty iff a delim exists in
+    //    file[raw_start - 1 .. raw_end - 2], i.e. in_buf[0 .. raw_end - raw_start).
+    size_t start_off = 0u;
+    if (c->raw_start > 0u) {
+        size_t scan_lim = c->raw_end - c->raw_start;
+        if (scan_lim > got) {
+            scan_lim = got;
+        }
+        const char *nl = cuniq_find_delim(c->in_buf, c->in_buf + scan_lim, c->delim);
+        if (nl == nullptr) {
+            c->empty = true;
+            return;
+        }
+        start_off = (size_t)(nl - c->in_buf) + 1u;
+    }
+
+    // 2. Line-aligned end: boundary(raw_end) - read_from.
+    size_t end_off = got;
+    if (c->raw_end < c->fsize) {
+        size_t tail_probe = (c->raw_end - 1u) - read_from;
+        if (tail_probe < got) {
+            const char *nl = cuniq_find_delim(c->in_buf + tail_probe, c->in_buf + got, c->delim);
+            if (nl != nullptr) {
+                end_off = (size_t)(nl - c->in_buf) + 1u;
+            } else {
+                // Rare: line crossing raw_end exceeds CUNIQ_WAVE_OVERLAP; extend until delim/EOF.
+                size_t file_pos = read_from + got;
+                size_t search_from = got;
+                bool found = false;
+                while (file_pos < c->fsize && !found) {
+                    size_t step = c->fsize - file_pos;
+                    if (step > 64u * 1024u) {
+                        step = 64u * 1024u;
+                    }
+                    if (got + step > c->in_cap) {
+                        size_t ncap = 0;
+                        if (ckd_mul(&ncap, c->in_cap, 2u)) {
+                            c->oom = true;
+                            return;
+                        }
+                        if (ncap < got + step) {
+                            ncap = got + step;
+                        }
+                        char *nb = (char *)realloc(c->in_buf, ncap);
+                        if (nb == nullptr) {
+                            c->oom = true;
+                            return;
+                        }
+                        c->in_buf = nb;
+                        c->in_cap = ncap;
+                    }
+                    size_t got2 = 0;
+                    if (!pread_exact(c->fd, c->in_buf + got, step, (off_t)file_pos, &got2,
+                                     &c->err_no)) {
+                        c->io_err = true;
+                        return;
+                    }
+                    if (got2 == 0u) {
+                        break;
+                    }
+                    got += got2;
+                    file_pos += got2;
+                    const char *nl2 =
+                        cuniq_find_delim(c->in_buf + search_from, c->in_buf + got, c->delim);
+                    if (nl2 != nullptr) {
+                        end_off = (size_t)(nl2 - c->in_buf) + 1u;
+                        found = true;
+                    } else {
+                        search_from = got;
+                    }
+                }
+                if (!found) {
+                    end_off = got;
+                }
+            }
+        }
+    }
+
+    if (end_off <= start_off) {
+        c->empty = true;
+        return;
+    }
+
+    c->base = c->in_buf + start_off;
+    c->len = end_off - start_off;
+
     const cuniq_cfg_t *cfg = c->cfg;
     if (!cfg->ignore_case && cfg->skip_fields == 0u && cfg->skip_chars == 0u &&
         !cfg->has_check_chars && !cfg->all_repeated) {
@@ -774,53 +880,134 @@ static void *chunk_worker_entry(void *arg) {
     } else {
         chunk_worker_general(c);
     }
+}
+
+typedef struct {
+    alignas(AG_CACHE_LINE) _Atomic size_t next_idx;
+    alignas(AG_CACHE_LINE) _Atomic bool abort_flag;
+    size_t total_slices;
+    size_t fsize;
+    cuniq_chunk_t slots[CUNIQ_RING_SLOTS];
+} cuniq_ring_ctx_t;
+
+static void *ring_worker_main(void *arg) {
+    cuniq_ring_ctx_t *ctx = (cuniq_ring_ctx_t *)arg;
+    for (;;) {
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+            break;
+        }
+        size_t idx = atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
+        if (idx >= ctx->total_slices) {
+            break;
+        }
+
+        cuniq_chunk_t *c = &ctx->slots[idx & CUNIQ_RING_MASK];
+        uint32_t spins = 0;
+        while (atomic_load_explicit(&c->free_idx, memory_order_acquire) < idx) {
+            if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+                return nullptr;
+            }
+            if (++spins < 64u) {
+                cuniq_cpu_pause();
+            } else {
+                sched_yield();
+                spins = 0;
+            }
+        }
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+            break;
+        }
+
+        size_t r_start = idx * CUNIQ_WAVE_SLICE_SIZE;
+        size_t r_end = (ctx->fsize - r_start > CUNIQ_WAVE_SLICE_SIZE)
+                           ? (r_start + CUNIQ_WAVE_SLICE_SIZE)
+                           : ctx->fsize;
+        c->raw_start = r_start;
+        c->raw_end = r_end;
+        c->empty = (r_start >= r_end);
+
+        chunk_worker_pread(c);
+        atomic_store_explicit(&c->ready_idx, idx + 1u, memory_order_release);
+    }
     return nullptr;
 }
 
 typedef struct {
     bool active;
-    const char *line;
-    size_t len;
-    const char *key;
-    size_t klen;
+    bool all_dup_emitted;
+    ag_buf_t line_buf;
+    size_t key_off;
+    size_t key_len;
     uint64_t count;
-    const char *slice_start;
-    const char *slice_end;
-} cuniq_pending_t;
+} cuniq_wave_pend_t;
 
-static bool emit_pending_group(cuniq_out_t *out, const cuniq_cfg_t *cfg, uint8_t delim,
-                               const cuniq_pending_t *pend, bool *any_dup_group) {
-    if (!pend->active) {
+static bool emit_raw_slice_delim(cuniq_out_t *out, const char *start, const char *end,
+                                 uint8_t delim) {
+    if (end <= start) {
         return true;
     }
-    if (!cfg->all_repeated) {
-        if (!should_emit_group(cfg, pend->count)) {
-            return true;
-        }
-        return out_emit_line(out, pend->line, pend->len, delim, cfg->count, pend->count);
+    if (!out_write_bytes(out, start, (size_t)(end - start))) {
+        return false;
     }
-    if (pend->count < 2u) {
+    if ((uint8_t)end[-1] != delim) {
+        return out_write_byte(out, delim);
+    }
+    return true;
+}
+
+static bool wave_pend_set(cuniq_wave_pend_t *p, const char *line, size_t len, const char *key,
+                          size_t klen, uint64_t count, bool emitted) {
+    p->line_buf.len = 0;
+    if (len > 0u && !ag_buf_append(&p->line_buf, line, len)) {
+        return false;
+    }
+    p->active = true;
+    p->all_dup_emitted = emitted;
+    p->key_off = (size_t)(key - line);
+    p->key_len = klen;
+    p->count = count;
+    return true;
+}
+
+static bool wave_pend_finish(cuniq_out_t *out, const cuniq_cfg_t *cfg, uint8_t delim,
+                             cuniq_wave_pend_t *p) {
+    if (!p->active) {
         return true;
     }
-    if (cfg->all_dup_mode == CUNIQ_ALL_DUP_PREPEND ||
-        (cfg->all_dup_mode == CUNIQ_ALL_DUP_SEPARATE && *any_dup_group)) {
-        if (!out_write_byte(out, delim)) {
-            return false;
-        }
+    p->active = false;
+    if (cfg->all_repeated) {
+        return true;
     }
-    *any_dup_group = true;
-    const char *emit_start =
-        cfg->unique ? (pend->slice_start + pend->len + 1u) : pend->slice_start;
-    size_t emit_len = (size_t)(pend->slice_end - emit_start);
-    if (emit_len > 0u) {
-        if (!out_write_bytes(out, emit_start, emit_len)) {
-            return false;
-        }
-        if ((uint8_t)pend->slice_end[-1] != delim) {
+    if (!should_emit_group(cfg, p->count)) {
+        return true;
+    }
+    const char *pline = (p->line_buf.len > 0u) ? p->line_buf.data : "";
+    return out_emit_line(out, pline, p->line_buf.len, delim, cfg->count, p->count);
+}
+
+static bool wave_pend_start_from_group(cuniq_out_t *out, const cuniq_cfg_t *cfg, uint8_t delim,
+                                       cuniq_wave_pend_t *p, bool *any_dup_group, const char *line,
+                                       size_t len, const char *key, size_t klen, uint64_t count,
+                                       const char *slice_start, const char *slice_end,
+                                       bool *oom_out) {
+    bool emitted = false;
+    if (cfg->all_repeated && count >= 2u) {
+        if (cfg->all_dup_mode == CUNIQ_ALL_DUP_PREPEND ||
+            (cfg->all_dup_mode == CUNIQ_ALL_DUP_SEPARATE && *any_dup_group)) {
             if (!out_write_byte(out, delim)) {
                 return false;
             }
         }
+        *any_dup_group = true;
+        const char *es = cfg->unique ? (slice_start + len + 1u) : slice_start;
+        if (!emit_raw_slice_delim(out, es, slice_end, delim)) {
+            return false;
+        }
+        emitted = true;
+    }
+    if (!wave_pend_set(p, line, len, key, klen, count, emitted)) {
+        *oom_out = true;
+        return false;
     }
     return true;
 }
@@ -859,59 +1046,46 @@ static bool emit_chunk_middle(cuniq_out_t *out, const cuniq_cfg_t *cfg, uint8_t 
     return true;
 }
 
-static bool run_adjacent_mmap_general(const cuniq_cfg_t *cfg, const char *data, size_t size,
-                                      cuniq_out_t *out);
+static int run_adjacent_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *out);
 
-static bool run_adjacent_mmap_parallel(const cuniq_cfg_t *cfg, const char *data, size_t size,
+static int run_adjacent_pread_parallel(const cuniq_cfg_t *cfg, int in_fd, size_t fsize,
                                        cuniq_out_t *out) {
     uint32_t threads = cuniq_detect_threads();
-    uint32_t max_chunks = (uint32_t)(size / CUNIQ_MIN_CHUNK_SIZE);
-    if (max_chunks < 2u || threads < 2u) {
-        if (!cfg->ignore_case && cfg->skip_fields == 0u && cfg->skip_chars == 0u &&
-            !cfg->has_check_chars && !cfg->all_repeated) {
-            return run_adjacent_mmap_fast(cfg, data, size, out);
-        }
-        return run_adjacent_mmap_general(cfg, data, size, out);
+    if (threads < 2u) {
+        return run_adjacent_stream(cfg, in_fd, out);
     }
 
-    uint32_t n_chunks = (threads < max_chunks) ? threads : max_chunks;
-    if (n_chunks > 32u) {
-        n_chunks = 32u;
+    size_t total_slices = (fsize + CUNIQ_WAVE_SLICE_SIZE - 1u) / CUNIQ_WAVE_SLICE_SIZE;
+    if (total_slices < 2u) {
+        return run_adjacent_stream(cfg, in_fd, out);
+    }
+
+    cuniq_ring_ctx_t *ctx = (cuniq_ring_ctx_t *)calloc(1u, sizeof(*ctx));
+    if (ctx == nullptr) {
+        fprintf(stderr, "cuniq: out of memory\n");
+        return 1;
     }
 
     uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
-    const char *end = data + size;
+    atomic_init(&ctx->next_idx, 0u);
+    atomic_init(&ctx->abort_flag, false);
+    ctx->total_slices = total_slices;
+    ctx->fsize = fsize;
 
-    size_t offsets[33];
-    offsets[0] = 0u;
-    offsets[n_chunks] = size;
-
-    for (uint32_t k = 1u; k < n_chunks; ++k) {
-        size_t target = (size / (size_t)n_chunks) * (size_t)k;
-        if (target < offsets[k - 1u]) {
-            target = offsets[k - 1u];
-        }
-        if (target >= size) {
-            offsets[k] = size;
-            continue;
-        }
-        const char *nl = cuniq_find_delim(data + target, end, delim);
-        offsets[k] = (nl != nullptr) ? (size_t)((nl + 1) - data) : size;
+    for (size_t s = 0; s < CUNIQ_RING_SLOTS; ++s) {
+        cuniq_chunk_t *c = &ctx->slots[s];
+        atomic_init(&c->ready_idx, 0u);
+        atomic_init(&c->free_idx, s);
+        c->cfg = cfg;
+        c->fd = in_fd;
+        c->fsize = fsize;
+        c->delim = delim;
+        ag_buf_init(&c->mid_buf);
     }
 
-    cuniq_chunk_t chunks[32];
-    pthread_t tids[32];
-    bool has_tid[32];
-
-    for (uint32_t k = 0; k < n_chunks; ++k) {
-        memset(&chunks[k], 0, sizeof(chunks[k]));
-        chunks[k].cfg = cfg;
-        chunks[k].base = data + offsets[k];
-        chunks[k].len = offsets[k + 1u] - offsets[k];
-        chunks[k].delim = delim;
-        chunks[k].empty = (chunks[k].len == 0u);
-        ag_buf_init(&chunks[k].mid_buf);
-        has_tid[k] = false;
+    uint32_t want_workers = threads;
+    if ((size_t)want_workers > total_slices) {
+        want_workers = (uint32_t)total_slices;
     }
 
     pthread_attr_t attr;
@@ -923,230 +1097,224 @@ static bool run_adjacent_mmap_parallel(const cuniq_cfg_t *cfg, const char *data,
 #endif
     const pthread_attr_t *attr_ptr = have_attr ? &attr : nullptr;
 
-    for (uint32_t k = 1u; k < n_chunks; ++k) {
-        if (chunks[k].empty) {
-            continue;
-        }
-        if (pthread_create(&tids[k], attr_ptr, chunk_worker_entry, &chunks[k]) == 0) {
-            has_tid[k] = true;
+    pthread_t tids[CUNIQ_MAX_RING_WORKERS];
+    uint32_t n_workers = 0;
+    for (uint32_t k = 0; k < want_workers; ++k) {
+        if (pthread_create(&tids[k], attr_ptr, ring_worker_main, ctx) == 0) {
+            n_workers++;
         } else {
-            (void)chunk_worker_entry(&chunks[k]);
-        }
-    }
-
-    (void)chunk_worker_entry(&chunks[0]);
-
-    for (uint32_t k = 1u; k < n_chunks; ++k) {
-        if (has_tid[k]) {
-            (void)pthread_join(tids[k], nullptr);
+            break;
         }
     }
     if (have_attr) {
         (void)pthread_attr_destroy(&attr);
     }
 
+    if (n_workers == 0u) {
+        free(ctx);
+        return run_adjacent_stream(cfg, in_fd, out);
+    }
+
+    cuniq_wave_pend_t pend;
+    memset(&pend, 0, sizeof(pend));
+    ag_buf_init(&pend.line_buf);
+    bool any_dup_group = false;
+
+    int rc = 0;
     bool ok = true;
-    for (uint32_t k = 0; k < n_chunks; ++k) {
-        if (chunks[k].oom) {
+
+    for (size_t idx = 0; idx < total_slices && ok; ++idx) {
+        cuniq_chunk_t *c = &ctx->slots[idx & CUNIQ_RING_MASK];
+
+        uint32_t spins = 0;
+        while (atomic_load_explicit(&c->ready_idx, memory_order_acquire) < idx + 1u) {
+            if (++spins < 64u) {
+                cuniq_cpu_pause();
+            } else {
+                sched_yield();
+                spins = 0;
+            }
+        }
+
+        if (c->oom) {
             fprintf(stderr, "cuniq: out of memory\n");
+            rc = 1;
             ok = false;
             break;
         }
-    }
+        if (c->io_err) {
+            fprintf(stderr, "cuniq: read error: %s\n", strerror(c->err_no));
+            rc = 1;
+            ok = false;
+            break;
+        }
 
-    if (ok) {
-        cuniq_pending_t pend = {0};
-        bool any_dup_group = false;
-
-        for (uint32_t k = 0; k < n_chunks && ok; ++k) {
-            const cuniq_chunk_t *c = &chunks[k];
-            if (c->empty) {
-                continue;
+        if (!c->empty) {
+            bool merged = false;
+            if (pend.active) {
+                const char *pline = (pend.line_buf.len > 0u) ? pend.line_buf.data : "";
+                const char *pkey = pline + pend.key_off;
+                merged =
+                    keys_equal(pkey, pend.key_len, c->first_key, c->first_klen, cfg->ignore_case);
             }
 
-            if (!pend.active) {
-                pend = (cuniq_pending_t){
-                    .active = true,
-                    .line = c->first_line,
-                    .len = c->first_len,
-                    .key = c->first_key,
-                    .klen = c->first_klen,
-                    .count = c->first_count,
-                    .slice_start = c->base,
-                    .slice_end = c->first_end,
-                };
-                if (c->single_group) {
-                    continue;
-                }
-                if (!emit_pending_group(out, cfg, delim, &pend, &any_dup_group) ||
-                    !emit_chunk_middle(out, cfg, delim, c, &any_dup_group)) {
-                    ok = false;
-                    break;
-                }
-                pend = (cuniq_pending_t){
-                    .active = true,
-                    .line = c->last_line,
-                    .len = c->last_len,
-                    .key = c->last_key,
-                    .klen = c->last_klen,
-                    .count = c->last_count,
-                    .slice_start = c->last_start,
-                    .slice_end = c->last_end,
-                };
-            } else if (keys_equal(pend.key, pend.klen, c->first_key, c->first_klen,
-                                  cfg->ignore_case)) {
+            if (merged) {
                 pend.count += c->first_count;
-                pend.slice_end = c->first_end;
-                if (c->single_group) {
-                    continue;
+                if (cfg->all_repeated) {
+                    if (!pend.all_dup_emitted) {
+                        if (cfg->all_dup_mode == CUNIQ_ALL_DUP_PREPEND ||
+                            (cfg->all_dup_mode == CUNIQ_ALL_DUP_SEPARATE && any_dup_group)) {
+                            if (!out_write_byte(out, delim)) {
+                                rc = out->epipe ? 0 : 1;
+                                ok = false;
+                            }
+                        }
+                        if (ok) {
+                            any_dup_group = true;
+                            pend.all_dup_emitted = true;
+                            if (!cfg->unique) {
+                                const char *pline =
+                                    (pend.line_buf.len > 0u) ? pend.line_buf.data : "";
+                                if (!out_emit_line(out, pline, pend.line_buf.len, delim, false,
+                                                   0u)) {
+                                    rc = out->epipe ? 0 : 1;
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if (ok && !emit_raw_slice_delim(out, c->base, c->first_end, delim)) {
+                        rc = out->epipe ? 0 : 1;
+                        ok = false;
+                    }
                 }
-                if (!emit_pending_group(out, cfg, delim, &pend, &any_dup_group) ||
-                    !emit_chunk_middle(out, cfg, delim, c, &any_dup_group)) {
-                    ok = false;
-                    break;
+                if (ok && !c->single_group) {
+                    if (!wave_pend_finish(out, cfg, delim, &pend) ||
+                        !emit_chunk_middle(out, cfg, delim, c, &any_dup_group)) {
+                        rc = out->epipe ? 0 : 1;
+                        ok = false;
+                    } else {
+                        bool oom = false;
+                        if (!wave_pend_start_from_group(out, cfg, delim, &pend, &any_dup_group,
+                                                        c->last_line, c->last_len, c->last_key,
+                                                        c->last_klen, c->last_count, c->last_start,
+                                                        c->last_end, &oom)) {
+                            if (oom) {
+                                fprintf(stderr, "cuniq: out of memory\n");
+                                rc = 1;
+                            } else {
+                                rc = out->epipe ? 0 : 1;
+                            }
+                            ok = false;
+                        }
+                    }
                 }
-                pend = (cuniq_pending_t){
-                    .active = true,
-                    .line = c->last_line,
-                    .len = c->last_len,
-                    .key = c->last_key,
-                    .klen = c->last_klen,
-                    .count = c->last_count,
-                    .slice_start = c->last_start,
-                    .slice_end = c->last_end,
-                };
             } else {
-                if (!emit_pending_group(out, cfg, delim, &pend, &any_dup_group)) {
+                if (!wave_pend_finish(out, cfg, delim, &pend)) {
+                    rc = out->epipe ? 0 : 1;
                     ok = false;
-                    break;
-                }
-                pend = (cuniq_pending_t){
-                    .active = true,
-                    .line = c->first_line,
-                    .len = c->first_len,
-                    .key = c->first_key,
-                    .klen = c->first_klen,
-                    .count = c->first_count,
-                    .slice_start = c->base,
-                    .slice_end = c->first_end,
-                };
-                if (c->single_group) {
-                    continue;
-                }
-                if (!emit_pending_group(out, cfg, delim, &pend, &any_dup_group) ||
-                    !emit_chunk_middle(out, cfg, delim, c, &any_dup_group)) {
-                    ok = false;
-                    break;
-                }
-                pend = (cuniq_pending_t){
-                    .active = true,
-                    .line = c->last_line,
-                    .len = c->last_len,
-                    .key = c->last_key,
-                    .klen = c->last_klen,
-                    .count = c->last_count,
-                    .slice_start = c->last_start,
-                    .slice_end = c->last_end,
-                };
-            }
-        }
-
-        if (ok && pend.active) {
-            ok = emit_pending_group(out, cfg, delim, &pend, &any_dup_group);
-        }
-    }
-
-    for (uint32_t k = 0; k < n_chunks; ++k) {
-        ag_buf_destroy(&chunks[k].mid_buf);
-        free(chunks[k].mid_spans);
-    }
-    return ok;
-}
-
-// General mmap adjacent path: handles -i, -f, -s, -w, -D (all modes)
-static bool run_adjacent_mmap_general(const cuniq_cfg_t *cfg, const char *data, size_t size,
-                                      cuniq_out_t *out) {
-    uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
-    bool fast_key = (cfg->skip_fields == 0u && cfg->skip_chars == 0u && !cfg->has_check_chars);
-    bool icase = cfg->ignore_case;
-    bool all_dup = cfg->all_repeated;
-    bool show_count = cfg->count;
-    bool any_dup_group = false;
-
-    const char *p = data;
-    const char *end = data + size;
-
-    const char *nl = cuniq_find_delim(p, end, delim);
-    const char *prev = p;
-    size_t prev_len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
-    const char *prev_key = prev;
-    size_t prev_klen = prev_len;
-    if (!fast_key) {
-        cuniq_extract_key(cfg, prev, prev_len, &prev_key, &prev_klen);
-    }
-    uint64_t count = 1u;
-    p = (nl != nullptr) ? (nl + 1) : end;
-
-    while (p < end) {
-        if (fast_key && !all_dup && (size_t)(end - p) > prev_len &&
-            (uint8_t)p[prev_len] == delim &&
-            (prev_len == 0u ||
-             (icase ? cuniq_eq_icase(p, prev, prev_len) : (memcmp(p, prev, prev_len) == 0)))) {
-            count++;
-            p += prev_len + 1u;
-            continue;
-        }
-
-        nl = cuniq_find_delim(p, end, delim);
-        size_t len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
-        const char *key = p;
-        size_t klen = len;
-        if (!fast_key) {
-            cuniq_extract_key(cfg, p, len, &key, &klen);
-        }
-
-        if (keys_equal(key, klen, prev_key, prev_klen, icase)) {
-            count++;
-            if (all_dup) {
-                if (count == 2u) {
-                    if (cfg->all_dup_mode == CUNIQ_ALL_DUP_PREPEND ||
-                        (cfg->all_dup_mode == CUNIQ_ALL_DUP_SEPARATE && any_dup_group)) {
-                        if (!out_write_byte(out, delim)) {
-                            return false;
+                } else if (c->single_group) {
+                    bool oom = false;
+                    if (!wave_pend_start_from_group(out, cfg, delim, &pend, &any_dup_group,
+                                                    c->first_line, c->first_len, c->first_key,
+                                                    c->first_klen, c->first_count, c->base,
+                                                    c->first_end, &oom)) {
+                        if (oom) {
+                            fprintf(stderr, "cuniq: out of memory\n");
+                            rc = 1;
+                        } else {
+                            rc = out->epipe ? 0 : 1;
+                        }
+                        ok = false;
+                    }
+                } else {
+                    // Complete first group: emit directly without copying to pend
+                    if (!cfg->all_repeated) {
+                        if (should_emit_group(cfg, c->first_count)) {
+                            if (!out_emit_line(out, c->first_line, c->first_len, delim, cfg->count,
+                                               c->first_count)) {
+                                rc = out->epipe ? 0 : 1;
+                                ok = false;
+                            }
+                        }
+                    } else if (c->first_count >= 2u) {
+                        if (cfg->all_dup_mode == CUNIQ_ALL_DUP_PREPEND ||
+                            (cfg->all_dup_mode == CUNIQ_ALL_DUP_SEPARATE && any_dup_group)) {
+                            if (!out_write_byte(out, delim)) {
+                                rc = out->epipe ? 0 : 1;
+                                ok = false;
+                            }
+                        }
+                        if (ok) {
+                            any_dup_group = true;
+                            const char *es = cfg->unique ? (c->base + c->first_len + 1u) : c->base;
+                            if (!emit_raw_slice_delim(out, es, c->first_end, delim)) {
+                                rc = out->epipe ? 0 : 1;
+                                ok = false;
+                            }
                         }
                     }
-                    any_dup_group = true;
-                    if (!cfg->unique) {
-                        if (!out_emit_line(out, prev, prev_len, delim, false, 0u)) {
-                            return false;
+                    if (ok && !emit_chunk_middle(out, cfg, delim, c, &any_dup_group)) {
+                        rc = out->epipe ? 0 : 1;
+                        ok = false;
+                    }
+                    if (ok) {
+                        bool oom = false;
+                        if (!wave_pend_start_from_group(out, cfg, delim, &pend, &any_dup_group,
+                                                        c->last_line, c->last_len, c->last_key,
+                                                        c->last_klen, c->last_count, c->last_start,
+                                                        c->last_end, &oom)) {
+                            if (oom) {
+                                fprintf(stderr, "cuniq: out of memory\n");
+                                rc = 1;
+                            } else {
+                                rc = out->epipe ? 0 : 1;
+                            }
+                            ok = false;
                         }
                     }
                 }
-                if (!out_emit_line(out, p, len, delim, false, 0u)) {
-                    return false;
-                }
             }
-        } else {
-            if (!all_dup && should_emit_group(cfg, count)) {
-                if (!out_emit_line(out, prev, prev_len, delim, show_count, count)) {
-                    return false;
-                }
-            }
-            prev = p;
-            prev_len = len;
-            prev_key = key;
-            prev_klen = klen;
-            count = 1u;
         }
-        p = (nl != nullptr) ? (nl + 1) : end;
+
+        if (!ok) {
+            break;
+        }
+
+        // Release oversized transient buffers (e.g. after a giant >1 MiB line)
+        if (c->in_cap > CUNIQ_WAVE_SHRINK_LIMIT) {
+            free(c->in_buf);
+            c->in_buf = nullptr;
+            c->in_cap = 0;
+        }
+        if (c->mid_buf.cap > CUNIQ_WAVE_SHRINK_LIMIT) {
+            ag_buf_destroy(&c->mid_buf);
+        }
+
+        // Release ring slot for slice (idx + CUNIQ_RING_SLOTS)
+        atomic_store_explicit(&c->free_idx, idx + CUNIQ_RING_SLOTS, memory_order_release);
     }
 
-    if (!all_dup && should_emit_group(cfg, count)) {
-        if (!out_emit_line(out, prev, prev_len, delim, show_count, count)) {
-            return false;
+    if (!ok) {
+        atomic_store_explicit(&ctx->abort_flag, true, memory_order_release);
+    } else if (pend.active) {
+        if (!wave_pend_finish(out, cfg, delim, &pend)) {
+            rc = out->epipe ? 0 : 1;
         }
     }
-    return true;
+
+    for (uint32_t k = 0; k < n_workers; ++k) {
+        (void)pthread_join(tids[k], nullptr);
+    }
+
+    ag_buf_destroy(&pend.line_buf);
+    for (size_t s = 0; s < CUNIQ_RING_SLOTS; ++s) {
+        free(ctx->slots[s].in_buf);
+        ag_buf_destroy(&ctx->slots[s].mid_buf);
+        free(ctx->slots[s].mid_spans);
+    }
+    free(ctx);
+    return rc;
 }
 
 typedef struct {
@@ -1239,10 +1407,241 @@ static bool stream_adj_process_line(const cuniq_cfg_t *cfg, stream_adj_state_t *
     return true;
 }
 
-static int run_adjacent_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *out) {
+// Fast 256 KiB chunked streaming adjacent path: full-line key, case-sensitive, no -D.
+// Uses suffix-first equality, bounded delimiter scans, and zero-copy span coalescing inside rbuf.
+static int run_adjacent_stream_fast(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *out) {
     uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
+    bool show_count = cfg->count;
+    bool plain_dedup = (!cfg->count && !cfg->repeated && !cfg->unique);
+
+    size_t rcap = CUNIQ_IO_BUF_SIZE;
+    char *rbuf = (char *)malloc(rcap);
+    if (rbuf == nullptr) {
+        fprintf(stderr, "cuniq: out of memory\n");
+        return 1;
+    }
+
+    stream_adj_state_t st;
+    memset(&st, 0, sizeof(st));
+    ag_buf_init(&st.prev_buf);
+
+    size_t fill = 0;
+    bool eof = false;
+    int rc = 0;
+
+    for (;;) {
+        size_t complete_end = 0;
+        if (eof) {
+            complete_end = fill;
+        } else if (fill > 0u) {
+            size_t scan = fill;
+            while (scan > 0u && (uint8_t)rbuf[scan - 1u] != delim) {
+                scan--;
+            }
+            complete_end = scan;
+        }
+
+        const char *p = rbuf;
+        const char *end = rbuf + complete_end;
+        const char *span_start = nullptr;
+        const char *span_end = nullptr;
+
+        if (!st.has_prev && p < end) {
+            const char *nl = cuniq_find_delim(p, end, delim);
+            st.has_prev = true;
+            st.prev_in_rbuf = true;
+            st.prev_ptr = p;
+            st.prev_len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
+            st.count = 1u;
+            p = (nl != nullptr) ? (nl + 1) : end;
+        }
+
+        while (p < end) {
+            if (AG_LIKELY((size_t)(end - p) > st.prev_len)) {
+                const char *nl = nullptr;
+                if ((uint8_t)p[st.prev_len] == delim) {
+                    if (fast_bytes_eq(p, st.prev_ptr, st.prev_len)) {
+                        st.count++;
+                        p += st.prev_len + 1u;
+                        continue;
+                    }
+                    nl = cuniq_find_delim(p, p + st.prev_len, delim);
+                    if (nl == nullptr) {
+                        nl = p + st.prev_len;
+                    }
+                } else {
+                    nl = cuniq_find_delim(p, end, delim);
+                }
+                size_t len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
+                if (plain_dedup) {
+                    if (st.prev_in_rbuf) {
+                        if (st.count == 1u) {
+                            if (span_end == st.prev_ptr) {
+                                span_end = st.prev_ptr + st.prev_len + 1u;
+                            } else {
+                                if (span_start != nullptr &&
+                                    !out_write_bytes(out, span_start,
+                                                     (size_t)(span_end - span_start))) {
+                                    rc = out->epipe ? 0 : 1;
+                                    goto cleanup;
+                                }
+                                span_start = st.prev_ptr;
+                                span_end = st.prev_ptr + st.prev_len + 1u;
+                            }
+                        } else {
+                            if (span_end == st.prev_ptr) {
+                                span_end = st.prev_ptr + st.prev_len + 1u;
+                            } else {
+                                if (span_start != nullptr &&
+                                    !out_write_bytes(out, span_start,
+                                                     (size_t)(span_end - span_start))) {
+                                    rc = out->epipe ? 0 : 1;
+                                    goto cleanup;
+                                }
+                                span_start = st.prev_ptr;
+                                span_end = st.prev_ptr + st.prev_len + 1u;
+                            }
+                            if (!out_write_bytes(out, span_start,
+                                                 (size_t)(span_end - span_start))) {
+                                rc = out->epipe ? 0 : 1;
+                                goto cleanup;
+                            }
+                            span_start = nullptr;
+                            span_end = nullptr;
+                        }
+                    } else {
+                        if (!out_emit_line(out, st.prev_ptr, st.prev_len, delim, false, 0u)) {
+                            rc = out->epipe ? 0 : 1;
+                            goto cleanup;
+                        }
+                    }
+                } else if (should_emit_group(cfg, st.count)) {
+                    if (!out_emit_line(out, st.prev_ptr, st.prev_len, delim, show_count,
+                                       st.count)) {
+                        rc = out->epipe ? 0 : 1;
+                        goto cleanup;
+                    }
+                }
+                st.prev_ptr = p;
+                st.prev_len = len;
+                st.prev_in_rbuf = true;
+                st.count = 1u;
+                p = (nl != nullptr) ? (nl + 1) : end;
+                continue;
+            }
+
+            // Tail inside current buffer: remaining bytes <= st.prev_len
+            const char *nl = cuniq_find_delim(p, end, delim);
+            size_t len = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
+            if (len == st.prev_len && fast_bytes_eq(p, st.prev_ptr, len)) {
+                st.count++;
+            } else {
+                if (plain_dedup) {
+                    if (span_start != nullptr) {
+                        if (!out_write_bytes(out, span_start, (size_t)(span_end - span_start))) {
+                            rc = out->epipe ? 0 : 1;
+                            goto cleanup;
+                        }
+                        span_start = nullptr;
+                        span_end = nullptr;
+                    }
+                    if (!out_emit_line(out, st.prev_ptr, st.prev_len, delim, false, 0u)) {
+                        rc = out->epipe ? 0 : 1;
+                        goto cleanup;
+                    }
+                } else if (should_emit_group(cfg, st.count)) {
+                    if (!out_emit_line(out, st.prev_ptr, st.prev_len, delim, show_count,
+                                       st.count)) {
+                        rc = out->epipe ? 0 : 1;
+                        goto cleanup;
+                    }
+                }
+                st.prev_ptr = p;
+                st.prev_len = len;
+                st.prev_in_rbuf = true;
+                st.count = 1u;
+            }
+            p = (nl != nullptr) ? (nl + 1) : end;
+        }
+
+        if (plain_dedup && span_start != nullptr) {
+            if (!out_write_bytes(out, span_start, (size_t)(span_end - span_start))) {
+                rc = out->epipe ? 0 : 1;
+                goto cleanup;
+            }
+        }
+
+        if (eof) {
+            break;
+        }
+
+        if (!stream_evacuate_prev(&st)) {
+            fprintf(stderr, "cuniq: out of memory\n");
+            rc = 1;
+            goto cleanup;
+        }
+
+        size_t rem = fill - complete_end;
+        if (rem > 0u && complete_end > 0u) {
+            memmove(rbuf, rbuf + complete_end, rem);
+        }
+        fill = rem;
+
+        if (fill == rcap) {
+            size_t ncap = 0;
+            if (ckd_mul(&ncap, rcap, 2u)) {
+                fprintf(stderr, "cuniq: line too long\n");
+                rc = 1;
+                goto cleanup;
+            }
+            char *nb = (char *)realloc(rbuf, ncap);
+            if (nb == nullptr) {
+                fprintf(stderr, "cuniq: out of memory\n");
+                rc = 1;
+                goto cleanup;
+            }
+            rbuf = nb;
+            rcap = ncap;
+        }
+
+        ssize_t n = 0;
+        do {
+            n = read(in_fd, rbuf + fill, rcap - fill);
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            fprintf(stderr, "cuniq: read error: %s\n", strerror(errno));
+            rc = 1;
+            goto cleanup;
+        }
+        if (n == 0) {
+            eof = true;
+        } else {
+            fill += (size_t)n;
+        }
+    }
+
+    if (st.has_prev && (plain_dedup || should_emit_group(cfg, st.count))) {
+        if (!out_emit_line(out, st.prev_ptr, st.prev_len, delim, show_count, st.count)) {
+            rc = out->epipe ? 0 : 1;
+        }
+    }
+
+cleanup:
+    ag_buf_destroy(&st.prev_buf);
+    free(rbuf);
+    return rc;
+}
+
+static int run_adjacent_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *out) {
     bool fast_key = (cfg->skip_fields == 0u && cfg->skip_chars == 0u && !cfg->has_check_chars);
-    bool ultra_fast = (fast_key && !cfg->ignore_case && !cfg->all_repeated);
+    if (fast_key && !cfg->ignore_case && !cfg->all_repeated) {
+        return run_adjacent_stream_fast(cfg, in_fd, out);
+    }
+
+    uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
+    bool icase = cfg->ignore_case;
+    bool all_dup = cfg->all_repeated;
 
     size_t rcap = CUNIQ_IO_BUF_SIZE;
     char *rbuf = (char *)malloc(rcap);
@@ -1263,41 +1662,27 @@ static int run_adjacent_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *o
         size_t pos = 0;
         const char *end = rbuf + fill;
 
-        if (ultra_fast) {
-            while (pos < fill) {
-                const char *p = rbuf + pos;
-                if (st.has_prev && (size_t)(end - p) > st.prev_len &&
-                    (uint8_t)p[st.prev_len] == delim &&
-                    (st.prev_len == 0u || memcmp(p, st.prev_ptr, st.prev_len) == 0)) {
-                    st.count++;
-                    pos += st.prev_len + 1u;
-                    continue;
-                }
-                const char *nl = cuniq_find_delim(p, end, delim);
-                if (nl == nullptr) {
-                    break;
-                }
-                size_t len = (size_t)(nl - p);
-                if (!stream_adj_process_line(cfg, &st, p, len, true, delim, out)) {
-                    rc = out->epipe ? 0 : 1;
-                    goto cleanup;
-                }
-                pos = (size_t)(nl - rbuf) + 1u;
+        while (pos < fill) {
+            const char *p = rbuf + pos;
+            if (fast_key && !all_dup && st.has_prev && (size_t)(end - p) > st.prev_len &&
+                (uint8_t)p[st.prev_len] == delim &&
+                (st.prev_len == 0u ||
+                 (icase ? cuniq_eq_icase(p, st.prev_ptr, st.prev_len)
+                        : fast_bytes_eq(p, st.prev_ptr, st.prev_len)))) {
+                st.count++;
+                pos += st.prev_len + 1u;
+                continue;
             }
-        } else {
-            while (pos < fill) {
-                const char *p = rbuf + pos;
-                const char *nl = cuniq_find_delim(p, end, delim);
-                if (nl == nullptr) {
-                    break;
-                }
-                size_t len = (size_t)(nl - p);
-                if (!stream_adj_process_line(cfg, &st, p, len, fast_key, delim, out)) {
-                    rc = out->epipe ? 0 : 1;
-                    goto cleanup;
-                }
-                pos = (size_t)(nl - rbuf) + 1u;
+            const char *nl = cuniq_find_delim(p, end, delim);
+            if (nl == nullptr) {
+                break;
             }
+            size_t len = (size_t)(nl - p);
+            if (!stream_adj_process_line(cfg, &st, p, len, fast_key, delim, out)) {
+                rc = out->epipe ? 0 : 1;
+                goto cleanup;
+            }
+            pos = (size_t)(nl - rbuf) + 1u;
         }
 
         if (eof) {
@@ -1616,45 +2001,40 @@ int cuniq_run_fd(const cuniq_cfg_t *cfg, int in_fd, int out_fd) {
 
     int rc = 0;
     struct stat st;
-    bool used_mmap = false;
+    bool handled = false;
 
     if (fstat(in_fd, &st) == 0 && S_ISREG(st.st_mode)) {
         if (st.st_size == 0) {
             out_destroy(&out);
             return 0;
         }
-        // Only mmap if file offset is at 0 (normal files, not pre-seeked fds)
+        // Only use random-access pread / mmap if file offset is at 0 (not pre-seeked fds)
         off_t cur_off = lseek(in_fd, 0, SEEK_CUR);
         if (cur_off == 0) {
             size_t fsize = (size_t)st.st_size;
-            void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, in_fd, 0);
-            if (mapped != MAP_FAILED) {
-                used_mmap = true;
+            if (cfg->unsorted) {
+                void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, in_fd, 0);
+                if (mapped != MAP_FAILED) {
+                    handled = true;
 #if defined(MADV_SEQUENTIAL)
-                (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
+                    (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
 #endif
-                if (cfg->unsorted) {
                     rc = run_unsorted_mmap(cfg, (const char *)mapped, fsize, &out);
-                } else if (fsize >= CUNIQ_MT_THRESHOLD && cuniq_detect_threads() > 1u) {
-                    if (!run_adjacent_mmap_parallel(cfg, (const char *)mapped, fsize, &out)) {
-                        rc = out.epipe ? 0 : 1;
-                    }
-                } else if (!cfg->ignore_case && cfg->skip_fields == 0u && cfg->skip_chars == 0u &&
-                           !cfg->has_check_chars && !cfg->all_repeated) {
-                    if (!run_adjacent_mmap_fast(cfg, (const char *)mapped, fsize, &out)) {
-                        rc = out.epipe ? 0 : 1;
-                    }
-                } else {
-                    if (!run_adjacent_mmap_general(cfg, (const char *)mapped, fsize, &out)) {
-                        rc = out.epipe ? 0 : 1;
-                    }
+                    (void)munmap(mapped, fsize);
                 }
-                (void)munmap(mapped, fsize);
+            } else {
+#if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
+                (void)posix_fadvise(in_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+                if (fsize >= CUNIQ_MT_THRESHOLD && cuniq_detect_threads() > 1u) {
+                    handled = true;
+                    rc = run_adjacent_pread_parallel(cfg, in_fd, fsize, &out);
+                }
             }
         }
     }
 
-    if (!used_mmap) {
+    if (!handled) {
         if (cfg->unsorted) {
             rc = run_unsorted_stream(cfg, in_fd, &out);
         } else {

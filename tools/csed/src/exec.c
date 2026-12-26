@@ -209,6 +209,16 @@ static bool reader_refill_fd(csed_reader_t *r) {
     }
 }
 
+static void advise_sequential_fd(int fd) {
+#if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#elif defined(__APPLE__) && defined(F_RDAHEAD)
+    (void)fcntl(fd, F_RDAHEAD, 1);
+#else
+    (void)fd;
+#endif
+}
+
 // Advance to the next non-empty file in inputs. Returns true if data is ready.
 static bool reader_open_next(csed_reader_t *r) {
     reader_close_cur(r);
@@ -241,16 +251,20 @@ static bool reader_open_next(csed_reader_t *r) {
                 reader_close_cur(r);
                 continue; // skip empty file
             }
-            void *mapped = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-            if (mapped != MAP_FAILED) {
+            if ((size_t)st.st_size < CSED_IO_BUF_SIZE) {
+                void *mapped = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (mapped != MAP_FAILED) {
 #ifdef MADV_SEQUENTIAL
-                (void)madvise(mapped, (size_t)st.st_size, MADV_SEQUENTIAL);
+                    (void)madvise(mapped, (size_t)st.st_size, MADV_SEQUENTIAL);
 #endif
-                r->is_mmap = true;
-                r->map_data = (const char *)mapped;
-                r->map_len = (size_t)st.st_size;
-                r->map_pos = 0;
-                return true;
+                    r->is_mmap = true;
+                    r->map_data = (const char *)mapped;
+                    r->map_len = (size_t)st.st_size;
+                    r->map_pos = 0;
+                    return true;
+                }
+            } else {
+                advise_sequential_fd(fd);
             }
         }
 
@@ -430,8 +444,15 @@ static bool reader_read_line(csed_reader_t *r, ag_buf_t *out, bool *has_delim, b
         }
     }
 
+    if (out->cap > CSED_IO_BUF_SIZE && out->len <= CSED_IO_BUF_SIZE / 4) {
+        csed_buf_shrink(out, 65536u);
+    }
+
     if (need_lookahead) {
         *is_last = !reader_has_more(r);
+        if (r->io_err) {
+            return false;
+        }
     }
     return true;
 }
@@ -1257,6 +1278,9 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                     vm_err(&vm, "out of memory");
                     goto cleanup;
                 }
+                if (vm.hold.cap > CSED_IO_BUF_SIZE && vm.hold.len <= CSED_IO_BUF_SIZE / 4) {
+                    csed_buf_shrink(&vm.hold, 65536u);
+                }
                 break;
 
             case CSED_CMD_HOLD_APPEND: {
@@ -1408,6 +1432,10 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
         }
         if (vm.pending.count > 0 && !pending_flush(&vm.pending, writer, delim)) {
             goto cleanup;
+        }
+        if (vm.scratch.cap > CSED_IO_BUF_SIZE && vm.pat.len <= CSED_IO_BUF_SIZE / 4) {
+            vm.scratch.len = 0;
+            csed_buf_shrink(&vm.scratch, 65536u);
         }
         if (quit_now) {
             break;

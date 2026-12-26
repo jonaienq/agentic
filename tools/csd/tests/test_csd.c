@@ -790,6 +790,265 @@ static void test_fuzz_regressions(void) {
 #endif
 }
 
+static void test_large_file_streaming_and_edge_cases(void) {
+    char dir_tmpl[] = "/tmp/csd_stream_XXXXXX";
+    char *tmpdir = mkdtemp(dir_tmpl);
+    EXPECT(tmpdir != nullptr, "mkdtemp stream");
+    if (tmpdir == nullptr) return;
+
+    char path[512];
+    char out_path[512];
+    (void)snprintf(path, sizeof(path), "%s/large.txt", tmpdir);
+    (void)snprintf(out_path, sizeof(out_path), "%s/out.txt", tmpdir);
+
+    // Build a > 650 KiB regular file containing:
+    //  1) ~180 KiB of normal lines (with sparse SPARSE_HIT markers across chunks)
+    //  2) a > 290 KiB single line (exceeding 256 KiB chunk size) with matches inside
+    //  3) ~190 KiB of normal lines ending WITHOUT a trailing newline
+    ag_buf_t big;
+    ag_buf_init(&big);
+    for (int i = 0; i < 5500; ++i) {
+        char line[96];
+        const char *sparse = (i == 500 || i == 4000) ? " SPARSE_HIT_1" : "";
+        int n = snprintf(line, sizeof(line), "idx=%05d fn helper_%d() cat scatter ERROR:%d%s\n", i,
+                         i % 17, 100 + (i % 50), sparse);
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+
+    // Giant > 290 KiB single line with matches near start, middle, and end
+    (void)ag_buf_append_str(&big, "GIANT_START fn giant_head() SPARSE_HIT_2 ");
+    char pad[1024];
+    memset(pad, 'x', sizeof(pad));
+    for (int k = 0; k < 145; ++k) {
+        (void)ag_buf_append(&big, pad, sizeof(pad));
+    }
+    (void)ag_buf_append_str(&big, " fn giant_mid() cat ERROR:777 SPARSE_HIT_3 ");
+    for (int k = 0; k < 145; ++k) {
+        (void)ag_buf_append(&big, pad, sizeof(pad));
+    }
+    (void)ag_buf_append_str(&big, " fn giant_tail() GIANT_END\n");
+
+    // Trailing section with multiline markers and NO trailing newline at EOF
+    (void)ag_buf_append_str(&big, "MARK_A\nbridge_line\nMARK_B\n");
+    for (int i = 0; i < 5500; ++i) {
+        char line[96];
+        const char *sparse =
+            (i == 400 || i == 1500 || i == 3000 || i == 4800) ? " SPARSE_HIT_4" : "";
+        int n = snprintf(line, sizeof(line), "tail=%05d fn tail_%d() cat ERROR:%d%s\n", i, i % 13,
+                         200 + (i % 40), sparse);
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+    (void)ag_buf_append_str(&big, "eof_no_nl fn last_fn() cat ERROR:999 SPARSE_HIT_5");
+    EXPECT(big.len > 650u * 1024u, "large streaming fixture > 650 KiB");
+    EXPECT(big.data[big.len - 1] != '\n', "fixture ends without trailing newline");
+
+    int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    EXPECT(wfd >= 0 && ag_write_all_fd(wfd, big.data, big.len), "write large streaming fixture");
+    if (wfd >= 0) close(wfd);
+
+    struct {
+        const char *name;
+        const char *find;
+        const char *repl;
+        csd_compile_opts_t opts;
+        bool expect_stream;
+    } cases[] = {
+        {"file_stream_fixed_grow", "fn ", "func ", {.fixed_strings = true}, true},
+        {"file_stream_fixed_same", "fn ", "FN ", {.fixed_strings = true}, true},
+        {"file_stream_fixed_ci", "error:", "err=", {.fixed_strings = true, .flags = CSD_FLAG_ICASE},
+         true},
+        {"file_stream_fixed_word", "cat", "dog", {.fixed_strings = true, .flags = CSD_FLAG_WORD},
+         true},
+        {"file_stream_fixed_n5", "SPARSE_HIT_", "CAP_",
+         {.fixed_strings = true, .max_replacements = 5}, true},
+        {"file_stream_re_cap", "fn ([a-z_0-9]+)", "func $1", {}, true},
+        {"file_stream_re_cap_n5", "SPARSE_HIT_([0-9]+)", "CAP_$1", {.max_replacements = 5}, true},
+        {"file_stream_re_icase", "error:([0-9]+)", "E[$1]", {.flags = CSD_FLAG_ICASE}, true},
+        {"file_stream_re_word", "fn ([a-z_0-9]+)", "func $1", {.flags = CSD_FLAG_WORD}, true},
+        {"file_stream_re_multiline_bol", "^", "> ", {.flags = CSD_FLAG_MULTILINE}, true},
+        {"file_stream_re_multiline_eol", "$", ";", {.flags = CSD_FLAG_MULTILINE}, true},
+        {"file_stream_fallback_nl_re", "MARK_A\\nbridge_line\\nMARK_B", "MERGED", {}, false},
+        {"file_stream_fallback_nl_lit", "MARK_A\nbridge_line", "MERGED_LIT",
+         {.fixed_strings = true}, false},
+        {"file_stream_fallback_dotall", "MARK_A.*MARK_B", "DOTALL_HIT", {.flags = CSD_FLAG_DOTALL},
+         false},
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+        {"file_stream_re_named_cap", "(?<k>tail)=(?<v>[0-9]+)", "${v}:${k}[$0]", {}, true},
+#endif
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, cases[i].find, strlen(cases[i].find), cases[i].repl,
+                                  strlen(cases[i].repl), cases[i].opts, err, sizeof(err)),
+               cases[i].name);
+        EXPECT(eng.can_stream_lines == cases[i].expect_stream, "can_stream_lines matches expected");
+
+        ag_buf_t expected;
+        ag_buf_init(&expected);
+        size_t exp_cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, big.data, big.len, &expected, &exp_cnt),
+               "non-streaming reference");
+        if (exp_cnt == 0) {
+            (void)ag_buf_append(&expected, big.data, big.len);
+        }
+
+        // 1. Regular file stdout streaming via csd_process_file_fast
+        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        size_t file_cnt = 0;
+        bool skipped = false;
+        EXPECT(ofd >= 0 && csd_process_file_fast(&eng, path, CSD_FAST_STDOUT, false, ofd, 1,
+                                                 &file_cnt, &skipped, err, sizeof(err)),
+               "file stdout stream");
+        if (ofd >= 0) close(ofd);
+        EXPECT(file_cnt == exp_cnt, "file stdout count == non-streaming count");
+
+        ag_buf_t got_file;
+        ag_buf_init(&got_file);
+        EXPECT(ag_read_file(out_path, &got_file), "read file stdout result");
+        EXPECT(got_file.len == expected.len &&
+                   memcmp(got_file.data, expected.data, expected.len) == 0,
+               "file stdout matches non-streaming byte-for-byte");
+
+        // 2. Stdin pipe streaming via csd_engine_stream_fd
+        ag_buf_t got_pipe;
+        ag_buf_init(&got_pipe);
+        EXPECT(run_stream_pipe(&eng, big.data, big.len, &got_pipe, nullptr), "stdin pipe stream");
+        EXPECT(got_pipe.len == expected.len &&
+                   memcmp(got_pipe.data, expected.data, expected.len) == 0,
+               "stdin pipe matches non-streaming byte-for-byte");
+
+        // 3. Check mode count-only streaming
+        size_t chk_cnt = 0;
+        EXPECT(csd_process_file_fast(&eng, path, CSD_FAST_CHECK, true, -1, 1, &chk_cnt, &skipped,
+                                     err, sizeof(err)),
+               "file check stream");
+        EXPECT(chk_cnt == exp_cnt && !skipped, "file check count == non-streaming count");
+
+        ag_buf_destroy(&got_file);
+        ag_buf_destroy(&got_pipe);
+        ag_buf_destroy(&expected);
+        csd_engine_destroy(&eng);
+    }
+
+    // Lazy-open in-place streaming tests on > 650 KiB regular file:
+    // A) 0 matches -> inode must remain completely untouched
+    {
+        struct stat st_before;
+        EXPECT(stat(path, &st_before) == 0, "stat before 0-match large");
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "NO_SUCH_TOKEN_ANYWHERE", 22, "X", 1,
+                                  (csd_compile_opts_t){.fixed_strings = true}, err, sizeof(err)),
+               "compile 0-match large");
+        size_t cnt = 99;
+        bool skipped = false;
+        EXPECT(csd_process_file_fast(&eng, path, CSD_FAST_IN_PLACE, true, -1, 1, &cnt, &skipped,
+                                     err, sizeof(err)),
+               "in-place 0-match large");
+        struct stat st_after;
+        EXPECT(stat(path, &st_after) == 0 && st_after.st_ino == st_before.st_ino && cnt == 0 &&
+                   !skipped,
+               "0-match large preserves inode");
+        csd_engine_destroy(&eng);
+    }
+
+    // B) First match AFTER > 450 KiB of unchanged prefix (tests pread prefix copy in lazy tmp!)
+    struct {
+        const char *name;
+        const char *find;
+        const char *repl;
+        csd_compile_opts_t opts;
+    } lazy_cases[] = {
+        {"lazy_late_lit_same", "MARK_A", "MARK_Z", {.fixed_strings = true}},
+        {"lazy_late_lit_grow", "MARK_A", "MARK_EXPANDED", {.fixed_strings = true}},
+        {"lazy_late_re_cap", "tail=([0-9]+)", "row:$1", {.max_replacements = 5}},
+    };
+    for (size_t i = 0; i < sizeof(lazy_cases) / sizeof(lazy_cases[0]); ++i) {
+        char ipath[512];
+        (void)snprintf(ipath, sizeof(ipath), "%s/lazy_%zu.txt", tmpdir, i);
+        int fd = open(ipath, O_WRONLY | O_CREAT | O_TRUNC, 0750);
+        EXPECT(fd >= 0 && ag_write_all_fd(fd, big.data, big.len) && fchmod(fd, 0750) == 0,
+               "write lazy test file");
+        if (fd >= 0) close(fd);
+
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, lazy_cases[i].find, strlen(lazy_cases[i].find),
+                                  lazy_cases[i].repl, strlen(lazy_cases[i].repl),
+                                  lazy_cases[i].opts, err, sizeof(err)),
+               lazy_cases[i].name);
+
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        size_t exp_cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, big.data, big.len, &exp, &exp_cnt), "lazy ref");
+
+        size_t got_cnt = 0;
+        bool skipped = false;
+        EXPECT(csd_process_file_fast(&eng, ipath, CSD_FAST_IN_PLACE, true, -1, 1, &got_cnt,
+                                     &skipped, err, sizeof(err)),
+               "lazy in-place run");
+        EXPECT(got_cnt == exp_cnt && exp_cnt > 0 && !skipped, "lazy in-place count");
+
+        struct stat st;
+        EXPECT(stat(ipath, &st) == 0 && (st.st_mode & 0777) == 0750,
+               "lazy in-place preserves 0750 perms");
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        EXPECT(ag_read_file(ipath, &got), "read lazy result");
+        EXPECT(got.len == exp.len && memcmp(got.data, exp.data, exp.len) == 0,
+               "lazy in-place matches non-streaming byte-for-byte");
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        csd_engine_destroy(&eng);
+        unlink(ipath);
+    }
+
+    // C) Large binary file (> 300 KiB with NUL in first 8 KiB) skipped cleanly in streaming path
+    {
+        char bpath[512];
+        (void)snprintf(bpath, sizeof(bpath), "%s/large.bin", tmpdir);
+        ag_buf_t bin;
+        ag_buf_init(&bin);
+        (void)ag_buf_append(&bin, "fn abc\0binary\n", 14);
+        for (int k = 0; k < 300; ++k) {
+            (void)ag_buf_append(&bin, pad, sizeof(pad));
+        }
+        int bfd = open(bpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        EXPECT(bfd >= 0 && ag_write_all_fd(bfd, bin.data, bin.len), "write large bin");
+        if (bfd >= 0) close(bfd);
+
+        struct stat st0;
+        EXPECT(stat(bpath, &st0) == 0, "stat large bin before");
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "fn ", 3, "func ", 5,
+                                  (csd_compile_opts_t){.fixed_strings = true}, err, sizeof(err)),
+               "compile large bin");
+        size_t cnt = 99;
+        bool skipped = false;
+        EXPECT(csd_process_file_fast(&eng, bpath, CSD_FAST_IN_PLACE, true, -1, 1, &cnt, &skipped,
+                                     err, sizeof(err)),
+               "large bin skip");
+        struct stat st1;
+        EXPECT(stat(bpath, &st1) == 0 && st1.st_ino == st0.st_ino && skipped && cnt == 0,
+               "large bin skipped and inode untouched");
+
+        csd_engine_destroy(&eng);
+        ag_buf_destroy(&bin);
+        unlink(bpath);
+    }
+
+    ag_buf_destroy(&big);
+    unlink(out_path);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
 int main(void) {
     test_simd_literal_and_autodetect();
     test_regex_captures_and_escapes();
@@ -802,6 +1061,7 @@ int main(void) {
     test_streaming_chunk_boundaries();
     test_parallel_large_file();
     test_fuzz_regressions();
+    test_large_file_streaming_and_edge_cases();
 
     printf("csd_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

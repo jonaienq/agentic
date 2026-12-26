@@ -525,6 +525,7 @@ typedef struct {
     bool has_bol_anchor;
     bool has_eol_anchor;
     bool has_subject_anchor;
+    bool has_word_boundary;
     bool ascii_only;
     bool bail_prefilter;
 } regex_analysis_t;
@@ -574,7 +575,9 @@ static size_t skip_bracket_expr(const char *pat, size_t len, size_t start, regex
                 j++;
             }
             if (j + 1 < len) {
-                if (kind == ':' && j - (i + 2) == 5 && memcmp(pat + i + 2, "space", 5) == 0) {
+                if (kind == ':' && j - (i + 2) == 5 &&
+                    (memcmp(pat + i + 2, "space", 5) == 0 ||
+                     memcmp(pat + i + 2, "cntrl", 5) == 0)) {
                     a->can_match_newline = true;
                 }
                 a->ascii_only = false;
@@ -709,8 +712,7 @@ static void scan_regex_properties(const char *pat, size_t len, uint32_t flags,
     a->can_match_newline = want_dotall;
     a->ascii_only = !want_icase && !want_word && !want_dotall;
     if (want_word) {
-        a->has_bol_anchor = true;
-        a->has_eol_anchor = true;
+        a->has_word_boundary = true;
     }
 
     for (size_t i = 0; i < len;) {
@@ -759,7 +761,11 @@ static void scan_regex_properties(const char *pat, size_t len, uint32_t flags,
                 a->bail_prefilter = true;
                 break;
             case 'b':
+                a->has_word_boundary = true;
+                a->ascii_only = false;
+                break;
             case 'B':
+                a->has_word_boundary = true;
                 a->has_bol_anchor = true;
                 a->has_eol_anchor = true;
                 a->ascii_only = false;
@@ -1068,7 +1074,7 @@ static void analyze_regex_pattern(const char *pat, size_t len, uint32_t flags,
     bool at_start = true;
     extract_prefilter_seq(pat, 0, len, want_icase, a, cur, &cur_len, &cur_is_prefix, &at_start, 0);
     analysis_consider(a, cur, cur_len, cur_is_prefix);
-    if ((flags & CSD_FLAG_WORD) != 0) {
+    if ((flags & CSD_FLAG_WORD) != 0 || a->has_word_boundary) {
         a->best_is_prefix = false;
     }
 }
@@ -1131,7 +1137,7 @@ bool csd_engine_compile(csd_engine_t *eng, const char *find, size_t find_len, co
 
         bool has_nl = (find_len > 0 && memchr(find, '\n', find_len) != nullptr);
         eng->can_match_newline = has_nl;
-        eng->can_stream_lines = (find_len > 0 && find_len < 65536u && !opts.across);
+        eng->can_stream_lines = (find_len > 0 && find_len < 65536u && !has_nl && !opts.across);
         eng->can_parallel_chunks = (find_len > 0 && !has_nl && opts.max_replacements == 0);
 
         if (!compile_replacement(eng, repl, repl_len, opts.fixed_strings)) {
@@ -2163,30 +2169,184 @@ bool csd_engine_replace(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const c
 }
 
 // ============================================================================
-// Streaming 256 KiB Chunked fd -> fd Replacement (O(1) RSS for Stdin / Pipes)
+// Streaming 256 KiB Chunked Replacement (O(1) RSS for Stdin, Pipes & Large Files)
 // ============================================================================
 
 constexpr size_t CSD_STREAM_CHUNK = 256u * 1024u;
 
+static int open_atomic_tmp(const char *path, mode_t mode, char **tmpl_out, char *err_buf,
+                           size_t err_cap) {
+    const char *slash = strrchr(path, '/');
+    size_t dir_len = slash != nullptr ? (size_t)(slash - path + 1) : 0;
+    static const char suffix[] = ".csd.XXXXXX";
+    size_t tmpl_len = dir_len + sizeof(suffix);
+
+    char *tmpl = (char *)malloc(tmpl_len);
+    if (tmpl == nullptr) {
+        set_err(err_buf, err_cap, "out of memory");
+        return -1;
+    }
+    if (dir_len > 0) {
+        memcpy(tmpl, path, dir_len);
+    }
+    memcpy(tmpl + dir_len, suffix, sizeof(suffix));
+
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "mkstemp failed for %s: %s", path, strerror(errno));
+        }
+        free(tmpl);
+        return -1;
+    }
+    if (fchmod(fd, mode & (mode_t)07777) != 0) {
+        int saved = errno;
+        close(fd);
+        unlink(tmpl);
+        free(tmpl);
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "fchmod failed for %s: %s", path, strerror(saved));
+        }
+        return -1;
+    }
+    *tmpl_out = tmpl;
+    return fd;
+}
+
+static bool probe_fd_is_binary(int fd, bool *out_is_bin, char *err_buf, size_t err_cap) {
+    char probe[8192];
+    size_t got = 0;
+    while (got < sizeof(probe)) {
+        ssize_t n = pread(fd, probe + got, sizeof(probe) - got, (off_t)got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+            }
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    *out_is_bin = csd_is_binary(probe, got);
+    return true;
+}
+
+typedef enum {
+    SW_FD = 0,
+    SW_LAZY_TMP,
+    SW_COUNT_ONLY,
+} sw_kind_t;
+
 typedef struct {
+    sw_kind_t kind;
     int fd;
+    int src_fd;
+    const char *target_path;
+    mode_t target_mode;
+    char *tmp_path;
     char *buf;
     size_t len;
     size_t cap;
+    bool activated;
     bool err;
 } stream_writer_t;
 
-static bool sw_init(stream_writer_t *sw, int fd) {
+static bool sw_init_fd(stream_writer_t *sw, int fd) {
+    memset(sw, 0, sizeof(*sw));
+    sw->kind = SW_FD;
     sw->fd = fd;
+    sw->src_fd = -1;
     sw->buf = (char *)malloc(CSD_STREAM_CHUNK);
-    sw->len = 0;
     sw->cap = sw->buf != nullptr ? CSD_STREAM_CHUNK : 0;
-    sw->err = false;
+    sw->activated = true;
     return sw->buf != nullptr;
 }
 
+static void sw_init_lazy_tmp(stream_writer_t *sw, int src_fd, const char *target_path,
+                             mode_t target_mode) {
+    memset(sw, 0, sizeof(*sw));
+    sw->kind = SW_LAZY_TMP;
+    sw->fd = -1;
+    sw->src_fd = src_fd;
+    sw->target_path = target_path;
+    sw->target_mode = target_mode;
+    sw->activated = false;
+}
+
+static void sw_init_count_only(stream_writer_t *sw) {
+    memset(sw, 0, sizeof(*sw));
+    sw->kind = SW_COUNT_ONLY;
+    sw->fd = -1;
+    sw->src_fd = -1;
+    sw->activated = false;
+}
+
+static bool sw_activate_lazy_tmp(stream_writer_t *sw, size_t prefix_len, bool alloc_buf,
+                                 char *err_buf, size_t err_cap) {
+    if (sw->activated) {
+        return true;
+    }
+    int tfd = open_atomic_tmp(sw->target_path, sw->target_mode, &sw->tmp_path, err_buf, err_cap);
+    if (tfd < 0) {
+        sw->err = true;
+        return false;
+    }
+    sw->fd = tfd;
+    sw->activated = true;
+
+    if ((alloc_buf || prefix_len > 0) && sw->buf == nullptr) {
+        sw->buf = (char *)malloc(CSD_STREAM_CHUNK);
+        if (sw->buf == nullptr) {
+            set_err(err_buf, err_cap, "out of memory");
+            sw->err = true;
+            return false;
+        }
+        sw->cap = CSD_STREAM_CHUNK;
+    }
+
+    size_t off = 0;
+    while (off < prefix_len) {
+        size_t want = prefix_len - off;
+        if (want > sw->cap) {
+            want = sw->cap;
+        }
+        ssize_t n = pread(sw->src_fd, sw->buf, want, (off_t)off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed for %s: %s", sw->target_path,
+                               strerror(errno));
+            }
+            sw->err = true;
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (!ag_write_all_fd(sw->fd, sw->buf, (size_t)n)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "write failed for %s: %s", sw->target_path,
+                               strerror(errno));
+            }
+            sw->err = true;
+            return false;
+        }
+        off += (size_t)n;
+    }
+
+    if (!alloc_buf && sw->buf != nullptr) {
+        free(sw->buf);
+        sw->buf = nullptr;
+        sw->cap = 0;
+    }
+    return true;
+}
+
 static bool sw_flush(stream_writer_t *sw) {
-    if (sw->len == 0) {
+    if (!sw->activated || sw->len == 0) {
         return true;
     }
     if (!ag_write_all_fd(sw->fd, sw->buf, sw->len)) {
@@ -2198,10 +2358,10 @@ static bool sw_flush(stream_writer_t *sw) {
 }
 
 static bool sw_write(stream_writer_t *sw, const char *data, size_t len) {
-    if (len == 0) {
+    if (!sw->activated || len == 0) {
         return true;
     }
-    if (sw->len == 0 && len >= sw->cap) {
+    if (sw->cap == 0 || (sw->len == 0 && len >= sw->cap)) {
         if (!ag_write_all_fd(sw->fd, data, len)) {
             sw->err = true;
             return false;
@@ -2225,15 +2385,83 @@ static bool sw_write(stream_writer_t *sw, const char *data, size_t len) {
     return true;
 }
 
-static void sw_destroy(stream_writer_t *sw) {
+static bool sw_write_chunk(stream_writer_t *sw, const char *data, size_t len) {
+    if (!sw->activated || len == 0) {
+        return true;
+    }
+    if (len >= 65536u) {
+        if (!sw_flush(sw) || !ag_write_all_fd(sw->fd, data, len)) {
+            sw->err = true;
+            return false;
+        }
+        return true;
+    }
+    return sw_write(sw, data, len);
+}
+
+static bool sw_finish(stream_writer_t *sw, bool ok, char *err_buf, size_t err_cap) {
+    if (ok && sw->activated && !sw_flush(sw)) {
+        ok = false;
+        if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+            (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+        }
+    }
+    if (sw->kind == SW_LAZY_TMP && sw->fd >= 0) {
+        if (ok) {
+            if (close(sw->fd) != 0) {
+                int saved = errno;
+                unlink(sw->tmp_path);
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "close failed for %s: %s", sw->target_path,
+                                   strerror(saved));
+                }
+                ok = false;
+            } else if (rename(sw->tmp_path, sw->target_path) != 0) {
+                int saved = errno;
+                unlink(sw->tmp_path);
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "rename failed for %s: %s", sw->target_path,
+                                   strerror(saved));
+                }
+                ok = false;
+            }
+        } else {
+            close(sw->fd);
+            unlink(sw->tmp_path);
+        }
+        sw->fd = -1;
+    }
+    free(sw->tmp_path);
+    sw->tmp_path = nullptr;
     free(sw->buf);
     sw->buf = nullptr;
     sw->len = 0;
     sw->cap = 0;
+    return ok;
+}
+
+static void shrink_in_buf(ag_buf_t *b) {
+    if (b->cap <= CSD_STREAM_CHUNK || b->len >= CSD_STREAM_CHUNK / 2u) {
+        return;
+    }
+    char *nb = (char *)malloc(CSD_STREAM_CHUNK);
+    if (nb == nullptr) {
+        return;
+    }
+    if (b->len > 0) {
+        memcpy(nb, b->data, b->len);
+    }
+    nb[b->len] = '\0';
+    free(b->data);
+    b->data = nb;
+    b->cap = CSD_STREAM_CHUNK;
 }
 
 static bool stream_passthrough_rest(int in_fd, stream_writer_t *sw, char *buf, size_t buf_cap,
                                     char *err_buf, size_t err_cap) {
+    if (!sw->activated) {
+        return true;
+    }
     for (;;) {
         ssize_t n = read(in_fd, buf, buf_cap);
         if (n < 0) {
@@ -2255,8 +2483,8 @@ static bool stream_passthrough_rest(int in_fd, stream_writer_t *sw, char *buf, s
     }
 }
 
-static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
-                              size_t *out_replacements, char *err_buf, size_t err_cap) {
+static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_writer_t *sw,
+                                size_t *out_replacements, char *err_buf, size_t err_cap) {
     size_t nlen = eng->lit_find_len;
     const char *needle = eng->lit_find;
     const char *repl = eng->repl_lit_buf;
@@ -2277,6 +2505,7 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
     if (!word && !ci && max_r == 0 && rlen == nlen) {
         size_t carry = 0;
         size_t count = 0;
+        size_t file_off = 0;
         bool ok = true;
         for (;;) {
             ssize_t n = read(in_fd, buf + carry, buf_cap - carry);
@@ -2307,11 +2536,22 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
                     pos = safe_end;
                     break;
                 }
-                memcpy(buf + moff, repl, rlen);
+                if (sw->kind == SW_LAZY_TMP && !sw->activated) {
+                    if (!sw_activate_lazy_tmp(sw, file_off, false, err_buf, err_cap)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (sw->activated) {
+                    memcpy(buf + moff, repl, rlen);
+                }
                 count++;
                 pos = moff + nlen;
             }
-            if (pos > 0 && !ag_write_all_fd(out_fd, buf, pos)) {
+            if (!ok) {
+                break;
+            }
+            if (sw->activated && pos > 0 && !ag_write_all_fd(sw->fd, buf, pos)) {
                 if (err_buf != nullptr && err_cap > 0) {
                     (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
                 }
@@ -2325,6 +2565,7 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
             if (carry > 0) {
                 memmove(buf, buf + pos, carry);
             }
+            file_off += pos;
         }
         free(buf);
         if (ok) {
@@ -2333,15 +2574,9 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
         return ok;
     }
 
-    stream_writer_t sw;
-    if (!sw_init(&sw, out_fd)) {
-        free(buf);
-        set_err(err_buf, err_cap, "out of memory");
-        return false;
-    }
-
     size_t carry = 0;
     size_t count = 0;
+    size_t file_off = 0;
     bool have_prev_byte = false;
     unsigned char prev_byte = 0;
     bool ok = true;
@@ -2369,7 +2604,7 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
 
         while (pos < safe_end) {
             if (pos + nlen > total) {
-                if (!sw_write(&sw, buf + pos, safe_end - pos)) {
+                if (sw->activated && !sw_write(sw, buf + pos, safe_end - pos)) {
                     ok = false;
                     break;
                 }
@@ -2380,7 +2615,7 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
                 ci ? find_lit_ci(buf + pos, total - pos, eng->lit_find_lower, nlen)
                    : ag_simd_find_lit(buf + pos, total - pos, needle, nlen);
             if (hit == nullptr) {
-                if (!sw_write(&sw, buf + pos, safe_end - pos)) {
+                if (sw->activated && !sw_write(sw, buf + pos, safe_end - pos)) {
                     ok = false;
                     break;
                 }
@@ -2389,7 +2624,7 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
             }
             size_t moff = (size_t)(hit - buf);
             if (moff >= safe_end) {
-                if (!sw_write(&sw, buf + pos, safe_end - pos)) {
+                if (sw->activated && !sw_write(sw, buf + pos, safe_end - pos)) {
                     ok = false;
                     break;
                 }
@@ -2416,7 +2651,7 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
                 }
                 if (!left_ok || !right_ok) {
                     size_t adv = moff + 1;
-                    if (!sw_write(&sw, buf + pos, adv - pos)) {
+                    if (sw->activated && !sw_write(sw, buf + pos, adv - pos)) {
                         ok = false;
                         break;
                     }
@@ -2425,31 +2660,38 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
                 }
             }
 
-            if (moff > pos && !sw_write(&sw, buf + pos, moff - pos)) {
+            if (sw->kind == SW_LAZY_TMP && !sw->activated) {
+                if (!sw_activate_lazy_tmp(sw, file_off + moff, true, err_buf, err_cap)) {
+                    ok = false;
+                    break;
+                }
+            } else if (sw->activated && moff > pos && !sw_write(sw, buf + pos, moff - pos)) {
                 ok = false;
                 break;
             }
-            if (rlen > 0 && !sw_write(&sw, repl, rlen)) {
+            if (sw->activated && rlen > 0 && !sw_write(sw, repl, rlen)) {
                 ok = false;
                 break;
             }
             count++;
             pos = moff + nlen;
             if (max_r > 0 && count >= max_r) {
-                if (pos < total && !sw_write(&sw, buf + pos, total - pos)) {
-                    ok = false;
-                    break;
-                }
-                if (!is_eof && !stream_passthrough_rest(in_fd, &sw, buf, buf_cap, err_buf,
-                                                        err_cap)) {
-                    ok = false;
+                if (sw->activated) {
+                    if (pos < total && !sw_write(sw, buf + pos, total - pos)) {
+                        ok = false;
+                        break;
+                    }
+                    if (!is_eof &&
+                        !stream_passthrough_rest(in_fd, sw, buf, buf_cap, err_buf, err_cap)) {
+                        ok = false;
+                    }
                 }
                 goto done;
             }
         }
 
         if (!ok) {
-            if (sw.err && err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+            if (sw->err && err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
                 (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
             }
             break;
@@ -2465,16 +2707,10 @@ static bool stream_literal_fd(const csd_engine_t *eng, int in_fd, int out_fd,
         if (carry > 0) {
             memmove(buf, buf + pos, carry);
         }
+        file_off += pos;
     }
 
 done:
-    if (ok && !sw_flush(&sw)) {
-        ok = false;
-        if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
-            (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
-        }
-    }
-    sw_destroy(&sw);
     free(buf);
     if (ok) {
         *out_replacements = count;
@@ -2482,20 +2718,18 @@ done:
     return ok;
 }
 
-static bool stream_regex_lines_fd(const csd_engine_t *eng, int in_fd, int out_fd,
-                                  size_t *out_replacements, char *err_buf, size_t err_cap) {
+static bool stream_regex_lines_sink(const csd_engine_t *eng, int in_fd, stream_writer_t *sw,
+                                    size_t *out_replacements, char *err_buf, size_t err_cap) {
     ag_buf_t in_buf;
     ag_buf_t out_buf;
     ag_buf_init(&in_buf);
     ag_buf_init(&out_buf);
-    stream_writer_t sw;
     csd_worker_ctx_t wctx;
     csd_worker_ctx_init(&wctx, eng);
 
-    if (!ag_buf_reserve(&in_buf, CSD_STREAM_CHUNK) || !sw_init(&sw, out_fd)) {
+    if (!ag_buf_reserve(&in_buf, CSD_STREAM_CHUNK - 1u)) {
         ag_buf_destroy(&in_buf);
         ag_buf_destroy(&out_buf);
-        sw_destroy(&sw);
         csd_worker_ctx_destroy(&wctx);
         set_err(err_buf, err_cap, "out of memory");
         return false;
@@ -2503,6 +2737,7 @@ static bool stream_regex_lines_fd(const csd_engine_t *eng, int in_fd, int out_fd
 
     size_t max_r = eng->max_replacements;
     size_t total_count = 0;
+    size_t file_off = 0;
     bool ok = true;
 
     for (;;) {
@@ -2513,7 +2748,11 @@ static bool stream_regex_lines_fd(const csd_engine_t *eng, int in_fd, int out_fd
                 break;
             }
         }
-        ssize_t n = read(in_fd, in_buf.data + in_buf.len, in_buf.cap - in_buf.len - 1);
+        size_t to_read = in_buf.cap - in_buf.len - 1u;
+        if (to_read > CSD_STREAM_CHUNK) {
+            to_read = CSD_STREAM_CHUNK;
+        }
+        ssize_t n = read(in_fd, in_buf.data + in_buf.len, to_read);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (err_buf != nullptr && err_cap > 0) {
@@ -2543,36 +2782,39 @@ static bool stream_regex_lines_fd(const csd_engine_t *eng, int in_fd, int out_fd
                 ok = false;
                 break;
             }
-            const char *src = chunk_count > 0 ? out_buf.data : in_buf.data;
-            size_t slen = chunk_count > 0 ? out_buf.len : proc_len;
-            if (strip_tail_nl && chunk_count > 0) {
-                if (!ag_buf_append_ch(&out_buf, '\n')) {
-                    set_err(err_buf, err_cap, "out of memory");
+
+            if (sw->kind == SW_LAZY_TMP && !sw->activated && chunk_count > 0) {
+                if (!sw_activate_lazy_tmp(sw, file_off, true, err_buf, err_cap)) {
                     ok = false;
                     break;
                 }
-                src = out_buf.data;
-                slen = out_buf.len;
-            } else if (strip_tail_nl) {
-                // chunk_count == 0: original in_buf already has '\n' at in_buf.data[cut - 1]
-                slen = cut;
             }
-            if (slen >= 65536u) {
-                if (!sw_flush(&sw) || !ag_write_all_fd(out_fd, src, slen)) {
-                    if (err_buf != nullptr && err_cap > 0) {
+
+            if (sw->activated) {
+                const char *src = chunk_count > 0 ? out_buf.data : in_buf.data;
+                size_t slen = chunk_count > 0 ? out_buf.len : proc_len;
+                if (strip_tail_nl && chunk_count > 0) {
+                    if (!ag_buf_append_ch(&out_buf, '\n')) {
+                        set_err(err_buf, err_cap, "out of memory");
+                        ok = false;
+                        break;
+                    }
+                    src = out_buf.data;
+                    slen = out_buf.len;
+                } else if (strip_tail_nl) {
+                    // chunk_count == 0: original in_buf already has '\n' at in_buf.data[cut - 1]
+                    slen = cut;
+                }
+                if (slen > 0 && !sw_write_chunk(sw, src, slen)) {
+                    if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
                         (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
                     }
                     ok = false;
                     break;
                 }
-            } else if (slen > 0 && !sw_write(&sw, src, slen)) {
-                if (err_buf != nullptr && err_cap > 0) {
-                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
-                }
-                ok = false;
-                break;
             }
             total_count += chunk_count;
+            file_off += cut;
 
             size_t rem = in_buf.len - cut;
             if (rem > 0) {
@@ -2581,15 +2823,29 @@ static bool stream_regex_lines_fd(const csd_engine_t *eng, int in_fd, int out_fd
             in_buf.len = rem;
             in_buf.data[rem] = '\0';
 
+            // Release oversized buffers after flushing a giant (> 256 KiB) single line
+            shrink_in_buf(&in_buf);
+            if (out_buf.cap > CSD_STREAM_CHUNK * 2u) {
+                ag_buf_destroy(&out_buf);
+            }
+
             if (max_r > 0 && total_count >= max_r) {
-                if (in_buf.len > 0 && !sw_write(&sw, in_buf.data, in_buf.len)) {
-                    ok = false;
-                    break;
-                }
-                if (!is_eof && !stream_passthrough_rest(in_fd, &sw, in_buf.data,
-                                                        in_buf.cap > 1 ? in_buf.cap - 1 : 65536u,
-                                                        err_buf, err_cap)) {
-                    ok = false;
+                if (sw->activated) {
+                    if (in_buf.len > 0 && !sw_write(sw, in_buf.data, in_buf.len)) {
+                        if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+                            (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                        }
+                        ok = false;
+                        break;
+                    }
+                    size_t pt_cap = in_buf.cap > 1 ? in_buf.cap - 1 : 65536u;
+                    if (pt_cap > CSD_STREAM_CHUNK) {
+                        pt_cap = CSD_STREAM_CHUNK;
+                    }
+                    if (!is_eof &&
+                        !stream_passthrough_rest(in_fd, sw, in_buf.data, pt_cap, err_buf, err_cap)) {
+                        ok = false;
+                    }
                 }
                 break;
             }
@@ -2599,19 +2855,44 @@ static bool stream_regex_lines_fd(const csd_engine_t *eng, int in_fd, int out_fd
         }
     }
 
-    if (ok && !sw_flush(&sw)) {
-        ok = false;
-        if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
-            (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
-        }
-    }
-
     csd_worker_ctx_destroy(&wctx);
-    sw_destroy(&sw);
     ag_buf_destroy(&in_buf);
     ag_buf_destroy(&out_buf);
     if (ok) {
         *out_replacements = total_count;
+    }
+    return ok;
+}
+
+static bool stream_dispatch_sink(const csd_engine_t *eng, int in_fd, stream_writer_t *sw,
+                                 size_t *out_replacements, char *err_buf, size_t err_cap) {
+    if (eng->mode == CSD_MODE_LITERAL_CS || eng->mode == CSD_MODE_LITERAL_CI ||
+        eng->mode == CSD_MODE_LITERAL_WORD) {
+        return stream_literal_sink(eng, in_fd, sw, out_replacements, err_buf, err_cap);
+    }
+    return stream_regex_lines_sink(eng, in_fd, sw, out_replacements, err_buf, err_cap);
+}
+
+static bool stream_file_fd(const csd_engine_t *eng, int in_fd, csd_fast_mode_t mode,
+                           const char *path, mode_t file_mode, int out_fd,
+                           size_t *out_replacements, char *err_buf, size_t err_cap) {
+    stream_writer_t sw;
+    if (mode == CSD_FAST_STDOUT) {
+        if (!sw_init_fd(&sw, out_fd)) {
+            set_err(err_buf, err_cap, "out of memory");
+            return false;
+        }
+    } else if (mode == CSD_FAST_IN_PLACE) {
+        sw_init_lazy_tmp(&sw, in_fd, path, file_mode);
+    } else {
+        sw_init_count_only(&sw);
+    }
+
+    size_t count = 0;
+    bool ok = stream_dispatch_sink(eng, in_fd, &sw, &count, err_buf, err_cap);
+    ok = sw_finish(&sw, ok, err_buf, err_cap);
+    if (ok) {
+        *out_replacements = count;
     }
     return ok;
 }
@@ -2621,11 +2902,8 @@ bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
     *out_replacements = 0;
 
     if (eng->can_stream_lines) {
-        if (eng->mode == CSD_MODE_LITERAL_CS || eng->mode == CSD_MODE_LITERAL_CI ||
-            eng->mode == CSD_MODE_LITERAL_WORD) {
-            return stream_literal_fd(eng, in_fd, out_fd, out_replacements, err_buf, err_cap);
-        }
-        return stream_regex_lines_fd(eng, in_fd, out_fd, out_replacements, err_buf, err_cap);
+        return stream_file_fd(eng, in_fd, CSD_FAST_STDOUT, nullptr, 0, out_fd, out_replacements,
+                              err_buf, err_cap);
     }
 
     // Whole-buffer fallback (multiline/dotall regex, empty needle, or --across)
@@ -2666,45 +2944,6 @@ bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
 // ============================================================================
 // Atomic File Write, Mmap In-Place, & Parallel Chunked Single-File Engine
 // ============================================================================
-
-static int open_atomic_tmp(const char *path, mode_t mode, char **tmpl_out, char *err_buf,
-                           size_t err_cap) {
-    const char *slash = strrchr(path, '/');
-    size_t dir_len = slash != nullptr ? (size_t)(slash - path + 1) : 0;
-    static const char suffix[] = ".csd.XXXXXX";
-    size_t tmpl_len = dir_len + sizeof(suffix);
-
-    char *tmpl = (char *)malloc(tmpl_len);
-    if (tmpl == nullptr) {
-        set_err(err_buf, err_cap, "out of memory");
-        return -1;
-    }
-    if (dir_len > 0) {
-        memcpy(tmpl, path, dir_len);
-    }
-    memcpy(tmpl + dir_len, suffix, sizeof(suffix));
-
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "mkstemp failed for %s: %s", path, strerror(errno));
-        }
-        free(tmpl);
-        return -1;
-    }
-    if (fchmod(fd, mode & (mode_t)07777) != 0) {
-        int saved = errno;
-        close(fd);
-        unlink(tmpl);
-        free(tmpl);
-        if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "fchmod failed for %s: %s", path, strerror(saved));
-        }
-        return -1;
-    }
-    *tmpl_out = tmpl;
-    return fd;
-}
 
 bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_t mode,
                            char *err_buf, size_t err_cap) {
@@ -2774,6 +3013,27 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
             (void)snprintf(err_buf, err_cap, "fstat failed for %s: %s", path, strerror(saved));
         }
         return false;
+    }
+
+    if (S_ISREG(st.st_mode) && (size_t)st.st_size >= CSD_STREAM_CHUNK && eng->can_stream_lines) {
+        if (skip_binary) {
+            bool is_bin = false;
+            if (!probe_fd_is_binary(fd, &is_bin, err_buf, err_cap)) {
+                close(fd);
+                return false;
+            }
+            if (is_bin) {
+                close(fd);
+                if (out_skipped_binary != nullptr) {
+                    *out_skipped_binary = true;
+                }
+                return true;
+            }
+        }
+        bool ok = stream_file_fd(eng, fd, CSD_FAST_IN_PLACE, path, st.st_mode, -1, out_replacements,
+                                 err_buf, err_cap);
+        close(fd);
+        return ok;
     }
 
     const char *src = nullptr;
@@ -3196,6 +3456,30 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
 
     if (S_ISREG(st.st_mode) && st.st_size > 0) {
         size_t fsize = (size_t)st.st_size;
+
+        // Bounded 256 KiB streaming path for large regular files (>= 256 KiB):
+        // O(1) RSS (~2-3 MiB) without mmap'ing or buffering the full file in RAM.
+        if (fsize >= CSD_STREAM_CHUNK && eng->can_stream_lines) {
+            if (skip_binary) {
+                bool is_bin = false;
+                if (!probe_fd_is_binary(fd, &is_bin, err_buf, err_cap)) {
+                    close(fd);
+                    return false;
+                }
+                if (is_bin) {
+                    close(fd);
+                    if (out_skipped_binary != nullptr) {
+                        *out_skipped_binary = true;
+                    }
+                    return true;
+                }
+            }
+            bool ok = stream_file_fd(eng, fd, mode, path, st.st_mode, out_fd, out_replacements,
+                                     err_buf, err_cap);
+            close(fd);
+            return ok;
+        }
+
         void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
         if (mapped != MAP_FAILED) {
             close(fd);
@@ -3257,6 +3541,12 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
     }
 
     // Fallback for empty files, pipes/FIFOs, or mmap failure
+    if (!S_ISREG(st.st_mode) && mode == CSD_FAST_STDOUT && eng->can_stream_lines) {
+        bool ok = csd_engine_stream_fd(eng, fd, out_fd, out_replacements, err_buf, err_cap);
+        close(fd);
+        return ok;
+    }
+
     ag_buf_t in_buf;
     ag_buf_t out_buf;
     ag_buf_init(&in_buf);

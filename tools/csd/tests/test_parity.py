@@ -347,6 +347,108 @@ def main():
         with open(big_path, "rb") as f:
             check("parallel_file_inplace_content", f.read() == exp_big, "parallel in-place mismatch")
 
+        # 8. >600 KiB streaming regular file & stdin with >280 KiB single line & no trailing NL
+        head_lines = "".join(
+            f"row={i:05d} fn alpha_{i % 10}() cat ERROR:{100 + (i % 9)}"
+            + (" SPARSE_TOK_1" if i in (200, 4200) else "")
+            + "\n"
+            for i in range(5500)
+        )
+        giant_line = (
+            "GIANT_A fn giant_a() SPARSE_TOK_2 "
+            + ("q" * 145000)
+            + " fn giant_mid() cat SPARSE_TOK_3 "
+            + ("w" * 145000)
+            + " fn giant_b()\n"
+        )
+        tail_lines = (
+            "ML_START\nml_middle\nML_END\n"
+            + "".join(
+                f"tail={i:05d} fn beta_{i % 7}() cat ERROR:{200 + (i % 9)}"
+                + (" SPARSE_TOK_4" if i in (500, 2000, 4500) else "")
+                + "\n"
+                for i in range(5500)
+            )
+            + "final_no_newline fn last_one() SPARSE_TOK_5"
+        )
+        stream_txt = (head_lines + giant_line + tail_lines).encode("utf-8")
+        check("stream_fixture_size", len(stream_txt) > 650 * 1024, f"len={len(stream_txt)}")
+        stream_path = os.path.join(td, "stream_650k.txt")
+        with open(stream_path, "wb") as f:
+            f.write(stream_txt)
+
+        stream_cases = [
+            ("stream650k_fixed", ["-F", "fn ", "func "], True),
+            ("stream650k_regex_cap", ["fn ([a-z_0-9]+)", "func $1"], True),
+            ("stream650k_fixed_n5", ["-F", "-n", "5", "SPARSE_TOK_", "HIT_"], True),
+            ("stream650k_regex_n5", ["-n", "5", "SPARSE_TOK_([0-9]+)", "HIT_$1"], True),
+            ("stream650k_word_flag", ["-f", "w", "cat", "dog"], True),
+            ("stream650k_icase_flag", ["-f", "i", "error:([0-9]+)", "err=$1"], True),
+            ("stream650k_multiline_nl", ["ML_START\\nml_middle\\nML_END", "MERGED"], True),
+            ("stream650k_dotall_s", ["-f", "s", "ML_START.*ML_END", "DOTALL_OK"], True),
+        ]
+        for cname, cargs, cmp_sd in stream_cases:
+            # Non-streaming reference via -A
+            rc_ref, ref_out, err_ref = run_cmd([csd_bin, "-A", "--stdout"] + cargs + [stream_path])
+            check(f"{cname}:ref_rc", rc_ref == 0, f"rc={rc_ref} err={err_ref!r}")
+
+            # Regular file --stdout streaming
+            rc_f, f_out, err_f = run_cmd([csd_bin, "--stdout"] + cargs + [stream_path])
+            check(
+                f"{cname}:file_stdout",
+                rc_f == 0 and f_out == ref_out,
+                f"rc={rc_f} len={len(f_out)} vs {len(ref_out)} err={err_f!r}",
+            )
+
+            # Stdin streaming
+            rc_s, s_out, err_s = run_cmd([csd_bin] + cargs, stdin_bytes=stream_txt)
+            check(
+                f"{cname}:stdin",
+                rc_s == 0 and s_out == ref_out,
+                f"rc={rc_s} len={len(s_out)} vs {len(ref_out)} err={err_s!r}",
+            )
+
+            # Differential check against upstream sd when available
+            if cmp_sd and sd_bin:
+                # upstream sd needs -A for cross-line or cross-file -n limits
+                sd_extra = ["-A"] if ("-n" in cargs or "ML_START" in " ".join(cargs)) else []
+                sd_rc, sd_out, sd_err = run_cmd(
+                    [sd_bin] + sd_extra + cargs, stdin_bytes=stream_txt
+                )
+                check(
+                    f"{cname}:diff_sd",
+                    sd_rc == 0 and f_out == sd_out,
+                    f"sd_rc={sd_rc} len={len(f_out)} vs {len(sd_out)} sd_err={sd_err!r}",
+                )
+
+        # Lazy in-place on >650 KiB file where first match occurs after >450 KiB unchanged prefix
+        lazy_path = os.path.join(td, "lazy_650k.txt")
+        with open(lazy_path, "wb") as f:
+            f.write(stream_txt)
+        os.chmod(lazy_path, 0o750)
+        rc, _, err = run_cmd([csd_bin, "-F", "ML_START", "ML_CHANGED", lazy_path])
+        check("lazy650k_inplace_rc", rc == 0, f"rc={rc} err={err!r}")
+        check("lazy650k_inplace_perms", stat.S_IMODE(os.stat(lazy_path).st_mode) == 0o750, "perms")
+        with open(lazy_path, "rb") as f:
+            check(
+                "lazy650k_inplace_content",
+                f.read() == stream_txt.replace(b"ML_START", b"ML_CHANGED"),
+                "lazy in-place mismatch",
+            )
+
+        # Multi-file --stdout streaming across two >300 KiB files
+        f2_path = os.path.join(td, "part2.txt")
+        part2 = ("second fn bar() line\n" * 16000).encode("utf-8")
+        with open(f2_path, "wb") as f:
+            f.write(part2)
+        rc, mout, err = run_cmd([csd_bin, "--stdout", "-F", "fn ", "func ", stream_path, f2_path])
+        exp_multi = stream_txt.replace(b"fn ", b"func ") + part2.replace(b"fn ", b"func ")
+        check(
+            "multi_file_stdout_stream",
+            rc == 0 and mout == exp_multi,
+            f"rc={rc} len={len(mout)} vs {len(exp_multi)} err={err!r}",
+        )
+
     sd_note = f" (diff vs {sd_bin})" if sd_bin else " (standalone)"
     print(f"csd_parity_tests{sd_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1
