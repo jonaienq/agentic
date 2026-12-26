@@ -106,6 +106,62 @@ static void test_json_basic(void) {
     ag_arena_destroy(&a);
 }
 
+static void test_json_multidoc(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 16384);
+    cyq_err_t err = {};
+    cyq_val_list_t docs;
+    cyq_list_init(&docs);
+
+    // Empty, whitespace-only, and BOM-only inputs -> 0 documents
+    ASSERT_TRUE(cyq_parse_json_docs(&a, "", 0, &docs, &err));
+    ASSERT_EQ_I64((int64_t)docs.len, 0);
+    ASSERT_TRUE(cyq_parse_json_docs(&a, " \t\r\n  ", 6, &docs, &err));
+    ASSERT_EQ_I64((int64_t)docs.len, 0);
+    ASSERT_TRUE(cyq_parse_json_docs(&a, "\xEF\xBB\xBF \n\t", 6, &docs, &err));
+    ASSERT_EQ_I64((int64_t)docs.len, 0);
+
+    // Multi-line JSONL with UTF-8 BOM and blank lines
+    const char *jsonl = "\xEF\xBB\xBF{\"a\":1}\n{\"a\":2}\n\n  {\"a\":3}\r\n";
+    ASSERT_TRUE(cyq_parse_json_docs(&a, jsonl, strlen(jsonl), &docs, &err));
+    ASSERT_EQ_I64((int64_t)docs.len, 3);
+    ASSERT_EQ_I64(cyq_map_get(docs.items[0], "a", 1)->u.i, 1);
+    ASSERT_EQ_I64(cyq_map_get(docs.items[1], "a", 1)->u.i, 2);
+    ASSERT_EQ_I64(cyq_map_get(docs.items[2], "a", 1)->u.i, 3);
+    docs.len = 0;
+
+    // Concatenated JSON objects and mixed scalars
+    const char *concat = "{\"k\":1}{\"k\":2} 10 20 \"hi\" true null [7]";
+    ASSERT_TRUE(cyq_parse_json_docs(&a, concat, strlen(concat), &docs, &err));
+    ASSERT_EQ_I64((int64_t)docs.len, 8);
+    ASSERT_EQ_I64(cyq_map_get(docs.items[0], "k", 1)->u.i, 1);
+    ASSERT_EQ_I64(cyq_map_get(docs.items[1], "k", 1)->u.i, 2);
+    ASSERT_EQ_I64(docs.items[2]->u.i, 10);
+    ASSERT_EQ_I64(docs.items[3]->u.i, 20);
+    ASSERT_STREQ(docs.items[4]->u.s.ptr, "hi");
+    ASSERT_TRUE(docs.items[5]->type == CYQ_BOOL && docs.items[5]->u.b == true);
+    ASSERT_TRUE(docs.items[6]->type == CYQ_NULL);
+    ASSERT_EQ_I64(docs.items[7]->u.arr.items[0]->u.i, 7);
+    docs.len = 0;
+
+    // Malformed multi-doc JSON rejected
+    const char *bad_cases[] = {
+        "{\"a\":1} bogus",
+        "{\"a\":1}, {\"b\":2}",
+        "{\"a\":1}\n{\"b\":",
+        "truefalse",
+        "123abc",
+        "1-2",
+    };
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        docs.len = 0;
+        ASSERT_TRUE(!cyq_parse_json_docs(&a, bad_cases[i], strlen(bad_cases[i]), &docs, &err));
+    }
+
+    cyq_list_destroy(&docs);
+    ag_arena_destroy(&a);
+}
+
 static void test_yaml_structures_and_schema(void) {
     ag_arena_t a;
     ag_arena_init(&a, 16384);
@@ -559,6 +615,9 @@ static void test_format_detect_and_emit(void) {
     ASSERT_TRUE(cyq_detect_fmt_path("deploy.YML") == CYQ_FMT_YAML);
     ASSERT_TRUE(cyq_detect_fmt_path("Cargo.toml") == CYQ_FMT_TOML);
     ASSERT_TRUE(cyq_detect_fmt_path("package.json") == CYQ_FMT_JSON);
+    ASSERT_TRUE(cyq_detect_fmt_path("events.jsonl") == CYQ_FMT_JSON);
+    ASSERT_TRUE(cyq_detect_fmt_path("stream.ndjson") == CYQ_FMT_JSON);
+    ASSERT_TRUE(cyq_detect_fmt_path("LOGS.JSONL") == CYQ_FMT_JSON);
 
     ASSERT_TRUE(cyq_detect_fmt_content("{\"a\": 1}", 8) == CYQ_FMT_JSON);
     ASSERT_TRUE(cyq_detect_fmt_content("[1, 2, 3]", 9) == CYQ_FMT_JSON);
@@ -632,6 +691,7 @@ static void test_large_map_hash_buckets(void) {
 
 int main(void) {
     RUN_TEST(test_json_basic);
+    RUN_TEST(test_json_multidoc);
     RUN_TEST(test_yaml_structures_and_schema);
     RUN_TEST(test_yaml_block_scalars);
     RUN_TEST(test_yaml_anchors_aliases_merge_compose);

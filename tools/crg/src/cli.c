@@ -1523,6 +1523,9 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                     goto fail;
                 }
                 break;
+            case 'E':
+                // Accepted as a no-op (grep -E extended-regexp compatibility; regex is default)
+                break;
             case 'f':
                 explicit_pat_opt = true;
                 if (!load_patterns_from_file(cfg, val, &consumed_stdin_for_pats)) {

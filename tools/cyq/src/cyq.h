@@ -137,6 +137,8 @@ size_t cyq_encode_utf8(uint32_t cp, char out[4]);
 
 // Parsers
 [[nodiscard]] cyq_val_t *cyq_parse_json(ag_arena_t *a, const char *src, size_t len, cyq_err_t *err);
+bool cyq_parse_json_docs(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
+                         cyq_err_t *err);
 [[nodiscard]] cyq_val_t *cyq_parse_toml(ag_arena_t *a, const char *src, size_t len, cyq_err_t *err);
 bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
                     cyq_err_t *err);

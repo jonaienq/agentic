@@ -611,6 +611,233 @@ def suite_fast_paths_and_parallel(binary, tmp):
     return f"{checks} fast-path/rollback/scale/parallel checks"
 
 
+def suite_stream(binary, tmp):
+    d = Path(tmp) / "stream"
+    d.mkdir(exist_ok=True)
+    checks = 0
+
+    stream_cases = [
+        # Scalars & empties
+        ("scalar_int", ["-c", "--stream", "."], "42\n", "[[],42]\n", 0),
+        ("scalar_str", ["-c", "--stream", "."], '"hi"\n', '[[],"hi"]\n', 0),
+        ("scalar_true", ["-c", "--stream", "."], "true\n", "[[],true]\n", 0),
+        ("scalar_false", ["-c", "--stream", "."], "false\n", "[[],false]\n", 0),
+        ("scalar_null", ["-c", "--stream", "."], "null\n", "[[],null]\n", 0),
+        ("empty_arr", ["-c", "--stream", "."], "[]\n", "[[],[]]\n", 0),
+        ("empty_obj", ["-c", "--stream", "."], "{}\n", "[[],{}]\n", 0),
+        # Nested arrays & objects
+        (
+            "nested_mixed",
+            ["-c", "--stream", "."],
+            '{"a":[1,{"b":true},[]],"c":{}}\n',
+            '[["a",0],1]\n[["a",1,"b"],true]\n[["a",1,"b"]]\n[["a",2],[]]\n[["a",2]]\n[["c"],{}]\n[["c"]]\n',
+            0,
+        ),
+        (
+            "nested_arr",
+            ["-c", "--stream", "."],
+            "[[1,2],[3]]\n",
+            "[[0,0],1]\n[[0,1],2]\n[[0,1]]\n[[1,0],3]\n[[1,0]]\n[[1]]\n",
+            0,
+        ),
+        (
+            "nested_empty_arr",
+            ["-c", "--stream", "."],
+            "[[[]]]\n",
+            "[[0,0],[]]\n[[0,0]]\n[[0]]\n",
+            0,
+        ),
+        (
+            "nested_obj_arr",
+            ["-c", "--stream", "."],
+            '{"a":{"b":1,"c":2},"d":[10]}\n',
+            '[["a","b"],1]\n[["a","c"],2]\n[["a","c"]]\n[["d",0],10]\n[["d",0]]\n[["d"]]\n',
+            0,
+        ),
+        # Duplicate & escaped keys
+        (
+            "dup_keys",
+            ["-c", "--stream", "."],
+            '{"a":1,"b":2,"a":3}\n',
+            '[["a"],1]\n[["b"],2]\n[["a"],3]\n[["a"]]\n',
+            0,
+        ),
+        (
+            "escaped_keys",
+            ["-c", "--stream", "."],
+            '{"a\\nb":"c\\td","\\u0061":1}\n',
+            '[["a\\nb"],"c\\td"]\n[["a"],1]\n[["a"]]\n',
+            0,
+        ),
+        # Multi-document / NDJSON
+        (
+            "ndjson",
+            ["-c", "--stream", "."],
+            '{"a":1}\n{"b":2}\n',
+            '[["a"],1]\n[["a"]]\n[["b"],2]\n[["b"]]\n',
+            0,
+        ),
+        ("concat_scalars", ["-c", "--stream", "."], "1 2 3\n", "[[],1]\n[[],2]\n[[],3]\n", 0),
+        # Filtering, raw output, exit status, slurp, round-trip, truncate_stream
+        (
+            "select_len2",
+            ["-c", "--stream", "select(length==2)"],
+            '{"a":[1,{"b":true},[]],"c":{}}\n',
+            '[["a",0],1]\n[["a",1,"b"],true]\n[["a",2],[]]\n[["c"],{}]\n',
+            0,
+        ),
+        (
+            "raw_leaves",
+            ["-r", "--stream", "select(length==2) | .[1]"],
+            '{"a":"hello","b":"world"}\n',
+            "hello\nworld\n",
+            0,
+        ),
+        (
+            "roundtrip_fromstream",
+            ["-cn", "--stream", "fromstream(inputs)"],
+            '42\n"hi"\n[]\n{}\n{"a":[1,{"b":true},[]],"c":{}}\n[[1,2],[3]]\n[[[]]]\n',
+            '42\n"hi"\n[]\n{}\n{"a":[1,{"b":true},[]],"c":{}}\n[[1,2],[3]]\n[[[]]]\n',
+            0,
+        ),
+        (
+            "roundtrip_dup_keys",
+            ["-cn", "--stream", "fromstream(inputs)"],
+            '{"a":1,"b":2,"a":3}\n',
+            '{"a":3,"b":2}\n',
+            0,
+        ),
+        (
+            "truncate_stream_dot",
+            ["-c", "--stream", "truncate_stream(.)"],
+            '{"a":[1,2],"b":3}\n',
+            "",
+            0,
+        ),
+        (
+            "truncate_stream_fromstream_null",
+            ["-cn", "--stream", "fromstream(truncate_stream(inputs))"],
+            '[[1,2],[3,4]]\n',
+            "[[1,2],[3,4]]\n",
+            0,
+        ),
+        (
+            "truncate_stream_fromstream_1",
+            ["-cn", "--stream", "fromstream(1|truncate_stream(inputs))"],
+            '[[1,2],[3,4]]\n',
+            "[1,2]\n[3,4]\n",
+            0,
+        ),
+        (
+            "truncate_stream_1_obj",
+            ["-cn", "--stream", "fromstream(1|truncate_stream(inputs))"],
+            '{"a":[1,2],"b":3}\n',
+            "[1,2]\n",
+            0,
+        ),
+        (
+            "slurp_stream",
+            ["-cs", "--stream", "."],
+            '{"a":1}\n{"b":2}\n',
+            '[[["a"],1],[["a"]],[["b"],2],[["b"]]]\n',
+            0,
+        ),
+        ("slurp_stream_empty", ["-cs", "--stream", "."], "", "[]\n", 0),
+        ("exit_status_false", ["-ce", "--stream", ".[1]"], "false\n", "false\n", 1),
+        ("exit_status_true", ["-ce", "--stream", "."], "false\n", "[[],false]\n", 0),
+        ("exit_status_empty", ["-ce", "--stream", "empty"], "1\n", "", 4),
+        ("raw_input_ignores_stream", ["-cR", "--stream", "."], "a\nb\n", '"a"\n"b"\n', 0),
+        ("sort_keys_stream", ["-cS", "--stream", "."], '{"b":1,"a":2}\n', '[["b"],1]\n[["a"],2]\n[["a"]]\n', 0),
+        ("unbuffered_stream", ["-c", "--stream", "--unbuffered", "."], '{"a":1}\n{"b":2}\n', '[["a"],1]\n[["a"]]\n[["b"],2]\n[["b"]]\n', 0),
+        (
+            "mid_doc_error_streams_prefix",
+            ["-c", "--stream", "."],
+            '{"a":[1,2], "b": bad}\n',
+            '[["a",0],1]\n[["a",1],2]\n[["a",1]]\n',
+            5,
+        ),
+        (
+            "slurp_error_withholds",
+            ["-cs", "--stream", "."],
+            '{"a":1}\n{"b":\n',
+            "",
+            5,
+        ),
+        (
+            "event_error_continues",
+            ["-c", "--stream", 'if .[0] == ["a"] and length == 2 then error("boom") else . end'],
+            '{"a":1,"b":2}\n',
+            '[["b"],2]\n[["b"]]\n',
+            0,
+        ),
+        (
+            "halt_stops_stream",
+            ["-c", "--stream", 'if .[0] == ["a"] then halt else . end'],
+            '{"a":1,"b":2}\n',
+            "",
+            0,
+        ),
+        (
+            "deep_nesting_50",
+            ["-c", "--stream", "select(length==2) | .[1]"],
+            '{"k":' * 50 + "7" + "}" * 50 + "\n",
+            "7\n",
+            0,
+        ),
+    ]
+
+    for name, args, inp, want_out, want_rc in stream_cases:
+        rc, out, err = run_cmd(binary, args, inp)
+        assert rc == want_rc and out == want_out, (
+            f"stream {name}: rc={rc} (want {want_rc}) out={out!r} (want {want_out!r}) err={err!r}"
+        )
+        if JQ:
+            rc2, out2, err2 = run_cmd(JQ, args, inp)
+            assert rc == rc2 and out == out2, (
+                f"stream {name} vs jq mismatch: cjq=({rc},{out!r}) jq=({rc2},{out2!r}) err2={err2!r}"
+            )
+        checks += 1
+
+    # Multi-file streaming + round-trip
+    f1 = d / "s1.json"
+    f2 = d / "s2.json"
+    f1.write_text('{"a":1,"b":[2,3]}\n')
+    f2.write_text('{"c":{"d":true}}\n42\n')
+    for name, args in [
+        ("multifile_stream", ["-c", "--stream", ".", str(f1), str(f2)]),
+        ("multifile_slurp_stream", ["-cs", "--stream", ".", str(f1), str(f2)]),
+        ("multifile_roundtrip", ["-cn", "--stream", "fromstream(inputs)", str(f1), str(f2)]),
+    ]:
+        rc, out, err = run_cmd(binary, args)
+        assert rc == 0 and err == "", f"{name}: rc={rc} err={err!r}"
+        if JQ:
+            rc2, out2, _ = run_cmd(JQ, args)
+            assert rc == rc2 and out == out2, f"{name} vs jq mismatch"
+        checks += 1
+
+    # --unbuffered --stream over a real pipe with split multi-line chunks
+    proc = subprocess.Popen(
+        [binary, "-c", "--stream", "--unbuffered", "."],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    proc.stdin.write(b'{\n  "a": [\n')
+    proc.stdin.flush()
+    time.sleep(0.03)
+    proc.stdin.write(b'    1,\n    2\n  ]\n}\n')
+    proc.stdin.flush()
+    lines = [proc.stdout.readline() for _ in range(4)]
+    proc.stdin.close()
+    rem = proc.stdout.read()
+    rc = proc.wait(timeout=5)
+    got = b"".join(lines) + rem
+    assert rc == 0 and got == b'[["a",0],1]\n[["a",1],2]\n[["a",1]]\n[["a"]]\n', f"pipe stream: rc={rc} got={got!r}"
+    checks += 1
+
+    return f"{checks} --stream parity checks"
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: test_integration.py <cjq-binary>", file=sys.stderr)
@@ -620,6 +847,7 @@ def main():
         ("conformance", suite_conformance),
         ("cli_and_io", suite_cli_and_io),
         ("fast_paths_and_parallel", suite_fast_paths_and_parallel),
+        ("stream", suite_stream),
     ]
     t_start = time.monotonic()
     failures = []

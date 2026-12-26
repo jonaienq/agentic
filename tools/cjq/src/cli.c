@@ -282,6 +282,10 @@ int cjq_cli_parse(int argc, char **argv, cjq_config_t *cfg) {
                     cfg->null_input = true;
                     continue;
                 }
+                if (strcmp(arg, "--stream") == 0) {
+                    cfg->stream = true;
+                    continue;
+                }
                 if (strcmp(arg, "--exit-status") == 0) {
                     cfg->exit_status = true;
                     continue;
@@ -576,6 +580,7 @@ void cjq_cli_print_help(void) {
           "  -s, --slurp              read all inputs into an array and use it as single input\n"
           "  -R, --raw-input          read each line as string instead of JSON\n"
           "  -n, --null-input         use `null` as the single input value\n"
+          "      --stream             parse input in stream fashion, outputting [path, leaf] arrays\n"
           "  -e, --exit-status        set exit status code based on the output\n"
           "  -C, --color-output       colorize JSON output\n"
           "  -M, --monochrome-output  disable colored output\n"

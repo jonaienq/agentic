@@ -452,6 +452,10 @@ static cyq_val_t *jp_parse_value(json_p_t *p, int depth) {
     return nullptr;
 }
 
+static inline bool jp_is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 cyq_val_t *cyq_parse_json(ag_arena_t *a, const char *src, size_t len, cyq_err_t *err) {
     json_p_t p = {
         .src = src,
@@ -465,6 +469,7 @@ cyq_val_t *cyq_parse_json(ag_arena_t *a, const char *src, size_t len, cyq_err_t 
     if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
         (unsigned char)src[2] == 0xBF) {
         p.pos = 3;
+        p.line_start = 3;
     }
     cyq_val_t *v = jp_parse_value(&p, 0);
     if (v == nullptr) return nullptr;
@@ -474,4 +479,42 @@ cyq_val_t *cyq_parse_json(ag_arena_t *a, const char *src, size_t len, cyq_err_t 
         return nullptr;
     }
     return v;
+}
+
+bool cyq_parse_json_docs(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
+                         cyq_err_t *err) {
+    json_p_t p = {
+        .src = src,
+        .len = len,
+        .pos = 0,
+        .line = 1,
+        .line_start = 0,
+        .arena = a,
+        .err = err,
+    };
+    if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
+        (unsigned char)src[2] == 0xBF) {
+        p.pos = 3;
+        p.line_start = 3;
+    }
+    jp_skip_ws(&p);
+    while (p.pos < p.len) {
+        cyq_val_t *v = jp_parse_value(&p, 0);
+        if (v == nullptr) return false;
+        if ((v->type == CYQ_NULL || v->type == CYQ_BOOL || v->type == CYQ_INT ||
+             v->type == CYQ_FLOAT) &&
+            p.pos < p.len) {
+            char next = p.src[p.pos];
+            if (!jp_is_ws(next) && next != '{' && next != '[' && next != '"') {
+                cyq_err_set(err, p.line, jp_col(&p), "json: trailing characters after value");
+                return false;
+            }
+        }
+        if (!cyq_list_push(docs, v)) {
+            cyq_err_set(err, p.line, jp_col(&p), "json: out of memory");
+            return false;
+        }
+        jp_skip_ws(&p);
+    }
+    return true;
 }

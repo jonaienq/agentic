@@ -19,6 +19,12 @@ typedef enum {
     CT_FMT_SILENT = 3,
 } ct_format_t;
 
+typedef enum {
+    CT_COLOR_AUTO = 0,
+    CT_COLOR_ALWAYS = 1,
+    CT_COLOR_NEVER = 2,
+} ct_color_t;
+
 typedef struct {
     const char *typo;
     const char *correction;
@@ -98,6 +104,8 @@ typedef struct {
 
 typedef struct {
     ct_format_t format;
+    ct_color_t color;
+    bool use_color;       // resolved color state for formatting
     bool write_changes;
     bool diff_mode;
     bool isolated;

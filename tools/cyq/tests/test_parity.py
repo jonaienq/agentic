@@ -431,7 +431,103 @@ metadata:
 
 
 # ============================================================================
-# 3. Live Differential Parity Against Go yq v4
+# 3. Multi-document JSON / JSONL (NDJSON) Conformance Suite
+# ============================================================================
+
+def test_json_multidoc():
+    jsonl_ab = '{"a":1}\n{"a":2}\n'
+    jsonl_names = '{"name":"alice","role":"admin"}\n{"name":"bob","role":"user"}\n'
+
+    # -p json -o yaml emits YAML documents separated by ---
+    r = run_cmd([CYQ, "-p", "json", "-o", "yaml", "."], stdin_data=jsonl_ab)
+    check_eq("jsonl_to_yaml", (r.returncode, r.stdout), (0, "a: 1\n---\na: 2\n"))
+
+    # -p json -o json emits each JSON document
+    r = run_cmd([CYQ, "-p", "json", "-o", "json", "."], stdin_data=jsonl_ab)
+    check_eq("jsonl_to_json_pretty", (r.returncode, r.stdout), (0, '{\n  "a": 1\n}\n{\n  "a": 2\n}\n'))
+
+    r = run_cmd([CYQ, "-p", "json", "-o", "json", "-c", "."], stdin_data=jsonl_ab)
+    check_eq("jsonl_to_json_compact", (r.returncode, r.stdout), (0, '{"a":1}\n{"a":2}\n'))
+
+    # -p json -r '.name' emits raw lines
+    r = run_cmd([CYQ, "-p", "json", "-r", ".name"], stdin_data=jsonl_names)
+    check_eq("jsonl_raw_name", (r.returncode, r.stdout), (0, "alice\nbob\n"))
+
+    # -d N selects Nth JSON document
+    r = run_cmd([CYQ, "-p", "json", "-d", "1", "-o", "yaml", "."], stdin_data=jsonl_ab)
+    check_eq("jsonl_doc_1_yaml", (r.returncode, r.stdout), (0, "a: 2\n"))
+
+    # -s slurps all JSON documents into an array
+    r = run_cmd([CYQ, "-p", "json", "-s", "-o", "json", "."], stdin_data=jsonl_ab)
+    check_eq("jsonl_slurp_json", (r.returncode, json.loads(r.stdout)), (0, [{"a": 1}, {"a": 2}]))
+
+    # Concatenated JSON without newlines and with BOM
+    r = run_cmd([CYQ, "-p", "json", "-o", "yaml", "."], stdin_data='\ufeff{"a":1}{"a":2}')
+    check_eq("jsonl_concat_bom", (r.returncode, r.stdout), (0, "a: 1\n---\na: 2\n"))
+
+    r = run_cmd([CYQ, "-p", "json", "-o", "yaml", "."], stdin_data="1 2\n")
+    check_eq("jsonl_scalars", (r.returncode, r.stdout), (0, "1\n---\n2\n"))
+
+    # Empty & whitespace-only JSON input -> 0 documents (rc=0, slurp -> [])
+    for label, payload in [("empty", ""), ("ws", "   \n\t  ")]:
+        r = run_cmd([CYQ, "-p", "json", "-o", "json", "."], stdin_data=payload)
+        check_eq(f"jsonl_{label}", (r.returncode, r.stdout), (0, ""))
+        rs = run_cmd([CYQ, "-p", "json", "-s", "-o", "json", "-c", "."], stdin_data=payload)
+        check_eq(f"jsonl_{label}_slurp", (rs.returncode, rs.stdout), (0, "[]\n"))
+
+    # Invalid trailing garbage / malformed JSONL MUST fail with non-zero exit code
+    bad_inputs = [
+        ("trailing_bogus", '{"a":1} bogus'),
+        ("comma_between_docs", '{"a":1}, {"b":2}'),
+        ("truncated_second", '{"a":1}\n{"b":'),
+        ("glued_bools", "truefalse"),
+        ("glued_num_ident", "123bogus"),
+    ]
+    for label, payload in bad_inputs:
+        r = run_cmd([CYQ, "-p", "json", "-o", "yaml", "."], stdin_data=payload)
+        check(f"jsonl_invalid_{label}", r.returncode != 0, f"expected error, got rc=0 out={r.stdout!r}")
+
+    # .jsonl / .ndjson file auto-detection without -p json, plus -i in-place editing
+    with tempfile.TemporaryDirectory(prefix="cyq_jsonl_") as td:
+        tmp = Path(td)
+        f_jsonl = tmp / "events.jsonl"
+        f_jsonl.write_text(jsonl_ab)
+        f_ndjson = tmp / "users.ndjson"
+        f_ndjson.write_text(jsonl_names)
+        f_scalars = tmp / "nums.jsonl"
+        f_scalars.write_text("10\n20\n")
+
+        r = run_cmd([CYQ, "-o", "yaml", ".", str(f_jsonl)])
+        check_eq("jsonl_ext_auto_yaml", (r.returncode, r.stdout), (0, "a: 1\n---\na: 2\n"))
+
+        r = run_cmd([CYQ, "-r", ".name", str(f_ndjson)])
+        check_eq("ndjson_ext_auto_raw", (r.returncode, r.stdout), (0, "alice\nbob\n"))
+
+        r = run_cmd([CYQ, "-d", "1", "-o", "yaml", ".", str(f_jsonl)])
+        check_eq("jsonl_ext_doc_1", (r.returncode, r.stdout), (0, "a: 2\n"))
+
+        r = run_cmd([CYQ, "-s", "-o", "json", "-c", ".", str(f_ndjson)])
+        check_eq(
+            "ndjson_ext_slurp",
+            (r.returncode, json.loads(r.stdout)),
+            (0, [{"name": "alice", "role": "admin"}, {"name": "bob", "role": "user"}]),
+        )
+
+        r = run_cmd([CYQ, "-s", "-o", "json", "-c", "add", str(f_scalars)])
+        check_eq("jsonl_ext_scalars_auto", (r.returncode, r.stdout), (0, "30\n"))
+
+        # Atomic in-place edit (-i) on .jsonl (both whole-file and -d N)
+        f_edit = tmp / "edit.jsonl"
+        f_edit.write_text(jsonl_ab)
+        r = run_cmd([CYQ, "-i", "-c", ".a += 10", str(f_edit)])
+        check_eq("jsonl_inplace_all", (r.returncode, f_edit.read_text()), (0, '{"a":11}\n{"a":12}\n'))
+
+        r = run_cmd([CYQ, "-i", "-c", "-d", "1", ".a = 99", str(f_edit)])
+        check_eq("jsonl_inplace_doc1", (r.returncode, f_edit.read_text()), (0, '{"a":11}\n{"a":99}\n'))
+
+
+# ============================================================================
+# 4. Live Differential Parity Against Go yq v4
 # ============================================================================
 
 def test_yq_differential():
@@ -544,11 +640,36 @@ opt-level = 3
         j2 = json.loads(run_cmd([YQ, "-o", "json", ".", str(t2)]).stdout)
         check_eq("yq_inplace_toml_struct", j1, j2)
 
+        # Multi-doc JSON / JSONL differential parity against Go yq v4
+        jsonl_ab = '{"a":1}\n{"a":2}\n'
+        jsonl_names = '{"name":"alice"}\n{"name":"bob"}\n'
+
+        json_diff_cases = [
+            ("yq_jsonl_to_yaml", ["-p", "json", "-o", "yaml", "."], ["-p", "json", "-o", "yaml", "."], jsonl_ab),
+            ("yq_jsonl_to_json", ["-p", "json", "-o", "json", "."], ["-p", "json", "-o", "json", "."], jsonl_ab),
+            ("yq_jsonl_to_json_compact", ["-p", "json", "-o", "json", "-c", "."], ["-p", "json", "-o", "json", "-I=0", "."], jsonl_ab),
+            ("yq_jsonl_raw_name", ["-p", "json", "-r", ".name"], ["-p", "json", "-N", "-r", ".name"], jsonl_names),
+            ("yq_jsonl_doc1_yaml", ["-p", "json", "-d", "1", "-o", "yaml", "."], ["-p", "json", "-o", "yaml", "select(di == 1)"], jsonl_ab),
+            ("yq_jsonl_slurp_json", ["-p", "json", "-s", "-o", "json", "."], ["ea", "-p", "json", "-o", "json", "[.]"], jsonl_ab),
+            ("yq_jsonl_concat_yaml", ["-p", "json", "-o", "yaml", "."], ["-p", "json", "-o", "yaml", "."], '{"a":1}{"a":2}'),
+        ]
+        for name, cyq_args, yq_args, payload in json_diff_cases:
+            rc = run_cmd([CYQ] + cyq_args, stdin_data=payload)
+            ry = run_cmd([YQ] + yq_args, stdin_data=payload)
+            check_eq(name, (rc.returncode, rc.stdout), (ry.returncode, ry.stdout))
+
+        # Invalid trailing garbage must fail in both cyq and yq
+        rc_bad = run_cmd([CYQ, "-p", "json", "-o", "yaml", "."], stdin_data='{"a":1} bogus')
+        ry_bad = run_cmd([YQ, "-p", "json", "-o", "yaml", "."], stdin_data='{"a":1} bogus')
+        check("yq_jsonl_invalid_bogus", rc_bad.returncode != 0 and ry_bad.returncode != 0,
+              f"cyq_rc={rc_bad.returncode} yq_rc={ry_bad.returncode}")
+
 
 if __name__ == "__main__":
     test_toml_valid()
     test_toml_invalid()
     test_yaml_spec()
+    test_json_multidoc()
     test_yq_differential()
     print(f"cyq_parity_tests: {PASS} passed, {FAIL} failed, {SKIP} skipped")
     sys.exit(1 if FAIL > 0 else 0)

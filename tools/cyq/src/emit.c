@@ -704,7 +704,9 @@ cyq_fmt_t cyq_detect_fmt_path(const char *path) {
     if (dot == nullptr) return CYQ_FMT_AUTO;
     if (eq_ci_ext(dot, ".yaml") || eq_ci_ext(dot, ".yml")) return CYQ_FMT_YAML;
     if (eq_ci_ext(dot, ".toml")) return CYQ_FMT_TOML;
-    if (eq_ci_ext(dot, ".json")) return CYQ_FMT_JSON;
+    if (eq_ci_ext(dot, ".json") || eq_ci_ext(dot, ".jsonl") || eq_ci_ext(dot, ".ndjson")) {
+        return CYQ_FMT_JSON;
+    }
     return CYQ_FMT_AUTO;
 }
 

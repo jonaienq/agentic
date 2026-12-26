@@ -481,6 +481,30 @@ def suite_core_patterns(h: Harness) -> None:
 
         h.test(cat, "repeatable_e_patterns", t_repeatable_e)
 
+        def t_grep_E_noop() -> None:
+            assert_raw_lines(
+                h.run(["-E", "foo|bar", "mixed.txt"], cwd=root),
+                ["foo bar bar baz"],
+                "standalone -E",
+            )
+            assert_raw_lines(
+                h.run(["-En", "foo|bar", "mixed.txt"], cwd=root),
+                ["8:foo bar bar baz"],
+                "bundled -En",
+            )
+            assert_raw_lines(
+                h.run(["-Ei", "FOO|BAR", "mixed.txt"], cwd=root),
+                ["foo bar bar baz"],
+                "bundled -Ei",
+            )
+            assert_raw_lines(
+                h.run(["-inE", "LINE ONE|LINE TWO", "mixed.txt"], cwd=root),
+                ["1:Line one", "2:Line two"],
+                "bundled -inE",
+            )
+
+        h.test(cat, "grep_E_extended_regexp_noop", t_grep_E_noop)
+
         def t_pattern_file_basic() -> None:
             assert_raw_lines(
                 h.run(["-n", "-f", "pat_list.txt", "util.rs"], cwd=root),

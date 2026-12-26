@@ -91,7 +91,11 @@ static bool parse_fmt(const char *s, cyq_fmt_t *out, bool allow_props) {
     if (strcmp(s, "auto") == 0) { *out = CYQ_FMT_AUTO; return true; }
     if (strcmp(s, "yaml") == 0 || strcmp(s, "yml") == 0) { *out = CYQ_FMT_YAML; return true; }
     if (strcmp(s, "toml") == 0) { *out = CYQ_FMT_TOML; return true; }
-    if (strcmp(s, "json") == 0) { *out = CYQ_FMT_JSON; return true; }
+    if (strcmp(s, "json") == 0 ||
+        (!allow_props && (strcmp(s, "jsonl") == 0 || strcmp(s, "ndjson") == 0))) {
+        *out = CYQ_FMT_JSON;
+        return true;
+    }
     if (allow_props && (strcmp(s, "props") == 0 || strcmp(s, "properties") == 0)) {
         *out = CYQ_FMT_PROPS;
         return true;
@@ -102,9 +106,7 @@ static bool parse_fmt(const char *s, cyq_fmt_t *out, bool allow_props) {
 static bool parse_input_docs(ag_arena_t *arena, const char *data, size_t len, cyq_fmt_t fmt,
                              cyq_val_list_t *docs, cyq_err_t *err) {
     if (fmt == CYQ_FMT_JSON) {
-        cyq_val_t *v = cyq_parse_json(arena, data, len, err);
-        if (v == nullptr) return false;
-        return cyq_list_push(docs, v);
+        return cyq_parse_json_docs(arena, data, len, docs, err);
     }
     if (fmt == CYQ_FMT_TOML) {
         cyq_val_t *v = cyq_parse_toml(arena, data, len, err);

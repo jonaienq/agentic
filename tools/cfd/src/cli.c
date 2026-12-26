@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 static void set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
@@ -1350,6 +1351,37 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
         if (!push_cstr(&cfg->patterns, &cfg->num_patterns, &pat_cap, and_patterns[a])) {
             set_err(err_buf, err_cap, "out of memory");
             goto fail;
+        }
+    }
+
+    // Ergonomic fallback: if a single positional argument contains '/' without -p or any
+    // explicit search paths and names an existing directory, treat it as a search root
+    // with an empty pattern (so `cfd -t f /path/to/dir` works directly).
+    if (!cfg->full_path && cfg->num_patterns == 1 && cfg->num_paths == 0 &&
+        strchr(cfg->patterns[0], '/') != nullptr) {
+        bool is_existing_dir = false;
+        struct stat st;
+        if (cfg->base_dir != nullptr && cfg->patterns[0][0] != '/') {
+            size_t blen = strlen(cfg->base_dir);
+            size_t plen = strlen(cfg->patterns[0]);
+            char *joined = (char *)malloc(blen + 1 + plen + 1);
+            if (joined != nullptr) {
+                memcpy(joined, cfg->base_dir, blen);
+                joined[blen] = '/';
+                memcpy(joined + blen + 1, cfg->patterns[0], plen + 1);
+                is_existing_dir = (stat(joined, &st) == 0 && S_ISDIR(st.st_mode));
+                free(joined);
+            }
+        } else {
+            is_existing_dir = (stat(cfg->patterns[0], &st) == 0 && S_ISDIR(st.st_mode));
+        }
+        if (is_existing_dir) {
+            if (!push_cstr(&cfg->paths, &cfg->num_paths, &paths_cap, cfg->patterns[0])) {
+                set_err(err_buf, err_cap, "out of memory");
+                goto fail;
+            }
+            cfg->explicit_paths = true;
+            cfg->num_patterns = 0;
         }
     }
 

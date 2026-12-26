@@ -626,15 +626,37 @@ def suite_patterns(h: Harness) -> None:
             ),
         )
 
-        h.test(
-            cat,
-            "leaf_slash_refused_without_full_path",
-            lambda: (
-                assert_error(h.run(["-C", root, "src/main"]), 1, "primary '/'"),
-                assert_error(h.run(["-C", root, "main", "--and", "src/main"]), 1, "--and '/'"),
-                assert_lines(h.run(["-C", root, "-p", "src/main"]), ["src/main.rs"], "with -p"),
-            ),
-        )
+        def t_leaf_slash_and_single_dir_fallback() -> None:
+            r_err = h.run(["-C", root, "src/main"])
+            assert_error(r_err, 1, "primary '/'")
+            assert_true(
+                b"hint: pass a pattern first (e.g. 'cfd [flags] . <dir>') or use '-p' to match full paths."
+                in r_err.stderr,
+                f"missing hint in stderr: {r_err.stderr!r}",
+            )
+            r_nosuch = h.run(["no_such/pat"], cwd=root)
+            assert_error(r_nosuch, 1, "no_such/pat")
+            assert_true(
+                b"hint: pass a pattern first (e.g. 'cfd [flags] . <dir>') or use '-p' to match full paths."
+                in r_nosuch.stderr,
+                f"missing hint in stderr: {r_nosuch.stderr!r}",
+            )
+            assert_error(h.run(["-C", root, "main", "--and", "src/main"]), 1, "--and '/'")
+            assert_lines(h.run(["-C", root, "-p", "src/main"]), ["src/main.rs"], "with -p")
+            # Single existing directory positional arg without pattern -> treated as root path
+            src_dir = os.path.join(root, "src")
+            assert_lines(
+                h.run(["-t", "f", src_dir]),
+                [os.path.join(src_dir, "main.rs"), os.path.join(src_dir, "nested/deep.rs")],
+                "single existing dir positional arg",
+            )
+            assert_lines(
+                h.run(["-C", root, "-t", "f", "src/nested"]),
+                ["src/nested/deep.rs"],
+                "single existing relative dir with -C",
+            )
+
+        h.test(cat, "leaf_slash_refused_without_full_path", t_leaf_slash_and_single_dir_fallback)
 
         h.test(
             cat,

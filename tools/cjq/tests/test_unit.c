@@ -248,12 +248,108 @@ static void test_eval_basics(void) {
     cjq_arena_destroy(&pa);
 }
 
+typedef struct {
+    cjq_arena_t *ev_arena;
+    cjq_buf_t out;
+    size_t count;
+    size_t stop_after;
+} stream_fmt_col_t;
+
+static bool stream_fmt_cb(cjq_val_t ev, void *udata) {
+    stream_fmt_col_t *c = (stream_fmt_col_t *)udata;
+    cjq_fmt_opts_t fmt = {.compact = true, .indent = 2};
+    (void)cjq_val_fmt(&c->out, ev, &fmt);
+    (void)cjq_buf_append_ch(&c->out, '\n');
+    c->count++;
+    cjq_arena_reset(c->ev_arena);
+    if (c->stop_after > 0 && c->count >= c->stop_after) {
+        return false;
+    }
+    return true;
+}
+
+static void test_json_stream_parse(void) {
+    cjq_arena_t ea;
+    cjq_arena_init(&ea, 4096);
+    char err[256];
+
+    // Nested object/array/empties with per-event arena reset
+    const char *s1 = "{\"a\":[1,{\"b\":true},[]],\"c\":{}}";
+    const char *p = s1;
+    stream_fmt_col_t col = {.ev_arena = &ea, .count = 0, .stop_after = 0};
+    cjq_buf_init(&col.out);
+    CHECK(cjq_json_stream_parse_one(&ea, &p, s1 + strlen(s1), stream_fmt_cb, &col, err,
+                                    sizeof(err)) == CJQ_PARSE_OK);
+    const char *want1 = "[[\"a\",0],1]\n"
+                        "[[\"a\",1,\"b\"],true]\n"
+                        "[[\"a\",1,\"b\"]]\n"
+                        "[[\"a\",2],[]]\n"
+                        "[[\"a\",2]]\n"
+                        "[[\"c\"],{}]\n"
+                        "[[\"c\"]]\n";
+    CHECK(col.count == 7 && col.out.len == strlen(want1) &&
+          memcmp(col.out.data, want1, col.out.len) == 0);
+
+    // Duplicate & escaped keys preserved in stream order
+    col.out.len = 0;
+    col.count = 0;
+    const char *s2 = "{\"a\\nb\":1,\"x\":2,\"a\\nb\":3}";
+    p = s2;
+    CHECK(cjq_json_stream_parse_one(&ea, &p, s2 + strlen(s2), stream_fmt_cb, &col, err,
+                                    sizeof(err)) == CJQ_PARSE_OK);
+    const char *want2 = "[[\"a\\nb\"],1]\n[[\"x\"],2]\n[[\"a\\nb\"],3]\n[[\"a\\nb\"]]\n";
+    CHECK(col.count == 4 && col.out.len == strlen(want2) &&
+          memcmp(col.out.data, want2, col.out.len) == 0);
+
+    // Deep nesting (> 32 frames) with escaped keys + early stop (verifies heap stack & cleanup)
+    cjq_buf_t deep;
+    cjq_buf_init(&deep);
+    for (int i = 0; i < 45; ++i) {
+        (void)cjq_buf_append(&deep, "{\"k\\n\":", 7);
+    }
+    (void)cjq_buf_append(&deep, "99", 2);
+    for (int i = 0; i < 45; ++i) {
+        (void)cjq_buf_append_ch(&deep, '}');
+    }
+    col.out.len = 0;
+    col.count = 0;
+    col.stop_after = 0;
+    p = deep.data;
+    CHECK(cjq_json_stream_parse_one(&ea, &p, deep.data + deep.len, stream_fmt_cb, &col, err,
+                                    sizeof(err)) == CJQ_PARSE_OK);
+    CHECK(col.count == 46); // 1 leaf + 45 closing frames
+
+    // Early stop after 2 events -> CJQ_PARSE_STOPPED
+    col.out.len = 0;
+    col.count = 0;
+    col.stop_after = 2;
+    p = deep.data;
+    CHECK(cjq_json_stream_parse_one(&ea, &p, deep.data + deep.len, stream_fmt_cb, &col, err,
+                                    sizeof(err)) == CJQ_PARSE_STOPPED);
+    CHECK(col.count == 2);
+
+    // Mid-document parse error emits valid prefix events then returns CJQ_PARSE_ERR
+    col.out.len = 0;
+    col.count = 0;
+    col.stop_after = 0;
+    const char *s3 = "{\"a\":[1,2],\"b\":bad}";
+    p = s3;
+    CHECK(cjq_json_stream_parse_one(&ea, &p, s3 + strlen(s3), stream_fmt_cb, &col, err,
+                                    sizeof(err)) == CJQ_PARSE_ERR);
+    CHECK(col.count == 3); // [[a,0],1], [[a,1],2], [[a,1]]
+
+    cjq_buf_destroy(&deep);
+    cjq_buf_destroy(&col.out);
+    cjq_arena_destroy(&ea);
+}
+
 int main(void) {
     test_simd();
     test_arena();
     test_json_parse_and_val();
     test_fast_path_planner();
     test_eval_basics();
+    test_json_stream_parse();
 
     if (g_fails > 0) {
         fprintf(stderr, "cjq_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

@@ -749,12 +749,97 @@ static int run_raw_lines_buf(const cjq_ast_t *ast, const char *buf, size_t len,
     return 0;
 }
 
+typedef struct {
+    const cjq_ast_t *ast;
+    cjq_arena_t *doc_arena;
+    cjq_var_bind_t *globals;
+    emit_state_t *es;
+    bool *halted;
+    int *halt_code;
+    int *last_doc_rc;
+    int fatal_rc;
+} stream_eval_cb_ctx_t;
+
+static bool stream_eval_cb(cjq_val_t ev, void *udata) {
+    stream_eval_cb_ctx_t *sc = (stream_eval_cb_ctx_t *)udata;
+    bool prev_emitted = sc->es->emitted_any;
+    bool prev_truthy = sc->es->last_truthy;
+    int rc = run_eval_one(sc->ast, sc->doc_arena, sc->globals, ev, nullptr, nullptr, 0, sc->es,
+                          sc->halted, sc->halt_code);
+    cjq_arena_reset(sc->doc_arena);
+    if (*sc->halted || sc->es->pipe_broken) {
+        return false;
+    }
+    if (sc->es->had_error) {
+        sc->fatal_rc = (rc != 0) ? rc : 5;
+        return false;
+    }
+    if (rc != 0) {
+        sc->es->emitted_any = prev_emitted;
+        sc->es->last_truthy = prev_truthy;
+        *sc->last_doc_rc = rc;
+    } else {
+        *sc->last_doc_rc = 0;
+    }
+    return true;
+}
+
+typedef struct {
+    cjq_arena_t *arena;
+    cjq_val_t arr;
+    bool oom;
+} stream_collect_ctx_t;
+
+static bool stream_collect_cb(cjq_val_t ev, void *udata) {
+    stream_collect_ctx_t *sc = (stream_collect_ctx_t *)udata;
+    if (!cjq_arr_push(sc->arena, sc->arr, ev)) {
+        sc->oom = true;
+        return false;
+    }
+    return true;
+}
+
 static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast_plan,
                                const cjq_config_t *cfg, const char *buf, size_t len,
                                cjq_arena_t *doc_arena, cjq_var_bind_t *globals, emit_state_t *es,
                                bool *halted, int *halt_code, int *last_doc_rc) {
     strip_leading_bom(&buf, &len);
     if (len == 0) {
+        return 0;
+    }
+
+    // 0. Streaming JSON event mode (`--stream`): O(depth) memory, exact jq 1.8.2 parity
+    if (cfg->stream) {
+        const char *p = buf;
+        const char *end = buf + len;
+        char perr[256] = {};
+        stream_eval_cb_ctx_t sctx = {
+            .ast = ast,
+            .doc_arena = doc_arena,
+            .globals = globals,
+            .es = es,
+            .halted = halted,
+            .halt_code = halt_code,
+            .last_doc_rc = last_doc_rc,
+            .fatal_rc = 0,
+        };
+        while (p < end && !(*halted) && !es->pipe_broken) {
+            cjq_parse_status_t pst = cjq_json_stream_parse_one(
+                doc_arena, &p, end, stream_eval_cb, &sctx, perr, sizeof(perr));
+            if (pst == CJQ_PARSE_EOF) {
+                break;
+            }
+            if (pst == CJQ_PARSE_STOPPED) {
+                cjq_arena_reset(doc_arena);
+                return sctx.fatal_rc;
+            }
+            if (pst == CJQ_PARSE_ERR) {
+                cjq_arena_reset(doc_arena);
+                (void)emit_flush(es);
+                fprintf(stderr, "cjq: parse error: %s\n", perr[0] ? perr : "invalid JSON");
+                return 5;
+            }
+        }
         return 0;
     }
 
@@ -841,7 +926,8 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
 // Incremental unbuffered pipe streaming for `--unbuffered` on stdin/FIFOs
 static int run_unbuffered_stream_fd(int fd, const cjq_ast_t *ast, const cjq_config_t *cfg,
                                     cjq_arena_t *doc_arena, cjq_var_bind_t *globals,
-                                    emit_state_t *es, bool *halted, int *halt_code) {
+                                    emit_state_t *es, bool *halted, int *halt_code,
+                                    int *last_doc_rc) {
     cjq_buf_t staging;
     cjq_buf_init(&staging);
     (void)cjq_buf_reserve(&staging, 16384);
@@ -931,31 +1017,68 @@ static int run_unbuffered_stream_fd(int fd, const cjq_ast_t *ast, const cjq_conf
                         break;
                     }
                     const char *try_p = ws_p;
-                    cjq_val_t doc;
-                    cjq_parse_status_t pst =
-                        cjq_json_parse_one(doc_arena, &try_p, end, &doc, perr, sizeof(perr));
-                    if (pst == CJQ_PARSE_EOF) {
-                        p = end;
-                        break;
-                    }
-                    if (pst == CJQ_PARSE_ERR) {
-                        cjq_arena_reset(doc_arena);
-                        if (!eof) {
-                            // Likely an incomplete multi-line JSON value — wait for more input
+                    if (cfg->stream) {
+                        if (!eof && cjq_simd_skip_value(ws_p, end) == nullptr) {
+                            // Incomplete multi-line JSON value — wait for more input
                             break;
                         }
-                        (void)emit_flush(es);
-                        fprintf(stderr, "cjq: parse error: %s\n",
-                                perr[0] ? perr : "invalid JSON");
-                        rc = 5;
-                        break;
-                    }
-                    p = try_p;
-                    rc = run_eval_one(ast, doc_arena, globals, doc, nullptr, nullptr, 0, es, halted,
-                                      halt_code);
-                    cjq_arena_reset(doc_arena);
-                    if (rc != 0 || *halted || es->pipe_broken) {
-                        break;
+                        stream_eval_cb_ctx_t sctx = {
+                            .ast = ast,
+                            .doc_arena = doc_arena,
+                            .globals = globals,
+                            .es = es,
+                            .halted = halted,
+                            .halt_code = halt_code,
+                            .last_doc_rc = last_doc_rc,
+                            .fatal_rc = 0,
+                        };
+                        cjq_parse_status_t pst = cjq_json_stream_parse_one(
+                            doc_arena, &try_p, end, stream_eval_cb, &sctx, perr, sizeof(perr));
+                        if (pst == CJQ_PARSE_EOF) {
+                            p = end;
+                            break;
+                        }
+                        if (pst == CJQ_PARSE_STOPPED) {
+                            cjq_arena_reset(doc_arena);
+                            rc = sctx.fatal_rc;
+                            break;
+                        }
+                        if (pst == CJQ_PARSE_ERR) {
+                            cjq_arena_reset(doc_arena);
+                            (void)emit_flush(es);
+                            fprintf(stderr, "cjq: parse error: %s\n",
+                                    perr[0] ? perr : "invalid JSON");
+                            rc = 5;
+                            break;
+                        }
+                        p = try_p;
+                    } else {
+                        cjq_val_t doc;
+                        cjq_parse_status_t pst =
+                            cjq_json_parse_one(doc_arena, &try_p, end, &doc, perr, sizeof(perr));
+                        if (pst == CJQ_PARSE_EOF) {
+                            p = end;
+                            break;
+                        }
+                        if (pst == CJQ_PARSE_ERR) {
+                            cjq_arena_reset(doc_arena);
+                            if (!eof) {
+                                // Likely an incomplete multi-line JSON value — wait for more input
+                                break;
+                            }
+                            (void)emit_flush(es);
+                            fprintf(stderr, "cjq: parse error: %s\n",
+                                    perr[0] ? perr : "invalid JSON");
+                            rc = 5;
+                            break;
+                        }
+                        p = try_p;
+                        rc = run_eval_one(ast, doc_arena, globals, doc, nullptr, nullptr, 0, es,
+                                          halted, halt_code);
+                        cjq_arena_reset(doc_arena);
+                        if (rc != 0 || *halted || es->pipe_broken) {
+                            break;
+                        }
                     }
                 }
                 size_t consumed = (size_t)(p - staging.data);
@@ -1066,7 +1189,7 @@ int main(int argc, char **argv) {
     bool uses_inputs = ast_uses_input_builtin(ast);
 
     // 3. Compile Zero-DOM SIMD Fast Plan when applicable
-    if (!cfg.slurp && !cfg.raw_input && !cfg.null_input && !uses_inputs) {
+    if (!cfg.slurp && !cfg.raw_input && !cfg.null_input && !cfg.stream && !uses_inputs) {
         bool has_user_globals = (cfg.arg_count > 0 || cfg.pos_arg_count > 0);
         fast_plan = cjq_fast_plan_compile(ast, &cfg.fmt, has_user_globals);
     }
@@ -1161,6 +1284,32 @@ int main(int argc, char **argv) {
                             slurp_carry.len = 0;
                             p = nl + 1;
                         }
+                    } else if (cfg.stream) {
+                        stream_collect_ctx_t cctx = {
+                            .arena = &doc_arena,
+                            .arr = all,
+                            .oom = false,
+                        };
+                        while (p < end) {
+                            cjq_parse_status_t pst = cjq_json_stream_parse_one(
+                                &doc_arena, &p, end, stream_collect_cb, &cctx, perr, sizeof(perr));
+                            if (pst == CJQ_PARSE_EOF) {
+                                break;
+                            }
+                            if (pst == CJQ_PARSE_STOPPED || cctx.oom) {
+                                fprintf(stderr, "cjq: out of memory\n");
+                                parse_ok = false;
+                                exit_code = 5;
+                                break;
+                            }
+                            if (pst == CJQ_PARSE_ERR) {
+                                fprintf(stderr, "cjq: parse error: %s\n",
+                                        perr[0] ? perr : "invalid JSON");
+                                parse_ok = false;
+                                exit_code = 5;
+                                break;
+                            }
+                        }
                     } else {
                         while (p < end) {
                             cjq_val_t doc;
@@ -1247,7 +1396,7 @@ int main(int argc, char **argv) {
             size_t file_size = is_reg && st.st_size > 0 ? (size_t)st.st_size : 0;
             if (cfg.unbuffered && !is_reg) {
                 exit_code = run_unbuffered_stream_fd(fd, ast, &cfg, &doc_arena, globals, &es,
-                                                     &halted, &halt_code);
+                                                     &halted, &halt_code, &last_doc_rc);
                 if (close_fd) {
                     close(fd);
                 }
@@ -1303,8 +1452,8 @@ int main(int argc, char **argv) {
 
             // Single-threaded general VM 256 KiB streaming read() for large regular NDJSON files
             // (keeps single-threaded RSS ~3 MiB even when filter uses full VM!)
-            if (!cfg.raw_input && fast_plan == nullptr && is_reg && file_size > 262144 &&
-                cfg.threads == 1) {
+            if (!cfg.raw_input && !cfg.stream && fast_plan == nullptr && is_reg &&
+                file_size > 262144 && cfg.threads == 1) {
 #ifdef __APPLE__
                 (void)fcntl(fd, F_RDAHEAD, 1);
 #elif defined(__linux__)

@@ -5048,7 +5048,7 @@ static bool math2_lhs_cb(cjq_val_t av, void *udata) {
 
 typedef struct {
     eval_state_t *st;
-    int64_t n;
+    cjq_val_t n_val;
     cjq_emit_fn emit;
     void *udata;
 } trunc_stream_ctx_t;
@@ -5056,23 +5056,108 @@ typedef struct {
 static bool trunc_stream_cb(cjq_val_t ev, void *udata) {
     trunc_stream_ctx_t *tc = (trunc_stream_ctx_t *)udata;
     cjq_arena_t *a = tc->st->ctx->arena;
-    if (ev.kind != CJQ_ARR || ev.u.arr->len == 0 || ev.u.arr->items[0].kind != CJQ_ARR) {
+
+    // jq definition:
+    //   . as $n | null | stream | . as $input |
+    //   if (.[0]|length) > $n then setpath([0]; $input[0][$n:]) else empty end
+    cjq_val_t ev0 = cjq_null();
+    if (ev.kind == CJQ_NULL) {
+        ev0 = cjq_null();
+    } else if (ev.kind == CJQ_ARR) {
+        ev0 = (ev.u.arr->len > 0) ? ev.u.arr->items[0] : cjq_null();
+    } else {
+        return raise_err(tc->st, "Cannot index %s with number (0)", cjq_val_type_name(ev));
+    }
+
+    cjq_val_t len_val = cjq_int(0);
+    switch (ev0.kind) {
+    case CJQ_NULL:
+        len_val = cjq_int(0);
+        break;
+    case CJQ_ARR:
+        len_val = cjq_int((int64_t)ev0.u.arr->len);
+        break;
+    case CJQ_STR:
+        len_val = cjq_int((int64_t)utf8_cp_count(ev0.u.str->ptr, ev0.u.str->len));
+        break;
+    case CJQ_OBJ:
+        len_val = cjq_int((int64_t)ev0.u.obj->len);
+        break;
+    case CJQ_INT:
+        len_val = (ev0.u.i64 == INT64_MIN) ? num_from_double(a, -(double)INT64_MIN)
+                                           : cjq_int(ev0.u.i64 < 0 ? -ev0.u.i64 : ev0.u.i64);
+        break;
+    case CJQ_NUM:
+        len_val = num_from_double(a, fabs(ev0.u.num->d));
+        break;
+    case CJQ_FALSE:
+    case CJQ_TRUE:
+        return raise_err(tc->st, "boolean (%s) has no length",
+                         ev0.kind == CJQ_TRUE ? "true" : "false");
+    }
+
+    if (cjq_val_cmp(len_val, tc->n_val) <= 0) {
         return true;
     }
-    const cjq_arr_t *p = ev.u.arr->items[0].u.arr;
-    int64_t n = tc->n;
-    if (n < 0) n = 0;
-    if ((int64_t)p->len < n) return true;
-    if (ev.u.arr->len == 1 && (int64_t)p->len <= n) return true;
-    if (ev.u.arr->len >= 2 && (int64_t)p->len <= n) return true;
-    cjq_val_t new_p = cjq_arr_new(a, p->len - (uint32_t)n);
-    for (uint32_t i = (uint32_t)n; i < p->len; ++i) {
-        cjq_arr_push(a, new_p, p->items[i]);
+
+    // Slice ev0[$n:]
+    cjq_val_t sv = tc->n_val;
+    bool hs = (sv.kind != CJQ_NULL);
+    if (hs && sv.kind == CJQ_NUM && isnan(sv.u.num->d)) {
+        hs = false;
     }
-    cjq_val_t out = cjq_arr_new(a, ev.u.arr->len);
-    cjq_arr_push(a, out, new_p);
-    for (uint32_t i = 1; i < ev.u.arr->len; ++i) {
-        cjq_arr_push(a, out, ev.u.arr->items[i]);
+    if (hs && !cjq_val_is_num(sv)) {
+        return raise_err(tc->st, "Array/string slice indices must be integers");
+    }
+
+    cjq_val_t sliced = cjq_null();
+    if (ev0.kind == CJQ_NULL) {
+        sliced = cjq_null();
+    } else if (ev0.kind == CJQ_ARR || ev0.kind == CJQ_STR) {
+        int64_t len = (ev0.kind == CJQ_ARR)
+                          ? (int64_t)ev0.u.arr->len
+                          : (int64_t)utf8_cp_count(ev0.u.str->ptr, ev0.u.str->len);
+        int64_t s = 0;
+        if (hs) {
+            if (sv.kind == CJQ_INT) {
+                s = sv.u.i64 < 0 ? sv.u.i64 + len : sv.u.i64;
+            } else {
+                double sd = sv.u.num->d;
+                if (sd < 0.0) {
+                    sd += (double)len;
+                }
+                if (sd <= 0.0) {
+                    s = 0;
+                } else if (sd >= (double)len) {
+                    s = len;
+                } else {
+                    s = (int64_t)floor(sd);
+                }
+            }
+        }
+        if (s < 0) s = 0;
+        if (s > len) s = len;
+        if (ev0.kind == CJQ_ARR) {
+            sliced = cjq_arr_new(a, (uint32_t)(len - s));
+            for (int64_t k = s; k < len; ++k) {
+                cjq_arr_push(a, sliced, ev0.u.arr->items[k]);
+            }
+        } else {
+            size_t bs = utf8_byte_offset(ev0.u.str->ptr, ev0.u.str->len, (size_t)s);
+            sliced = cjq_str_copy(a, ev0.u.str->ptr + bs, ev0.u.str->len - bs);
+        }
+    } else {
+        return raise_err(tc->st, "Cannot slice %s", cjq_val_type_name(ev0));
+    }
+
+    // setpath([0]; sliced)
+    uint32_t out_len = (ev.kind == CJQ_ARR && ev.u.arr->len > 0) ? ev.u.arr->len : 1;
+    cjq_val_t out = cjq_arr_new(a, out_len);
+    cjq_arr_push(a, out, sliced);
+    if (ev.kind == CJQ_ARR) {
+        for (uint32_t i = 1; i < ev.u.arr->len; ++i) {
+            cjq_arr_push(a, out, ev.u.arr->items[i]);
+        }
     }
     return tc->emit(out, tc->udata);
 }
@@ -6161,11 +6246,7 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
             return eval_stream_paths(st, env, args[0], input, emit, udata);
         }
         if (name_eq(name, nlen, "truncate_stream")) {
-            int64_t n = 0;
-            if (!val_to_i64_trunc(input, &n)) {
-                return raise_err(st, "truncate_stream requires numeric input");
-            }
-            trunc_stream_ctx_t tc = {.st = st, .n = n, .emit = emit, .udata = udata};
+            trunc_stream_ctx_t tc = {.st = st, .n_val = input, .emit = emit, .udata = udata};
             return eval_node(st, env, args[0], cjq_null(), trunc_stream_cb, &tc);
         }
         if (name_eq(name, nlen, "fromstream")) {

@@ -406,6 +406,41 @@ static void test_output_formats(void) {
                  "{\"type\":\"typo\",\"path\":\"a.c\",\"line_num\":1,\"byte_offset\":4,"
                  "\"typo\":\"Recieved\",\"corrections\":[\"Received\"]}\n");
 
+    // color always: long & brief emit ANSI, json & silent emit zero ANSI
+    opts.color = CT_COLOR_ALWAYS;
+    opts.use_color = true;
+
+    out.len = 0;
+    opts.format = CT_FMT_LONG;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_TRUE(strstr(out.data, "\x1b[31mTeh\x1b[0m") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "\x1b[32mThe\x1b[0m") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "\x1b[1;36ma.c:1:1\x1b[0m") != nullptr);
+
+    out.len = 0;
+    opts.format = CT_FMT_BRIEF;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_TRUE(strstr(out.data, "\x1b[1;36ma.c:1:1\x1b[0m") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "\x1b[31mRecieved\x1b[0m") != nullptr);
+    ASSERT_TRUE(strstr(out.data, "\x1b[32mReceived\x1b[0m") != nullptr);
+
+    out.len = 0;
+    opts.format = CT_FMT_JSON;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_TRUE(strstr(out.data, "\x1b[") == nullptr);
+
+    out.len = 0;
+    opts.format = CT_FMT_SILENT;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_EQ_U64(out.len, 0);
+
+    // color never suppresses ANSI even if use_color was true
+    out.len = 0;
+    opts.color = CT_COLOR_NEVER;
+    opts.format = CT_FMT_LONG;
+    ASSERT_TRUE(ct_format_results(&res, &opts, &out));
+    ASSERT_TRUE(strstr(out.data, "\x1b[") == nullptr);
+
     ag_buf_destroy(&out);
     ct_results_destroy(&res);
     ct_config_destroy(&cfg);

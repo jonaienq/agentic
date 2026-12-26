@@ -75,7 +75,9 @@ int main(int argc, char **argv) {
             if (strchr(cfg.patterns[i], '/') != nullptr) {
                 fprintf(stderr,
                         "cfd: The search pattern '%s' contains a path-separation character "
-                        "and will not lead to any search results.\n",
+                        "and will not lead to any search results.\n"
+                        "hint: pass a pattern first (e.g. 'cfd [flags] . <dir>') or use '-p' "
+                        "to match full paths.\n",
                         cfg.patterns[i]);
                 cfd_config_destroy(&cfg);
                 return 1;

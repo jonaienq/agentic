@@ -13,6 +13,7 @@ static void print_usage(FILE *f) {
           "  -w, --write-changes        Fix typos in-place atomically (preserving case)\n"
           "      --diff                 Print a unified diff of proposed changes\n"
           "      --format <FMT>         Output format: long, brief, json, silent [default: long]\n"
+          "      --color <WHEN>         Controls when to use color: never, auto, always [default: auto]\n"
           "  -c, --config <FILE>        Explicit _typos.toml configuration file\n"
           "      --isolated             Ignore implicit _typos.toml / typos.toml / .typos.toml\n"
           "      --exclude <GLOB>       Exclude paths matching GLOB (repeatable)\n"
@@ -45,6 +46,22 @@ static bool parse_format(const char *s, ct_format_t *out) {
     return false;
 }
 
+static bool parse_color(const char *s, ct_color_t *out) {
+    if (strcmp(s, "auto") == 0) {
+        *out = CT_COLOR_AUTO;
+        return true;
+    }
+    if (strcmp(s, "always") == 0) {
+        *out = CT_COLOR_ALWAYS;
+        return true;
+    }
+    if (strcmp(s, "never") == 0) {
+        *out = CT_COLOR_NEVER;
+        return true;
+    }
+    return false;
+}
+
 static bool parse_int_nonneg(const char *s, int *out) {
     if (s == nullptr || s[0] == '\0') return false;
     char *end = nullptr;
@@ -60,6 +77,8 @@ static bool parse_int_nonneg(const char *s, int *out) {
 int main(int argc, char **argv) {
     ct_opts_t opts = {
         .format = CT_FMT_LONG,
+        .color = CT_COLOR_AUTO,
+        .use_color = false,
         .write_changes = false,
         .diff_mode = false,
         .isolated = false,
@@ -137,6 +156,27 @@ int main(int argc, char **argv) {
                 if (!parse_format(val, &opts.format)) {
                     fprintf(stderr, "ctypos: invalid format '%s' (expected: long, brief, json, silent)\n",
                             val);
+                    free(cli_excludes);
+                    free(paths);
+                    return 1;
+                }
+                continue;
+            }
+            if (strcmp(arg, "--color") == 0 || strncmp(arg, "--color=", 8) == 0) {
+                const char *val = nullptr;
+                if (arg[7] == '=') {
+                    val = arg + 8;
+                } else if (i + 1 < argc) {
+                    val = argv[++i];
+                } else {
+                    fprintf(stderr, "ctypos: --color requires a value\n");
+                    free(cli_excludes);
+                    free(paths);
+                    return 1;
+                }
+                if (!parse_color(val, &opts.color)) {
+                    fprintf(stderr,
+                            "ctypos: invalid color '%s' (expected: never, auto, always)\n", val);
                     free(cli_excludes);
                     free(paths);
                     return 1;
@@ -224,6 +264,21 @@ int main(int argc, char **argv) {
             paths_cap = ncap;
         }
         paths[paths_len++] = arg;
+    }
+
+    const char *no_color_env = getenv("NO_COLOR");
+    bool no_color_set = (no_color_env != nullptr && no_color_env[0] != '\0');
+    switch (opts.color) {
+        case CT_COLOR_ALWAYS:
+            opts.use_color = true;
+            break;
+        case CT_COLOR_NEVER:
+            opts.use_color = false;
+            break;
+        case CT_COLOR_AUTO:
+        default:
+            opts.use_color = (isatty(STDOUT_FILENO) != 0) && !no_color_set;
+            break;
     }
 
     const char *default_paths[1] = {"."};

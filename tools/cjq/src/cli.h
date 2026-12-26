@@ -46,6 +46,7 @@ typedef struct {
     bool slurp;            // -s
     bool raw_input;        // -R
     bool null_input;       // -n
+    bool stream;           // --stream
     bool exit_status;      // -e
     uint32_t threads;      // --threads (0 = auto)
 

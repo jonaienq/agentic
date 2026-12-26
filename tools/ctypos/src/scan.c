@@ -1982,37 +1982,74 @@ bool ct_format_results(const ct_results_t *res, const ct_opts_t *opts, ag_buf_t 
         return true;
     }
 
+    bool use_color = opts->use_color || (opts->color == CT_COLOR_ALWAYS);
+    if (opts->color == CT_COLOR_NEVER) {
+        use_color = false;
+    }
+
     for (size_t i = 0; i < res->len; ++i) {
         const ct_finding_t *f = &res->items[i];
         switch (opts->format) {
             case CT_FMT_LONG:
-                if (!ag_buf_append_str(out, "error: `") ||
-                    !ag_buf_append(out, f->typo, f->typo_len) ||
-                    !ag_buf_append_str(out, "` should be `") ||
-                    !ag_buf_append(out, f->correction, f->corr_len) ||
-                    !ag_buf_append_str(out, "`\n  --> ") ||
-                    !ag_buf_append(out, f->path, f->path_len) ||
-                    !ag_buf_append_ch(out, ':') ||
-                    !ag_buf_append_u64(out, f->line_num) ||
-                    !ag_buf_append_ch(out, ':') ||
-                    !ag_buf_append_u64(out, f->col_num) ||
-                    !ag_buf_append_ch(out, '\n')) {
-                    return false;
+                if (use_color) {
+                    if (!ag_buf_append_str(out, "\x1b[1;31merror\x1b[0m: `\x1b[31m") ||
+                        !ag_buf_append(out, f->typo, f->typo_len) ||
+                        !ag_buf_append_str(out, "\x1b[0m` should be `\x1b[32m") ||
+                        !ag_buf_append(out, f->correction, f->corr_len) ||
+                        !ag_buf_append_str(out, "\x1b[0m`\n  --> \x1b[1;36m") ||
+                        !ag_buf_append(out, f->path, f->path_len) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->line_num) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->col_num) ||
+                        !ag_buf_append_str(out, "\x1b[0m\n")) {
+                        return false;
+                    }
+                } else {
+                    if (!ag_buf_append_str(out, "error: `") ||
+                        !ag_buf_append(out, f->typo, f->typo_len) ||
+                        !ag_buf_append_str(out, "` should be `") ||
+                        !ag_buf_append(out, f->correction, f->corr_len) ||
+                        !ag_buf_append_str(out, "`\n  --> ") ||
+                        !ag_buf_append(out, f->path, f->path_len) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->line_num) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->col_num) ||
+                        !ag_buf_append_ch(out, '\n')) {
+                        return false;
+                    }
                 }
                 break;
 
             case CT_FMT_BRIEF:
-                if (!ag_buf_append(out, f->path, f->path_len) ||
-                    !ag_buf_append_ch(out, ':') ||
-                    !ag_buf_append_u64(out, f->line_num) ||
-                    !ag_buf_append_ch(out, ':') ||
-                    !ag_buf_append_u64(out, f->col_num) ||
-                    !ag_buf_append_str(out, ": error: `") ||
-                    !ag_buf_append(out, f->typo, f->typo_len) ||
-                    !ag_buf_append_str(out, "` should be `") ||
-                    !ag_buf_append(out, f->correction, f->corr_len) ||
-                    !ag_buf_append_str(out, "`\n")) {
-                    return false;
+                if (use_color) {
+                    if (!ag_buf_append_str(out, "\x1b[1;36m") ||
+                        !ag_buf_append(out, f->path, f->path_len) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->line_num) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->col_num) ||
+                        !ag_buf_append_str(out, "\x1b[0m: \x1b[1;31merror\x1b[0m: `\x1b[31m") ||
+                        !ag_buf_append(out, f->typo, f->typo_len) ||
+                        !ag_buf_append_str(out, "\x1b[0m` should be `\x1b[32m") ||
+                        !ag_buf_append(out, f->correction, f->corr_len) ||
+                        !ag_buf_append_str(out, "\x1b[0m`\n")) {
+                        return false;
+                    }
+                } else {
+                    if (!ag_buf_append(out, f->path, f->path_len) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->line_num) ||
+                        !ag_buf_append_ch(out, ':') ||
+                        !ag_buf_append_u64(out, f->col_num) ||
+                        !ag_buf_append_str(out, ": error: `") ||
+                        !ag_buf_append(out, f->typo, f->typo_len) ||
+                        !ag_buf_append_str(out, "` should be `") ||
+                        !ag_buf_append(out, f->correction, f->corr_len) ||
+                        !ag_buf_append_str(out, "`\n")) {
+                        return false;
+                    }
                 }
                 break;
 

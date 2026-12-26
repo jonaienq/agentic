@@ -246,8 +246,118 @@ def test_fs_configs_and_modes():
         check_eq("bad_config_rc", r_bad.returncode, 1)
 
 
+def test_color_flag():
+    sample = "Teh recieve\n"
+
+    # --help documents --color
+    r_help = run_cmd([CTYPOS, "--help"])
+    check("color_in_help", r_help.returncode == 0 and "--color" in r_help.stdout, r_help.stdout)
+
+    # --color never and --color=never emit zero ANSI escape bytes
+    for flag_args in (["--color", "never"], ["--color=never"]):
+        for fmt in ("long", "brief"):
+            r = run_cmd([CTYPOS, "--isolated", *flag_args, "--format", fmt, "-"], stdin_data=sample)
+            check_eq(f"color_never_{fmt}_{flag_args[0]}_rc", r.returncode, 2)
+            check(
+                f"color_never_{fmt}_{flag_args[0]}_no_ansi",
+                "\x1b[" not in r.stdout and "`Teh` should be `The`" in r.stdout,
+                r.stdout,
+            )
+
+    # --color auto when piped emits zero ANSI escape bytes
+    for fmt in ("long", "brief"):
+        r = run_cmd([CTYPOS, "--isolated", "--color", "auto", "--format", fmt, "-"], stdin_data=sample)
+        check_eq(f"color_auto_piped_{fmt}_rc", r.returncode, 2)
+        check(
+            f"color_auto_piped_{fmt}_no_ansi",
+            "\x1b[" not in r.stdout and "`Teh` should be `The`" in r.stdout,
+            r.stdout,
+        )
+
+    # --color always and --color=always emit ANSI in long and brief
+    for flag_args in (["--color", "always"], ["--color=always"]):
+        for fmt in ("long", "brief"):
+            r = run_cmd([CTYPOS, "--isolated", *flag_args, "--format", fmt, "-"], stdin_data=sample)
+            check_eq(f"color_always_{fmt}_{flag_args[0]}_rc", r.returncode, 2)
+            check(
+                f"color_always_{fmt}_{flag_args[0]}_ansi",
+                "\x1b[31mTeh\x1b[0m" in r.stdout
+                and "\x1b[32mThe\x1b[0m" in r.stdout
+                and "\x1b[1;36m-:1:1\x1b[0m" in r.stdout,
+                repr(r.stdout),
+            )
+
+    # --color always NEVER emits ANSI in json or silent formats
+    r_json = run_cmd([CTYPOS, "--isolated", "--color", "always", "--format", "json", "-"], stdin_data=sample)
+    check_eq("color_always_json_rc", r_json.returncode, 2)
+    check("color_always_json_no_ansi", "\x1b[" not in r_json.stdout and len(parse_json_lines(r_json.stdout)) == 2, r_json.stdout)
+
+    r_silent = run_cmd([CTYPOS, "--isolated", "--color", "always", "--format", "silent", "-"], stdin_data=sample)
+    check_eq("color_always_silent", (r_silent.returncode, r_silent.stdout), (2, ""))
+
+    # Invalid --color values exit 1 with error message on stderr
+    for bad_args in (["--color", "bogus"], ["--color=bogus"], ["--color"]):
+        r_bad = run_cmd([CTYPOS, "--isolated", *bad_args, "-"], stdin_data=sample)
+        check_eq(f"color_invalid_{'_'.join(bad_args)}_rc", r_bad.returncode, 1)
+        check(f"color_invalid_{'_'.join(bad_args)}_stderr", len(r_bad.stderr.strip()) > 0, repr(r_bad.stderr))
+
+    # --color auto on a real TTY: ANSI enabled by default, suppressed when NO_COLOR=1
+    try:
+        import pty
+        import select
+    except ImportError:
+        pty = None
+    if pty is not None:
+        with tempfile.TemporaryDirectory(prefix="ctypos_tty_") as td:
+            tf = Path(td) / "sample.c"
+            tf.write_text(sample)
+            for label, extra_env, want_ansi in (
+                ("tty_auto_color", {}, True),
+                ("tty_auto_no_color", {"NO_COLOR": "1"}, False),
+            ):
+                master_fd, slave_fd = pty.openpty()
+                env = os.environ.copy()
+                env.pop("NO_COLOR", None)
+                env.update(extra_env)
+                try:
+                    proc = subprocess.Popen(
+                        [CTYPOS, "--isolated", "--color", "auto", "--format", "brief", str(tf)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=slave_fd,
+                        stderr=subprocess.DEVNULL,
+                        env=env,
+                        close_fds=True,
+                    )
+                    os.close(slave_fd)
+                    slave_fd = -1
+                    chunks = []
+                    while True:
+                        rlist, _, _ = select.select([master_fd], [], [], 5.0)
+                        if not rlist:
+                            break
+                        try:
+                            data = os.read(master_fd, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        chunks.append(data)
+                    rc = proc.wait(timeout=5.0)
+                finally:
+                    if slave_fd >= 0:
+                        os.close(slave_fd)
+                    os.close(master_fd)
+                out_txt = b"".join(chunks).decode("utf-8", errors="replace")
+                check_eq(f"{label}_rc", rc, 2)
+                if want_ansi:
+                    check(f"{label}_has_ansi", "\x1b[31mTeh\x1b[0m" in out_txt and "\x1b[32mThe\x1b[0m" in out_txt, repr(out_txt))
+                else:
+                    check(f"{label}_no_ansi", "\x1b[" not in out_txt and "`Teh` should be `The`" in out_txt, repr(out_txt))
+
+
 if __name__ == "__main__":
     test_tokenization_and_skips()
     test_fs_configs_and_modes()
+    test_color_flag()
     print(f"ctypos_parity_tests: {PASS} passed, {FAIL} failed, {SKIP} skipped")
     sys.exit(1 if FAIL > 0 else 0)
