@@ -233,7 +233,7 @@ AG_INLINE bool fast_bytes_eq(const char *a, const char *b, size_t len) {
             return true;
         }
     }
-    return memcmp(a, b, len) == 0;
+    return cuniq_bytes_eq(a, b, len);
 }
 
 AG_INLINE uint8_t ascii_lo_u8(uint8_t c) {

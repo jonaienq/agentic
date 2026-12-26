@@ -353,7 +353,7 @@ static bool reader_read_line(csed_reader_t *r, ag_buf_t *out, bool *has_delim, b
 
     if (r->is_mem) {
         size_t rem = r->mem_len - r->mem_pos;
-        const char *nl = ag_simd_memchr(r->mem_data + r->mem_pos, (uint8_t)delim, rem);
+        const char *nl = csed_simd_memchr(r->mem_data + r->mem_pos, (uint8_t)delim, rem);
         size_t line_len = nl != nullptr ? (size_t)(nl - (r->mem_data + r->mem_pos)) : rem;
         if (line_len > 0 && !ag_buf_append(out, r->mem_data + r->mem_pos, line_len)) {
             r->io_err = true;
@@ -379,7 +379,7 @@ static bool reader_read_line(csed_reader_t *r, ag_buf_t *out, bool *has_delim, b
 
     if (r->is_mmap) {
         size_t rem = r->map_len - r->map_pos;
-        const char *nl = ag_simd_memchr(r->map_data + r->map_pos, (uint8_t)delim, rem);
+        const char *nl = csed_simd_memchr(r->map_data + r->map_pos, (uint8_t)delim, rem);
         size_t line_len = nl != nullptr ? (size_t)(nl - (r->map_data + r->map_pos)) : rem;
         if (line_len > 0 && !ag_buf_append(out, r->map_data + r->map_pos, line_len)) {
             r->io_err = true;
@@ -406,7 +406,7 @@ static bool reader_read_line(csed_reader_t *r, ag_buf_t *out, bool *has_delim, b
     // Streaming fd read
     for (;;) {
         size_t rem = r->rbuf_len - r->rbuf_pos;
-        const char *nl = ag_simd_memchr(r->rbuf + r->rbuf_pos, (uint8_t)delim, rem);
+        const char *nl = csed_simd_memchr(r->rbuf + r->rbuf_pos, (uint8_t)delim, rem);
         if (nl != nullptr) {
             size_t chunk_len = (size_t)(nl - (r->rbuf + r->rbuf_pos));
             if (chunk_len > 0 && !ag_buf_append(out, r->rbuf + r->rbuf_pos, chunk_len)) {
@@ -1132,7 +1132,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
 
             case CSED_CMD_DELETE_LINE: {
                 const char *nl =
-                    vm.pat.len > 0 ? ag_simd_memchr(vm.pat.data, '\n', vm.pat.len) : nullptr;
+                    vm.pat.len > 0 ? csed_simd_memchr(vm.pat.data, '\n', vm.pat.len) : nullptr;
                 if (nl == nullptr) {
                     auto_print = false;
                     goto end_cycle;
@@ -1161,7 +1161,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
 
             case CSED_CMD_PRINT_LINE: {
                 const char *nl =
-                    vm.pat.len > 0 ? ag_simd_memchr(vm.pat.data, '\n', vm.pat.len) : nullptr;
+                    vm.pat.len > 0 ? csed_simd_memchr(vm.pat.data, '\n', vm.pat.len) : nullptr;
                 size_t plen = nl != nullptr ? (size_t)(nl - vm.pat.data) : vm.pat.len;
                 if (plen > 0 && !csed_writer_write(writer, vm.pat.data, plen)) {
                     goto cleanup;

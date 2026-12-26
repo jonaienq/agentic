@@ -650,6 +650,8 @@ void crg_cli_print_help(void) {
         "        --stats                  Print aggregate search statistics\n"
         "        --passthru               Print both matching and non-matching lines\n"
         "        --sort <path|none>       Sort results (path or none)\n"
+        "        --cache                  Use opt-in trigram index cache (or CRG_CACHE=1)\n"
+        "        --no-cache               Disable trigram index cache (overrides CRG_CACHE)\n"
         "        --color <WHEN>           Controls color output: auto, always, never\n"
         "        --no-messages            Suppress error messages\n"
         "    -h, --help                   Print this help message\n"
@@ -778,6 +780,16 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                 continue;
             }
             if (strcmp(arg, "--no-config") == 0) {
+                continue;
+            }
+            if (strcmp(arg, "--cache") == 0) {
+                cfg->use_cache = true;
+                cfg->cache_set = true;
+                continue;
+            }
+            if (strcmp(arg, "--no-cache") == 0) {
+                cfg->use_cache = false;
+                cfg->cache_set = true;
                 continue;
             }
             if (strcmp(arg, "--hidden") == 0) {
@@ -1851,6 +1863,25 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
     if (cfg->json_output) {
         cfg->use_color = false;
         cfg->heading = false;
+    }
+
+    // Opt-in trigram cache env vars (CLI --cache / --no-cache always wins)
+    if (!cfg->cache_set) {
+        const char *no_cache_env = getenv("CRG_NO_CACHE");
+        bool env_disable = (no_cache_env != nullptr && no_cache_env[0] != '\0' &&
+                            strcmp(no_cache_env, "0") != 0 &&
+                            !str_eq_ci_n(no_cache_env, strlen(no_cache_env), "false") &&
+                            !str_eq_ci_n(no_cache_env, strlen(no_cache_env), "no") &&
+                            !str_eq_ci_n(no_cache_env, strlen(no_cache_env), "off"));
+        if (!env_disable) {
+            const char *cache_env = getenv("CRG_CACHE");
+            if (cache_env != nullptr && cache_env[0] != '\0' && strcmp(cache_env, "0") != 0 &&
+                !str_eq_ci_n(cache_env, strlen(cache_env), "false") &&
+                !str_eq_ci_n(cache_env, strlen(cache_env), "no") &&
+                !str_eq_ci_n(cache_env, strlen(cache_env), "off")) {
+                cfg->use_cache = true;
+            }
+        }
     }
 
     return 0;

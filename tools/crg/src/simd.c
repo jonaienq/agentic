@@ -439,39 +439,78 @@ static inline uint16_t teddy_mask_at_scalar(const crg_teddy_t *t, const unsigned
 #if defined(__x86_64__)
 #include <immintrin.h>
 
-#if defined(__AVX512BW__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
 #define CRG_X86_COMPILE_AVX512 1
 #define CRG_X86_COMPILE_AVX2 0
 #define CRG_X86_RUNTIME_DISPATCH 0
 #define CRG_TARGET_AVX512
+#define CRG_TARGET_AVX512_INLINE
 #elif defined(__AVX2__)
 #define CRG_X86_COMPILE_AVX512 0
 #define CRG_X86_COMPILE_AVX2 1
 #define CRG_X86_RUNTIME_DISPATCH 0
 #define CRG_TARGET_AVX2
+#define CRG_TARGET_AVX2_INLINE
 #else
 #define CRG_X86_COMPILE_AVX512 0
 #define CRG_X86_COMPILE_AVX2 0
 #define CRG_X86_RUNTIME_DISPATCH 1
-#define CRG_TARGET_AVX512 __attribute__((target("avx512f,avx512bw")))
-#define CRG_TARGET_AVX2 __attribute__((target("avx2")))
-#include <pthread.h>
-#if !defined(CRG_X86_USE_BUILTIN_CPU)
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_cpu_supports)
-#define CRG_X86_USE_BUILTIN_CPU 1
-#else
-#define CRG_X86_USE_BUILTIN_CPU 0
-#endif
-#elif defined(__GNUC__)
-#define CRG_X86_USE_BUILTIN_CPU 1
-#else
-#define CRG_X86_USE_BUILTIN_CPU 0
-#endif
-#endif
-#if !CRG_X86_USE_BUILTIN_CPU
-#include <cpuid.h>
-#endif
+#define CRG_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+#define CRG_TARGET_AVX512_INLINE __attribute__((target("avx512f,avx512bw,popcnt")))
+#define CRG_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+#define CRG_TARGET_AVX2_INLINE __attribute__((target("avx2,popcnt")))
+
+enum : uint32_t {
+    CRG_X86_INIT = 1u << 0,
+    CRG_X86_AVX2 = 1u << 1,
+    CRG_X86_AVX512BW = 1u << 2,
+};
+
+static _Atomic uint32_t g_crg_x86_caps = 0;
+
+static inline void crg_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                             uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static inline uint64_t crg_xgetbv0(void) {
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return ((uint64_t)edx << 32) | eax;
+}
+
+static uint32_t crg_x86_detect_caps(void) {
+    uint32_t c = atomic_load_explicit(&g_crg_x86_caps, memory_order_relaxed);
+    if (CRG_LIKELY(c != 0u)) {
+        return c;
+    }
+    uint32_t caps = CRG_X86_INIT;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    crg_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 7u) {
+        crg_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0u;
+        bool osxsave = (ecx & (1u << 27)) != 0u;
+        bool avx = (ecx & (1u << 28)) != 0u;
+        if (popcnt && osxsave && avx) {
+            uint64_t xcr0 = crg_xgetbv0();
+            bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
+            bool zmm_ok = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            crg_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+            if (ymm_ok && (ebx & (1u << 5)) != 0u) {
+                caps |= CRG_X86_AVX2;
+            }
+            if (zmm_ok && (ebx & (1u << 16)) != 0u && (ebx & (1u << 30)) != 0u) {
+                caps |= CRG_X86_AVX512BW;
+            }
+        }
+    }
+    atomic_store_explicit(&g_crg_x86_caps, caps, memory_order_relaxed);
+    return caps;
+}
 #endif
 
 // Exact branchless ASCII tolower for ALL 256 byte values (0x00..0xFF):
@@ -496,7 +535,7 @@ static inline uint16_t teddy_mask_at_scalar(const crg_teddy_t *t, const unsigned
  * ---------------------------------------------------------------------------- */
 #if CRG_X86_COMPILE_AVX512 || CRG_X86_RUNTIME_DISPATCH
 
-static inline CRG_TARGET_AVX512 __m512i avx512_ascii_tolower(__m512i v) {
+static inline CRG_TARGET_AVX512_INLINE __m512i avx512_ascii_tolower(__m512i v) {
     __mmask64 ge_a = _mm512_cmpge_epu8_mask(v, _mm512_set1_epi8('A'));
     __mmask64 le_z = _mm512_cmple_epu8_mask(v, _mm512_set1_epi8('Z'));
     __mmask64 is_upper = (__mmask64)(ge_a & le_z);
@@ -932,7 +971,7 @@ static CRG_TARGET_AVX512 const char *simd_memchr_set_avx512(const char *hay, con
     return memchr_set_scalar(hay, set, set_len, len);
 }
 
-static inline CRG_TARGET_AVX512 __mmask64 avx512_class_mask(const crg_class_lit_t *cl, __m512i vc,
+static inline CRG_TARGET_AVX512_INLINE __mmask64 avx512_class_mask(const crg_class_lit_t *cl, __m512i vc,
                                                             __m512i lo_lut, __m512i hi_lut,
                                                             __m512i nib) {
     __mmask64 m = 0;
@@ -1644,7 +1683,7 @@ static CRG_TARGET_AVX2 const char *simd_memchr_set_avx2(const char *hay, const u
     return memchr_set_scalar(hay, set, set_len, len);
 }
 
-static inline CRG_TARGET_AVX2 __m256i avx2_class_mask(const crg_class_lit_t *cl, __m256i vc,
+static inline CRG_TARGET_AVX2_INLINE __m256i avx2_class_mask(const crg_class_lit_t *cl, __m256i vc,
                                                       __m256i lo_lut, __m256i hi_lut, __m256i nib,
                                                       __m256i zero) {
     __m256i cm = zero;
@@ -2273,149 +2312,105 @@ static bool simd_teddy_find_sse2(const crg_teddy_t *t, const char *haystack, siz
     return teddy_scan_tail(t, haystack, len, 0, len - t->min_len + 1, out_start, out_end);
 }
 
-typedef struct {
-    const char *(*memchr_fn)(const char *, uint8_t, size_t);
-    const char *(*memrchr_fn)(const char *, uint8_t, size_t);
-    const char *(*memchr2_fn)(const char *, uint8_t, uint8_t, size_t);
-    const char *(*memchr_set_fn)(const char *, const uint8_t *, size_t, size_t);
-    size_t (*count_nl_fn)(const char *, size_t);
-    bool (*eq_ci_fn)(const char *, const char *, size_t);
-    const char *(*find_lit_fn)(const crg_lit_finder_t *, const char *, size_t);
-    const char *(*find_class_lit_fn)(const crg_class_lit_t *, const char *, size_t);
-    bool (*teddy_find_fn)(const crg_teddy_t *, const char *, size_t, size_t *, size_t *);
-} crg_x86_simd_dispatch_t;
-
-static crg_x86_simd_dispatch_t g_simd_dispatch = {
-    .memchr_fn = simd_memchr_sse2,
-    .memrchr_fn = simd_memrchr_sse2,
-    .memchr2_fn = simd_memchr2_sse2,
-    .memchr_set_fn = simd_memchr_set_sse2,
-    .count_nl_fn = simd_count_nl_sse2,
-    .eq_ci_fn = simd_eq_ci_sse2,
-    .find_lit_fn = simd_find_lit_sse2,
-    .find_class_lit_fn = simd_find_class_lit_sse2,
-    .teddy_find_fn = simd_teddy_find_sse2,
-};
-static pthread_once_t g_simd_once = PTHREAD_ONCE_INIT;
-static _Atomic bool g_simd_ready = false;
-
-#if !CRG_X86_USE_BUILTIN_CPU
-static uint64_t x86_xgetbv0(void) {
-    uint32_t eax = 0;
-    uint32_t edx = 0;
-    __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0u));
-    return ((uint64_t)edx << 32) | eax;
-}
-#endif
-
-static void simd_dispatch_init(void) {
-    bool has_avx512bw = false;
-    bool has_avx2 = false;
-
-#if CRG_X86_USE_BUILTIN_CPU
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    has_avx512bw = __builtin_cpu_supports("avx512bw") != 0;
-    has_avx2 = __builtin_cpu_supports("avx2") != 0;
-#else
-    unsigned int max_leaf = __get_cpuid_max(0, nullptr);
-    if (max_leaf >= 7) {
-        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-        __cpuid_count(1, 0, eax, ebx, ecx, edx);
-        bool has_osxsave = (ecx & (1u << 27)) != 0;
-        bool has_avx = (ecx & (1u << 28)) != 0;
-        if (has_osxsave && has_avx) {
-            uint64_t xcr0 = x86_xgetbv0();
-            bool os_avx = (xcr0 & 0x6ULL) == 0x6ULL;
-            bool os_avx512 = (xcr0 & 0xE6ULL) == 0xE6ULL;
-            __cpuid_count(7, 0, eax, ebx, ecx, edx);
-            has_avx2 = os_avx && ((ebx & (1u << 5)) != 0);
-            has_avx512bw =
-                os_avx512 && ((ebx & (1u << 16)) != 0) && ((ebx & (1u << 30)) != 0);
-        }
-    }
-#endif
-
-    if (has_avx512bw) {
-        g_simd_dispatch.memchr_fn = simd_memchr_avx512;
-        g_simd_dispatch.memrchr_fn = simd_memrchr_avx512;
-        g_simd_dispatch.memchr2_fn = simd_memchr2_avx512;
-        g_simd_dispatch.memchr_set_fn = simd_memchr_set_avx512;
-        g_simd_dispatch.count_nl_fn = simd_count_nl_avx512;
-        g_simd_dispatch.eq_ci_fn = simd_eq_ci_avx512;
-        g_simd_dispatch.find_lit_fn = simd_find_lit_avx512;
-        g_simd_dispatch.find_class_lit_fn = simd_find_class_lit_avx512;
-        g_simd_dispatch.teddy_find_fn = simd_teddy_find_avx512;
-    } else if (has_avx2) {
-        g_simd_dispatch.memchr_fn = simd_memchr_avx2;
-        g_simd_dispatch.memrchr_fn = simd_memrchr_avx2;
-        g_simd_dispatch.memchr2_fn = simd_memchr2_avx2;
-        g_simd_dispatch.memchr_set_fn = simd_memchr_set_avx2;
-        g_simd_dispatch.count_nl_fn = simd_count_nl_avx2;
-        g_simd_dispatch.eq_ci_fn = simd_eq_ci_avx2;
-        g_simd_dispatch.find_lit_fn = simd_find_lit_avx2;
-        g_simd_dispatch.find_class_lit_fn = simd_find_class_lit_avx2;
-        g_simd_dispatch.teddy_find_fn = simd_teddy_find_avx2;
-    }
-    atomic_store_explicit(&g_simd_ready, true, memory_order_release);
-}
-
-static __attribute__((constructor)) void simd_dispatch_ctor(void) {
-    pthread_once(&g_simd_once, simd_dispatch_init);
-}
-
-CRG_INLINE void simd_dispatch_ensure(void) {
-    if (CRG_UNLIKELY(!atomic_load_explicit(&g_simd_ready, memory_order_acquire))) {
-        pthread_once(&g_simd_once, simd_dispatch_init);
-    }
-}
-
 const char *crg_simd_memchr(const char *haystack, uint8_t needle, size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.memchr_fn(haystack, needle, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_memchr_avx512(haystack, needle, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_memchr_avx2(haystack, needle, len);
+    }
+    return simd_memchr_sse2(haystack, needle, len);
 }
 
 const char *crg_simd_memrchr(const char *haystack, uint8_t needle, size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.memrchr_fn(haystack, needle, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_memrchr_avx512(haystack, needle, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_memrchr_avx2(haystack, needle, len);
+    }
+    return simd_memrchr_sse2(haystack, needle, len);
 }
 
 const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.memchr2_fn(haystack, b1, b2, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_memchr2_avx512(haystack, b1, b2, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_memchr2_avx2(haystack, b1, b2, len);
+    }
+    return simd_memchr2_sse2(haystack, b1, b2, len);
 }
 
 const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
                                 size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.memchr_set_fn(haystack, set, set_len, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_memchr_set_avx512(haystack, set, set_len, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_memchr_set_avx2(haystack, set, set_len, len);
+    }
+    return simd_memchr_set_sse2(haystack, set, set_len, len);
 }
 
 size_t crg_simd_count_nl(const char *buf, size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.count_nl_fn(buf, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_count_nl_avx512(buf, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_count_nl_avx2(buf, len);
+    }
+    return simd_count_nl_sse2(buf, len);
 }
 
 bool crg_simd_eq_ci(const char *a, const char *b, size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.eq_ci_fn(a, b, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_eq_ci_avx512(a, b, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_eq_ci_avx2(a, b, len);
+    }
+    return simd_eq_ci_sse2(a, b, len);
 }
 
 const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.find_lit_fn(f, haystack, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_find_lit_avx512(f, haystack, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_find_lit_avx2(f, haystack, len);
+    }
+    return simd_find_lit_sse2(f, haystack, len);
 }
 
 const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.find_class_lit_fn(cl, haystack, len);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_find_class_lit_avx512(cl, haystack, len);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_find_class_lit_avx2(cl, haystack, len);
+    }
+    return simd_find_class_lit_sse2(cl, haystack, len);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
                     size_t *out_end) {
-    simd_dispatch_ensure();
-    return g_simd_dispatch.teddy_find_fn(t, haystack, len, out_start, out_end);
+    uint32_t caps = crg_x86_detect_caps();
+    if (len >= 64u && (caps & CRG_X86_AVX512BW) != 0u) {
+        return simd_teddy_find_avx512(t, haystack, len, out_start, out_end);
+    }
+    if ((caps & CRG_X86_AVX2) != 0u) {
+        return simd_teddy_find_avx2(t, haystack, len, out_start, out_end);
+    }
+    return simd_teddy_find_sse2(t, haystack, len, out_start, out_end);
 }
 
 #elif CRG_X86_COMPILE_AVX512

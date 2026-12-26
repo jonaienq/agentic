@@ -953,6 +953,117 @@ def suite_stream(binary, tmp):
     assert rc == 0 and out == "null\n" and err == "", f"-n --stream reg: rc={rc} out={out!r}"
     checks += 1
 
+    # Mutation safety, reused nested sibling keys, escaped keys, DEL (0x7F), -e, --raw-output0
+    extra_stream_cases = [
+        (
+            "mutate_path_elem",
+            ["-c", "--stream", 'if (.[0] | length) > 0 then (.[0][0] = "x") else . end'],
+            '{"a":{"k":1},"b":{"k":2}}\n',
+            '[["x","k"],1]\n[["x","k"]]\n[["x","k"],2]\n[["x","k"]]\n[["x"]]\n',
+            0,
+        ),
+        (
+            "mutate_path_append_and_del",
+            ["-c", "--stream", '.[0] += ["z"] | del(.[0][0])'],
+            '{"a":1,"b":2}\n',
+            '[["z"],1]\n[["z"],2]\n[["z"]]\n',
+            0,
+        ),
+        (
+            "slurp_stream_reused_keys",
+            ["-cs", "--stream", "."],
+            '{"a":{"ms":1},"b":{"ms":2}}\n{"ms":3}\n',
+            '[[["a","ms"],1],[["a","ms"]],[["b","ms"],2],[["b","ms"]],[["b"]],[["ms"],3],[["ms"]]]\n',
+            0,
+        ),
+        (
+            "last_key_close_emits_null",
+            ["-c", "--stream", 'select(.[0][-1]=="ms") | .[1]'],
+            '{"a":1,"ms":2}\n{"ms":3,"b":4}\n{"x":{"ms":5},"y":{"ms":6}}\n',
+            "2\nnull\n3\n5\nnull\n6\nnull\n",
+            0,
+        ),
+        (
+            "len2_and_last_key_skips_close",
+            ["-c", "--stream", 'select(length==2 and .[0][-1]=="ms") | .[1]'],
+            '{"a":1,"ms":2}\n{"ms":3,"b":4}\n{"x":{"ms":5},"y":{"ms":6}}\n',
+            "2\n3\n5\n6\n",
+            0,
+        ),
+        (
+            "escaped_key_matches_pred",
+            ["-c", "--stream", 'select(length==2 and .[0][-1]=="ms") | .[1]'],
+            '{"\\u006ds":42,"other":1}\n',
+            "42\n",
+            0,
+        ),
+        (
+            "del_byte_json_and_raw",
+            ["-c", "--stream", "select(length==2) | .[1]"],
+            '"a\x7fb"\n',
+            '"a\\u007fb"\n',
+            0,
+        ),
+        (
+            "del_byte_raw_output",
+            ["-r", "--stream", "select(length==2) | .[1]"],
+            '"a\x7fb"\n',
+            "a\x7fb\n",
+            0,
+        ),
+        (
+            "exit_status_last_close_null",
+            ["-ce", "--stream", 'select(.[0][-1]=="ms") | .[1]'],
+            '{"a":1,"ms":2}\n',
+            "2\nnull\n",
+            1,
+        ),
+        (
+            "exit_status_last_leaf_truthy",
+            ["-ce", "--stream", 'select(length==2 and .[0][-1]=="ms") | .[1]'],
+            '{"a":1,"ms":2}\n',
+            "2\n",
+            0,
+        ),
+        (
+            "exit_status_no_match",
+            ["-ce", "--stream", 'select(.[0][-1]=="nope") | .[1]'],
+            '{"a":1,"ms":2}\n',
+            "",
+            4,
+        ),
+        (
+            "overflow_exp_and_neg_zero",
+            ["-c", "--stream", "select(length==2) | .[1]"],
+            '[-0,1e500,-1e500,{},[]]\n',
+            "-0\n1.7976931348623157e+308\n-1.7976931348623157e+308\n{}\n[]\n",
+            0,
+        ),
+        (
+            "deep_nested_stream_fast",
+            ["-c", "--stream", 'select(length==2 and .[0][-1]=="ms") | .[1]'],
+            ('{"ms":' * 50) + "77" + ("}" * 50) + "\n",
+            "77\n",
+            0,
+        ),
+    ]
+    for name, args, inp, want_out, want_rc in extra_stream_cases:
+        rc, out, err = run_cmd(binary, args, inp)
+        assert rc == want_rc and out == want_out, (
+            f"extra stream {name}: rc={rc} (want {want_rc}) out={out!r} (want {want_out!r}) err={err!r}"
+        )
+        if JQ and name != "overflow_exp_and_neg_zero":
+            rc2, out2, err2 = run_cmd(JQ, args, inp)
+            assert rc == rc2 and out == out2, (
+                f"extra stream {name} vs jq: cjq=({rc},{out!r}) jq=({rc2},{out2!r}) err2={err2!r}"
+            )
+        checks += 1
+
+    # --raw-output0 rejects NUL byte inside fast-path leaf string
+    rc, out, err = run_cmd(binary, ["--raw-output0", "--stream", "select(length==2) | .[1]", ], '"a\\u0000b"\n')
+    assert rc == 5 and "NUL" in err, f"raw-output0 NUL fast stream: rc={rc} err={err!r}"
+    checks += 1
+
     return f"{checks} --stream parity checks"
 
 

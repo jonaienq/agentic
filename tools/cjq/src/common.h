@@ -82,6 +82,12 @@ static inline void cjq_arena_init(cjq_arena_t *a, size_t block_size) {
 }
 
 static inline void cjq_arena_reset(cjq_arena_t *a) {
+    if (CJQ_LIKELY(a->head == a->first)) {
+        if (a->first != nullptr) {
+            a->first->used = 0;
+        }
+        return;
+    }
     cjq_arena_block_t *b = a->head;
     while (b != nullptr && b != a->first) {
         cjq_arena_block_t *prev = b->prev;
@@ -183,3 +189,10 @@ bool cjq_buf_append_ch(cjq_buf_t *b, char c);
 bool cjq_buf_append_i64(cjq_buf_t *b, int64_t v);
 bool cjq_buf_append_double(cjq_buf_t *b, double v);
 bool cjq_buf_append_json_str(cjq_buf_t *b, const char *s, size_t n);
+
+CJQ_INLINE bool cjq_buf_ensure_inline(cjq_buf_t *b, size_t extra) {
+    if (CJQ_LIKELY(extra <= b->cap - b->len)) {
+        return true;
+    }
+    return cjq_buf_reserve(b, extra);
+}

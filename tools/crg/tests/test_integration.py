@@ -2081,6 +2081,201 @@ def suite_rg_bgrep_parity(h: Harness) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Suite 10: Parallel Huge-File Bounded Ordered Ring Flush (>4.5 MiB)
+# ---------------------------------------------------------------------------
+
+def suite_huge_ring_flush(h: Harness) -> None:
+    cat = "huge_ring_flush"
+    root = mk_temp_dir("crg_huge_ring_")
+    try:
+        # 5.0 MiB high-match-density file (~70k lines, ~46k matching backref lines)
+        huge_path = os.path.join(root, "dense_5m.txt")
+        line_hit = b"alpha beta gamma delta epsilon alpha omega lambda sigma theta zeta\n"
+        line_miss = b"one two three four five six seven eight nine ten eleven twelve\n"
+        buf = bytearray()
+        i = 0
+        target = 5 * 1024 * 1024
+        while len(buf) < target:
+            tag = f"{i:06d} ".encode("ascii")
+            buf.extend(tag)
+            buf.extend(line_hit if (i % 3) != 0 else line_miss)
+            i += 1
+        with open(huge_path, "wb") as fp:
+            fp.write(buf)
+
+        # 4.6 MiB file with UTF-8 BOM + a 190 KiB single line crossing slice boundaries
+        bom_path = os.path.join(root, "bom_longline.txt")
+        with open(bom_path, "wb") as fp:
+            fp.write(b"\xef\xbb\xbf")
+            fp.write(b"firstline match_word foo match_word\n")
+            fp.write(b"x" * (2 * 1024 * 1024) + b"\n")
+            fp.write(b"long_start " + b"z" * (190 * 1024) + b" repeat_tok mid repeat_tok\n")
+            filler = b"normal filler line without repeats here 1234567890\n"
+            for k in range(50000):
+                if k % 5000 == 0:
+                    fp.write(f"row_{k} word_{k} middle word_{k}\n".encode("ascii"))
+                else:
+                    fp.write(filler)
+
+        def t_dense_pcre2_order_and_line_numbers() -> None:
+            pat = r"\b([a-z]{4,})\b.*\b\1\b"
+            for flags in (
+                ["-P"],
+                ["-n", "-P"],
+                ["-n", "-b", "-P"],
+                ["-c", "-P"],
+                ["-l", "-P"],
+            ):
+                r1 = h.run(["-j1"] + flags + [pat, huge_path], cwd=root)
+                rp = h.run(flags + [pat, huge_path], cwd=root)
+                assert_rc(r1, 0, f"-j1 {flags}")
+                assert_rc(rp, 0, f"parallel {flags}")
+                assert_eq(rp.stdout, r1.stdout, f"exact parity {flags}")
+
+        h.test(cat, "dense_pcre2_exact_order_and_linenos", t_dense_pcre2_order_and_line_numbers)
+
+        def t_bom_and_long_crossing_line() -> None:
+            pat = r"\b([a-z]{4,}_[a-z0-9]+)\b.*\b\1\b"
+            for flags in (["-P"], ["-n", "-P"]):
+                r1 = h.run(["-j1"] + flags + [pat, bom_path], cwd=root)
+                rp = h.run(flags + [pat, bom_path], cwd=root)
+                assert_rc(r1, 0, f"-j1 bom {flags}")
+                assert_rc(rp, 0, f"parallel bom {flags}")
+                assert_eq(rp.stdout, r1.stdout, f"bom+longline parity {flags}")
+
+        h.test(cat, "bom_and_long_crossing_line_parity", t_bom_and_long_crossing_line)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Suite 11: Opt-In Compact Trigram Cache (--cache / CRG_CACHE)
+# ---------------------------------------------------------------------------
+
+def suite_trigram_cache(h: Harness) -> None:
+    cat = "trigram_cache"
+    root = mk_temp_dir("crg_cache_src_")
+    cdir = mk_temp_dir("crg_cache_dir_")
+    try:
+        os.makedirs(os.path.join(root, ".git"), exist_ok=True)
+        write_file(root, "a.rs", "fn unique_handler_alpha() { return PageAllocator; }\n")
+        write_file(root, "sub/b.rs", "fn unique_handler_beta() { let x = ArenaAllocator; }\n")
+        write_file(root, "sub/deep/c.txt", "mixed CaseToken_One and gamma_branch_tok here\n")
+        write_file(root, "ignored_dir/secret.txt", "PageAllocator inside ignored_dir\n")
+        write_file(root, ".gitignore", "ignored_dir/\n")
+
+        cenv = {"CRG_CACHE_DIR": cdir}
+
+        def t_cold_build_and_warm_queries() -> None:
+            # Cold build
+            r_cold = h.run(["--cache", "--sort", "path", "PageAllocator", root], env=cenv)
+            r_raw = h.run(["--sort", "path", "PageAllocator", root], env=cenv)
+            assert_rc(r_cold, 0, "cold build")
+            assert_eq(r_cold.raw_lines(), r_raw.raw_lines(), "cold build vs unindexed")
+            idx_files = [f for f in os.listdir(cdir) if f.endswith(".crgidx")]
+            assert_true(len(idx_files) == 1, f"expected 1 index file in CRG_CACHE_DIR, got {idx_files}")
+
+            # Warm hit: literal, -i, alternation, regex, -P, -l, -c, zero-match
+            cases = [
+                (["--sort", "path", "ArenaAllocator", root], 0),
+                (["--sort", "path", "-i", "casetoken_one", root], 0),
+                (["--sort", "path", "PageAllocator|ArenaAllocator|gamma_branch_tok", root], 0),
+                (["--sort", "path", r"fn\s+unique_handler_\w+\(", root], 0),
+                (["--sort", "path", "-P", r"fn\s+unique_handler_(alpha|beta)\(", root], 0),
+                (["--sort", "path", "-l", "unique_handler_", root], 0),
+                (["--sort", "path", "-c", "unique_handler_", root], 0),
+                (["--sort", "path", "definitely_absent_trigram_xyz", root], 1),
+                # Fallback cases (<3 byte literal, -v invert-match)
+                (["--sort", "path", "fn", root], 0),
+                (["--sort", "path", "-v", "PageAllocator", root], 0),
+            ]
+            for args, exp_rc in cases:
+                rc_c = h.run(["--cache"] + args, env=cenv)
+                rc_u = h.run(args, env=cenv)
+                assert_rc(rc_c, exp_rc, f"--cache {args}")
+                assert_eq(rc_c.raw_lines(), rc_u.raw_lines(), f"parity {args}")
+
+        h.test(cat, "cold_warm_lit_ci_alt_regex_pcre2_l_c_fallback", t_cold_build_and_warm_queries)
+
+        def t_freshness_edit_create_delete_gitignore() -> None:
+            # Ensure index is warm first
+            r0 = h.run(["--cache", "PageAllocator", root], env=cenv)
+            assert_rc(r0, 0, "warm before mutations")
+
+            # 1. Edit existing file (replace PageAllocator -> EditedToken_XYZ)
+            time.sleep(0.02)
+            write_file(root, "a.rs", "fn unique_handler_alpha() { return EditedToken_XYZ; }\n")
+            assert_rc(h.run(["--cache", "PageAllocator", root], env=cenv), 1, "old token gone after edit")
+            r_ed = h.run(["--cache", "EditedToken_XYZ", root], env=cenv)
+            assert_rc(r_ed, 0, "new token found after edit")
+            assert_eq(len(r_ed.raw_lines()), 1, "edited file matched once")
+
+            # 2. Create new file in brand-new nested directory
+            write_file(root, "sub/newdir/created.txt", "FreshCreatedToken_999\n")
+            r_new = h.run(["--cache", "FreshCreatedToken_999", root], env=cenv)
+            assert_rc(r_new, 0, "newly created file found")
+            assert_eq(len(r_new.raw_lines()), 1, "created file matched once")
+
+            # 3. Delete file
+            os.remove(os.path.join(root, "sub/b.rs"))
+            assert_rc(h.run(["--cache", "ArenaAllocator", root], env=cenv), 1, "deleted file skipped")
+
+            # 4. Update .gitignore to un-ignore ignored_dir/
+            time.sleep(0.02)
+            write_file(root, ".gitignore", "")
+            r_ign = h.run(["--cache", "PageAllocator", root], env=cenv)
+            assert_rc(r_ign, 0, "un-ignored file found after .gitignore edit")
+            assert_true(any("secret.txt" in ln for ln in r_ign.raw_lines()), "secret.txt matched")
+
+        h.test(cat, "freshness_edit_create_delete_gitignore", t_freshness_edit_create_delete_gitignore)
+
+        def t_corrupt_cache_and_env_precedence() -> None:
+            # Corrupt every cache file in cdir (bad header + truncated)
+            for fn in os.listdir(cdir):
+                p = os.path.join(cdir, fn)
+                if os.path.isfile(p):
+                    with open(p, "wb") as fp:
+                        fp.write(b"NOT_A_VALID_CRGIDX_FILE")
+            r_rec = h.run(["--cache", "EditedToken_XYZ", root], env=cenv)
+            assert_rc(r_rec, 0, "graceful recovery from corrupt cache")
+            assert_eq(len(r_rec.raw_lines()), 1, "exact match after corrupt recovery")
+
+            # CRG_CACHE=1 enables cache; --no-cache overrides CRG_CACHE=1; CRG_NO_CACHE=1 disables
+            cdir2 = mk_temp_dir("crg_cache_env_")
+            try:
+                r_nc = h.run(
+                    ["--no-cache", "EditedToken_XYZ", root],
+                    env={"CRG_CACHE": "1", "CRG_CACHE_DIR": cdir2},
+                )
+                assert_rc(r_nc, 0, "--no-cache overrides CRG_CACHE=1")
+                assert_eq(os.listdir(cdir2), [], "--no-cache must not create index file")
+
+                r_env_dis = h.run(
+                    ["EditedToken_XYZ", root],
+                    env={"CRG_CACHE": "1", "CRG_NO_CACHE": "1", "CRG_CACHE_DIR": cdir2},
+                )
+                assert_rc(r_env_dis, 0, "CRG_NO_CACHE=1 disables CRG_CACHE=1")
+                assert_eq(os.listdir(cdir2), [], "CRG_NO_CACHE=1 must not create index file")
+
+                r_env_on = h.run(
+                    ["EditedToken_XYZ", root],
+                    env={"CRG_CACHE": "1", "CRG_CACHE_DIR": cdir2},
+                )
+                assert_rc(r_env_on, 0, "CRG_CACHE=1 builds index")
+                assert_true(
+                    any(f.endswith(".crgidx") for f in os.listdir(cdir2)),
+                    "CRG_CACHE=1 should create index file in CRG_CACHE_DIR",
+                )
+            finally:
+                shutil.rmtree(cdir2, ignore_errors=True)
+
+        h.test(cat, "corrupt_recovery_and_env_flags", t_corrupt_cache_and_env_precedence)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(cdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -2145,6 +2340,8 @@ def main() -> int:
         ("ignore_globs_types", suite_ignore_globs_types),
         ("walk_sort_io", suite_walk_sort_io),
         ("rg_bgrep_parity", suite_rg_bgrep_parity),
+        ("huge_ring_flush", suite_huge_ring_flush),
+        ("trigram_cache", suite_trigram_cache),
     ]
 
     try:

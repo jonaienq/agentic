@@ -1,3 +1,4 @@
+#include "cache.h"
 #include "cli.h"
 #include "common.h"
 #include "ignore.h"
@@ -637,6 +638,127 @@ static void test_fuzz_regressions(void) {
                           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 40, false));
 }
 
+static void test_trigram_cache_primitives(void) {
+    // 1. Delta-varint posting list round-trip (empty, single, dense, sparse huge deltas)
+    {
+        uint32_t input[] = {0, 1, 2, 127, 128, 129, 300, 16384, 50000, 1000000};
+        size_t n = sizeof(input) / sizeof(input[0]);
+        uint8_t enc[256];
+        size_t enc_len = crg_cache_encode_postings(input, n, enc);
+        CHECK(enc_len > 0 && enc_len < sizeof(enc));
+
+        uint32_t *dec = nullptr;
+        size_t dec_cnt = 0;
+        size_t dec_cap = 0;
+        CHECK(crg_cache_decode_postings(enc, enc_len, 1000001u, &dec, &dec_cnt, &dec_cap));
+        CHECK(dec_cnt == n);
+        for (size_t i = 0; i < n; ++i) {
+            CHECK(dec[i] == input[i]);
+        }
+
+        // Reject OOB file_id (>= num_files)
+        CHECK(!crg_cache_decode_postings(enc, enc_len, 1000000u, &dec, &dec_cnt, &dec_cap));
+
+        // Reject truncated varint stream (trailing continuation bit)
+        uint8_t trunc[2] = {0x81, 0x80};
+        CHECK(!crg_cache_decode_postings(trunc, sizeof(trunc), 1000u, &dec, &dec_cnt, &dec_cap));
+
+        // Reject zero delta (non-strictly-increasing duplicate fid)
+        uint8_t dup_fid[2] = {5, 0};
+        CHECK(!crg_cache_decode_postings(dup_fid, sizeof(dup_fid), 100u, &dec, &dec_cnt, &dec_cap));
+
+        // Empty posting list decodes to 0 items
+        CHECK(crg_cache_decode_postings(enc, 0, 100u, &dec, &dec_cnt, &dec_cap));
+        CHECK(dec_cnt == 0);
+        free(dec);
+    }
+
+    // 2. Corrupt / truncated cache blob rejection
+    {
+        uint8_t garbage[64];
+        memset(garbage, 0xAB, sizeof(garbage));
+        CHECK(!crg_cache_validate_blob(nullptr, 0, 12345ULL, 0));
+        CHECK(!crg_cache_validate_blob(garbage, 12, 12345ULL, 0));
+        CHECK(!crg_cache_validate_blob(garbage, sizeof(garbage), 12345ULL, 0));
+    }
+
+    // 3. Query literal extraction for trigram index pruning
+    {
+        char err[256];
+        const char *const *lits = nullptr;
+        const size_t *lens = nullptr;
+        size_t cnt = 0;
+
+        // Single >=3-byte literal
+        const char *p1[] = {"PageAllocator"};
+        crg_pattern_opts_t o1 = {.patterns = p1, .pattern_count = 1, .case_mode = CRG_CASE_SENSITIVE};
+        crg_pattern_t *pat1 = crg_pattern_compile(&o1, err, sizeof(err));
+        CHECK(pat1 != nullptr);
+        CHECK(crg_pattern_get_index_literals(pat1, &lits, &lens, &cnt) && cnt == 1 && lens[0] == 13);
+        crg_pattern_destroy(pat1);
+
+        // Case-insensitive literal
+        const char *p2[] = {"pageallocator"};
+        crg_pattern_opts_t o2 = {.patterns = p2, .pattern_count = 1, .case_mode = CRG_CASE_INSENSITIVE};
+        crg_pattern_t *pat2 = crg_pattern_compile(&o2, err, sizeof(err));
+        CHECK(pat2 != nullptr);
+        CHECK(crg_pattern_get_index_literals(pat2, &lits, &lens, &cnt) && cnt == 1 && lens[0] == 13);
+        crg_pattern_destroy(pat2);
+
+        // 3-way alternation
+        const char *p3[] = {"alpha_tok|beta_tok|gamma_tok"};
+        crg_pattern_opts_t o3 = {.patterns = p3, .pattern_count = 1, .case_mode = CRG_CASE_SENSITIVE};
+        crg_pattern_t *pat3 = crg_pattern_compile(&o3, err, sizeof(err));
+        CHECK(pat3 != nullptr);
+        CHECK(crg_pattern_get_index_literals(pat3, &lits, &lens, &cnt) && cnt == 3);
+        crg_pattern_destroy(pat3);
+
+        // Regex with mandatory inner literal
+        const char *p4[] = {"fn\\s+parse_expr\\("};
+        crg_pattern_opts_t o4 = {.patterns = p4, .pattern_count = 1, .case_mode = CRG_CASE_SENSITIVE};
+        crg_pattern_t *pat4 = crg_pattern_compile(&o4, err, sizeof(err));
+        CHECK(pat4 != nullptr);
+        CHECK(crg_pattern_get_index_literals(pat4, &lits, &lens, &cnt) && cnt == 1 && lens[0] >= 3);
+        crg_pattern_destroy(pat4);
+
+        // Short <3-byte literal must reject (force full scan)
+        const char *p5[] = {"ab"};
+        crg_pattern_opts_t o5 = {.patterns = p5, .pattern_count = 1, .case_mode = CRG_CASE_SENSITIVE};
+        crg_pattern_t *pat5 = crg_pattern_compile(&o5, err, sizeof(err));
+        CHECK(pat5 != nullptr);
+        CHECK(!crg_pattern_get_index_literals(pat5, &lits, &lens, &cnt));
+        crg_pattern_destroy(pat5);
+
+        // Alternation with one short <3-byte branch must reject (soundness!)
+        const char *p6[] = {"alpha_tok|xy"};
+        crg_pattern_opts_t o6 = {.patterns = p6, .pattern_count = 1, .case_mode = CRG_CASE_SENSITIVE};
+        crg_pattern_t *pat6 = crg_pattern_compile(&o6, err, sizeof(err));
+        CHECK(pat6 != nullptr);
+        CHECK(!crg_pattern_get_index_literals(pat6, &lits, &lens, &cnt));
+        crg_pattern_destroy(pat6);
+
+        // Pure character-class regex with no mandatory literal must reject
+        const char *p7[] = {"[0-9]+"};
+        crg_pattern_opts_t o7 = {.patterns = p7, .pattern_count = 1, .case_mode = CRG_CASE_SENSITIVE};
+        crg_pattern_t *pat7 = crg_pattern_compile(&o7, err, sizeof(err));
+        CHECK(pat7 != nullptr);
+        CHECK(!crg_pattern_get_index_literals(pat7, &lits, &lens, &cnt));
+        crg_pattern_destroy(pat7);
+    }
+
+    // 4. CLI parsing for --cache / --no-cache
+    {
+        crg_config_t cfg;
+        char *argv1[] = {"crg", "--cache", "needle", "."};
+        CHECK(crg_cli_parse(4, argv1, &cfg) == 0 && cfg.use_cache && cfg.cache_set);
+        crg_config_destroy(&cfg);
+
+        char *argv2[] = {"crg", "--cache", "--no-cache", "needle", "."};
+        CHECK(crg_cli_parse(5, argv2, &cfg) == 0 && !cfg.use_cache && cfg.cache_set);
+        crg_config_destroy(&cfg);
+    }
+}
+
 int main(void) {
     test_simd_memchr_and_nl();
     test_simd_lit_finder();
@@ -646,6 +768,7 @@ int main(void) {
     test_glushkov_and_min_len();
     test_glob();
     test_fuzz_regressions();
+    test_trigram_cache_primitives();
 
     if (g_fails > 0) {
         fprintf(stderr, "crg_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

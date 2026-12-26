@@ -2,13 +2,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
 #endif
 
 static void advise_sequential_fd(int fd) {
@@ -214,17 +216,17 @@ static fast_plan_t analyze_fast_path(const csed_prog_t *prog, const csed_run_opt
 AG_INLINE const char *simd_find_maybe_ci(const char *hay, size_t hlen, const char *needle,
                                          size_t nlen, bool icase) {
     return icase ? csed_find_lit_ci(hay, hlen, needle, nlen)
-                 : ag_simd_find_lit(hay, hlen, needle, nlen);
+                 : csed_find_lit_cs(hay, hlen, needle, nlen);
 }
 
 static size_t count_delim_simd(const char *buf, size_t len, char delim) {
     if (delim == '\n') {
-        return ag_simd_count_nl(buf, len);
+        return csed_simd_count_nl(buf, len);
     }
     size_t count = 0;
     size_t off = 0;
     while (off < len) {
-        const char *p = ag_simd_memchr(buf + off, (uint8_t)delim, len - off);
+        const char *p = csed_simd_memchr(buf + off, (uint8_t)delim, len - off);
         if (p == nullptr) {
             break;
         }
@@ -251,7 +253,7 @@ static size_t find_line_start_buf(const char *buf, size_t len, uint64_t target_l
     if (delim == '\n') {
         constexpr size_t BLK = 65536;
         while (off + BLK <= len) {
-            size_t cnt = ag_simd_count_nl(buf + off, BLK);
+            size_t cnt = csed_simd_count_nl(buf + off, BLK);
             if (need > cnt) {
                 need -= cnt;
                 off += BLK;
@@ -262,7 +264,7 @@ static size_t find_line_start_buf(const char *buf, size_t len, uint64_t target_l
     }
 
     while (need > 0 && off < len) {
-        const char *p = ag_simd_memchr(buf + off, (uint8_t)delim, len - off);
+        const char *p = csed_simd_memchr(buf + off, (uint8_t)delim, len - off);
         if (p == nullptr) {
             *reached = false;
             return len;
@@ -276,14 +278,11 @@ static size_t find_line_start_buf(const char *buf, size_t len, uint64_t target_l
 }
 
 static size_t find_prev_delim(const char *data, size_t floor_off, size_t pos, char delim) {
-    size_t i = pos;
-    while (i > floor_off) {
-        i--;
-        if (data[i] == delim) {
-            return i + 1;
-        }
+    if (pos <= floor_off) {
+        return floor_off;
     }
-    return floor_off;
+    const char *p = csed_simd_memrchr(data + floor_off, (uint8_t)delim, pos - floor_off);
+    return p != nullptr ? (size_t)(p - data) + 1u : floor_off;
 }
 
 static bool fast_subst_buf(const fast_plan_t *plan, const char *data, size_t len,
@@ -448,7 +447,7 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
             }
             size_t cand = (size_t)(hit - data);
             size_t after_pf = cand + pf_len;
-            const char *nl = ag_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
+            const char *nl = csed_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
             size_t line_end = nl != nullptr ? (size_t)(nl - data) : len;
 
             csed_match_t m;
@@ -504,7 +503,7 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
             size_t hit_off = (size_t)(hit - data);
             size_t line_start = find_prev_delim(data, floor_off, hit_off, delim);
             size_t after_pf = hit_off + pf_len;
-            const char *nl = ag_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
+            const char *nl = csed_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
             size_t line_end = nl != nullptr ? (size_t)(nl - data) : len;
             bool has_delim = (nl != nullptr);
 
@@ -546,7 +545,7 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
     size_t emit = 0;
     size_t pos = 0;
     while (pos < len) {
-        const char *nl = ag_simd_memchr(data + pos, (uint8_t)delim, len - pos);
+        const char *nl = csed_simd_memchr(data + pos, (uint8_t)delim, len - pos);
         size_t line_end = nl != nullptr ? (size_t)(nl - data) : len;
         bool has_delim = (nl != nullptr);
 
@@ -583,39 +582,7 @@ static bool fast_subst_regex_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, c
 
 static void translit_bytes(unsigned char *dst, const unsigned char *src, size_t len,
                            const uint8_t *lut) {
-    size_t i = 0;
-#if defined(__aarch64__)
-    if (len >= 16) {
-        uint8x16x4_t t0 = {
-            {vld1q_u8(lut), vld1q_u8(lut + 16), vld1q_u8(lut + 32), vld1q_u8(lut + 48)}};
-        uint8x16x4_t t1 = {
-            {vld1q_u8(lut + 64), vld1q_u8(lut + 80), vld1q_u8(lut + 96), vld1q_u8(lut + 112)}};
-        uint8x16x4_t t2 = {
-            {vld1q_u8(lut + 128), vld1q_u8(lut + 144), vld1q_u8(lut + 160), vld1q_u8(lut + 176)}};
-        uint8x16x4_t t3 = {
-            {vld1q_u8(lut + 192), vld1q_u8(lut + 208), vld1q_u8(lut + 224), vld1q_u8(lut + 240)}};
-        uint8x16_t c64 = vdupq_n_u8(64);
-        uint8x16_t c128 = vdupq_n_u8(128);
-        uint8x16_t c192 = vdupq_n_u8(192);
-        for (; i + 16 <= len; i += 16) {
-            uint8x16_t v = vld1q_u8(src + i);
-            uint8x16_t r0 = vqtbl4q_u8(t0, v);
-            uint8x16_t r1 = vqtbl4q_u8(t1, vsubq_u8(v, c64));
-            uint8x16_t r2 = vqtbl4q_u8(t2, vsubq_u8(v, c128));
-            uint8x16_t r3 = vqtbl4q_u8(t3, vsubq_u8(v, c192));
-            vst1q_u8(dst + i, vorrq_u8(vorrq_u8(r0, r1), vorrq_u8(r2, r3)));
-        }
-    }
-#endif
-    for (; i + 4 <= len; i += 4) {
-        dst[i] = lut[src[i]];
-        dst[i + 1] = lut[src[i + 1]];
-        dst[i + 2] = lut[src[i + 2]];
-        dst[i + 3] = lut[src[i + 3]];
-    }
-    for (; i < len; ++i) {
-        dst[i] = lut[src[i]];
-    }
+    csed_translit_bytes(dst, src, len, lut);
 }
 
 static bool fast_translit_buf(const fast_plan_t *plan, const char *data, size_t len,
@@ -667,7 +634,7 @@ static bool fast_filter_buf(const fast_plan_t *plan, const char *data, size_t le
             size_t hit_off = (size_t)(hit - data);
             size_t line_start = find_prev_delim(data, floor_off, hit_off, delim);
             size_t after_hit = hit_off + lit_len;
-            const char *nl = ag_simd_memchr(data + after_hit, (uint8_t)delim, len - after_hit);
+            const char *nl = csed_simd_memchr(data + after_hit, (uint8_t)delim, len - after_hit);
             size_t line_end = nl != nullptr ? (size_t)(nl - data) + 1 : len;
 
             if (!csed_writer_write(w, data + line_start, line_end - line_start)) {
@@ -694,7 +661,7 @@ static bool fast_filter_buf(const fast_plan_t *plan, const char *data, size_t le
             return false;
         }
         size_t after_hit = hit_off + lit_len;
-        const char *nl = ag_simd_memchr(data + after_hit, (uint8_t)delim, len - after_hit);
+        const char *nl = csed_simd_memchr(data + after_hit, (uint8_t)delim, len - after_hit);
         size_t line_end = nl != nullptr ? (size_t)(nl - data) + 1 : len;
         emit = line_end;
         if (line_end >= len) {
@@ -729,7 +696,7 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
                 size_t hit_off = (size_t)(hit - data);
                 size_t line_start = find_prev_delim(data, floor_off, hit_off, delim);
                 size_t after_pf = hit_off + pf_len;
-                const char *nl = ag_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
+                const char *nl = csed_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
                 size_t line_body_end = nl != nullptr ? (size_t)(nl - data) : len;
                 size_t next_pos = nl != nullptr ? line_body_end + 1 : len;
 
@@ -757,7 +724,7 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
             size_t hit_off = (size_t)(hit - data);
             size_t line_start = find_prev_delim(data, floor_off, hit_off, delim);
             size_t after_pf = hit_off + pf_len;
-            const char *nl = ag_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
+            const char *nl = csed_simd_memchr(data + after_pf, (uint8_t)delim, len - after_pf);
             size_t line_body_end = nl != nullptr ? (size_t)(nl - data) : len;
             size_t next_pos = nl != nullptr ? line_body_end + 1 : len;
 
@@ -783,7 +750,7 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
     if (plan->keep_matching) {
         size_t keep_start = SIZE_MAX;
         while (pos < len) {
-            const char *nl = ag_simd_memchr(data + pos, (uint8_t)delim, len - pos);
+            const char *nl = csed_simd_memchr(data + pos, (uint8_t)delim, len - pos);
             size_t body_end = nl != nullptr ? (size_t)(nl - data) : len;
             size_t next_pos = nl != nullptr ? body_end + 1 : len;
             if (csed_regex_match_ctx(re, rctx, data + pos, body_end - pos, 0, nullptr)) {
@@ -803,7 +770,7 @@ static bool fast_regex_filter_buf(const fast_plan_t *plan, csed_re_ctx_t *rctx, 
     }
 
     while (pos < len) {
-        const char *nl = ag_simd_memchr(data + pos, (uint8_t)delim, len - pos);
+        const char *nl = csed_simd_memchr(data + pos, (uint8_t)delim, len - pos);
         size_t body_end = nl != nullptr ? (size_t)(nl - data) : len;
         size_t next_pos = nl != nullptr ? body_end + 1 : len;
         if (csed_regex_match_ctx(re, rctx, data + pos, body_end - pos, 0, nullptr)) {
@@ -833,7 +800,7 @@ static bool fast_line_range_buf(const fast_plan_t *plan, const char *data, size_
         if (plan->quit_silent) {
             return s_off == 0 || csed_writer_write(w, data, s_off);
         }
-        const char *nl = ag_simd_memchr(data + s_off, (uint8_t)plan->delim, len - s_off);
+        const char *nl = csed_simd_memchr(data + s_off, (uint8_t)plan->delim, len - s_off);
         size_t end_off = nl != nullptr ? (size_t)(nl - data) + 1 : len;
         return end_off == 0 || csed_writer_write(w, data, end_off);
     }
@@ -1103,7 +1070,7 @@ static bool fast_line_range_stream(const fast_plan_t *plan, int fd, csed_writer_
                     free(buf);
                     return ok;
                 }
-                const char *nl = ag_simd_memchr(buf + s_off, (uint8_t)delim, len - s_off);
+                const char *nl = csed_simd_memchr(buf + s_off, (uint8_t)delim, len - s_off);
                 if (nl != nullptr) {
                     size_t e_off = (size_t)(nl - buf) + 1;
                     bool ok = csed_writer_write(w, buf, e_off);
@@ -1126,7 +1093,7 @@ static bool fast_line_range_stream(const fast_plan_t *plan, int fd, csed_writer_
                         free(buf);
                         return true;
                     }
-                    const char *nl2 = ag_simd_memchr(buf, (uint8_t)delim, (size_t)m);
+                    const char *nl2 = csed_simd_memchr(buf, (uint8_t)delim, (size_t)m);
                     if (nl2 != nullptr) {
                         bool ok = csed_writer_write(w, buf, (size_t)(nl2 - buf) + 1);
                         free(buf);
@@ -1211,6 +1178,805 @@ static bool fast_line_range_stream(const fast_plan_t *plan, int fd, csed_writer_
 }
 
 // ============================================================================
+// Bounded-Memory 4-Worker Lock-Free 8-Slot 256 KiB pread() Ring
+// ============================================================================
+
+static constexpr size_t CSED_MT_THRESHOLD = 4u * 1024u * 1024u;
+static constexpr size_t CSED_RING_SLICE_SIZE = 256u * 1024u;
+static constexpr size_t CSED_RING_OVERLAP = 4096u;
+static constexpr uint32_t CSED_MAX_RING_WORKERS = 4u;
+static constexpr size_t CSED_RING_SLOTS = 8u;
+static constexpr size_t CSED_RING_MASK = CSED_RING_SLOTS - 1u;
+static constexpr size_t CSED_RING_OUT_INIT_CAP = 272u * 1024u;
+static constexpr size_t CSED_RING_SHRINK_LIMIT = 512u * 1024u;
+
+AG_INLINE void csed_cpu_pause(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#else
+    (void)0;
+#endif
+}
+
+static uint32_t csed_detect_threads(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 1) {
+        return 1u;
+    }
+    if ((uint64_t)n > (uint64_t)CSED_MAX_RING_WORKERS) {
+        return CSED_MAX_RING_WORKERS;
+    }
+    return (uint32_t)n;
+}
+
+static bool plan_supports_ring(fast_kind_t kind) {
+    switch (kind) {
+    case FAST_SUBST_LIT_G:
+    case FAST_SUBST_REGEX:
+    case FAST_TRANSLIT:
+    case FAST_LIT_FILTER:
+    case FAST_REGEX_FILTER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+AG_INLINE bool buf_append_fast(ag_buf_t *b, const char *src, size_t n) {
+    if (n == 0u) {
+        return true;
+    }
+    if (AG_LIKELY(b->cap > b->len && (b->cap - b->len) > n)) {
+        memcpy(b->data + b->len, src, n);
+        b->len += n;
+        return true;
+    }
+    return ag_buf_append(b, src, n);
+}
+
+static bool pread_exact(int fd, char *buf, size_t len, off_t off, size_t *got_out, int *err_out) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = 0;
+        do {
+            n = pread(fd, buf + got, len - got, off + (off_t)got);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            *err_out = errno;
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    *got_out = got;
+    return true;
+}
+
+typedef struct {
+    alignas(AG_CACHE_LINE) _Atomic size_t ready_idx;
+    alignas(AG_CACHE_LINE) _Atomic size_t free_idx;
+    alignas(AG_CACHE_LINE) char *in_buf;
+    size_t in_cap;
+    ag_buf_t out_buf;
+    const char *out_ptr;
+    size_t out_len;
+    bool oom;
+    bool io_err;
+    int err_no;
+} csed_ring_slot_t;
+
+typedef struct {
+    alignas(AG_CACHE_LINE) _Atomic size_t next_idx;
+    alignas(AG_CACHE_LINE) _Atomic bool abort_flag;
+    const fast_plan_t *plan;
+    int fd;
+    size_t fsize;
+    size_t total_slices;
+    csed_ring_slot_t slots[CSED_RING_SLOTS];
+} csed_ring_ctx_t;
+
+typedef struct {
+    csed_ring_ctx_t *ctx;
+    csed_re_ctx_t *rctx;
+} csed_ring_worker_arg_t;
+
+static bool slot_ensure_out_cap(csed_ring_slot_t *slot, size_t min_cap) {
+    if (slot->out_buf.cap >= min_cap) {
+        return true;
+    }
+    size_t target = (min_cap < CSED_RING_OUT_INIT_CAP) ? CSED_RING_OUT_INIT_CAP : min_cap;
+    char *nb = (char *)malloc(target);
+    if (nb == nullptr) {
+        return false;
+    }
+    free(slot->out_buf.data);
+    slot->out_buf.data = nb;
+    slot->out_buf.cap = target;
+    slot->out_buf.len = 0;
+    return true;
+}
+
+static void slot_process_slice(csed_ring_ctx_t *ctx, csed_ring_slot_t *slot, csed_re_ctx_t *rctx,
+                               size_t idx) {
+    slot->out_ptr = nullptr;
+    slot->out_len = 0;
+    slot->out_buf.len = 0;
+    slot->oom = false;
+    slot->io_err = false;
+    slot->err_no = 0;
+
+    const fast_plan_t *plan = ctx->plan;
+    size_t raw_start = idx * CSED_RING_SLICE_SIZE;
+    size_t raw_end = (ctx->fsize - raw_start > CSED_RING_SLICE_SIZE)
+                         ? (raw_start + CSED_RING_SLICE_SIZE)
+                         : ctx->fsize;
+    if (raw_start >= raw_end) {
+        return;
+    }
+
+    // Stateless byte-for-byte y/// needs no line alignment or separate output buffer.
+    if (plan->kind == FAST_TRANSLIT) {
+        size_t want = raw_end - raw_start;
+        if (slot->in_cap < want) {
+            size_t ncap = (want < CSED_RING_SLICE_SIZE) ? CSED_RING_SLICE_SIZE : want;
+            free(slot->in_buf);
+            slot->in_buf = (char *)malloc(ncap);
+            if (slot->in_buf == nullptr) {
+                slot->in_cap = 0;
+                slot->oom = true;
+                return;
+            }
+            slot->in_cap = ncap;
+        }
+        size_t got = 0;
+        if (!pread_exact(ctx->fd, slot->in_buf, want, (off_t)raw_start, &got, &slot->err_no)) {
+            slot->io_err = true;
+            return;
+        }
+        if (got > 0u) {
+            translit_bytes((unsigned char *)slot->in_buf, (const unsigned char *)slot->in_buf, got,
+                           plan->lut);
+            slot->out_ptr = slot->in_buf;
+            slot->out_len = got;
+        }
+        return;
+    }
+
+    char delim = plan->delim;
+    size_t read_from = (raw_start > 0u) ? (raw_start - 1u) : 0u;
+    size_t extra = 0u;
+    if (raw_end < ctx->fsize) {
+        size_t rem_file = ctx->fsize - raw_end;
+        extra = (rem_file < CSED_RING_OVERLAP) ? rem_file : CSED_RING_OVERLAP;
+    }
+    size_t init_want = (raw_end - read_from) + extra;
+
+    if (slot->in_cap < init_want) {
+        size_t min_cap = CSED_RING_SLICE_SIZE + CSED_RING_OVERLAP + 1u;
+        size_t ncap = (init_want < min_cap) ? min_cap : init_want;
+        free(slot->in_buf);
+        slot->in_buf = (char *)malloc(ncap);
+        if (slot->in_buf == nullptr) {
+            slot->in_cap = 0;
+            slot->oom = true;
+            return;
+        }
+        slot->in_cap = ncap;
+    }
+
+    size_t got = 0;
+    if (!pread_exact(ctx->fd, slot->in_buf, init_want, (off_t)read_from, &got, &slot->err_no)) {
+        slot->io_err = true;
+        return;
+    }
+    if (got == 0u) {
+        return;
+    }
+
+    // 1. Line-aligned start: boundary(raw_start) - read_from.
+    //    For raw_start > 0, non-empty iff a delim exists in file[raw_start - 1 .. raw_end - 2],
+    //    i.e. in_buf[0 .. raw_end - raw_start).
+    size_t start_off = 0u;
+    if (raw_start > 0u) {
+        size_t scan_lim = raw_end - raw_start;
+        if (scan_lim > got) {
+            scan_lim = got;
+        }
+        const char *nl = csed_simd_memchr(slot->in_buf, (uint8_t)delim, scan_lim);
+        if (nl == nullptr) {
+            return;
+        }
+        start_off = (size_t)(nl - slot->in_buf) + 1u;
+    }
+
+    // 2. Line-aligned end: boundary(raw_end) - read_from.
+    size_t end_off = got;
+    if (raw_end < ctx->fsize) {
+        size_t tail_probe = (raw_end - 1u) - read_from;
+        if (tail_probe < got) {
+            const char *nl =
+                csed_simd_memchr(slot->in_buf + tail_probe, (uint8_t)delim, got - tail_probe);
+            if (nl != nullptr) {
+                end_off = (size_t)(nl - slot->in_buf) + 1u;
+            } else {
+                // Rare: giant line crossing raw_end exceeds overlap; extend until delim or EOF.
+                size_t file_pos = read_from + got;
+                size_t search_from = got;
+                bool found = false;
+                while (file_pos < ctx->fsize && !found) {
+                    size_t step = ctx->fsize - file_pos;
+                    if (step > 64u * 1024u) {
+                        step = 64u * 1024u;
+                    }
+                    size_t need_cap = 0;
+                    if (ckd_add(&need_cap, got, step)) {
+                        slot->oom = true;
+                        return;
+                    }
+                    if (need_cap > slot->in_cap) {
+                        size_t ncap = 0;
+                        if (ckd_mul(&ncap, slot->in_cap, 2u) || ncap < need_cap) {
+                            ncap = need_cap;
+                        }
+                        char *nb = (char *)realloc(slot->in_buf, ncap);
+                        if (nb == nullptr) {
+                            slot->oom = true;
+                            return;
+                        }
+                        slot->in_buf = nb;
+                        slot->in_cap = ncap;
+                    }
+                    size_t got2 = 0;
+                    if (!pread_exact(ctx->fd, slot->in_buf + got, step, (off_t)file_pos, &got2,
+                                     &slot->err_no)) {
+                        slot->io_err = true;
+                        return;
+                    }
+                    if (got2 == 0u) {
+                        break;
+                    }
+                    got += got2;
+                    file_pos += got2;
+                    const char *nl2 = csed_simd_memchr(slot->in_buf + search_from, (uint8_t)delim,
+                                                     got - search_from);
+                    if (nl2 != nullptr) {
+                        end_off = (size_t)(nl2 - slot->in_buf) + 1u;
+                        found = true;
+                    } else {
+                        search_from = got;
+                    }
+                }
+                if (!found) {
+                    end_off = got;
+                }
+            }
+        }
+    }
+
+    if (end_off <= start_off) {
+        return;
+    }
+
+    char *base = slot->in_buf + start_off;
+    size_t len = end_off - start_off;
+
+    switch (plan->kind) {
+    case FAST_SUBST_LIT_G: {
+        const char *hit = simd_find_maybe_ci(base, len, plan->lit, plan->lit_len, plan->lit_icase);
+        if (hit == nullptr) {
+            slot->out_ptr = base;
+            slot->out_len = len;
+            return;
+        }
+        if (plan->repl_len <= plan->lit_len) {
+            // In-place compaction inside slot->in_buf (out_len <= pos always holds).
+            size_t out_len = (size_t)(hit - base);
+            if (plan->repl_len > 0u) {
+                memcpy(base + out_len, plan->repl, plan->repl_len);
+                out_len += plan->repl_len;
+            }
+            size_t pos = (size_t)(hit - base) + plan->lit_len;
+            while (pos < len) {
+                hit = simd_find_maybe_ci(base + pos, len - pos, plan->lit, plan->lit_len,
+                                         plan->lit_icase);
+                if (hit == nullptr) {
+                    break;
+                }
+                size_t hit_off = (size_t)(hit - base);
+                size_t span = hit_off - pos;
+                if (span > 0u && out_len != pos) {
+                    memmove(base + out_len, base + pos, span);
+                }
+                out_len += span;
+                if (plan->repl_len > 0u) {
+                    memcpy(base + out_len, plan->repl, plan->repl_len);
+                    out_len += plan->repl_len;
+                }
+                pos = hit_off + plan->lit_len;
+            }
+            if (pos < len) {
+                if (out_len != pos) {
+                    memmove(base + out_len, base + pos, len - pos);
+                }
+                out_len += len - pos;
+            }
+            slot->out_ptr = base;
+            slot->out_len = out_len;
+            return;
+        }
+        size_t est = 0;
+        if (ckd_add(&est, len, (size_t)8192u) || !slot_ensure_out_cap(slot, est)) {
+            slot->oom = true;
+            return;
+        }
+        size_t pos = 0;
+        while (hit != nullptr) {
+            size_t span = (size_t)(hit - (base + pos));
+            if (span > 0u && !buf_append_fast(&slot->out_buf, base + pos, span)) {
+                slot->oom = true;
+                return;
+            }
+            if (plan->repl_len > 0u &&
+                !buf_append_fast(&slot->out_buf, plan->repl, plan->repl_len)) {
+                slot->oom = true;
+                return;
+            }
+            pos = (size_t)(hit - base) + plan->lit_len;
+            if (pos >= len) {
+                break;
+            }
+            hit = simd_find_maybe_ci(base + pos, len - pos, plan->lit, plan->lit_len,
+                                     plan->lit_icase);
+        }
+        if (pos < len && !buf_append_fast(&slot->out_buf, base + pos, len - pos)) {
+            slot->oom = true;
+            return;
+        }
+        slot->out_ptr = slot->out_buf.data;
+        slot->out_len = slot->out_buf.len;
+        return;
+    }
+
+    case FAST_LIT_FILTER: {
+        const char *hit = simd_find_maybe_ci(base, len, plan->lit, plan->lit_len, plan->lit_icase);
+        if (hit == nullptr) {
+            if (!plan->keep_matching) {
+                slot->out_ptr = base;
+                slot->out_len = len;
+            }
+            return;
+        }
+        // In-place compaction inside slot->in_buf (out_len <= src_pos always holds).
+        size_t out_len = 0;
+        if (plan->keep_matching) {
+            size_t floor_off = 0;
+            while (hit != nullptr) {
+                size_t hit_off = (size_t)(hit - base);
+                size_t line_start = find_prev_delim(base, floor_off, hit_off, delim);
+                size_t after_hit = hit_off + plan->lit_len;
+                const char *nl =
+                    csed_simd_memchr(base + after_hit, (uint8_t)delim, len - after_hit);
+                size_t line_end = (nl != nullptr) ? (size_t)(nl - base) + 1u : len;
+                size_t line_len = line_end - line_start;
+                if (out_len != line_start) {
+                    memmove(base + out_len, base + line_start, line_len);
+                }
+                out_len += line_len;
+                floor_off = line_end;
+                if (line_end >= len) {
+                    break;
+                }
+                hit = simd_find_maybe_ci(base + line_end, len - line_end, plan->lit, plan->lit_len,
+                                         plan->lit_icase);
+            }
+        } else {
+            size_t hit_off = (size_t)(hit - base);
+            size_t line_start = find_prev_delim(base, 0u, hit_off, delim);
+            out_len = line_start;
+            size_t after_hit = hit_off + plan->lit_len;
+            const char *nl = csed_simd_memchr(base + after_hit, (uint8_t)delim, len - after_hit);
+            size_t emit = (nl != nullptr) ? (size_t)(nl - base) + 1u : len;
+            while (emit < len) {
+                hit = simd_find_maybe_ci(base + emit, len - emit, plan->lit, plan->lit_len,
+                                         plan->lit_icase);
+                if (hit == nullptr) {
+                    break;
+                }
+                hit_off = (size_t)(hit - base);
+                line_start = find_prev_delim(base, emit, hit_off, delim);
+                size_t span = line_start - emit;
+                if (span > 0u) {
+                    memmove(base + out_len, base + emit, span);
+                    out_len += span;
+                }
+                after_hit = hit_off + plan->lit_len;
+                nl = csed_simd_memchr(base + after_hit, (uint8_t)delim, len - after_hit);
+                emit = (nl != nullptr) ? (size_t)(nl - base) + 1u : len;
+            }
+            if (emit < len) {
+                memmove(base + out_len, base + emit, len - emit);
+                out_len += len - emit;
+            }
+        }
+        slot->out_ptr = base;
+        slot->out_len = out_len;
+        return;
+    }
+
+    case FAST_SUBST_REGEX: {
+        if (plan->pf_len > 0u &&
+            simd_find_maybe_ci(base, len, plan->pf_lit, plan->pf_len, plan->pf_icase) == nullptr) {
+            slot->out_ptr = base;
+            slot->out_len = len;
+            return;
+        }
+        size_t est = 0;
+        if (ckd_add(&est, len, (size_t)8192u) || !slot_ensure_out_cap(slot, est)) {
+            slot->oom = true;
+            return;
+        }
+        csed_writer_t mem_w;
+        csed_writer_init_mem(&mem_w, &slot->out_buf);
+        if (!fast_subst_regex_buf(plan, rctx, base, len, &mem_w)) {
+            slot->oom = true;
+            return;
+        }
+        slot->out_ptr = slot->out_buf.data;
+        slot->out_len = slot->out_buf.len;
+        return;
+    }
+
+    case FAST_REGEX_FILTER: {
+        const csed_regex_t *re = plan->re;
+        size_t out_len = 0;
+        if (plan->pf_len > 0u) {
+            const char *pf = plan->pf_lit;
+            size_t pf_len = plan->pf_len;
+            bool pf_ci = plan->pf_icase;
+            const char *hit = simd_find_maybe_ci(base, len, pf, pf_len, pf_ci);
+            if (hit == nullptr) {
+                if (!plan->keep_matching) {
+                    slot->out_ptr = base;
+                    slot->out_len = len;
+                }
+                return;
+            }
+            if (plan->keep_matching) {
+                size_t floor_off = 0;
+                while (hit != nullptr) {
+                    size_t hit_off = (size_t)(hit - base);
+                    size_t line_start = find_prev_delim(base, floor_off, hit_off, delim);
+                    size_t after_pf = hit_off + pf_len;
+                    const char *nl =
+                        csed_simd_memchr(base + after_pf, (uint8_t)delim, len - after_pf);
+                    size_t body_end = (nl != nullptr) ? (size_t)(nl - base) : len;
+                    size_t next_pos = (nl != nullptr) ? body_end + 1u : len;
+                    if (csed_regex_match_ctx(re, rctx, base + line_start, body_end - line_start, 0,
+                                             nullptr)) {
+                        size_t line_len = next_pos - line_start;
+                        if (out_len != line_start) {
+                            memmove(base + out_len, base + line_start, line_len);
+                        }
+                        out_len += line_len;
+                    }
+                    floor_off = next_pos;
+                    if (next_pos >= len) {
+                        break;
+                    }
+                    hit = simd_find_maybe_ci(base + next_pos, len - next_pos, pf, pf_len, pf_ci);
+                }
+            } else {
+                size_t emit = 0;
+                size_t floor_off = 0;
+                while (hit != nullptr) {
+                    size_t hit_off = (size_t)(hit - base);
+                    size_t line_start = find_prev_delim(base, floor_off, hit_off, delim);
+                    size_t after_pf = hit_off + pf_len;
+                    const char *nl =
+                        csed_simd_memchr(base + after_pf, (uint8_t)delim, len - after_pf);
+                    size_t body_end = (nl != nullptr) ? (size_t)(nl - base) : len;
+                    size_t next_pos = (nl != nullptr) ? body_end + 1u : len;
+                    if (csed_regex_match_ctx(re, rctx, base + line_start, body_end - line_start, 0,
+                                             nullptr)) {
+                        size_t span = line_start - emit;
+                        if (span > 0u && out_len != emit) {
+                            memmove(base + out_len, base + emit, span);
+                        }
+                        out_len += span;
+                        emit = next_pos;
+                    }
+                    floor_off = next_pos;
+                    if (next_pos >= len) {
+                        break;
+                    }
+                    hit = simd_find_maybe_ci(base + next_pos, len - next_pos, pf, pf_len, pf_ci);
+                }
+                if (emit < len) {
+                    if (out_len != emit) {
+                        memmove(base + out_len, base + emit, len - emit);
+                    }
+                    out_len += len - emit;
+                }
+            }
+            slot->out_ptr = base;
+            slot->out_len = out_len;
+            return;
+        }
+
+        // No prefilter: compact matching/non-matching lines in-place inside slot->in_buf
+        size_t pos = 0;
+        if (plan->keep_matching) {
+            size_t keep_start = SIZE_MAX;
+            while (pos < len) {
+                const char *nl = csed_simd_memchr(base + pos, (uint8_t)delim, len - pos);
+                size_t body_end = (nl != nullptr) ? (size_t)(nl - base) : len;
+                size_t next_pos = (nl != nullptr) ? body_end + 1u : len;
+                if (csed_regex_match_ctx(re, rctx, base + pos, body_end - pos, 0, nullptr)) {
+                    if (keep_start == SIZE_MAX) {
+                        keep_start = pos;
+                    }
+                } else if (keep_start != SIZE_MAX) {
+                    size_t span = pos - keep_start;
+                    if (out_len != keep_start) {
+                        memmove(base + out_len, base + keep_start, span);
+                    }
+                    out_len += span;
+                    keep_start = SIZE_MAX;
+                }
+                pos = next_pos;
+            }
+            if (keep_start != SIZE_MAX) {
+                size_t span = len - keep_start;
+                if (out_len != keep_start) {
+                    memmove(base + out_len, base + keep_start, span);
+                }
+                out_len += span;
+            }
+        } else {
+            size_t emit = 0;
+            while (pos < len) {
+                const char *nl = csed_simd_memchr(base + pos, (uint8_t)delim, len - pos);
+                size_t body_end = (nl != nullptr) ? (size_t)(nl - base) : len;
+                size_t next_pos = (nl != nullptr) ? body_end + 1u : len;
+                if (csed_regex_match_ctx(re, rctx, base + pos, body_end - pos, 0, nullptr)) {
+                    size_t span = pos - emit;
+                    if (span > 0u && out_len != emit) {
+                        memmove(base + out_len, base + emit, span);
+                    }
+                    out_len += span;
+                    emit = next_pos;
+                }
+                pos = next_pos;
+            }
+            if (emit < len) {
+                if (out_len != emit) {
+                    memmove(base + out_len, base + emit, len - emit);
+                }
+                out_len += len - emit;
+            }
+        }
+        slot->out_ptr = base;
+        slot->out_len = out_len;
+        return;
+    }
+
+    default:
+        return;
+    }
+}
+
+static void *ring_worker_main(void *arg) {
+    csed_ring_worker_arg_t *warg = (csed_ring_worker_arg_t *)arg;
+    csed_ring_ctx_t *ctx = warg->ctx;
+    csed_re_ctx_t *rctx = warg->rctx;
+
+    for (;;) {
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+            break;
+        }
+        size_t idx = atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
+        if (idx >= ctx->total_slices) {
+            break;
+        }
+
+        csed_ring_slot_t *slot = &ctx->slots[idx & CSED_RING_MASK];
+        uint32_t spins = 0;
+        while (atomic_load_explicit(&slot->free_idx, memory_order_acquire) < idx) {
+            if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+                return nullptr;
+            }
+            if (++spins < 64u) {
+                csed_cpu_pause();
+            } else {
+                sched_yield();
+                spins = 0;
+            }
+        }
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+            break;
+        }
+
+        slot_process_slice(ctx, slot, rctx, idx);
+        atomic_store_explicit(&slot->ready_idx, idx + 1u, memory_order_release);
+    }
+    return nullptr;
+}
+
+static bool ring_write_slot(csed_writer_t *w, const char *data, size_t len) {
+    if (len == 0u) {
+        return true;
+    }
+    if (w->mem_out == nullptr && len >= (128u * 1024u)) {
+        if (w->len > 0u && !csed_writer_flush(w)) {
+            return false;
+        }
+        if (!ag_write_all_fd(w->fd, data, len)) {
+            w->write_err = true;
+            return false;
+        }
+        return true;
+    }
+    return csed_writer_write(w, data, len);
+}
+
+typedef enum {
+    RING_FALLBACK = 0,
+    RING_OK,
+    RING_ERR,
+} ring_status_t;
+
+static ring_status_t fast_ring_pread_file(const fast_plan_t *plan, int fd, size_t fsize,
+                                          csed_writer_t *writer, bool *read_err, int *err_no_out) {
+    uint32_t threads = csed_detect_threads();
+    if (threads < 2u) {
+        return RING_FALLBACK;
+    }
+
+    size_t total_slices = (fsize + CSED_RING_SLICE_SIZE - 1u) / CSED_RING_SLICE_SIZE;
+    if (total_slices < 2u) {
+        return RING_FALLBACK;
+    }
+
+    csed_ring_ctx_t *ctx = (csed_ring_ctx_t *)calloc(1u, sizeof(*ctx));
+    if (ctx == nullptr) {
+        return RING_FALLBACK;
+    }
+
+    atomic_init(&ctx->next_idx, 0u);
+    atomic_init(&ctx->abort_flag, false);
+    ctx->plan = plan;
+    ctx->fd = fd;
+    ctx->fsize = fsize;
+    ctx->total_slices = total_slices;
+
+    for (size_t s = 0; s < CSED_RING_SLOTS; ++s) {
+        csed_ring_slot_t *slot = &ctx->slots[s];
+        atomic_init(&slot->ready_idx, 0u);
+        atomic_init(&slot->free_idx, s);
+        ag_buf_init(&slot->out_buf);
+    }
+
+    uint32_t want_workers = threads;
+    if ((size_t)want_workers > total_slices) {
+        want_workers = (uint32_t)total_slices;
+    }
+
+    bool need_rctx = (plan->kind == FAST_SUBST_REGEX || plan->kind == FAST_REGEX_FILTER);
+    csed_ring_worker_arg_t wargs[CSED_MAX_RING_WORKERS] = {};
+    for (uint32_t k = 0; k < want_workers; ++k) {
+        wargs[k].ctx = ctx;
+        if (need_rctx) {
+            wargs[k].rctx = csed_re_ctx_create(plan->re);
+            if (wargs[k].rctx == nullptr) {
+                for (uint32_t j = 0; j < k; ++j) {
+                    csed_re_ctx_destroy(wargs[j].rctx);
+                }
+                free(ctx);
+                return RING_FALLBACK;
+            }
+        }
+    }
+
+    pthread_attr_t attr;
+    bool have_attr = (pthread_attr_init(&attr) == 0);
+#if defined(__APPLE__)
+    if (have_attr) {
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    }
+#endif
+    const pthread_attr_t *attr_ptr = have_attr ? &attr : nullptr;
+
+    pthread_t tids[CSED_MAX_RING_WORKERS];
+    uint32_t n_workers = 0;
+    for (uint32_t k = 0; k < want_workers; ++k) {
+        if (pthread_create(&tids[k], attr_ptr, ring_worker_main, &wargs[k]) == 0) {
+            n_workers++;
+        } else {
+            break;
+        }
+    }
+    if (have_attr) {
+        (void)pthread_attr_destroy(&attr);
+    }
+
+    if (n_workers == 0u) {
+        for (uint32_t k = 0; k < want_workers; ++k) {
+            csed_re_ctx_destroy(wargs[k].rctx);
+        }
+        free(ctx);
+        return RING_FALLBACK;
+    }
+
+    bool ok = true;
+    for (size_t idx = 0; idx < total_slices; ++idx) {
+        csed_ring_slot_t *slot = &ctx->slots[idx & CSED_RING_MASK];
+
+        uint32_t spins = 0;
+        while (atomic_load_explicit(&slot->ready_idx, memory_order_acquire) < idx + 1u) {
+            if (++spins < 64u) {
+                csed_cpu_pause();
+            } else {
+                sched_yield();
+                spins = 0;
+            }
+        }
+
+        if (slot->oom) {
+            *read_err = true;
+            *err_no_out = ENOMEM;
+            ok = false;
+            break;
+        }
+        if (slot->io_err) {
+            *read_err = true;
+            *err_no_out = slot->err_no;
+            ok = false;
+            break;
+        }
+
+        if (slot->out_len > 0u && !ring_write_slot(writer, slot->out_ptr, slot->out_len)) {
+            ok = false;
+            break;
+        }
+
+        // Reclaim oversized transient buffers (e.g. after a >1 MiB giant line)
+        if (slot->in_cap > CSED_RING_SHRINK_LIMIT) {
+            free(slot->in_buf);
+            slot->in_buf = nullptr;
+            slot->in_cap = 0;
+        }
+        if (slot->out_buf.cap > CSED_RING_SHRINK_LIMIT) {
+            ag_buf_destroy(&slot->out_buf);
+        }
+
+        atomic_store_explicit(&slot->free_idx, idx + CSED_RING_SLOTS, memory_order_release);
+    }
+
+    if (!ok) {
+        atomic_store_explicit(&ctx->abort_flag, true, memory_order_release);
+    }
+
+    for (uint32_t k = 0; k < n_workers; ++k) {
+        (void)pthread_join(tids[k], nullptr);
+    }
+
+    for (uint32_t k = 0; k < want_workers; ++k) {
+        csed_re_ctx_destroy(wargs[k].rctx);
+    }
+    for (size_t s = 0; s < CSED_RING_SLOTS; ++s) {
+        free(ctx->slots[s].in_buf);
+        ag_buf_destroy(&ctx->slots[s].out_buf);
+    }
+    free(ctx);
+
+    return ok ? RING_OK : RING_ERR;
+}
+
+// ============================================================================
 // Public Fast-Path Entry Points
 // ============================================================================
 
@@ -1250,16 +2016,16 @@ bool csed_fast_try_files(const csed_prog_t *prog, const csed_run_opts_t *opts,
         }
 
         struct stat st;
-        bool did_mmap = false;
+        bool handled = false;
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
             if (st.st_size == 0) {
-                did_mmap = true;
+                handled = true;
                 (void)run_fast_on_buffer(&plan, nullptr, "", 0, writer, exit_code_out);
             } else if ((size_t)st.st_size < CSED_IO_BUF_SIZE) {
                 size_t fsize = (size_t)st.st_size;
                 void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
                 if (mapped != MAP_FAILED) {
-                    did_mmap = true;
+                    handled = true;
 #ifdef MADV_SEQUENTIAL
                     (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
 #endif
@@ -1271,10 +2037,28 @@ bool csed_fast_try_files(const csed_prog_t *prog, const csed_run_opts_t *opts,
                 }
             } else {
                 advise_sequential_fd(fd);
+                size_t fsize = (size_t)st.st_size;
+                if (!is_stdin && writer->mem_out == nullptr && fsize >= CSED_MT_THRESHOLD &&
+                    plan_supports_ring(plan.kind)) {
+                    bool ring_read_err = false;
+                    int ring_errno = 0;
+                    ring_status_t rstat = fast_ring_pread_file(&plan, fd, fsize, writer,
+                                                               &ring_read_err, &ring_errno);
+                    if (rstat != RING_FALLBACK) {
+                        handled = true;
+                        if (rstat == RING_ERR) {
+                            if (ring_read_err && err_buf != nullptr && err_cap > 0) {
+                                (void)snprintf(err_buf, err_cap, "%s: %s", path,
+                                               strerror(ring_errno));
+                            }
+                            *io_err_out = true;
+                        }
+                    }
+                }
             }
         }
 
-        if (!did_mmap) {
+        if (!handled) {
             bool read_err = false;
             bool ok = false;
             switch (plan.kind) {

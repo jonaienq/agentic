@@ -4,6 +4,7 @@ add_executable(csed
     src/regex.c
     src/exec.c
     src/fast.c
+    src/simd.c
 )
 target_include_directories(csed PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -18,6 +19,7 @@ add_executable(csed_tests
     src/regex.c
     src/exec.c
     src/fast.c
+    src/simd.c
 )
 target_include_directories(csed_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src

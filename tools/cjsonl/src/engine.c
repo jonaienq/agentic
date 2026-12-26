@@ -497,7 +497,7 @@ static bool slice_sink_emit_chunk_buf(slice_sink_t *s, const char *data, size_t 
     const char *p = data;
     const char *end = data + len;
     while (p < end && !s->stopped) {
-        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
         size_t llen = (nl != nullptr) ? (size_t)(nl - p + 1) : (size_t)(end - p);
         if (!slice_sink_emit_formatted_line(s, p, llen)) return false;
         p += llen;
@@ -559,7 +559,7 @@ static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
         const char *p = buf;
         const char *end = buf + total;
         while (p < end) {
-            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
             if (nl == nullptr) break;
             if (!process_line_agg(cfg, agg, p, (size_t)(nl - p))) {
                 ok = false;
@@ -621,7 +621,7 @@ static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t 
         const char *p = buf;
         const char *end = buf + total;
         while (p < end && !sink->stopped) {
-            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
             if (nl == nullptr) break;
             sink->line_tmp.len = 0;
             uint64_t m = 0;
@@ -681,7 +681,7 @@ static off_t find_next_line_start(int fd, off_t from, off_t fsize) {
             return fsize;
         }
         if (n == 0) return fsize;
-        const char *nl = (const char *)memchr(probe, '\n', (size_t)n);
+        const char *nl = cjsonl_find_byte(probe, (size_t)n, '\n');
         if (nl != nullptr) {
             return off + (off_t)(nl - probe) + 1;
         }
@@ -749,7 +749,7 @@ static void run_agg_range(agg_worker_t *w) {
         const char *p = buf;
         const char *end = buf + total;
         while (p < end) {
-            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
             if (nl == nullptr) break;
             if (!process_line_agg(w->cfg, &w->agg, p, (size_t)(nl - p))) {
                 w->ok = false;
@@ -961,7 +961,7 @@ static void run_slice_range(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t 
         const char *p = w->read_buf;
         const char *end = w->read_buf + total;
         while (p < end) {
-            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
             if (nl == nullptr) break;
             if (!process_line_slice_to_buf(cfg, pc, p, (size_t)(nl - p), &w->out,
                                            &w->match_count)) {

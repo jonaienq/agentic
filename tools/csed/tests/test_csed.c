@@ -627,10 +627,16 @@ static void test_parallel_large_file(void) {
         const char *script;
         csed_run_opts_t opts;
     } cases[] = {
-        {"par_lit_subst", "s/foo/BAR/g", {}},
+        {"par_lit_subst_eq", "s/foo/BAR/g", {}},
+        {"par_lit_subst_grow", "s/foo/LONGER_BAR/g", {}},
+        {"par_lit_subst_shrink", "s/status=/s=/g", {}},
         {"par_re_subst", "s/status=([0-9]+)/code=\\1/g", {.extended = true}},
+        {"par_re_subst_nopf", "s/[0-9]{3}/NUM/g", {.extended = true}},
         {"par_lit_del", "/NEEDLE/d", {}},
+        {"par_lit_keep", "/NEEDLE/!d", {}},
+        {"par_re_del", "/status=20[23]/d", {.extended = true}},
         {"par_re_print", "/status=20[23]/p", {.extended = true, .quiet = true}},
+        {"par_re_del_nopf", "/[0-9]{6}/d", {.extended = true}},
         {"par_translit", "y/abc/XYZ/", {}},
     };
 
@@ -651,7 +657,7 @@ static void test_parallel_large_file(void) {
                    csed_exec_buffer(&prog, &vm_opts, big.data, big.len, &exp, &exp_code, err,
                                     sizeof(err)));
 
-        // Parallel fast path on mapped file
+        // Parallel ring fast path on regular file
         int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         const char *inputs[1] = {in_path};
         int par_code = 0;
@@ -673,8 +679,227 @@ static void test_parallel_large_file(void) {
         csed_prog_destroy(&prog);
     }
 
+    // 2. >= 4.6 MiB file with a > 560 KiB giant line (creates empty intermediate 256 KiB slices)
+    //    AND no trailing newline at EOF!
+    char giant_path[256];
+    char nul_path[256];
+    char small_path[256];
+    (void)snprintf(giant_path, sizeof(giant_path), "%s/giant.log", tmp_dir);
+    (void)snprintf(nul_path, sizeof(nul_path), "%s/big_nul.bin", tmp_dir);
+    (void)snprintf(small_path, sizeof(small_path), "%s/small.log", tmp_dir);
+
+    ag_buf_t giant;
+    ag_buf_init(&giant);
+    for (int i = 0; i < 65000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "pre=%06d fn alpha_%d abc %s\n", i, i % 19,
+                         (i % 40 == 0) ? "NEEDLE" : "ok");
+        (void)ag_buf_append(&giant, line, (size_t)n);
+    }
+    // Single ~600 KiB line spanning >2 full 256 KiB slices
+    (void)ag_buf_append_str(&giant, "BIGLINE_START fn giant_head status=201 ");
+    for (int i = 0; i < 30000; ++i) {
+        (void)ag_buf_append_str(&giant, "0123456789abcdefghij");
+    }
+    (void)ag_buf_append_str(&giant, " fn giant_tail status=404 BIGLINE_END\n");
+    for (int i = 0; i < 70000; ++i) {
+        char line[64];
+        int n = snprintf(line, sizeof(line), "post=%06d fn omega_%d abc %s\n", i, i % 17,
+                         (i % 45 == 0) ? "NEEDLE" : "ok");
+        (void)ag_buf_append(&giant, line, (size_t)n);
+    }
+    // Final line intentionally without trailing newline
+    (void)ag_buf_append_str(&giant, "tail_no_nl fn final_item abc");
+    check_true("par_giant_size", giant.len > 4500u * 1024u);
+
+    fd = open(giant_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("par_write_giant", fd >= 0 && ag_write_all_fd(fd, giant.data, giant.len));
+    if (fd >= 0) close(fd);
+
+    struct {
+        const char *name;
+        const char *script;
+        csed_run_opts_t opts;
+    } giant_cases[] = {
+        {"par_giant_subst_grow", "s/fn /func /g", {}},
+        {"par_giant_subst_shrink", "s/BIGLINE_START/HUGE/g", {}},
+        {"par_giant_re_cap", "s/fn ([a-z_]+)/func \\1/g", {.extended = true}},
+        {"par_giant_del", "/BIGLINE_START/d", {}},
+        {"par_giant_keep", "/BIGLINE_START/!d", {}},
+        {"par_giant_del_fn", "/fn /d", {}},
+        {"par_giant_translit", "y/abc/ABC/", {}},
+    };
+
+    for (size_t i = 0; i < sizeof(giant_cases) / sizeof(giant_cases[0]); ++i) {
+        csed_prog_t prog;
+        char err[256] = {};
+        check_true(giant_cases[i].name,
+                   csed_parse_program(&prog, giant_cases[i].script, strlen(giant_cases[i].script),
+                                      giant_cases[i].opts, err, sizeof(err)));
+
+        csed_run_opts_t vm_opts = giant_cases[i].opts;
+        vm_opts.unbuffered = true;
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        int exp_code = 0;
+        check_true("par_giant_vm_ref",
+                   csed_exec_buffer(&prog, &vm_opts, giant.data, giant.len, &exp, &exp_code, err,
+                                    sizeof(err)));
+
+        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const char *inputs[1] = {giant_path};
+        int par_code = 0;
+        bool ok = ofd >= 0 &&
+                  csed_exec_files(&prog, &giant_cases[i].opts, inputs, 1, ofd, &par_code, err,
+                                  sizeof(err));
+        if (ofd >= 0) close(ofd);
+        check_true("par_giant_exec", ok && par_code == exp_code);
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        check_true("par_giant_read_out", ag_read_file(out_path, &got));
+        check_true(giant_cases[i].name,
+                   got.len == exp.len &&
+                       (exp.len == 0 || memcmp(got.data, exp.data, exp.len) == 0));
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        csed_prog_destroy(&prog);
+    }
+
+    // 3. >= 4.6 MiB -z NUL-delimited file with > 560 KiB giant NUL record + no trailing NUL
+    ag_buf_t nulbig;
+    ag_buf_init(&nulbig);
+    for (int i = 0; i < 65000; ++i) {
+        char rec[64];
+        int n = snprintf(rec, sizeof(rec), "zpre=%06d fn z_%d status=%d %s", i, i % 13,
+                         200 + (i % 5), (i % 50 == 0) ? "NEEDLE" : "ok");
+        (void)ag_buf_append(&nulbig, rec, (size_t)n);
+        (void)ag_buf_append_ch(&nulbig, '\0');
+    }
+    (void)ag_buf_append_str(&nulbig, "ZGIANT_START fn zgiant_a ");
+    for (int i = 0; i < 30000; ++i) {
+        (void)ag_buf_append_str(&nulbig, "abcdefghij0123456789");
+    }
+    (void)ag_buf_append_str(&nulbig, " fn zgiant_b ZGIANT_END");
+    (void)ag_buf_append_ch(&nulbig, '\0');
+    for (int i = 0; i < 65000; ++i) {
+        char rec[64];
+        int n = snprintf(rec, sizeof(rec), "zpost=%06d fn w_%d status=%d %s", i, i % 11,
+                         200 + (i % 5), (i % 55 == 0) ? "NEEDLE" : "ok");
+        (void)ag_buf_append(&nulbig, rec, (size_t)n);
+        (void)ag_buf_append_ch(&nulbig, '\0');
+    }
+    (void)ag_buf_append_str(&nulbig, "ztail_no_nul fn zend abc");
+    check_true("par_nul_size", nulbig.len > 4500u * 1024u);
+
+    fd = open(nul_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("par_write_nul", fd >= 0 && ag_write_all_fd(fd, nulbig.data, nulbig.len));
+    if (fd >= 0) close(fd);
+
+    struct {
+        const char *name;
+        const char *script;
+        csed_run_opts_t opts;
+    } nul_cases[] = {
+        {"par_z_subst", "s/fn /func /g", {.null_data = true}},
+        {"par_z_re_cap", "s/fn ([a-z_]+)/func \\1/g", {.null_data = true, .extended = true}},
+        {"par_z_del", "/NEEDLE/d", {.null_data = true}},
+        {"par_z_translit", "y/abc/ABC/", {.null_data = true}},
+    };
+
+    for (size_t i = 0; i < sizeof(nul_cases) / sizeof(nul_cases[0]); ++i) {
+        csed_prog_t prog;
+        char err[256] = {};
+        check_true(nul_cases[i].name,
+                   csed_parse_program(&prog, nul_cases[i].script, strlen(nul_cases[i].script),
+                                      nul_cases[i].opts, err, sizeof(err)));
+
+        csed_run_opts_t vm_opts = nul_cases[i].opts;
+        vm_opts.unbuffered = true;
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        int exp_code = 0;
+        check_true("par_z_vm_ref",
+                   csed_exec_buffer(&prog, &vm_opts, nulbig.data, nulbig.len, &exp, &exp_code, err,
+                                    sizeof(err)));
+
+        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const char *inputs[1] = {nul_path};
+        int par_code = 0;
+        bool ok = ofd >= 0 &&
+                  csed_exec_files(&prog, &nul_cases[i].opts, inputs, 1, ofd, &par_code, err,
+                                  sizeof(err));
+        if (ofd >= 0) close(ofd);
+        check_true("par_z_exec", ok && par_code == exp_code);
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        check_true("par_z_read_out", ag_read_file(out_path, &got));
+        check_true(nul_cases[i].name,
+                   got.len == exp.len &&
+                       (exp.len == 0 || memcmp(got.data, exp.data, exp.len) == 0));
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        csed_prog_destroy(&prog);
+    }
+
+    // 4. Multi-file input mixing small file (<256 KiB) + >= 4.5 MiB ring file + small file
+    const char *small_txt = "header fn h1\nheader fn h2\n";
+    fd = open(small_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check_true("par_write_small", fd >= 0 && ag_write_all_fd(fd, small_txt, strlen(small_txt)));
+    if (fd >= 0) close(fd);
+    {
+        csed_prog_t prog;
+        csed_run_opts_t opts = {};
+        char err[256] = {};
+        const char *script = "s/fn /func /g";
+        check_true("par_multi_parse",
+                   csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err)));
+
+        ag_buf_t combined;
+        ag_buf_init(&combined);
+        (void)ag_buf_append_str(&combined, small_txt);
+        (void)ag_buf_append(&combined, giant.data, giant.len);
+        (void)ag_buf_append_str(&combined, small_txt);
+
+        csed_run_opts_t vm_opts = {.unbuffered = true};
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        int exp_code = 0;
+        check_true("par_multi_vm_ref",
+                   csed_exec_buffer(&prog, &vm_opts, combined.data, combined.len, &exp, &exp_code,
+                                    err, sizeof(err)));
+
+        int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const char *inputs[3] = {small_path, giant_path, small_path};
+        int par_code = 0;
+        bool ok = ofd >= 0 && csed_exec_files(&prog, &opts, inputs, 3, ofd, &par_code, err,
+                                              sizeof(err));
+        if (ofd >= 0) close(ofd);
+        check_true("par_multi_exec", ok && par_code == exp_code);
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        check_true("par_multi_read_out", ag_read_file(out_path, &got));
+        check_true("par_multi_eq",
+                   got.len == exp.len &&
+                       (exp.len == 0 || memcmp(got.data, exp.data, exp.len) == 0));
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        ag_buf_destroy(&combined);
+        csed_prog_destroy(&prog);
+    }
+
+    ag_buf_destroy(&nulbig);
+    ag_buf_destroy(&giant);
     ag_buf_destroy(&big);
     (void)unlink(in_path);
+    (void)unlink(giant_path);
+    (void)unlink(nul_path);
+    (void)unlink(small_path);
     (void)unlink(out_path);
     (void)rmdir(tmp_dir);
 }

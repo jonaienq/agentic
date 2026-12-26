@@ -8,8 +8,65 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__x86_64__) && defined(__SSE2__)
+#elif defined(__x86_64__)
 #include <immintrin.h>
+#endif
+
+#if defined(__x86_64__)
+#if defined(__AVX2__)
+#define CJSONL_HT_STATIC_AVX2 1
+#define CJSONL_HT_TARGET_AVX2
+#else
+#define CJSONL_HT_DISPATCH 1
+#define CJSONL_HT_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+
+enum : uint32_t {
+    CJSONL_HT_X86_INIT = 1u << 0,
+    CJSONL_HT_X86_AVX2 = 1u << 1,
+};
+
+static _Atomic uint32_t g_cjsonl_ht_x86_caps = 0;
+
+static inline void cjsonl_ht_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                                   uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static inline uint64_t cjsonl_ht_xgetbv0(void) {
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return ((uint64_t)edx << 32) | eax;
+}
+
+static uint32_t cjsonl_ht_x86_caps(void) {
+    uint32_t c = atomic_load_explicit(&g_cjsonl_ht_x86_caps, memory_order_relaxed);
+    if (AG_LIKELY(c != 0u)) {
+        return c;
+    }
+    uint32_t caps = CJSONL_HT_X86_INIT;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    cjsonl_ht_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 7u) {
+        cjsonl_ht_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0u;
+        bool osxsave = (ecx & (1u << 27)) != 0u;
+        bool avx = (ecx & (1u << 28)) != 0u;
+        if (popcnt && osxsave && avx) {
+            uint64_t xcr0 = cjsonl_ht_xgetbv0();
+            bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
+            cjsonl_ht_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+            if (ymm_ok && (ebx & (1u << 5)) != 0u) {
+                caps |= CJSONL_HT_X86_AVX2;
+            }
+        }
+    }
+    atomic_store_explicit(&g_cjsonl_ht_x86_caps, caps, memory_order_relaxed);
+    return caps;
+}
+#endif
 #endif
 
 // ---------------------------------------------------------------------------
@@ -320,7 +377,7 @@ AG_INLINE uint8_t swisstable_h2(uint64_t h) {
 
 AG_INLINE void swisstable_set_ctrl(uint8_t *ctrl, size_t cap, size_t idx, uint8_t h2) {
     ctrl[idx] = h2;
-    if (idx < 16u) {
+    if (idx < 32u) {
         ctrl[idx + cap] = h2;
     }
 }
@@ -353,14 +410,74 @@ void cjsonl_ht_destroy(cjsonl_ht_t *ht) {
     ag_arena_destroy(&ht->arena);
 }
 
-static void ht_insert_unique_slot(uint8_t *ctrl, cjsonl_ht_slot_t *slots, size_t cap,
-                                  const cjsonl_ht_slot_t *src) {
+#if defined(__x86_64__)
+#if defined(CJSONL_HT_DISPATCH)
+static void ht_insert_unique_slot_sse2(uint8_t *ctrl, cjsonl_ht_slot_t *slots, size_t cap,
+                                       const cjsonl_ht_slot_t *src, uint8_t h2) {
     size_t mask = cap - 1u;
-    uint8_t h2 = swisstable_h2(src->hash);
     size_t pos = (size_t)src->hash & mask;
     size_t step = 0;
+    const __m128i vempty = _mm_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
+    for (;;) {
+        __m128i grp = _mm_loadu_si128((const __m128i *)(const void *)(ctrl + pos));
+        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vempty));
+        if (AG_LIKELY(em != 0u)) {
+            size_t off = (size_t)__builtin_ctz(em);
+            size_t idx = (pos + off) & mask;
+            ctrl[idx] = h2;
+            if (idx < 32u) ctrl[idx + cap] = h2;
+            slots[idx] = *src;
+            return;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+}
+#endif
 
-#if defined(__aarch64__)
+CJSONL_HT_TARGET_AVX2 static void ht_insert_unique_slot_avx2(uint8_t *ctrl, cjsonl_ht_slot_t *slots,
+                                                             size_t cap,
+                                                             const cjsonl_ht_slot_t *src,
+                                                             uint8_t h2) {
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)src->hash & mask;
+    size_t step = 0;
+    const __m256i vempty = _mm256_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
+    for (;;) {
+        __m256i grp = _mm256_loadu_si256((const __m256i *)(const void *)(ctrl + pos));
+        uint32_t em = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(grp, vempty));
+        if (AG_LIKELY(em != 0u)) {
+            size_t off = (size_t)__builtin_ctz(em);
+            size_t idx = (pos + off) & mask;
+            ctrl[idx] = h2;
+            if (idx < 32u) ctrl[idx + cap] = h2;
+            slots[idx] = *src;
+            return;
+        }
+        step += 32u;
+        pos = (pos + step) & mask;
+    }
+}
+#endif
+
+static void ht_insert_unique_slot(uint8_t *ctrl, cjsonl_ht_slot_t *slots, size_t cap,
+                                  const cjsonl_ht_slot_t *src) {
+    uint8_t h2 = swisstable_h2(src->hash);
+
+#if defined(__x86_64__)
+#if defined(CJSONL_HT_STATIC_AVX2)
+    ht_insert_unique_slot_avx2(ctrl, slots, cap, src, h2);
+#else
+    if ((cjsonl_ht_x86_caps() & CJSONL_HT_X86_AVX2) != 0u) {
+        ht_insert_unique_slot_avx2(ctrl, slots, cap, src, h2);
+    } else {
+        ht_insert_unique_slot_sse2(ctrl, slots, cap, src, h2);
+    }
+#endif
+#elif defined(__aarch64__)
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)src->hash & mask;
+    size_t step = 0;
     const uint8x16_t vempty = vdupq_n_u8(CJSONL_HT_CTRL_EMPTY);
     for (;;) {
         uint8x16_t grp = vld1q_u8(ctrl + pos);
@@ -377,22 +494,10 @@ static void ht_insert_unique_slot(uint8_t *ctrl, cjsonl_ht_slot_t *slots, size_t
         step += 16u;
         pos = (pos + step) & mask;
     }
-#elif defined(__x86_64__) && defined(__SSE2__)
-    const __m128i vempty = _mm_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
-    for (;;) {
-        __m128i grp = _mm_loadu_si128((const __m128i *)(ctrl + pos));
-        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vempty));
-        if (AG_LIKELY(em != 0)) {
-            size_t off = (size_t)__builtin_ctz(em);
-            size_t idx = (pos + off) & mask;
-            swisstable_set_ctrl(ctrl, cap, idx, h2);
-            slots[idx] = *src;
-            return;
-        }
-        step += 16u;
-        pos = (pos + step) & mask;
-    }
 #else
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)src->hash & mask;
+    size_t step = 0;
     for (;;) {
         for (size_t b = 0; b < 16u; ++b) {
             if (ctrl[pos + b] == CJSONL_HT_CTRL_EMPTY) {
@@ -412,7 +517,7 @@ static bool ht_grow(cjsonl_ht_t *ht, size_t new_cap) {
     if (new_cap < 32u) new_cap = 32u;
     size_t ctrl_bytes = 0;
     size_t slot_bytes = 0;
-    if (ckd_add(&ctrl_bytes, new_cap, 16u) ||
+    if (ckd_add(&ctrl_bytes, new_cap, 32u) ||
         ckd_mul(&slot_bytes, new_cap, sizeof(cjsonl_ht_slot_t))) {
         return false;
     }
@@ -454,6 +559,76 @@ bool cjsonl_ht_reserve(cjsonl_ht_t *ht, size_t expected_items) {
     return ht_grow(ht, need);
 }
 
+#if defined(__x86_64__)
+#if defined(CJSONL_HT_DISPATCH)
+static cjsonl_ht_slot_t *ht_probe_sse2(const uint8_t *ctrl, cjsonl_ht_slot_t *slots, size_t cap,
+                                       uint64_t h, uint8_t h2, const char *key, size_t key_len,
+                                       size_t *ins_idx_out) {
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)h & mask;
+    size_t step = 0;
+    const __m128i vh2 = _mm_set1_epi8((char)h2);
+    const __m128i vempty = _mm_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
+
+    for (;;) {
+        __m128i grp = _mm_loadu_si128((const __m128i *)(const void *)(ctrl + pos));
+        uint32_t mm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vh2));
+        while (mm != 0u) {
+            size_t off = (size_t)__builtin_ctz(mm);
+            size_t idx = (pos + off) & mask;
+            cjsonl_ht_slot_t *s = &slots[idx];
+            if (AG_LIKELY(s->hash == h && s->key_len == key_len &&
+                          (key_len == 0 || memcmp(s->key, key, key_len) == 0))) {
+                return s;
+            }
+            mm &= mm - 1u;
+        }
+        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vempty));
+        if (AG_LIKELY(em != 0u)) {
+            *ins_idx_out = (pos + (size_t)__builtin_ctz(em)) & mask;
+            return nullptr;
+        }
+        step += 16u;
+        pos = (pos + step) & mask;
+    }
+}
+#endif
+
+CJSONL_HT_TARGET_AVX2 static cjsonl_ht_slot_t *ht_probe_avx2(const uint8_t *ctrl,
+                                                             cjsonl_ht_slot_t *slots, size_t cap,
+                                                             uint64_t h, uint8_t h2,
+                                                             const char *key, size_t key_len,
+                                                             size_t *ins_idx_out) {
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)h & mask;
+    size_t step = 0;
+    const __m256i vh2 = _mm256_set1_epi8((char)h2);
+    const __m256i vempty = _mm256_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
+
+    for (;;) {
+        __m256i grp = _mm256_loadu_si256((const __m256i *)(const void *)(ctrl + pos));
+        uint32_t mm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(grp, vh2));
+        while (mm != 0u) {
+            size_t off = (size_t)__builtin_ctz(mm);
+            size_t idx = (pos + off) & mask;
+            cjsonl_ht_slot_t *s = &slots[idx];
+            if (AG_LIKELY(s->hash == h && s->key_len == key_len &&
+                          (key_len == 0 || memcmp(s->key, key, key_len) == 0))) {
+                return s;
+            }
+            mm &= mm - 1u;
+        }
+        uint32_t em = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(grp, vempty));
+        if (AG_LIKELY(em != 0u)) {
+            *ins_idx_out = (pos + (size_t)__builtin_ctz(em)) & mask;
+            return nullptr;
+        }
+        step += 32u;
+        pos = (pos + step) & mask;
+    }
+}
+#endif
+
 static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, size_t key_len,
                                            bool *is_new) {
     if (AG_UNLIKELY(ht->cap == 0 || (ht->len + 1u) * 8u >= ht->cap * 7u)) {
@@ -464,14 +639,29 @@ static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, siz
     uint64_t h = ag_hash_bytes(key, key_len);
     uint8_t h2 = swisstable_h2(h);
     size_t cap = ht->cap;
-    size_t mask = cap - 1u;
-    size_t pos = (size_t)h & mask;
-    size_t step = 0;
     uint8_t *ctrl = ht->ctrl;
     cjsonl_ht_slot_t *slots = ht->slots;
     size_t ins_idx = 0;
 
-#if defined(__aarch64__)
+#if defined(__x86_64__)
+    cjsonl_ht_slot_t *found = nullptr;
+#if defined(CJSONL_HT_STATIC_AVX2)
+    found = ht_probe_avx2(ctrl, slots, cap, h, h2, key, key_len, &ins_idx);
+#else
+    if ((cjsonl_ht_x86_caps() & CJSONL_HT_X86_AVX2) != 0u) {
+        found = ht_probe_avx2(ctrl, slots, cap, h, h2, key, key_len, &ins_idx);
+    } else {
+        found = ht_probe_sse2(ctrl, slots, cap, h, h2, key, key_len, &ins_idx);
+    }
+#endif
+    if (found != nullptr) {
+        *is_new = false;
+        return found;
+    }
+#elif defined(__aarch64__)
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)h & mask;
+    size_t step = 0;
     const uint8x16_t vh2 = vdupq_n_u8(h2);
     const uint8x16_t vempty = vdupq_n_u8(CJSONL_HT_CTRL_EMPTY);
     for (;;) {
@@ -501,33 +691,10 @@ static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, siz
         step += 16u;
         pos = (pos + step) & mask;
     }
-#elif defined(__x86_64__) && defined(__SSE2__)
-    const __m128i vh2 = _mm_set1_epi8((char)h2);
-    const __m128i vempty = _mm_set1_epi8((char)CJSONL_HT_CTRL_EMPTY);
-    for (;;) {
-        __m128i grp = _mm_loadu_si128((const __m128i *)(ctrl + pos));
-        uint32_t mm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vh2));
-        while (mm != 0) {
-            size_t off = (size_t)__builtin_ctz(mm);
-            size_t idx = (pos + off) & mask;
-            cjsonl_ht_slot_t *s = &slots[idx];
-            if (AG_LIKELY(s->hash == h && s->key_len == key_len &&
-                          (key_len == 0 || memcmp(s->key, key, key_len) == 0))) {
-                *is_new = false;
-                return s;
-            }
-            mm &= mm - 1u;
-        }
-        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(grp, vempty));
-        if (AG_LIKELY(em != 0)) {
-            size_t off = (size_t)__builtin_ctz(em);
-            ins_idx = (pos + off) & mask;
-            break;
-        }
-        step += 16u;
-        pos = (pos + step) & mask;
-    }
 #else
+    size_t mask = cap - 1u;
+    size_t pos = (size_t)h & mask;
+    size_t step = 0;
     for (;;) {
         size_t first_empty = 16u;
         for (size_t b = 0; b < 16u; ++b) {

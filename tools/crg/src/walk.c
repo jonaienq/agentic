@@ -4,6 +4,7 @@
 
 #include "walk.h"
 
+#include "cache.h"
 #include "deque.h"
 #include "ignore.h"
 #include "search.h"
@@ -60,13 +61,15 @@ typedef struct {
 #define CRG_RESOLVE_NO_XDEV 0x01ULL
 #endif
 #include <sys/syscall.h>
-#if defined(CRG_ENABLE_LINUX_IO_URING) && CRG_ENABLE_LINUX_IO_URING
+#ifndef CRG_ENABLE_LINUX_IO_URING
+#define CRG_ENABLE_LINUX_IO_URING 1
+#endif
+#if CRG_ENABLE_LINUX_IO_URING
 #if defined(__has_include)
 #if __has_include(<linux/io_uring.h>) && defined(__NR_io_uring_setup) &&                           \
     defined(__NR_io_uring_enter) && defined(__NR_io_uring_register)
 #include <linux/io_uring.h>
 #include <sys/mman.h>
-#include <sys/uio.h>
 #define CRG_USE_IO_URING 1
 #endif
 #endif
@@ -949,7 +952,8 @@ CRG_COLD static bool uring_try_init(crg_walk_ctx_t *ctx, crg_uring_t *u) {
         u->sq_array[i] = i;
     }
 
-    // Register 16 x 64 KiB page-aligned buffers
+    // Allocate 16 x 64 KiB page-aligned read slab (no IORING_REGISTER_BUFFERS pinning ->
+    // avoids RLIMIT_MEMLOCK failures inside containers and zero page-pinning setup latency).
     void *slab = nullptr;
     if (posix_memalign(&slab, CRG_PAGE_SIZE, (size_t)CRG_URING_BATCH * CRG_URING_BUF_SIZE) != 0 ||
         slab == nullptr) {
@@ -958,18 +962,6 @@ CRG_COLD static bool uring_try_init(crg_walk_ctx_t *ctx, crg_uring_t *u) {
         return false;
     }
     u->buf_slab = (char *)slab;
-
-    struct iovec iovs[CRG_URING_BATCH];
-    for (uint32_t i = 0; i < CRG_URING_BATCH; ++i) {
-        iovs[i].iov_base = u->buf_slab + (size_t)i * CRG_URING_BUF_SIZE;
-        iovs[i].iov_len = CRG_URING_BUF_SIZE;
-    }
-    if (syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iovs, CRG_URING_BATCH) !=
-        0) {
-        uring_destroy(u);
-        u->state = CRG_URING_FAILED;
-        return false;
-    }
 
     // Register 16 sparse fixed file slots (fallback to IORING_REGISTER_FILES with -1s)
     bool files_ok = false;
@@ -996,6 +988,9 @@ CRG_COLD static bool uring_try_init(crg_walk_ctx_t *ctx, crg_uring_t *u) {
         }
     }
     if (!files_ok) {
+        if (errno == ENOSYS || errno == EPERM || errno == EACCES) {
+            atomic_store_explicit(&ctx->uring_disabled, 1, memory_order_relaxed);
+        }
         uring_destroy(u);
         u->state = CRG_URING_FAILED;
         return false;
@@ -1020,34 +1015,67 @@ static void uring_flush_batch(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd) {
         return;
     }
 
+    _Atomic uint8_t local_stop = 0;
+    _Atomic uint8_t *sf = cfg->stats ? &local_stop : ctx->stop_flag;
+
+    // Single-file directory: direct openat+read+close avoids io_uring setup/enter overhead.
+    if (batch == 1u) {
+        const char *name = u->str_buf + u->items[0].name_off;
+        const char *full_path = u->str_buf + u->items[0].path_off;
+        crg_search_file_at(cfg, ctx->pat, ctx->out, &w->sw, dirfd, name, full_path,
+                           u->items[0].path_len, false, sf);
+        u->count = 0;
+        u->str_len = 0;
+        return;
+    }
+
+    if (CRG_UNLIKELY(u->state == CRG_URING_UNINIT)) {
+        (void)uring_try_init(ctx, u);
+    }
+    if (CRG_UNLIKELY(u->state != CRG_URING_READY)) {
+        for (uint32_t i = 0; i < batch; ++i) {
+            if (CRG_UNLIKELY(atomic_load_explicit(sf, memory_order_relaxed) != 0)) {
+                break;
+            }
+            const char *name = u->str_buf + u->items[i].name_off;
+            const char *full_path = u->str_buf + u->items[i].path_off;
+            crg_search_file_at(cfg, ctx->pat, ctx->out, &w->sw, dirfd, name, full_path,
+                               u->items[i].path_len, false, sf);
+        }
+        u->count = 0;
+        u->str_len = 0;
+        return;
+    }
+
     uint32_t tail = atomic_load_explicit(u->sq_tail, memory_order_relaxed);
     for (uint32_t i = 0; i < batch; ++i) {
         const char *name = u->str_buf + u->items[i].name_off;
         uint32_t slot = i;
 
-        // SQE 0: OPENAT into fixed file slot (slot + 1)
+        // SQE 0: OPENAT into fixed file slot (slot + 1).
+        // NOTE: Direct descriptors live only inside the io_uring fixed file table, never in
+        // the process fd table; Linux rejects O_CLOEXEC on direct openat with -EINVAL.
         struct io_uring_sqe *s0 = &u->sqes[tail & u->sq_mask];
         memset(s0, 0, sizeof(*s0));
         s0->opcode = IORING_OP_OPENAT;
         s0->flags = IOSQE_IO_LINK;
         s0->fd = dirfd;
         s0->addr = (uint64_t)(uintptr_t)name;
-        s0->open_flags = (uint32_t)(O_RDONLY | O_CLOEXEC);
+        s0->open_flags = (uint32_t)O_RDONLY;
         s0->file_index = slot + 1u;
         s0->user_data = ((uint64_t)i << 2) | 0ULL;
         u->sq_array[tail & u->sq_mask] = tail & u->sq_mask;
         tail++;
 
-        // SQE 1: READ_FIXED from fixed file slot into registered buffer i (hardlink to CLOSE)
+        // SQE 1: READ from fixed file slot into per-slot page-aligned buffer (hardlink to CLOSE)
         struct io_uring_sqe *s1 = &u->sqes[tail & u->sq_mask];
         memset(s1, 0, sizeof(*s1));
-        s1->opcode = IORING_OP_READ_FIXED;
+        s1->opcode = IORING_OP_READ;
         s1->flags = IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
         s1->fd = (int32_t)slot;
         s1->addr = (uint64_t)(uintptr_t)(u->buf_slab + (size_t)i * CRG_URING_BUF_SIZE);
         s1->len = (uint32_t)CRG_URING_BUF_SIZE;
         s1->off = 0;
-        s1->buf_index = (uint16_t)i;
         s1->user_data = ((uint64_t)i << 2) | 1ULL;
         u->sq_array[tail & u->sq_mask] = tail & u->sq_mask;
         tail++;
@@ -1114,8 +1142,11 @@ static void uring_flush_batch(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd) {
         atomic_store_explicit(u->cq_head, cq_head, memory_order_release);
     }
 
-    _Atomic uint8_t local_stop = 0;
-    _Atomic uint8_t *sf = cfg->stats ? &local_stop : ctx->stop_flag;
+    // Kernel <5.15 without direct openat file_index returns -EINVAL: disable transparently
+    if (CRG_UNLIKELY(!ring_broken && open_res[0] == -EINVAL)) {
+        ring_broken = true;
+        atomic_store_explicit(&ctx->uring_disabled, 1, memory_order_relaxed);
+    }
 
     if (CRG_UNLIKELY(ring_broken)) {
         for (uint32_t i = 0; i < batch; ++i) {
@@ -1157,12 +1188,8 @@ static void uring_flush_batch(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd) {
 static bool uring_enqueue_file(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, const char *name,
                                uint32_t nlen, const char *full_path, size_t full_len) {
     crg_uring_t *u = &w->uring;
-    if (CRG_UNLIKELY(u->state == CRG_URING_UNINIT)) {
-        if (!uring_try_init(ctx, u)) {
-            return false;
-        }
-    }
-    if (CRG_UNLIKELY(u->state != CRG_URING_READY)) {
+    if (CRG_UNLIKELY(u->state == CRG_URING_FAILED ||
+                     atomic_load_explicit(&ctx->uring_disabled, memory_order_relaxed) != 0)) {
         return false;
     }
 
@@ -3129,6 +3156,13 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
         }
     }
 
+    // Fast path 3: opt-in trigram index cache (--cache / CRG_CACHE=1)
+    if (CRG_UNLIKELY(cfg->use_cache)) {
+        if (crg_cache_try_search(cfg, pat, out, stop_flag)) {
+            return 0;
+        }
+    }
+
     // General directory walker (+ mixed explicit files)
     crg_walk_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -3158,7 +3192,8 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
     atomic_init(&ctx.use_noatime, 1);
     atomic_init(&ctx.use_openat2, (cfg->one_file_system && !cfg->follow_symlinks) ? 1 : 0);
 #if CRG_USE_IO_URING
-    atomic_init(&ctx.uring_disabled, 0);
+    const char *no_uring = getenv("CRG_NO_IO_URING");
+    atomic_init(&ctx.uring_disabled, (no_uring != nullptr && no_uring[0] == '1') ? 1 : 0);
 #endif
 #endif
 

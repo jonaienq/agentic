@@ -214,11 +214,12 @@ typedef struct {
 typedef struct {
     cjq_eval_ctx_t *ctx;
     bool breaking;
+    bool re_cache_init;
     const char *break_label;
     uint32_t break_label_len;
     uint32_t depth;
-    compiled_re_t re_cache[CJQ_RE_CACHE_SIZE];
     uint32_t re_cache_next;
+    compiled_re_t re_cache[CJQ_RE_CACHE_SIZE];
 } eval_state_t;
 
 CJQ_INLINE cjq_emit_fn cjq_opaque_emit(cjq_emit_fn fn) {
@@ -2943,6 +2944,11 @@ static compiled_re_t *get_compiled_regex(eval_state_t *st, const char *pat, size
     bool ign_empty = false;
     if (!parse_regex_flags(st, flags, flen, &flag_bits, &global, &ign_empty)) {
         return nullptr;
+    }
+
+    if (CJQ_UNLIKELY(!st->re_cache_init)) {
+        memset(st->re_cache, 0, sizeof(st->re_cache));
+        st->re_cache_init = true;
     }
 
     // Check 4-slot per-eval cache
@@ -7568,7 +7574,18 @@ static bool index_val_cb(cjq_val_t iv, void *udata) {
 static bool index_base_cb(cjq_val_t bv, void *udata) {
     index_cb_ctx_t *ic = (index_cb_ctx_t *)udata;
     index_inner_ctx_t inner = {.ic = ic, .base_v = bv};
-    return eval_node(ic->st, ic->env, ic->idx_ast, ic->orig_input, index_val_cb, &inner);
+    const cjq_ast_t *ia = ic->idx_ast;
+    if (CJQ_LIKELY(ia != nullptr)) {
+        if (ia->kind == CJQ_AST_LIT) {
+            return index_val_cb(ia->u.lit, &inner);
+        }
+        if (ia->kind == CJQ_AST_UNOP && ia->u.unop.arg != nullptr &&
+            ia->u.unop.arg->kind == CJQ_AST_LIT && ia->u.unop.arg->u.lit.kind == CJQ_INT &&
+            ia->u.unop.arg->u.lit.u.i64 > 0) {
+            return index_val_cb(cjq_int(-ia->u.unop.arg->u.lit.u.i64), &inner);
+        }
+    }
+    return eval_node(ic->st, ic->env, ia, ic->orig_input, index_val_cb, &inner);
 }
 
 typedef struct {
@@ -8308,6 +8325,23 @@ CJQ_NOINLINE static bool eval_node_impl(eval_state_t *st, eval_env_t env, const 
     }
 
     case CJQ_AST_UNOP: {
+        if (ast->u.unop.arg != nullptr && ast->u.unop.arg->kind == CJQ_AST_LIT) {
+            cjq_val_t v = ast->u.unop.arg->u.lit;
+            if (v.kind == CJQ_INT) {
+                if (v.u.i64 == 0) {
+                    ok = emit(num_from_double(a, -0.0), udata);
+                } else if (v.u.i64 == INT64_MIN) {
+                    ok = emit(num_from_double(a, -(double)INT64_MIN), udata);
+                } else {
+                    ok = emit(cjq_int(-v.u.i64), udata);
+                }
+                break;
+            }
+            if (v.kind == CJQ_NUM) {
+                ok = emit(num_from_double(a, -v.u.num->d), udata);
+                break;
+            }
+        }
         cjq_val_t vals = cjq_null();
         if (!eval_collect(st, env, ast->u.unop.arg, input, &vals)) {
             ok = false;
@@ -8364,7 +8398,12 @@ CJQ_NOINLINE static bool eval_node_impl(eval_state_t *st, eval_env_t env, const 
                                  .rv = cjq_null(),
                                  .emit = emit,
                                  .udata = udata};
-        ok = eval_node(st, env, ast->u.binop.rhs, input, binop_rhs_cb, &bc);
+        if (ast->u.binop.rhs != nullptr && ast->u.binop.rhs->kind == CJQ_AST_LIT) {
+            bc.rv = ast->u.binop.rhs->u.lit;
+            ok = eval_node(st, env, ast->u.binop.lhs, input, binop_lhs_cb, &bc);
+        } else {
+            ok = eval_node(st, env, ast->u.binop.rhs, input, binop_rhs_cb, &bc);
+        }
         break;
     }
 
@@ -8541,10 +8580,16 @@ CJQ_NOINLINE static bool eval_node_impl(eval_state_t *st, eval_env_t env, const 
 // ============================================================================
 
 void cjq_eval_ctx_init(cjq_eval_ctx_t *ctx, cjq_arena_t *arena, cjq_var_bind_t *globals) {
-    memset(ctx, 0, sizeof(*ctx));
     ctx->arena = arena;
     ctx->globals = globals;
+    ctx->inputs = nullptr;
+    ctx->input_idx = 0;
+    ctx->input_count = 0;
+    ctx->has_error = false;
+    ctx->is_halted = false;
+    ctx->halt_code = 0;
     ctx->error_val = cjq_null();
+    ctx->err_msg[0] = '\0';
 }
 
 bool cjq_eval(cjq_eval_ctx_t *ctx, const cjq_ast_t *ast, cjq_val_t input, cjq_emit_fn emit,
@@ -8553,8 +8598,14 @@ bool cjq_eval(cjq_eval_ctx_t *ctx, const cjq_ast_t *ast, cjq_val_t input, cjq_em
         return false;
     }
 
-    eval_state_t st = {0};
+    eval_state_t st;
     st.ctx = ctx;
+    st.breaking = false;
+    st.re_cache_init = false;
+    st.break_label = nullptr;
+    st.break_label_len = 0;
+    st.depth = 0;
+    st.re_cache_next = 0;
 
     eval_env_t env = {
         .vars = ctx->globals,
@@ -8563,8 +8614,10 @@ bool cjq_eval(cjq_eval_ctx_t *ctx, const cjq_ast_t *ast, cjq_val_t input, cjq_em
 
     bool ok = eval_node(&st, env, ast, input, emit, udata);
 
-    for (uint32_t i = 0; i < CJQ_RE_CACHE_SIZE; ++i) {
-        compiled_re_destroy(&st.re_cache[i]);
+    if (CJQ_UNLIKELY(st.re_cache_init)) {
+        for (uint32_t i = 0; i < CJQ_RE_CACHE_SIZE; ++i) {
+            compiled_re_destroy(&st.re_cache[i]);
+        }
     }
 
     if (st.breaking) {

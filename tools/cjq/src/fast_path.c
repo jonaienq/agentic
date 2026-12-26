@@ -1321,7 +1321,7 @@ CJQ_INLINE uint64_t fast_neon_movemask64(uint8x16_t m0, uint8x16_t m1, uint8x16_
 }
 #endif
 
-CJQ_INLINE uint64_t fast_prefix_xor64(uint64_t bitmask) {
+[[maybe_unused]] CJQ_INLINE uint64_t fast_prefix_xor64(uint64_t bitmask) {
 #if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_CRYPTO)
     return (uint64_t)vmull_p64((poly64_t)bitmask, (poly64_t)(~0ULL));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)

@@ -4,12 +4,6 @@
 #include <regex.h>
 #include <stdio.h>
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#elif defined(__x86_64__)
-#include <immintrin.h>
-#endif
-
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
 #include <pcre2.h>
 #if defined(AGENTIC_PCRE2_DLOPEN) && AGENTIC_PCRE2_DLOPEN
@@ -195,107 +189,8 @@ struct csed_re_ctx {
 #endif
 };
 
-// ============================================================================
-// SIMD Case-Insensitive Literal Search (NEON / SSE2 / Scalar)
-// ============================================================================
-
 AG_INLINE unsigned char csed_ascii_lower(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c | 0x20u) : c;
-}
-
-static bool memeq_ci_lower(const char *hay, const char *needle_lower, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        if (csed_ascii_lower((unsigned char)hay[i]) != (unsigned char)needle_lower[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
-const char *csed_find_lit_ci(const char *hay, size_t hlen, const char *needle_lower, size_t nlen) {
-    if (nlen == 0) {
-        return hay;
-    }
-    if (nlen > hlen) {
-        return nullptr;
-    }
-
-    uint8_t first_lo = (uint8_t)needle_lower[0];
-    uint8_t last_lo = (uint8_t)needle_lower[nlen - 1];
-    bool first_alpha = (first_lo >= 'a' && first_lo <= 'z');
-    bool last_alpha = (last_lo >= 'a' && last_lo <= 'z');
-    size_t limit = hlen - nlen + 1;
-    size_t i = 0;
-
-#if defined(__aarch64__)
-    uint8x16_t vfirst = vdupq_n_u8(first_lo);
-    uint8x16_t vlast = vdupq_n_u8(last_lo);
-    uint8x16_t vmask20 = vdupq_n_u8(0x20u);
-    static const uint8_t k_bits[16] = {1, 2, 4, 8, 16, 32, 64, 128,
-                                       1, 2, 4, 8, 16, 32, 64, 128};
-    uint8x16_t vbits = vld1q_u8(k_bits);
-    while (i + 16 <= limit) {
-        uint8x16_t h0 = vld1q_u8((const uint8_t *)(hay + i));
-        uint8x16_t h1 = vld1q_u8((const uint8_t *)(hay + i + nlen - 1));
-        if (first_alpha) {
-            h0 = vorrq_u8(h0, vmask20);
-        }
-        if (last_alpha) {
-            h1 = vorrq_u8(h1, vmask20);
-        }
-        uint8x16_t eq = vandq_u8(vceqq_u8(h0, vfirst), vceqq_u8(h1, vlast));
-        if (vmaxvq_u8(eq) != 0) {
-            uint8x16_t masked = vandq_u8(eq, vbits);
-            uint8x16_t p1 = vpaddq_u8(masked, masked);
-            uint8x16_t p2 = vpaddq_u8(p1, p1);
-            uint8x16_t p3 = vpaddq_u8(p2, p2);
-            uint16_t mask = vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0);
-            while (mask != 0) {
-                int bit = __builtin_ctz(mask);
-                const char *cand = hay + i + (size_t)bit;
-                if (memeq_ci_lower(cand, needle_lower, nlen)) {
-                    return cand;
-                }
-                mask &= (uint16_t)(mask - 1);
-            }
-        }
-        i += 16;
-    }
-#elif defined(__x86_64__) && defined(__SSE2__)
-    __m128i vfirst = _mm_set1_epi8((char)first_lo);
-    __m128i vlast = _mm_set1_epi8((char)last_lo);
-    __m128i vmask20 = _mm_set1_epi8(0x20);
-    while (i + 16 <= limit) {
-        __m128i h0 = _mm_loadu_si128((const __m128i *)(hay + i));
-        __m128i h1 = _mm_loadu_si128((const __m128i *)(hay + i + nlen - 1));
-        if (first_alpha) {
-            h0 = _mm_or_si128(h0, vmask20);
-        }
-        if (last_alpha) {
-            h1 = _mm_or_si128(h1, vmask20);
-        }
-        int mask = _mm_movemask_epi8(
-            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
-        while (mask != 0) {
-            int bit = __builtin_ctz((unsigned)mask);
-            const char *cand = hay + i + (size_t)bit;
-            if (memeq_ci_lower(cand, needle_lower, nlen)) {
-                return cand;
-            }
-            mask &= mask - 1;
-        }
-        i += 16;
-    }
-#endif
-
-    for (; i < limit; ++i) {
-        if (csed_ascii_lower((unsigned char)hay[i]) == first_lo &&
-            csed_ascii_lower((unsigned char)hay[i + nlen - 1]) == last_lo &&
-            memeq_ci_lower(hay + i, needle_lower, nlen)) {
-            return hay + i;
-        }
-    }
-    return nullptr;
 }
 
 // ============================================================================
@@ -1508,7 +1403,7 @@ bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx, const char
             re->icase
                 ? csed_find_lit_ci(subject + start_off, subject_len - start_off, re->lit,
                                    re->lit_len)
-                : ag_simd_find_lit(subject + start_off, subject_len - start_off, re->lit,
+                : csed_find_lit_cs(subject + start_off, subject_len - start_off, re->lit,
                                    re->lit_len);
         if (hit == nullptr) {
             return false;
@@ -1533,7 +1428,7 @@ bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx, const char
             re->icase
                 ? csed_find_lit_ci(subject + start_off, subject_len - start_off, re->prefilter,
                                    re->prefilter_len)
-                : ag_simd_find_lit(subject + start_off, subject_len - start_off, re->prefilter,
+                : csed_find_lit_cs(subject + start_off, subject_len - start_off, re->prefilter,
                                    re->prefilter_len);
         if (hit == nullptr) {
             return false;

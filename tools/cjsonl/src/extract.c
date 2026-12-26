@@ -7,9 +7,194 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__x86_64__) && defined(__SSE2__)
+#elif defined(__x86_64__)
 #include <immintrin.h>
 #endif
+
+#if defined(__x86_64__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define CJSONL_X86_STATIC_AVX512 1
+#define CJSONL_TARGET_AVX512
+#elif defined(__AVX2__)
+#define CJSONL_X86_STATIC_AVX2 1
+#define CJSONL_TARGET_AVX2
+#else
+#define CJSONL_X86_DISPATCH 1
+#define CJSONL_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+#define CJSONL_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+
+enum : uint32_t {
+    CJSONL_X86_INIT = 1u << 0,
+    CJSONL_X86_AVX2 = 1u << 1,
+    CJSONL_X86_AVX512BW = 1u << 2,
+};
+
+static _Atomic uint32_t g_cjsonl_x86_caps = 0;
+
+static inline void cjsonl_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                                uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static inline uint64_t cjsonl_xgetbv0(void) {
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return ((uint64_t)edx << 32) | eax;
+}
+
+static uint32_t cjsonl_x86_detect_caps(void) {
+    uint32_t c = atomic_load_explicit(&g_cjsonl_x86_caps, memory_order_relaxed);
+    if (AG_LIKELY(c != 0u)) {
+        return c;
+    }
+    uint32_t caps = CJSONL_X86_INIT;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    cjsonl_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 7u) {
+        cjsonl_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0u;
+        bool osxsave = (ecx & (1u << 27)) != 0u;
+        bool avx = (ecx & (1u << 28)) != 0u;
+        if (popcnt && osxsave && avx) {
+            uint64_t xcr0 = cjsonl_xgetbv0();
+            bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
+            bool zmm_ok = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            cjsonl_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+            if (ymm_ok && (ebx & (1u << 5)) != 0u) {
+                caps |= CJSONL_X86_AVX2;
+            }
+            if (zmm_ok && (ebx & (1u << 16)) != 0u && (ebx & (1u << 30)) != 0u) {
+                caps |= CJSONL_X86_AVX512BW;
+            }
+        }
+    }
+    atomic_store_explicit(&g_cjsonl_x86_caps, caps, memory_order_relaxed);
+    return caps;
+}
+#endif
+
+#if defined(CJSONL_X86_DISPATCH)
+static const char *find_byte_sse2(const char *buf, size_t len, uint8_t needle) {
+    const uint8_t *p = (const uint8_t *)buf;
+    const uint8_t *end = p + len;
+    __m128i vn = _mm_set1_epi8((char)needle);
+    while (p + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vn));
+        if (m != 0u) {
+            return (const char *)(p + (unsigned)__builtin_ctz(m));
+        }
+        p += 16;
+    }
+    while (p < end) {
+        if (*p == needle) {
+            return (const char *)p;
+        }
+        ++p;
+    }
+    return nullptr;
+}
+#endif
+
+#if defined(CJSONL_X86_DISPATCH) || defined(CJSONL_X86_STATIC_AVX2)
+CJSONL_TARGET_AVX2 static const char *find_byte_avx2(const char *buf, size_t len, uint8_t needle) {
+    const uint8_t *p = (const uint8_t *)buf;
+    const uint8_t *end = p + len;
+    __m256i vn = _mm256_set1_epi8((char)needle);
+    while (p + 32 <= end) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vn));
+        if (m != 0u) {
+            return (const char *)(p + (unsigned)__builtin_ctz(m));
+        }
+        p += 32;
+    }
+    if (p + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm256_castsi256_si128(vn)));
+        if (m != 0u) {
+            return (const char *)(p + (unsigned)__builtin_ctz(m));
+        }
+        p += 16;
+    }
+    while (p < end) {
+        if (*p == needle) {
+            return (const char *)p;
+        }
+        ++p;
+    }
+    return nullptr;
+}
+#endif
+
+#if defined(CJSONL_X86_DISPATCH) || defined(CJSONL_X86_STATIC_AVX512)
+CJSONL_TARGET_AVX512 static const char *find_byte_avx512(const char *buf, size_t len,
+                                                         uint8_t needle) {
+    const uint8_t *p = (const uint8_t *)buf;
+    const uint8_t *end = p + len;
+    __m512i vn = _mm512_set1_epi8((char)needle);
+    while (p + 64 <= end) {
+        __m512i v = _mm512_loadu_si512((const void *)p);
+        uint64_t m = (uint64_t)_mm512_cmpeq_epi8_mask(v, vn);
+        if (m != 0ULL) {
+            return (const char *)(p + (unsigned)__builtin_ctzll(m));
+        }
+        p += 64;
+    }
+    if (p + 32 <= end) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        uint32_t m =
+            (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm512_castsi512_si256(vn)));
+        if (m != 0u) {
+            return (const char *)(p + (unsigned)__builtin_ctz(m));
+        }
+        p += 32;
+    }
+    if (p + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm512_castsi512_si128(vn)));
+        if (m != 0u) {
+            return (const char *)(p + (unsigned)__builtin_ctz(m));
+        }
+        p += 16;
+    }
+    while (p < end) {
+        if (*p == needle) {
+            return (const char *)p;
+        }
+        ++p;
+    }
+    return nullptr;
+}
+#endif
+#endif
+
+const char *cjsonl_find_byte(const char *buf, size_t len, uint8_t needle) {
+    if (len == 0u) {
+        return nullptr;
+    }
+#if defined(__x86_64__)
+#if defined(CJSONL_X86_STATIC_AVX512)
+    return find_byte_avx512(buf, len, needle);
+#elif defined(CJSONL_X86_STATIC_AVX2)
+    return find_byte_avx2(buf, len, needle);
+#else
+    uint32_t caps = cjsonl_x86_detect_caps();
+    if (len >= 64u && (caps & CJSONL_X86_AVX512BW) != 0u) {
+        return find_byte_avx512(buf, len, needle);
+    }
+    if (len >= 32u && (caps & CJSONL_X86_AVX2) != 0u) {
+        return find_byte_avx2(buf, len, needle);
+    }
+    return find_byte_sse2(buf, len, needle);
+#endif
+#else
+    return (const char *)memchr(buf, (int)needle, len);
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Fast inline JSON number parser (exact up to 15 digits, strtod fallback)
@@ -543,6 +728,153 @@ AG_INLINE const char *skip_ws(const char *p, const char *end) {
     return p;
 }
 
+#if defined(__x86_64__)
+#if defined(CJSONL_X86_DISPATCH) || defined(CJSONL_X86_STATIC_AVX2)
+CJSONL_TARGET_AVX2 static const char *skip_json_string_avx2(const char *p, const char *end,
+                                                            bool *has_escapes) {
+    bool saw_esc = false;
+    const __m256i vq = _mm256_set1_epi8('"');
+    const __m256i vb = _mm256_set1_epi8('\\');
+    while (p + 32 <= end) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        int mask = _mm256_movemask_epi8(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vq), _mm256_cmpeq_epi8(v, vb)));
+        if (mask != 0) {
+            unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
+            if (p[idx] == '"') {
+                *has_escapes = saw_esc;
+                return p + idx + 1;
+            }
+            saw_esc = true;
+            p += idx + 2;
+            if (p > end) {
+                *has_escapes = saw_esc;
+                return end;
+            }
+            continue;
+        }
+        p += 32;
+    }
+    while (p + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        int mask = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, _mm256_castsi256_si128(vq)),
+                                                  _mm_cmpeq_epi8(v, _mm256_castsi256_si128(vb))));
+        if (mask != 0) {
+            unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
+            if (p[idx] == '"') {
+                *has_escapes = saw_esc;
+                return p + idx + 1;
+            }
+            saw_esc = true;
+            p += idx + 2;
+            if (p > end) {
+                *has_escapes = saw_esc;
+                return end;
+            }
+            continue;
+        }
+        p += 16;
+    }
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') {
+            *has_escapes = saw_esc;
+            return p;
+        }
+        if (c == '\\') {
+            saw_esc = true;
+            if (p < end) p++;
+        }
+    }
+    *has_escapes = saw_esc;
+    return end;
+}
+#endif
+
+#if defined(CJSONL_X86_DISPATCH) || defined(CJSONL_X86_STATIC_AVX512)
+CJSONL_TARGET_AVX512 static const char *skip_json_string_avx512(const char *p, const char *end,
+                                                                bool *has_escapes) {
+    bool saw_esc = false;
+    const __m512i vq = _mm512_set1_epi8('"');
+    const __m512i vb = _mm512_set1_epi8('\\');
+    while (p + 64 <= end) {
+        __m512i v = _mm512_loadu_si512((const void *)p);
+        uint64_t mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vq) |
+                        (uint64_t)_mm512_cmpeq_epi8_mask(v, vb);
+        if (mask != 0ULL) {
+            unsigned idx = (unsigned)__builtin_ctzll(mask);
+            if (p[idx] == '"') {
+                *has_escapes = saw_esc;
+                return p + idx + 1;
+            }
+            saw_esc = true;
+            p += idx + 2;
+            if (p > end) {
+                *has_escapes = saw_esc;
+                return end;
+            }
+            continue;
+        }
+        p += 64;
+    }
+    while (p + 32 <= end) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        int mask = _mm256_movemask_epi8(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm512_castsi512_si256(vq)),
+                            _mm256_cmpeq_epi8(v, _mm512_castsi512_si256(vb))));
+        if (mask != 0) {
+            unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
+            if (p[idx] == '"') {
+                *has_escapes = saw_esc;
+                return p + idx + 1;
+            }
+            saw_esc = true;
+            p += idx + 2;
+            if (p > end) {
+                *has_escapes = saw_esc;
+                return end;
+            }
+            continue;
+        }
+        p += 32;
+    }
+    while (p + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        int mask = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, _mm512_castsi512_si128(vq)),
+                                                  _mm_cmpeq_epi8(v, _mm512_castsi512_si128(vb))));
+        if (mask != 0) {
+            unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
+            if (p[idx] == '"') {
+                *has_escapes = saw_esc;
+                return p + idx + 1;
+            }
+            saw_esc = true;
+            p += idx + 2;
+            if (p > end) {
+                *has_escapes = saw_esc;
+                return end;
+            }
+            continue;
+        }
+        p += 16;
+    }
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') {
+            *has_escapes = saw_esc;
+            return p;
+        }
+        if (c == '\\') {
+            saw_esc = true;
+            if (p < end) p++;
+        }
+    }
+    *has_escapes = saw_esc;
+    return end;
+}
+#endif
+#endif
+
 // p points right after opening '"'. Returns pointer right after closing '"', or end.
 AG_INLINE const char *skip_json_string(const char *p, const char *end, bool *has_escapes) {
     bool saw_esc = false;
@@ -571,13 +903,31 @@ AG_INLINE const char *skip_json_string(const char *p, const char *end, bool *has
         }
         p += 16;
     }
-#elif defined(__x86_64__) && defined(__SSE2__)
+#elif defined(__x86_64__)
+#if defined(CJSONL_X86_STATIC_AVX512)
+    if (p + 64 <= end) {
+        return skip_json_string_avx512(p, end, has_escapes);
+    }
+#elif defined(CJSONL_X86_STATIC_AVX2)
+    if (p + 32 <= end) {
+        return skip_json_string_avx2(p, end, has_escapes);
+    }
+#else
+    if (p + 32 <= end) {
+        uint32_t caps = cjsonl_x86_detect_caps();
+        if (p + 64 <= end && (caps & CJSONL_X86_AVX512BW) != 0u) {
+            return skip_json_string_avx512(p, end, has_escapes);
+        }
+        if ((caps & CJSONL_X86_AVX2) != 0u) {
+            return skip_json_string_avx2(p, end, has_escapes);
+        }
+    }
+#endif
     const __m128i vq = _mm_set1_epi8('"');
     const __m128i vb = _mm_set1_epi8('\\');
     while (p + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)p);
-        int mask = _mm_movemask_epi8(
-            _mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        int mask = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, vq), _mm_cmpeq_epi8(v, vb)));
         if (mask != 0) {
             unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
             if (p[idx] == '"') {
@@ -611,29 +961,23 @@ AG_INLINE const char *skip_json_string(const char *p, const char *end, bool *has
     return end;
 }
 
-// p points right after opening '{' or '['. Returns pointer right after matching close_ch, or end.
-static const char *skip_json_compound(const char *p, const char *end, char open_ch, char close_ch) {
+#if defined(__x86_64__)
+#if defined(CJSONL_X86_DISPATCH)
+static const char *skip_json_compound_sse2(const char *p, const char *end, char open_ch,
+                                           char close_ch) {
     size_t depth = 1u;
-
-#if defined(__aarch64__)
-    const uint8x16_t vq = vdupq_n_u8('"');
-    const uint8x16_t vo = vdupq_n_u8((uint8_t)open_ch);
-    const uint8x16_t vc = vdupq_n_u8((uint8_t)close_ch);
-#elif defined(__x86_64__) && defined(__SSE2__)
     const __m128i vq = _mm_set1_epi8('"');
     const __m128i vo = _mm_set1_epi8(open_ch);
     const __m128i vc = _mm_set1_epi8(close_ch);
-#endif
 
     while (p < end) {
-#if defined(__aarch64__)
         while (p + 16 <= end) {
-            uint8x16_t v = vld1q_u8((const uint8_t *)p);
-            uint8x16_t eq = vorrq_u8(vceqq_u8(v, vq), vorrq_u8(vceqq_u8(v, vo), vceqq_u8(v, vc)));
-            uint8x8_t narrow = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
-            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+            int mask = _mm_movemask_epi8(
+                _mm_or_si128(_mm_cmpeq_epi8(v, vq),
+                             _mm_or_si128(_mm_cmpeq_epi8(v, vo), _mm_cmpeq_epi8(v, vc))));
             if (mask != 0) {
-                unsigned idx = (unsigned)(__builtin_ctzll(mask) >> 2);
+                unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
                 char ch = p[idx];
                 p += idx + 1;
                 if (ch == '"') {
@@ -645,18 +989,212 @@ static const char *skip_json_compound(const char *p, const char *end, char open_
                     depth--;
                     if (depth == 0) return p;
                 }
-                goto continue_loop;
+                goto next_sse2;
             }
             p += 16;
         }
-#elif defined(__x86_64__) && defined(__SSE2__)
-        while (p + 16 <= end) {
-            __m128i v = _mm_loadu_si128((const __m128i *)p);
-            int mask = _mm_movemask_epi8(
-                _mm_or_si128(_mm_cmpeq_epi8(v, vq),
-                             _mm_or_si128(_mm_cmpeq_epi8(v, vo), _mm_cmpeq_epi8(v, vc))));
+        if (p >= end) break;
+        {
+            char ch = *p++;
+            if (ch == '"') {
+                bool dummy = false;
+                p = skip_json_string(p, end, &dummy);
+            } else if (ch == open_ch) {
+                depth++;
+            } else if (ch == close_ch) {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+    next_sse2:;
+    }
+    return end;
+}
+#endif
+
+#if defined(CJSONL_X86_DISPATCH) || defined(CJSONL_X86_STATIC_AVX2)
+CJSONL_TARGET_AVX2 static const char *skip_json_compound_avx2(const char *p, const char *end,
+                                                              char open_ch, char close_ch) {
+    size_t depth = 1u;
+    const __m256i vq = _mm256_set1_epi8('"');
+    const __m256i vo = _mm256_set1_epi8(open_ch);
+    const __m256i vc = _mm256_set1_epi8(close_ch);
+
+    while (p < end) {
+        while (p + 32 <= end) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+            int mask = _mm256_movemask_epi8(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, vq),
+                                _mm256_or_si256(_mm256_cmpeq_epi8(v, vo),
+                                                _mm256_cmpeq_epi8(v, vc))));
             if (mask != 0) {
                 unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
+                char ch = p[idx];
+                p += idx + 1;
+                if (ch == '"') {
+                    bool dummy = false;
+                    p = skip_json_string_avx2(p, end, &dummy);
+                } else if (ch == open_ch) {
+                    depth++;
+                } else {
+                    depth--;
+                    if (depth == 0) return p;
+                }
+                goto next_avx2;
+            }
+            p += 32;
+        }
+        while (p + 16 <= end) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+            int mask = _mm_movemask_epi8(
+                _mm_or_si128(_mm_cmpeq_epi8(v, _mm256_castsi256_si128(vq)),
+                             _mm_or_si128(_mm_cmpeq_epi8(v, _mm256_castsi256_si128(vo)),
+                                          _mm_cmpeq_epi8(v, _mm256_castsi256_si128(vc)))));
+            if (mask != 0) {
+                unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
+                char ch = p[idx];
+                p += idx + 1;
+                if (ch == '"') {
+                    bool dummy = false;
+                    p = skip_json_string_avx2(p, end, &dummy);
+                } else if (ch == open_ch) {
+                    depth++;
+                } else {
+                    depth--;
+                    if (depth == 0) return p;
+                }
+                goto next_avx2;
+            }
+            p += 16;
+        }
+        if (p >= end) break;
+        {
+            char ch = *p++;
+            if (ch == '"') {
+                bool dummy = false;
+                p = skip_json_string_avx2(p, end, &dummy);
+            } else if (ch == open_ch) {
+                depth++;
+            } else if (ch == close_ch) {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+    next_avx2:;
+    }
+    return end;
+}
+#endif
+
+#if defined(CJSONL_X86_DISPATCH) || defined(CJSONL_X86_STATIC_AVX512)
+CJSONL_TARGET_AVX512 static const char *skip_json_compound_avx512(const char *p, const char *end,
+                                                                  char open_ch, char close_ch) {
+    size_t depth = 1u;
+    const __m512i vq = _mm512_set1_epi8('"');
+    const __m512i vo = _mm512_set1_epi8(open_ch);
+    const __m512i vc = _mm512_set1_epi8(close_ch);
+
+    while (p < end) {
+        while (p + 64 <= end) {
+            __m512i v = _mm512_loadu_si512((const void *)p);
+            uint64_t mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vq) |
+                            (uint64_t)_mm512_cmpeq_epi8_mask(v, vo) |
+                            (uint64_t)_mm512_cmpeq_epi8_mask(v, vc);
+            if (mask != 0ULL) {
+                unsigned idx = (unsigned)__builtin_ctzll(mask);
+                char ch = p[idx];
+                p += idx + 1;
+                if (ch == '"') {
+                    bool dummy = false;
+                    p = skip_json_string_avx512(p, end, &dummy);
+                } else if (ch == open_ch) {
+                    depth++;
+                } else {
+                    depth--;
+                    if (depth == 0) return p;
+                }
+                goto next_avx512;
+            }
+            p += 64;
+        }
+        while (p + 32 <= end) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+            int mask = _mm256_movemask_epi8(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm512_castsi512_si256(vq)),
+                                _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm512_castsi512_si256(vo)),
+                                                _mm256_cmpeq_epi8(v, _mm512_castsi512_si256(vc)))));
+            if (mask != 0) {
+                unsigned idx = (unsigned)__builtin_ctz((unsigned)mask);
+                char ch = p[idx];
+                p += idx + 1;
+                if (ch == '"') {
+                    bool dummy = false;
+                    p = skip_json_string_avx512(p, end, &dummy);
+                } else if (ch == open_ch) {
+                    depth++;
+                } else {
+                    depth--;
+                    if (depth == 0) return p;
+                }
+                goto next_avx512;
+            }
+            p += 32;
+        }
+        if (p >= end) break;
+        {
+            char ch = *p++;
+            if (ch == '"') {
+                bool dummy = false;
+                p = skip_json_string_avx512(p, end, &dummy);
+            } else if (ch == open_ch) {
+                depth++;
+            } else if (ch == close_ch) {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+    next_avx512:;
+    }
+    return end;
+}
+#endif
+#endif
+
+// p points right after opening '{' or '['. Returns pointer right after matching close_ch, or end.
+static const char *skip_json_compound(const char *p, const char *end, char open_ch, char close_ch) {
+#if defined(__x86_64__)
+#if defined(CJSONL_X86_STATIC_AVX512)
+    return skip_json_compound_avx512(p, end, open_ch, close_ch);
+#elif defined(CJSONL_X86_STATIC_AVX2)
+    return skip_json_compound_avx2(p, end, open_ch, close_ch);
+#else
+    uint32_t caps = cjsonl_x86_detect_caps();
+    if (p + 64 <= end && (caps & CJSONL_X86_AVX512BW) != 0u) {
+        return skip_json_compound_avx512(p, end, open_ch, close_ch);
+    }
+    if (p + 32 <= end && (caps & CJSONL_X86_AVX2) != 0u) {
+        return skip_json_compound_avx2(p, end, open_ch, close_ch);
+    }
+    return skip_json_compound_sse2(p, end, open_ch, close_ch);
+#endif
+#else
+    size_t depth = 1u;
+
+#if defined(__aarch64__)
+    const uint8x16_t vq = vdupq_n_u8('"');
+    const uint8x16_t vo = vdupq_n_u8((uint8_t)open_ch);
+    const uint8x16_t vc = vdupq_n_u8((uint8_t)close_ch);
+#endif
+
+    while (p < end) {
+#if defined(__aarch64__)
+        while (p + 16 <= end) {
+            uint8x16_t v = vld1q_u8((const uint8_t *)p);
+            uint8x16_t eq = vorrq_u8(vceqq_u8(v, vq), vorrq_u8(vceqq_u8(v, vo), vceqq_u8(v, vc)));
+            uint8x8_t narrow = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+            if (mask != 0) {
+                unsigned idx = (unsigned)(__builtin_ctzll(mask) >> 2);
                 char ch = p[idx];
                 p += idx + 1;
                 if (ch == '"') {
@@ -686,11 +1224,12 @@ static const char *skip_json_compound(const char *p, const char *end, char open_
                 if (depth == 0) return p;
             }
         }
-#if defined(__aarch64__) || (defined(__x86_64__) && defined(__SSE2__))
+#if defined(__aarch64__)
     continue_loop:;
 #endif
     }
     return end;
+#endif
 }
 
 AG_INLINE const char *skip_json_prim(const char *p, const char *end) {
@@ -1144,7 +1683,7 @@ bool cjsonl_line_prefilter(const cjsonl_cfg_t *cfg, const char *line, size_t len
         if (!pr->can_prefilter) continue;
         if (ag_simd_find_lit(line, len, pr->rhs, pr->rhs_len) == nullptr) {
             // Only skip if there are no escape sequences that could spell rhs via \uXXXX
-            if (memchr(line, '\\', len) == nullptr) {
+            if (cjsonl_find_byte(line, len, '\\') == nullptr) {
                 return false;
             }
         }

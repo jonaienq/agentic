@@ -3746,6 +3746,41 @@ bool crg_pattern_never_matches(const crg_pattern_t *p) {
     return p != nullptr && p->never_matches;
 }
 
+bool crg_pattern_get_index_literals(const crg_pattern_t *p, const char *const **out_lits,
+                                    const size_t **out_lens, size_t *out_count) {
+    if (p == nullptr) {
+        return false;
+    }
+    if (p->never_matches) {
+        *out_lits = nullptr;
+        *out_lens = nullptr;
+        *out_count = 0;
+        return true;
+    }
+    bool eligible = (p->kind == CRG_PAT_LITERAL) || (p->kind == CRG_PAT_TEDDY) ||
+                    (p->kind == CRG_PAT_REGEX_PREFILTER &&
+                     (p->prefilter_kind == CRG_PF_LIT || p->prefilter_kind == CRG_PF_TEDDY));
+    if (!eligible || p->owned_count == 0 || p->owned_lits == nullptr || p->owned_lens == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < p->owned_count; ++i) {
+        if (p->owned_lens[i] < 3 || p->owned_lits[i] == nullptr) {
+            return false;
+        }
+        if (p->case_insensitive) {
+            for (size_t k = 0; k < p->owned_lens[i]; ++k) {
+                if ((unsigned char)p->owned_lits[i][k] >= 0x80u) {
+                    return false;
+                }
+            }
+        }
+    }
+    *out_lits = (const char *const *)p->owned_lits;
+    *out_lens = p->owned_lens;
+    *out_count = p->owned_count;
+    return true;
+}
+
 crg_pat_scratch_t *crg_pat_scratch_new(const crg_pattern_t *p) {
     crg_pat_scratch_t *s = (crg_pat_scratch_t *)calloc(1, sizeof(crg_pat_scratch_t));
     if (s == nullptr) {

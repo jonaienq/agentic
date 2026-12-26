@@ -11,8 +11,74 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__x86_64__) && (defined(__AVX2__) || defined(__SSE2__))
+#elif defined(__x86_64__)
 #include <immintrin.h>
+#endif
+
+#if defined(__x86_64__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define CSORT_X86_STATIC_AVX512 1
+#define CSORT_TARGET_AVX512
+#elif defined(__AVX2__)
+#define CSORT_X86_STATIC_AVX2 1
+#define CSORT_TARGET_AVX2
+#else
+#define CSORT_X86_DISPATCH 1
+#define CSORT_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+#define CSORT_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+
+enum : uint32_t {
+    CSORT_X86_INIT = 1u << 0,
+    CSORT_X86_AVX2 = 1u << 1,
+    CSORT_X86_AVX512BW = 1u << 2,
+};
+
+static _Atomic uint32_t g_csort_x86_caps = 0;
+
+static inline void csort_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                               uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static inline uint64_t csort_xgetbv0(void) {
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return ((uint64_t)edx << 32) | eax;
+}
+
+static uint32_t csort_x86_detect_caps(void) {
+    uint32_t c = atomic_load_explicit(&g_csort_x86_caps, memory_order_relaxed);
+    if (AG_LIKELY(c != 0u)) {
+        return c;
+    }
+    uint32_t caps = CSORT_X86_INIT;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    csort_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 7u) {
+        csort_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0u;
+        bool osxsave = (ecx & (1u << 27)) != 0u;
+        bool avx = (ecx & (1u << 28)) != 0u;
+        if (popcnt && osxsave && avx) {
+            uint64_t xcr0 = csort_xgetbv0();
+            bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
+            bool zmm_ok = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            csort_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+            if (ymm_ok && (ebx & (1u << 5)) != 0u) {
+                caps |= CSORT_X86_AVX2;
+            }
+            if (zmm_ok && (ebx & (1u << 16)) != 0u && (ebx & (1u << 30)) != 0u) {
+                caps |= CSORT_X86_AVX512BW;
+            }
+        }
+    }
+    atomic_store_explicit(&g_csort_x86_caps, caps, memory_order_relaxed);
+    return caps;
+}
+#endif
 #endif
 
 AG_INLINE void cpu_relax(void) {
@@ -220,7 +286,170 @@ void csort_pool_run(csort_pool_t *pool, csort_task_fn fn, void *args_base, size_
 }
 
 // ---- SIMD Delimiter Counter ----
+#if defined(__x86_64__)
+#if defined(CSORT_X86_DISPATCH)
+static size_t count_delim_sse2(const char *buf, size_t len, unsigned char delim) {
+    size_t count = 0;
+    size_t i = 0;
+    const __m128i vd = _mm_set1_epi8((char)delim);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i sum64 = zero;
+
+    while (i + 64u <= len) {
+        size_t iters = (len - i) / 64u;
+        if (iters > 255u) {
+            iters = 255u;
+        }
+        __m128i a0 = zero;
+        __m128i a1 = zero;
+        __m128i a2 = zero;
+        __m128i a3 = zero;
+        for (size_t k = 0; k < iters; ++k) {
+            a0 = _mm_sub_epi8(
+                a0, _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + i)), vd));
+            a1 = _mm_sub_epi8(
+                a1,
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + i + 16u)), vd));
+            a2 = _mm_sub_epi8(
+                a2,
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + i + 32u)), vd));
+            a3 = _mm_sub_epi8(
+                a3,
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + i + 48u)), vd));
+            i += 64u;
+        }
+        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(a0, zero));
+        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(a1, zero));
+        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(a2, zero));
+        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(a3, zero));
+    }
+    if (i + 16u <= len) {
+        __m128i a = zero;
+        while (i + 16u <= len) {
+            a = _mm_sub_epi8(
+                a, _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + i)), vd));
+            i += 16u;
+        }
+        sum64 = _mm_add_epi64(sum64, _mm_sad_epu8(a, zero));
+    }
+    uint64_t lanes[2];
+    _mm_storeu_si128((__m128i *)(void *)lanes, sum64);
+    count = (size_t)(lanes[0] + lanes[1]);
+    for (; i < len; ++i) {
+        count += (size_t)((unsigned char)buf[i] == delim);
+    }
+    return count;
+}
+#endif
+
+#if defined(CSORT_X86_DISPATCH) || defined(CSORT_X86_STATIC_AVX2)
+CSORT_TARGET_AVX2 static size_t count_delim_avx2(const char *buf, size_t len, unsigned char delim) {
+    size_t count = 0;
+    size_t i = 0;
+    const __m256i vd = _mm256_set1_epi8((char)delim);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i sum64 = zero;
+
+    while (i + 128u <= len) {
+        size_t iters = (len - i) / 128u;
+        if (iters > 255u) {
+            iters = 255u;
+        }
+        __m256i a0 = zero;
+        __m256i a1 = zero;
+        __m256i a2 = zero;
+        __m256i a3 = zero;
+        for (size_t k = 0; k < iters; ++k) {
+            a0 = _mm256_sub_epi8(
+                a0,
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(buf + i)), vd));
+            a1 = _mm256_sub_epi8(
+                a1, _mm256_cmpeq_epi8(
+                        _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 32u)), vd));
+            a2 = _mm256_sub_epi8(
+                a2, _mm256_cmpeq_epi8(
+                        _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 64u)), vd));
+            a3 = _mm256_sub_epi8(
+                a3, _mm256_cmpeq_epi8(
+                        _mm256_loadu_si256((const __m256i *)(const void *)(buf + i + 96u)), vd));
+            i += 128u;
+        }
+        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(a0, zero));
+        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(a1, zero));
+        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(a2, zero));
+        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(a3, zero));
+    }
+    if (i + 32u <= len) {
+        __m256i a = zero;
+        while (i + 32u <= len) {
+            a = _mm256_sub_epi8(
+                a,
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(buf + i)), vd));
+            i += 32u;
+        }
+        sum64 = _mm256_add_epi64(sum64, _mm256_sad_epu8(a, zero));
+    }
+    uint64_t lanes[4];
+    _mm256_storeu_si256((__m256i *)(void *)lanes, sum64);
+    count = (size_t)(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
+    for (; i < len; ++i) {
+        count += (size_t)((unsigned char)buf[i] == delim);
+    }
+    return count;
+}
+#endif
+
+#if defined(CSORT_X86_DISPATCH) || defined(CSORT_X86_STATIC_AVX512)
+CSORT_TARGET_AVX512 static size_t count_delim_avx512(const char *buf, size_t len,
+                                                     unsigned char delim) {
+    size_t count = 0;
+    size_t i = 0;
+    const __m512i vd = _mm512_set1_epi8((char)delim);
+
+    while (i + 256u <= len) {
+        uint64_t m0 =
+            (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(buf + i)), vd);
+        uint64_t m1 = (uint64_t)_mm512_cmpeq_epi8_mask(
+            _mm512_loadu_si512((const void *)(buf + i + 64u)), vd);
+        uint64_t m2 = (uint64_t)_mm512_cmpeq_epi8_mask(
+            _mm512_loadu_si512((const void *)(buf + i + 128u)), vd);
+        uint64_t m3 = (uint64_t)_mm512_cmpeq_epi8_mask(
+            _mm512_loadu_si512((const void *)(buf + i + 192u)), vd);
+        count += (size_t)__builtin_popcountll(m0) + (size_t)__builtin_popcountll(m1) +
+                 (size_t)__builtin_popcountll(m2) + (size_t)__builtin_popcountll(m3);
+        i += 256u;
+    }
+    while (i + 64u <= len) {
+        uint64_t m =
+            (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(buf + i)), vd);
+        count += (size_t)__builtin_popcountll(m);
+        i += 64u;
+    }
+    for (; i < len; ++i) {
+        count += (size_t)((unsigned char)buf[i] == delim);
+    }
+    return count;
+}
+#endif
+#endif
+
 size_t csort_simd_count_delim(const char *buf, size_t len, unsigned char delim) {
+#if defined(__x86_64__)
+#if defined(CSORT_X86_STATIC_AVX512)
+    return count_delim_avx512(buf, len, delim);
+#elif defined(CSORT_X86_STATIC_AVX2)
+    return count_delim_avx2(buf, len, delim);
+#else
+    uint32_t caps = csort_x86_detect_caps();
+    if (len >= 64u && (caps & CSORT_X86_AVX512BW) != 0u) {
+        return count_delim_avx512(buf, len, delim);
+    }
+    if ((caps & CSORT_X86_AVX2) != 0u) {
+        return count_delim_avx2(buf, len, delim);
+    }
+    return count_delim_sse2(buf, len, delim);
+#endif
+#else
     size_t count = 0;
     size_t i = 0;
 
@@ -244,22 +473,6 @@ size_t csort_simd_count_delim(const char *buf, size_t len, unsigned char delim) 
         count += (size_t)vaddlvq_u8(a0) + (size_t)vaddlvq_u8(a1) +
                  (size_t)vaddlvq_u8(a2) + (size_t)vaddlvq_u8(a3);
     }
-#elif defined(__x86_64__) && defined(__AVX2__)
-    __m256i vd = _mm256_set1_epi8((char)delim);
-    while (i + 32u <= len) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(buf + i));
-        uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vd));
-        count += (size_t)__builtin_popcount(m);
-        i += 32u;
-    }
-#elif defined(__x86_64__) && defined(__SSE2__)
-    __m128i vd = _mm_set1_epi8((char)delim);
-    while (i + 16u <= len) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(buf + i));
-        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vd));
-        count += (size_t)__builtin_popcount(m);
-        i += 16u;
-    }
 #endif
 
     for (; i < len; ++i) {
@@ -268,6 +481,7 @@ size_t csort_simd_count_delim(const char *buf, size_t len, unsigned char delim) 
         }
     }
     return count;
+#endif
 }
 
 // ---- Record Comparator Context ----
@@ -1422,10 +1636,10 @@ static void idx32_count_fn(void *arg) {
     w->line_count = cnt;
 }
 
-AG_INLINE void emit_rec32(csort_rec32_t *out, size_t *idx, const csort_plan_t *plan,
-                          const char *base, size_t line_start, size_t line_len,
-                          size_t *local_hist, const char *ref_prefix, size_t prefix_len,
-                          uint64_t *k_or, uint64_t *k_and, bool *prefix_ok, bool *all_exact) {
+static inline void emit_rec32(csort_rec32_t *out, size_t *idx, const csort_plan_t *plan,
+                              const char *base, size_t line_start, size_t line_len,
+                              size_t *local_hist, const char *ref_prefix, size_t prefix_len,
+                              uint64_t *k_or, uint64_t *k_and, bool *prefix_ok, bool *all_exact) {
     uint64_t k = 0ULL;
     if (prefix_len > 0u) {
         const char *lp = base + line_start;
@@ -1452,8 +1666,206 @@ AG_INLINE void emit_rec32(csort_rec32_t *out, size_t *idx, const csort_plan_t *p
     }
 }
 
+#if defined(__x86_64__)
+#if defined(CSORT_X86_DISPATCH)
+static void idx32_fill_sse2(idx32_worker_t *w) {
+    const char *base = w->base;
+    size_t pos = w->chunk_start;
+    size_t end = w->chunk_end;
+    unsigned char delim = w->delim;
+    csort_rec32_t *out = w->out_recs;
+    size_t idx = w->out_offset;
+    const csort_plan_t *plan = w->plan;
+    size_t *hist = w->local_hist;
+    const char *ref_prefix = w->ref_prefix;
+    size_t prefix_len = w->prefix_len;
+    if (hist != nullptr) {
+        memset(hist, 0, 256u * sizeof(size_t));
+    }
+
+    uint64_t k_or = 0ULL;
+    uint64_t k_and = ~0ULL;
+    bool prefix_ok = true;
+    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    size_t line_start = pos;
+
+    __m128i vd = _mm_set1_epi8((char)delim);
+    while (pos + 16u <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(base + pos));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vd));
+        while (mask != 0u) {
+            unsigned bit = (unsigned)__builtin_ctz(mask);
+            size_t dpos = pos + (size_t)bit;
+            emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
+                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+            line_start = dpos + 1u;
+            mask &= mask - 1u;
+        }
+        pos += 16u;
+    }
+
+    while (pos < end) {
+        const char *hit = (const char *)memchr(base + pos, (int)delim, end - pos);
+        if (hit == nullptr) {
+            break;
+        }
+        size_t dpos = (size_t)(hit - base);
+        emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
+                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+        line_start = dpos + 1u;
+        pos = line_start;
+    }
+
+    if (end == w->total_len && line_start < end) {
+        emit_rec32(out, &idx, plan, base, line_start, end - line_start, hist, ref_prefix,
+                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+    }
+    w->key_or = k_or;
+    w->key_and = k_and;
+    w->prefix_ok = prefix_ok;
+    w->all_exact = all_exact;
+}
+#endif
+
+#if defined(CSORT_X86_DISPATCH) || defined(CSORT_X86_STATIC_AVX2)
+CSORT_TARGET_AVX2 static void idx32_fill_avx2(idx32_worker_t *w) {
+    const char *base = w->base;
+    size_t pos = w->chunk_start;
+    size_t end = w->chunk_end;
+    unsigned char delim = w->delim;
+    csort_rec32_t *out = w->out_recs;
+    size_t idx = w->out_offset;
+    const csort_plan_t *plan = w->plan;
+    size_t *hist = w->local_hist;
+    const char *ref_prefix = w->ref_prefix;
+    size_t prefix_len = w->prefix_len;
+    if (hist != nullptr) {
+        memset(hist, 0, 256u * sizeof(size_t));
+    }
+
+    uint64_t k_or = 0ULL;
+    uint64_t k_and = ~0ULL;
+    bool prefix_ok = true;
+    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    size_t line_start = pos;
+
+    __m256i vd = _mm256_set1_epi8((char)delim);
+    while (pos + 32u <= end) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(base + pos));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vd));
+        while (mask != 0u) {
+            unsigned bit = (unsigned)__builtin_ctz(mask);
+            size_t dpos = pos + (size_t)bit;
+            emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
+                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+            line_start = dpos + 1u;
+            mask &= mask - 1u;
+        }
+        pos += 32u;
+    }
+
+    while (pos < end) {
+        const char *hit = (const char *)memchr(base + pos, (int)delim, end - pos);
+        if (hit == nullptr) {
+            break;
+        }
+        size_t dpos = (size_t)(hit - base);
+        emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
+                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+        line_start = dpos + 1u;
+        pos = line_start;
+    }
+
+    if (end == w->total_len && line_start < end) {
+        emit_rec32(out, &idx, plan, base, line_start, end - line_start, hist, ref_prefix,
+                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+    }
+    w->key_or = k_or;
+    w->key_and = k_and;
+    w->prefix_ok = prefix_ok;
+    w->all_exact = all_exact;
+}
+#endif
+
+#if defined(CSORT_X86_DISPATCH) || defined(CSORT_X86_STATIC_AVX512)
+CSORT_TARGET_AVX512 static void idx32_fill_avx512(idx32_worker_t *w) {
+    const char *base = w->base;
+    size_t pos = w->chunk_start;
+    size_t end = w->chunk_end;
+    unsigned char delim = w->delim;
+    csort_rec32_t *out = w->out_recs;
+    size_t idx = w->out_offset;
+    const csort_plan_t *plan = w->plan;
+    size_t *hist = w->local_hist;
+    const char *ref_prefix = w->ref_prefix;
+    size_t prefix_len = w->prefix_len;
+    if (hist != nullptr) {
+        memset(hist, 0, 256u * sizeof(size_t));
+    }
+
+    uint64_t k_or = 0ULL;
+    uint64_t k_and = ~0ULL;
+    bool prefix_ok = true;
+    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    size_t line_start = pos;
+
+    __m512i vd = _mm512_set1_epi8((char)delim);
+    while (pos + 64u <= end) {
+        __m512i v = _mm512_loadu_si512((const void *)(base + pos));
+        uint64_t mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vd);
+        while (mask != 0ULL) {
+            unsigned bit = (unsigned)__builtin_ctzll(mask);
+            size_t dpos = pos + (size_t)bit;
+            emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
+                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+            line_start = dpos + 1u;
+            mask &= mask - 1ULL;
+        }
+        pos += 64u;
+    }
+
+    while (pos < end) {
+        const char *hit = (const char *)memchr(base + pos, (int)delim, end - pos);
+        if (hit == nullptr) {
+            break;
+        }
+        size_t dpos = (size_t)(hit - base);
+        emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
+                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+        line_start = dpos + 1u;
+        pos = line_start;
+    }
+
+    if (end == w->total_len && line_start < end) {
+        emit_rec32(out, &idx, plan, base, line_start, end - line_start, hist, ref_prefix,
+                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+    }
+    w->key_or = k_or;
+    w->key_and = k_and;
+    w->prefix_ok = prefix_ok;
+    w->all_exact = all_exact;
+}
+#endif
+#endif
+
 static void idx32_fill_fn(void *arg) {
     idx32_worker_t *w = (idx32_worker_t *)arg;
+#if defined(__x86_64__)
+#if defined(CSORT_X86_STATIC_AVX512)
+    idx32_fill_avx512(w);
+#elif defined(CSORT_X86_STATIC_AVX2)
+    idx32_fill_avx2(w);
+#else
+    uint32_t caps = csort_x86_detect_caps();
+    if ((w->chunk_end - w->chunk_start) >= 64u && (caps & CSORT_X86_AVX512BW) != 0u) {
+        idx32_fill_avx512(w);
+    } else if ((caps & CSORT_X86_AVX2) != 0u) {
+        idx32_fill_avx2(w);
+    } else {
+        idx32_fill_sse2(w);
+    }
+#endif
+#else
     const char *base = w->base;
     size_t pos = w->chunk_start;
     size_t end = w->chunk_end;
@@ -1491,36 +1903,6 @@ static void idx32_fill_fn(void *arg) {
         }
         pos += 16u;
     }
-#elif defined(__x86_64__) && defined(__AVX2__)
-    __m256i vd = _mm256_set1_epi8((char)delim);
-    while (pos + 32u <= end) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(base + pos));
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vd));
-        while (mask != 0u) {
-            unsigned bit = (unsigned)__builtin_ctz(mask);
-            size_t dpos = pos + (size_t)bit;
-            emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
-            line_start = dpos + 1u;
-            mask &= mask - 1u;
-        }
-        pos += 32u;
-    }
-#elif defined(__x86_64__) && defined(__SSE2__)
-    __m128i vd = _mm_set1_epi8((char)delim);
-    while (pos + 16u <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(base + pos));
-        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, vd));
-        while (mask != 0u) {
-            unsigned bit = (unsigned)__builtin_ctz(mask);
-            size_t dpos = pos + (size_t)bit;
-            emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
-            line_start = dpos + 1u;
-            mask &= mask - 1u;
-        }
-        pos += 16u;
-    }
 #endif
 
     while (pos < end) {
@@ -1543,6 +1925,7 @@ static void idx32_fill_fn(void *arg) {
     w->key_and = k_and;
     w->prefix_ok = prefix_ok;
     w->all_exact = all_exact;
+#endif
 }
 
 bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, const char *buf,

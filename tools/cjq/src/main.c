@@ -927,7 +927,8 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
     return 0;
 }
 
-static int run_json_stream_fd(int fd, bool is_reg, const cjq_ast_t *ast, cjq_arena_t *doc_arena,
+static int run_json_stream_fd(int fd, bool is_reg, const cjq_ast_t *ast,
+                              const cjq_stream_fast_plan_t *stream_plan, cjq_arena_t *doc_arena,
                               cjq_var_bind_t *globals, emit_state_t *es, bool *halted,
                               int *halt_code, int *last_doc_rc, bool *had_read_err) {
     if (is_reg) {
@@ -939,6 +940,54 @@ static int run_json_stream_fd(int fd, bool is_reg, const cjq_ast_t *ast, cjq_are
     }
     char perr[256] = {};
     bool is_read_err = false;
+
+    if (stream_plan != nullptr) {
+        cjq_stream_fast_out_t fout = {
+            .out = &es->out,
+            .out_fd = STDOUT_FILENO,
+            .line_term = es->line_term,
+            .line_term_len = es->line_term_len,
+            .raw_output = es->fmt->raw_output,
+            .raw_output0 = es->raw_output0,
+            .unbuffered = es->unbuffered,
+            .emitted_any = es->emitted_any,
+            .last_truthy = es->last_truthy,
+            .pipe_broken = es->pipe_broken,
+            .had_error = false,
+        };
+        cjq_parse_status_t pst = cjq_json_stream_fast_fd(
+            fd, stream_plan, &fout, perr, sizeof(perr), &is_read_err);
+        es->emitted_any = fout.emitted_any;
+        es->last_truthy = fout.last_truthy;
+        es->pipe_broken = fout.pipe_broken;
+        if (pst == CJQ_PARSE_STOPPED) {
+            if (fout.pipe_broken) {
+                return 0;
+            }
+            if (fout.had_error) {
+                (void)emit_flush(es);
+                fprintf(stderr, "cjq: error: %s\n",
+                        fout.err_msg[0] ? fout.err_msg : "output error");
+                return 5;
+            }
+            return 0;
+        }
+        if (pst == CJQ_PARSE_ERR) {
+            (void)emit_flush(es);
+            if (is_read_err) {
+                fprintf(stderr, "cjq: read error: %s\n", perr[0] ? perr : "I/O error");
+                if (had_read_err != nullptr) {
+                    *had_read_err = true;
+                }
+                return 0;
+            }
+            fprintf(stderr, "cjq: parse error: %s\n", perr[0] ? perr : "invalid JSON");
+            return 5;
+        }
+        *last_doc_rc = 0;
+        return 0;
+    }
+
     stream_eval_cb_ctx_t sctx = {
         .ast = ast,
         .doc_arena = doc_arena,
@@ -1159,6 +1208,8 @@ int main(int argc, char **argv) {
     cjq_arena_init(&doc_arena, 65536);
 
     cjq_fast_plan_t *fast_plan = nullptr;
+    cjq_stream_fast_plan_t stream_fast_plan = {};
+    const cjq_stream_fast_plan_t *stream_plan_ptr = nullptr;
 
     emit_state_t es = {};
     cjq_buf_init(&es.out);
@@ -1201,6 +1252,10 @@ int main(int argc, char **argv) {
     if (!cfg.slurp && !cfg.raw_input && !cfg.null_input && !cfg.stream && !uses_inputs) {
         bool has_user_globals = (cfg.arg_count > 0 || cfg.pos_arg_count > 0);
         fast_plan = cjq_fast_plan_compile(ast, &cfg.fmt, has_user_globals);
+    } else if (cfg.stream && !cfg.slurp && !cfg.raw_input && !cfg.null_input && !uses_inputs) {
+        if (cjq_stream_fast_plan_compile(ast, &cfg.fmt, &stream_fast_plan)) {
+            stream_plan_ptr = &stream_fast_plan;
+        }
     }
 
     // 4. Execute according to input mode
@@ -1406,8 +1461,8 @@ int main(int argc, char **argv) {
             size_t file_size = is_reg && st.st_size > 0 ? (size_t)st.st_size : 0;
             if (cfg.stream && !cfg.raw_input) {
                 if (!is_reg || file_size > 0) {
-                    exit_code = run_json_stream_fd(fd, is_reg, ast, &doc_arena, globals, &es,
-                                                   &halted, &halt_code, &last_doc_rc,
+                    exit_code = run_json_stream_fd(fd, is_reg, ast, stream_plan_ptr, &doc_arena,
+                                                   globals, &es, &halted, &halt_code, &last_doc_rc,
                                                    &had_open_err);
                 }
                 if (close_fd) {

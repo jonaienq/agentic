@@ -526,6 +526,203 @@ static void test_json_stream_parse_fd(void) {
     cjq_arena_destroy(&ea);
 }
 
+typedef struct {
+    const cjq_ast_t *ast;
+    cjq_arena_t *ev_arena;
+    cjq_buf_t out;
+    cjq_fmt_opts_t fmt;
+    bool had_err;
+} stream_ref_eval_t;
+
+static bool stream_ref_emit_cb(cjq_val_t v, void *udata) {
+    stream_ref_eval_t *re = (stream_ref_eval_t *)udata;
+    if (!cjq_val_fmt(&re->out, v, &re->fmt) || !cjq_buf_append_ch(&re->out, '\n')) {
+        re->had_err = true;
+        return false;
+    }
+    return true;
+}
+
+static bool stream_ref_ev_cb(cjq_val_t ev, void *udata) {
+    stream_ref_eval_t *re = (stream_ref_eval_t *)udata;
+    cjq_eval_ctx_t ctx;
+    cjq_eval_ctx_init(&ctx, re->ev_arena, nullptr);
+    bool ok = cjq_eval(&ctx, re->ast, ev, stream_ref_emit_cb, re);
+    cjq_arena_reset(re->ev_arena);
+    if (!ok || ctx.has_error || re->had_err) {
+        re->had_err = true;
+        return false;
+    }
+    return true;
+}
+
+static void test_json_stream_fast_fd(void) {
+    cjq_arena_t ast_a;
+    cjq_arena_t ev_a;
+    cjq_arena_init(&ast_a, 16384);
+    cjq_arena_init(&ev_a, 32768);
+    char err[256];
+
+    // Build rich corpus covering BOM, escapes, surrogates, DEL (0x7F), -0, 1e500/-1e500,
+    // NaN/Infinity, empty containers, nested/reused sibling keys, and >40 nesting depth!
+    cjq_buf_t doc;
+    cjq_buf_init(&doc);
+    (void)cjq_buf_append(&doc, "\xEF\xBB\xBF", 3);
+    const char *base_json =
+        "{\"a\":1,\"ms\":42.5,\"b\":\"hi\\n\\uD83D\\uDE00\"}\n"
+        "{\"x\":\"a\x7f" "b\",\"\\u006ds\":-0,\"k\":[1e500,-1e500,NaN,Infinity,-Infinity,{},[]]}\n"
+        "{\"nested\":{\"ms\":7},\"tail\":{\"ms\":9}}\n"
+        "[{\"k\":\"v1\",\"ms\":true},{\"k\":\"v2\",\"ms\":false}]\n"
+        "null 123 \"bare\x7f" "str\" {} []\n";
+    (void)cjq_buf_append(&doc, base_json, strlen(base_json));
+    // Deep nesting (> 40 levels to trigger path + path_vals heap relocation!)
+    for (int i = 0; i < 42; ++i) {
+        (void)cjq_buf_append(&doc, "{\"ms\":", 6);
+    }
+    (void)cjq_buf_append(&doc, "99", 2);
+    for (int i = 0; i < 42; ++i) {
+        (void)cjq_buf_append_ch(&doc, '}');
+    }
+    (void)cjq_buf_append_ch(&doc, '\n');
+
+    FILE *fp = tmpfile();
+    CHECK(fp != nullptr);
+    if (fp == nullptr) {
+        cjq_buf_destroy(&doc);
+        cjq_arena_destroy(&ev_a);
+        cjq_arena_destroy(&ast_a);
+        return;
+    }
+    CHECK(fwrite(doc.data, 1, doc.len, fp) == doc.len);
+    CHECK(fflush(fp) == 0);
+
+    static const struct {
+        const char *filter;
+        bool compact;
+        bool raw_output;
+    } cases[] = {
+        {".", true, false},
+        {"select(length==2) | .[1]", true, false},
+        {"select(length==2) | .[1]", false, false},
+        {"select(length==2) | .[1]", true, true},
+        {"select(.[0][-1]==\"ms\") | .[1]", true, false},
+        {"select(length==2 and .[0][-1]==\"ms\") | .[1]", true, false},
+        {"select(.[0][0]==1 and .[0][-1]==\"k\") | .[1]", true, false},
+        {"select(length==2 and (.[1] | type) == \"string\") | .[1]", true, true},
+        {"select(length==1) | .[0]", true, false},
+        {".[1]", true, false},
+        {".[0]", true, false},
+    };
+    static const size_t k_chunks[] = {1, 2, 3, 5, 13, 64, 0};
+
+    for (size_t fi = 0; fi < sizeof(cases) / sizeof(cases[0]); ++fi) {
+        cjq_arena_reset(&ast_a);
+        cjq_ast_t *ast =
+            cjq_filter_parse(&ast_a, cases[fi].filter, strlen(cases[fi].filter), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast == nullptr) {
+            continue;
+        }
+        cjq_fmt_opts_t fmt = {
+            .compact = cases[fi].compact,
+            .raw_output = cases[fi].raw_output,
+        };
+        cjq_stream_fast_plan_t plan = {};
+        CHECK(cjq_stream_fast_plan_compile(ast, &fmt, &plan));
+
+        // Reference via general VM
+        stream_ref_eval_t ref = {
+            .ast = ast,
+            .ev_arena = &ev_a,
+            .fmt = fmt,
+            .had_err = false,
+        };
+        cjq_buf_init(&ref.out);
+        const char *rp = doc.data + 3; // skip BOM
+        const char *rend = doc.data + doc.len;
+        while (rp < rend) {
+            cjq_parse_status_t st = cjq_json_stream_parse_one(
+                &ev_a, &rp, rend, stream_ref_ev_cb, &ref, err, sizeof(err));
+            if (st == CJQ_PARSE_EOF) {
+                break;
+            }
+            CHECK(st == CJQ_PARSE_OK);
+        }
+        CHECK(!ref.had_err);
+
+        for (size_t ci = 0; ci < sizeof(k_chunks) / sizeof(k_chunks[0]); ++ci) {
+            CHECK(lseek(fileno(fp), 0, SEEK_SET) == 0);
+            cjq_buf_t got;
+            cjq_buf_init(&got);
+            cjq_stream_fast_out_t fout = {
+                .out = &got,
+                .out_fd = -1,
+                .line_term = "\n",
+                .line_term_len = 1,
+                .raw_output = cases[fi].raw_output,
+            };
+            bool is_rerr = false;
+            cjq_parse_status_t st = cjq_json_stream_fast_fd_ex(
+                fileno(fp), k_chunks[ci], &plan, &fout, err, sizeof(err), &is_rerr);
+            CHECK(st == CJQ_PARSE_OK && !is_rerr && !fout.had_error);
+            CHECK(got.len == ref.out.len &&
+                  (got.len == 0 || memcmp(got.data, ref.out.data, got.len) == 0));
+            cjq_buf_destroy(&got);
+        }
+        cjq_buf_destroy(&ref.out);
+    }
+
+    // Verify zero-alloc event reuse in general cjq_json_stream_parse_fd_ex is 100% safe when the
+    // filter mutates .[0][0] across deeply nested objects (>40 levels) and siblings!
+    {
+        cjq_arena_reset(&ast_a);
+        const char *mut_flt = "if (.[0] | length) > 0 then (.[0][0] = \"mut\") else . end";
+        cjq_ast_t *ast = cjq_filter_parse(&ast_a, mut_flt, strlen(mut_flt), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            stream_ref_eval_t ref = {
+                .ast = ast,
+                .ev_arena = &ev_a,
+                .fmt = {.compact = true},
+                .had_err = false,
+            };
+            cjq_buf_init(&ref.out);
+            const char *rp = doc.data + 3;
+            const char *rend = doc.data + doc.len;
+            while (rp < rend) {
+                cjq_parse_status_t st = cjq_json_stream_parse_one(
+                    &ev_a, &rp, rend, stream_ref_ev_cb, &ref, err, sizeof(err));
+                if (st == CJQ_PARSE_EOF) {
+                    break;
+                }
+                CHECK(st == CJQ_PARSE_OK);
+            }
+
+            CHECK(lseek(fileno(fp), 0, SEEK_SET) == 0);
+            stream_ref_eval_t got = {
+                .ast = ast,
+                .ev_arena = &ev_a,
+                .fmt = {.compact = true},
+                .had_err = false,
+            };
+            cjq_buf_init(&got.out);
+            bool is_rerr = false;
+            cjq_parse_status_t st = cjq_json_stream_parse_fd_ex(
+                fileno(fp), 7, &ev_a, stream_ref_ev_cb, &got, err, sizeof(err), &is_rerr);
+            CHECK(st == CJQ_PARSE_OK && !is_rerr && !got.had_err);
+            CHECK(got.out.len == ref.out.len &&
+                  memcmp(got.out.data, ref.out.data, got.out.len) == 0);
+            cjq_buf_destroy(&got.out);
+            cjq_buf_destroy(&ref.out);
+        }
+    }
+
+    fclose(fp);
+    cjq_buf_destroy(&doc);
+    cjq_arena_destroy(&ev_a);
+    cjq_arena_destroy(&ast_a);
+}
+
 static void test_fuzz_regressions(void) {
     cjq_arena_t ast_a;
     cjq_arena_t ev_a;
@@ -650,6 +847,7 @@ int main(void) {
     test_eval_basics();
     test_json_stream_parse();
     test_json_stream_parse_fd();
+    test_json_stream_fast_fd();
     test_fuzz_regressions();
 
     if (g_fails > 0) {

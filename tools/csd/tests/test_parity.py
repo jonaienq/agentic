@@ -449,6 +449,125 @@ def main():
             f"rc={rc} len={len(mout)} vs {len(exp_multi)} err={err!r}",
         )
 
+        # 9. >= 4.5 MiB parallel pread() ring parity tests:
+        #    - >580 KiB giant single line creating empty intermediate 256 KiB slices
+        #    - late-only matches after >3.2 MiB unchanged prefix + >1 MiB trailing lines
+        #    - EOF without trailing newline
+        #    - byte-for-byte parity vs single-thread (-j1), non-streaming (-A), and upstream sd
+        ring_head = "".join(
+            f"row={i:06d} fn alpha_{i % 13}() cat scatter ERROR:{100 + (i % 9)}"
+            + (" SPARSE_RING_1" if i in (150, 25000) else "")
+            + "\n"
+            for i in range(36000)
+        )
+        ring_giant = (
+            "RING_GIANT_A fn giant_a() SPARSE_RING_2 "
+            + ("q" * 295000)
+            + " fn giant_mid() cat ERROR:777 SPARSE_RING_3 "
+            + ("w" * 295000)
+            + " fn giant_b()\n"
+        )
+        ring_mid = "".join(
+            f"mid={i:06d} fn mid_{i % 11}() cat scatter ERROR:{200 + (i % 9)}"
+            + (" SPARSE_RING_4" if i == 4000 else "")
+            + "\n"
+            for i in range(28000)
+        )
+        ring_late_prefix_len = len((ring_head + ring_giant + ring_mid).encode("utf-8"))
+        check(
+            "ring_late_prefix_gt_3m",
+            ring_late_prefix_len > 3 * 1024 * 1024,
+            f"prefix={ring_late_prefix_len}",
+        )
+        ring_tail = (
+            "LATE_RING_MARK late_id=101\n"
+            "LATE_RING_MARK late_id=202\n"
+            + "".join(
+                f"tail={i:06d} fn beta_{i % 7}() cat scatter ERROR:{300 + (i % 9)}"
+                + (" SPARSE_RING_5" if i in (500, 15000) else "")
+                + "\n"
+                for i in range(30000)
+            )
+            + "eof_ring_no_nl fn last_fn() cat ERROR:999 SPARSE_RING_6"
+        )
+        ring_bytes = (ring_head + ring_giant + ring_mid + ring_tail).encode("utf-8")
+        check("ring_fixture_gt_4_5m", len(ring_bytes) > int(4.5 * 1024 * 1024), f"len={len(ring_bytes)}")
+        ring_path = os.path.join(td, "ring_4_6m.txt")
+        with open(ring_path, "wb") as f:
+            f.write(ring_bytes)
+
+        ring_cases = [
+            ("ring4m_fixed_grow", ["-F", "fn ", "func "], True),
+            ("ring4m_fixed_same", ["-F", "fn ", "FN "], True),
+            ("ring4m_regex_cap", ["fn ([a-z_0-9]+)", "func $1"], True),
+            ("ring4m_icase", ["-f", "i", "error:([0-9]+)", "err=$1"], True),
+            ("ring4m_word", ["-f", "w", "cat", "dog"], True),
+            ("ring4m_multiline_bol", ["-f", "m", "^", "> "], True),
+            ("ring4m_multiline_eol", ["-f", "m", "$", ";"], True),
+            ("ring4m_limit_n5", ["-n", "5", "SPARSE_RING_([0-9]+)", "HIT_$1"], True),
+        ]
+        for cname, cargs, cmp_sd in ring_cases:
+            rc_j1, out_j1, err_j1 = run_cmd([csd_bin, "-j1", "--stdout"] + cargs + [ring_path])
+            check(f"{cname}:j1_rc", rc_j1 == 0, f"rc={rc_j1} err={err_j1!r}")
+
+            rc_par, out_par, err_par = run_cmd([csd_bin, "-j4", "--stdout"] + cargs + [ring_path])
+            check(
+                f"{cname}:par_vs_j1",
+                rc_par == 0 and out_par == out_j1,
+                f"rc={rc_par} len={len(out_par)} vs {len(out_j1)} err={err_par!r}",
+            )
+
+            rc_ref, out_ref, err_ref = run_cmd([csd_bin, "-A", "--stdout"] + cargs + [ring_path])
+            check(
+                f"{cname}:par_vs_across",
+                rc_ref == 0 and out_par == out_ref,
+                f"rc={rc_ref} len={len(out_par)} vs {len(out_ref)} err={err_ref!r}",
+            )
+
+            if cmp_sd and sd_bin:
+                sd_extra = ["-A"] if "-n" in cargs else []
+                sd_rc, sd_out, sd_err = run_cmd([sd_bin] + sd_extra + cargs, stdin_bytes=ring_bytes)
+                check(
+                    f"{cname}:diff_sd",
+                    sd_rc == 0 and out_par == sd_out,
+                    f"sd_rc={sd_rc} len={len(out_par)} vs {len(sd_out)} sd_err={sd_err!r}",
+                )
+
+        # Parallel ring --check exit codes on >= 4.6 MiB file
+        rc_chk1, _, _ = run_cmd([csd_bin, "--check", "-F", "LATE_RING_MARK", "X", ring_path])
+        check("ring4m_check_match", rc_chk1 == 1, f"rc={rc_chk1}")
+        rc_chk0, _, _ = run_cmd([csd_bin, "--check", "-F", "NO_RING_MATCH_XYZ", "X", ring_path])
+        check("ring4m_check_nomatch", rc_chk0 == 0, f"rc={rc_chk0}")
+
+        # Parallel ring lazy in-place 0-match preserves exact inode
+        st_ring0 = os.stat(ring_path)
+        rc_nm, _, err_nm = run_cmd([csd_bin, "-F", "NO_RING_MATCH_XYZ", "X", ring_path])
+        check("ring4m_inplace_nomatch_rc", rc_nm == 0, f"rc={rc_nm} err={err_nm!r}")
+        check(
+            "ring4m_inplace_nomatch_inode",
+            os.stat(ring_path).st_ino == st_ring0.st_ino,
+            "inode changed on 0-match >= 4.6 MiB in-place",
+        )
+
+        # Parallel ring lazy in-place late-match after >3.2 MiB preserves mode 0750 & exact bytes
+        ring_lazy_path = os.path.join(td, "ring_lazy_4_6m.txt")
+        with open(ring_lazy_path, "wb") as f:
+            f.write(ring_bytes)
+        os.chmod(ring_lazy_path, 0o750)
+        rc_rl, _, err_rl = run_cmd([csd_bin, "-F", "LATE_RING_MARK", "LATE_RING_REPLACED", ring_lazy_path])
+        check("ring4m_lazy_inplace_rc", rc_rl == 0, f"rc={rc_rl} err={err_rl!r}")
+        check(
+            "ring4m_lazy_inplace_perms",
+            stat.S_IMODE(os.stat(ring_lazy_path).st_mode) == 0o750,
+            "mode not preserved",
+        )
+        with open(ring_lazy_path, "rb") as f:
+            check(
+                "ring4m_lazy_inplace_content",
+                f.read() == ring_bytes.replace(b"LATE_RING_MARK", b"LATE_RING_REPLACED"),
+                "ring lazy in-place mismatch",
+            )
+
     sd_note = f" (diff vs {sd_bin})" if sd_bin else " (standalone)"
     print(f"csd_parity_tests{sd_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

@@ -45,8 +45,15 @@ void csed_re_ctx_destroy(csed_re_ctx_t *ctx);
 [[nodiscard]] bool csed_regex_prefilter(const csed_regex_t *re, const char **lit_out,
                                         size_t *len_out, bool *is_prefix_out, bool *icase_out,
                                         bool *has_bol_out, bool *has_eol_out);
+[[nodiscard]] const char *csed_simd_memchr(const char *buf, uint8_t needle, size_t len);
+[[nodiscard]] const char *csed_simd_memrchr(const char *buf, uint8_t needle, size_t len);
+[[nodiscard]] size_t csed_simd_count_nl(const char *buf, size_t len);
+[[nodiscard]] const char *csed_find_lit_cs(const char *hay, size_t hlen, const char *needle,
+                                           size_t nlen);
 [[nodiscard]] const char *csed_find_lit_ci(const char *hay, size_t hlen, const char *needle_lower,
                                            size_t nlen);
+void csed_translit_bytes(unsigned char *dst, const unsigned char *src, size_t len,
+                         const uint8_t *lut);
 [[nodiscard]] bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx,
                                         const char *subject, size_t subject_len, size_t start_off,
                                         csed_match_t *out);

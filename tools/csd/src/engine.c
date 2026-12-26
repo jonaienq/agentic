@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <regex.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -18,6 +19,72 @@
 #elif defined(__x86_64__)
 #include <immintrin.h>
 #endif
+
+AG_INLINE void csd_cpu_pause(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#else
+    (void)0;
+#endif
+}
+
+// Tight buffer reservation avoiding 2x power-of-2 blowup on >= 256 KiB chunks
+// so bounded parallel ring slots stay within a ~4-5 MiB peak RSS footprint.
+static bool csd_buf_reserve_tight(ag_buf_t *b, size_t extra) {
+    size_t need = 0;
+    if (ckd_add(&need, b->len, extra) || ckd_add(&need, need, 1u)) {
+        return false;
+    }
+    if (need <= b->cap) {
+        return true;
+    }
+    size_t ncap = 0;
+    if (need >= 256u * 1024u) {
+        size_t head = b->cap > 0 ? (need / 4u) : 0u;
+        size_t target = 0;
+        if (ckd_add(&target, need, head) || ckd_add(&target, target, 16383u)) {
+            ncap = need;
+        } else {
+            ncap = target & ~(size_t)16383u;
+        }
+        if (ncap < need) {
+            ncap = need;
+        }
+    } else {
+        ncap = b->cap == 0 ? 256u : b->cap;
+        while (ncap < need) {
+            size_t doubled = 0;
+            if (ckd_mul(&doubled, ncap, 2u)) {
+                ncap = need;
+                break;
+            }
+            ncap = doubled;
+        }
+    }
+    char *nd = (char *)realloc(b->data, ncap);
+    if (AG_UNLIKELY(nd == nullptr)) {
+        return false;
+    }
+    b->data = nd;
+    b->cap = ncap;
+    return true;
+}
+
+AG_INLINE bool csd_buf_append_raw(ag_buf_t *b, const char *s, size_t n) {
+    if (n == 0u) {
+        return true;
+    }
+    if (AG_UNLIKELY(b->cap - b->len <= n)) {
+        if (!csd_buf_reserve_tight(b, n)) {
+            return false;
+        }
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    return true;
+}
 
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
 #include <pcre2.h>
@@ -76,13 +143,15 @@ bool csd_parse_flags(const char *flag_str, uint32_t *flags_io, char *bad_flag_ou
     return true;
 }
 
+static const char *csd_simd_memchr(const char *buf, uint8_t needle, size_t len);
+
 bool csd_is_binary(const char *data, size_t len) {
     if (data == nullptr || len == 0) {
         return false;
     }
     constexpr size_t PROBE_LEN = 8192;
     size_t n = len < PROBE_LEN ? len : PROBE_LEN;
-    return ag_simd_memchr(data, '\0', n) != nullptr;
+    return csd_simd_memchr(data, '\0', n) != nullptr;
 }
 
 // ============================================================================
@@ -1414,103 +1483,898 @@ void csd_worker_ctx_destroy(csd_worker_ctx_t *wctx) {
 }
 
 // ============================================================================
-// Fast SIMD Case-Insensitive Literal Search
+// Fast 64B NEON / AVX-512BW / AVX2 / SSE2 Literal & Delimiter Search
 // ============================================================================
+
+#define CSD_TOLOWER_U8(c)                                                                          \
+    ((unsigned char)(((unsigned char)(c) >= 'A' && (unsigned char)(c) <= 'Z')                      \
+                         ? ((unsigned char)(c) | 0x20u)                                            \
+                         : (unsigned char)(c)))
+
+static inline bool lit_mid_eq_cs(const char *cand, const char *needle, size_t nlen) {
+    if (nlen <= 2u) {
+        return true;
+    }
+    if (nlen == 3u) {
+        return cand[1] == needle[1];
+    }
+    return memcmp(cand + 1, needle + 1, nlen - 2u) == 0;
+}
 
 static bool memeq_ci_lower(const char *hay, const char *needle_lower, size_t len) {
     for (size_t i = 0; i < len; ++i) {
-        if (ascii_lower((unsigned char)hay[i]) != (unsigned char)needle_lower[i]) {
+        if (CSD_TOLOWER_U8(hay[i]) != (unsigned char)needle_lower[i]) {
             return false;
         }
     }
     return true;
 }
 
-static const char *find_lit_ci(const char *hay, size_t hlen, const char *needle_lower,
-                               size_t nlen) {
-    if (nlen == 0) {
+static inline bool lit_mid_eq_ci(const char *cand, const char *needle_lower, size_t nlen) {
+    if (nlen <= 2u) {
+        return true;
+    }
+    if (nlen == 3u) {
+        return CSD_TOLOWER_U8(cand[1]) == (unsigned char)needle_lower[1];
+    }
+    return memeq_ci_lower(cand + 1, needle_lower + 1, nlen - 2u);
+}
+
+#if defined(__x86_64__)
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define CSD_X86_STATIC_AVX512 1
+#define CSD_TARGET_AVX512
+#elif defined(__AVX2__)
+#define CSD_X86_STATIC_AVX2 1
+#define CSD_TARGET_AVX2
+#else
+#define CSD_X86_DISPATCH 1
+#define CSD_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+#define CSD_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+
+enum : uint32_t {
+    CSD_X86_INIT = 1u << 0,
+    CSD_X86_AVX2 = 1u << 1,
+    CSD_X86_AVX512BW = 1u << 2,
+};
+
+static _Atomic uint32_t g_csd_x86_caps = 0;
+
+static inline void csd_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                             uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static inline uint64_t csd_xgetbv0(void) {
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return ((uint64_t)edx << 32) | eax;
+}
+
+static uint32_t csd_x86_detect_caps(void) {
+    uint32_t c = atomic_load_explicit(&g_csd_x86_caps, memory_order_relaxed);
+    if (AG_LIKELY(c != 0u)) {
+        return c;
+    }
+    uint32_t caps = CSD_X86_INIT;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    csd_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 7u) {
+        csd_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0u;
+        bool osxsave = (ecx & (1u << 27)) != 0u;
+        bool avx = (ecx & (1u << 28)) != 0u;
+        if (popcnt && osxsave && avx) {
+            uint64_t xcr0 = csd_xgetbv0();
+            bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
+            bool zmm_ok = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            csd_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+            if (ymm_ok && (ebx & (1u << 5)) != 0u) {
+                caps |= CSD_X86_AVX2;
+            }
+            if (zmm_ok && (ebx & (1u << 16)) != 0u && (ebx & (1u << 30)) != 0u) {
+                caps |= CSD_X86_AVX512BW;
+            }
+        }
+    }
+    atomic_store_explicit(&g_csd_x86_caps, caps, memory_order_relaxed);
+    return caps;
+}
+#endif
+
+#if defined(CSD_X86_DISPATCH)
+static const char *csd_memchr_sse2(const char *buf, uint8_t needle, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t i = 0;
+    if (len >= 16u) {
+        __m128i vn = _mm_set1_epi8((char)needle);
+        for (; i + 16u <= len; i += 16u) {
+            uint32_t m = (uint32_t)_mm_movemask_epi8(
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i)), vn));
+            if (m != 0u) {
+                return (const char *)(p + i + (unsigned)__builtin_ctz(m));
+            }
+        }
+    }
+    for (; i < len; ++i) {
+        if (p[i] == needle) {
+            return (const char *)(p + i);
+        }
+    }
+    return nullptr;
+}
+
+[[maybe_unused]] static const char *csd_memrchr_sse2(const char *buf, uint8_t needle, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t i = len;
+    if (i >= 16u) {
+        __m128i vn = _mm_set1_epi8((char)needle);
+        while (i >= 16u) {
+            i -= 16u;
+            uint32_t m = (uint32_t)_mm_movemask_epi8(
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i)), vn));
+            if (m != 0u) {
+                return (const char *)(p + i + (31u - (unsigned)__builtin_clz(m)));
+            }
+        }
+    }
+    while (i > 0u) {
+        --i;
+        if (p[i] == needle) {
+            return (const char *)(p + i);
+        }
+    }
+    return nullptr;
+}
+
+static const char *csd_find_lit_cs_sse2(const char *hay, size_t hlen, const char *needle,
+                                        size_t nlen) {
+    uint8_t first = (uint8_t)needle[0];
+    uint8_t last = (uint8_t)needle[nlen - 1u];
+    size_t last_off = nlen - 1u;
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0;
+
+    if (limit >= 16u) {
+        __m128i vfirst = _mm_set1_epi8((char)first);
+        __m128i vlast = _mm_set1_epi8((char)last);
+        for (; i + 16u <= limit; i += 16u) {
+            __m128i h0 = _mm_loadu_si128((const __m128i *)(const void *)(hay + i));
+            __m128i h1 = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + last_off));
+            uint32_t mask = (uint32_t)_mm_movemask_epi8(
+                _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+            while (AG_UNLIKELY(mask != 0u)) {
+                size_t bit = (size_t)__builtin_ctz(mask);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_cs(cand, needle, nlen)) {
+                    return cand;
+                }
+                mask &= mask - 1u;
+            }
+        }
+    }
+    for (; i < limit; ++i) {
+        if ((uint8_t)hay[i] == first && (uint8_t)hay[i + last_off] == last &&
+            lit_mid_eq_cs(hay + i, needle, nlen)) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+
+static const char *csd_find_lit_ci_sse2(const char *hay, size_t hlen, const char *needle_lower,
+                                        size_t nlen) {
+    uint8_t first_lo = (uint8_t)needle_lower[0];
+    uint8_t last_lo = (uint8_t)needle_lower[nlen - 1u];
+    uint8_t m0 = (first_lo >= 'a' && first_lo <= 'z') ? 0x20u : 0x00u;
+    uint8_t m1 = (last_lo >= 'a' && last_lo <= 'z') ? 0x20u : 0x00u;
+    size_t last_off = nlen - 1u;
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0;
+
+    if (limit >= 16u) {
+        __m128i vfirst = _mm_set1_epi8((char)first_lo);
+        __m128i vlast = _mm_set1_epi8((char)last_lo);
+        __m128i vm0 = _mm_set1_epi8((char)m0);
+        __m128i vm1 = _mm_set1_epi8((char)m1);
+        for (; i + 16u <= limit; i += 16u) {
+            __m128i h0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(const void *)(hay + i)), vm0);
+            __m128i h1 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i *)(const void *)(hay + i + last_off)), vm1);
+            uint32_t mask = (uint32_t)_mm_movemask_epi8(
+                _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+            while (AG_UNLIKELY(mask != 0u)) {
+                size_t bit = (size_t)__builtin_ctz(mask);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                    return cand;
+                }
+                mask &= mask - 1u;
+            }
+        }
+    }
+    for (; i < limit; ++i) {
+        if (((uint8_t)hay[i] | m0) == first_lo && ((uint8_t)hay[i + last_off] | m1) == last_lo &&
+            lit_mid_eq_ci(hay + i, needle_lower, nlen)) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+#endif // CSD_X86_DISPATCH
+
+#if defined(CSD_X86_DISPATCH) || defined(CSD_X86_STATIC_AVX2)
+CSD_TARGET_AVX2 static const char *csd_memchr_avx2(const char *buf, uint8_t needle, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t i = 0;
+    if (len >= 32u) {
+        __m256i vn = _mm256_set1_epi8((char)needle);
+        for (; i + 32u <= len; i += 32u) {
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(p + i)), vn));
+            if (m != 0u) {
+                return (const char *)(p + i + (unsigned)__builtin_ctz(m));
+            }
+        }
+    }
+    if (i + 16u <= len) {
+        __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i)), vn));
+        if (m != 0u) {
+            return (const char *)(p + i + (unsigned)__builtin_ctz(m));
+        }
+        i += 16u;
+    }
+    for (; i < len; ++i) {
+        if (p[i] == needle) {
+            return (const char *)(p + i);
+        }
+    }
+    return nullptr;
+}
+
+[[maybe_unused]] CSD_TARGET_AVX2 static const char *csd_memrchr_avx2(const char *buf,
+                                                                     uint8_t needle, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t i = len;
+    if (i >= 32u) {
+        __m256i vn = _mm256_set1_epi8((char)needle);
+        while (i >= 32u) {
+            i -= 32u;
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(p + i)), vn));
+            if (m != 0u) {
+                return (const char *)(p + i + (31u - (unsigned)__builtin_clz(m)));
+            }
+        }
+    }
+    if (i >= 16u) {
+        i -= 16u;
+        __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i)), vn));
+        if (m != 0u) {
+            return (const char *)(p + i + (31u - (unsigned)__builtin_clz(m)));
+        }
+    }
+    while (i > 0u) {
+        --i;
+        if (p[i] == needle) {
+            return (const char *)(p + i);
+        }
+    }
+    return nullptr;
+}
+
+CSD_TARGET_AVX2 static const char *csd_find_lit_cs_avx2(const char *hay, size_t hlen,
+                                                        const char *needle, size_t nlen) {
+    uint8_t first = (uint8_t)needle[0];
+    uint8_t last = (uint8_t)needle[nlen - 1u];
+    size_t last_off = nlen - 1u;
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0;
+
+    if (limit >= 32u) {
+        __m256i vfirst = _mm256_set1_epi8((char)first);
+        __m256i vlast = _mm256_set1_epi8((char)last);
+        for (; i + 32u <= limit; i += 32u) {
+            __m256i h0 = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i));
+            __m256i h1 = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + last_off));
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+                _mm256_and_si256(_mm256_cmpeq_epi8(h0, vfirst), _mm256_cmpeq_epi8(h1, vlast)));
+            while (AG_UNLIKELY(mask != 0u)) {
+                size_t bit = (size_t)__builtin_ctz(mask);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_cs(cand, needle, nlen)) {
+                    return cand;
+                }
+                mask &= mask - 1u;
+            }
+        }
+    }
+    if (i + 16u <= limit) {
+        __m128i vfirst = _mm_set1_epi8((char)first);
+        __m128i vlast = _mm_set1_epi8((char)last);
+        __m128i h0 = _mm_loadu_si128((const __m128i *)(const void *)(hay + i));
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + last_off));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+        while (AG_UNLIKELY(mask != 0u)) {
+            size_t bit = (size_t)__builtin_ctz(mask);
+            const char *cand = hay + i + bit;
+            if (lit_mid_eq_cs(cand, needle, nlen)) {
+                return cand;
+            }
+            mask &= mask - 1u;
+        }
+        i += 16u;
+    }
+    for (; i < limit; ++i) {
+        if ((uint8_t)hay[i] == first && (uint8_t)hay[i + last_off] == last &&
+            lit_mid_eq_cs(hay + i, needle, nlen)) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+
+CSD_TARGET_AVX2 static const char *csd_find_lit_ci_avx2(const char *hay, size_t hlen,
+                                                        const char *needle_lower, size_t nlen) {
+    uint8_t first_lo = (uint8_t)needle_lower[0];
+    uint8_t last_lo = (uint8_t)needle_lower[nlen - 1u];
+    uint8_t m0 = (first_lo >= 'a' && first_lo <= 'z') ? 0x20u : 0x00u;
+    uint8_t m1 = (last_lo >= 'a' && last_lo <= 'z') ? 0x20u : 0x00u;
+    size_t last_off = nlen - 1u;
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0;
+
+    if (limit >= 32u) {
+        __m256i vfirst = _mm256_set1_epi8((char)first_lo);
+        __m256i vlast = _mm256_set1_epi8((char)last_lo);
+        __m256i vm0 = _mm256_set1_epi8((char)m0);
+        __m256i vm1 = _mm256_set1_epi8((char)m1);
+        for (; i + 32u <= limit; i += 32u) {
+            __m256i h0 =
+                _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(const void *)(hay + i)), vm0);
+            __m256i h1 = _mm256_or_si256(
+                _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + last_off)), vm1);
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+                _mm256_and_si256(_mm256_cmpeq_epi8(h0, vfirst), _mm256_cmpeq_epi8(h1, vlast)));
+            while (AG_UNLIKELY(mask != 0u)) {
+                size_t bit = (size_t)__builtin_ctz(mask);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                    return cand;
+                }
+                mask &= mask - 1u;
+            }
+        }
+    }
+    if (i + 16u <= limit) {
+        __m128i vfirst = _mm_set1_epi8((char)first_lo);
+        __m128i vlast = _mm_set1_epi8((char)last_lo);
+        __m128i vm0 = _mm_set1_epi8((char)m0);
+        __m128i vm1 = _mm_set1_epi8((char)m1);
+        __m128i h0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(const void *)(hay + i)), vm0);
+        __m128i h1 = _mm_or_si128(
+            _mm_loadu_si128((const __m128i *)(const void *)(hay + i + last_off)), vm1);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+        while (AG_UNLIKELY(mask != 0u)) {
+            size_t bit = (size_t)__builtin_ctz(mask);
+            const char *cand = hay + i + bit;
+            if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                return cand;
+            }
+            mask &= mask - 1u;
+        }
+        i += 16u;
+    }
+    for (; i < limit; ++i) {
+        if (((uint8_t)hay[i] | m0) == first_lo && ((uint8_t)hay[i + last_off] | m1) == last_lo &&
+            lit_mid_eq_ci(hay + i, needle_lower, nlen)) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+#endif // CSD_X86_DISPATCH || CSD_X86_STATIC_AVX2
+
+#if defined(CSD_X86_DISPATCH) || defined(CSD_X86_STATIC_AVX512)
+CSD_TARGET_AVX512 static const char *csd_memchr_avx512(const char *buf, uint8_t needle,
+                                                       size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t i = 0;
+    if (len >= 64u) {
+        __m512i vn = _mm512_set1_epi8((char)needle);
+        for (; i + 64u <= len; i += 64u) {
+            uint64_t m =
+                (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(p + i)), vn);
+            if (m != 0u) {
+                return (const char *)(p + i + (unsigned)__builtin_ctzll(m));
+            }
+        }
+    }
+    if (i + 32u <= len) {
+        __m256i vn = _mm256_set1_epi8((char)needle);
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(p + i)), vn));
+        if (m != 0u) {
+            return (const char *)(p + i + (unsigned)__builtin_ctz(m));
+        }
+        i += 32u;
+    }
+    if (i + 16u <= len) {
+        __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i)), vn));
+        if (m != 0u) {
+            return (const char *)(p + i + (unsigned)__builtin_ctz(m));
+        }
+        i += 16u;
+    }
+    for (; i < len; ++i) {
+        if (p[i] == needle) {
+            return (const char *)(p + i);
+        }
+    }
+    return nullptr;
+}
+
+[[maybe_unused]] CSD_TARGET_AVX512 static const char *csd_memrchr_avx512(const char *buf,
+                                                                         uint8_t needle,
+                                                                         size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t i = len;
+    if (i >= 64u) {
+        __m512i vn = _mm512_set1_epi8((char)needle);
+        while (i >= 64u) {
+            i -= 64u;
+            uint64_t m =
+                (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(p + i)), vn);
+            if (m != 0u) {
+                return (const char *)(p + i + (63u - (unsigned)__builtin_clzll(m)));
+            }
+        }
+    }
+    if (i >= 32u) {
+        i -= 32u;
+        __m256i vn = _mm256_set1_epi8((char)needle);
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(p + i)), vn));
+        if (m != 0u) {
+            return (const char *)(p + i + (31u - (unsigned)__builtin_clz(m)));
+        }
+    }
+    if (i >= 16u) {
+        i -= 16u;
+        __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i)), vn));
+        if (m != 0u) {
+            return (const char *)(p + i + (31u - (unsigned)__builtin_clz(m)));
+        }
+    }
+    while (i > 0u) {
+        --i;
+        if (p[i] == needle) {
+            return (const char *)(p + i);
+        }
+    }
+    return nullptr;
+}
+
+CSD_TARGET_AVX512 static const char *csd_find_lit_cs_avx512(const char *hay, size_t hlen,
+                                                            const char *needle, size_t nlen) {
+    uint8_t first = (uint8_t)needle[0];
+    uint8_t last = (uint8_t)needle[nlen - 1u];
+    size_t last_off = nlen - 1u;
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0;
+
+    if (limit >= 64u) {
+        __m512i vfirst = _mm512_set1_epi8((char)first);
+        __m512i vlast = _mm512_set1_epi8((char)last);
+        for (; i + 64u <= limit; i += 64u) {
+            __m512i h0 = _mm512_loadu_si512((const void *)(hay + i));
+            __m512i h1 = _mm512_loadu_si512((const void *)(hay + i + last_off));
+            uint64_t mask = (uint64_t)(_mm512_cmpeq_epi8_mask(h0, vfirst) &
+                                       _mm512_cmpeq_epi8_mask(h1, vlast));
+            while (AG_UNLIKELY(mask != 0u)) {
+                size_t bit = (size_t)__builtin_ctzll(mask);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_cs(cand, needle, nlen)) {
+                    return cand;
+                }
+                mask &= mask - 1ULL;
+            }
+        }
+    }
+    if (i + 32u <= limit) {
+        __m256i vfirst = _mm256_set1_epi8((char)first);
+        __m256i vlast = _mm256_set1_epi8((char)last);
+        __m256i h0 = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i));
+        __m256i h1 = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + last_off));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+            _mm256_and_si256(_mm256_cmpeq_epi8(h0, vfirst), _mm256_cmpeq_epi8(h1, vlast)));
+        while (AG_UNLIKELY(mask != 0u)) {
+            size_t bit = (size_t)__builtin_ctz(mask);
+            const char *cand = hay + i + bit;
+            if (lit_mid_eq_cs(cand, needle, nlen)) {
+                return cand;
+            }
+            mask &= mask - 1u;
+        }
+        i += 32u;
+    }
+    if (i + 16u <= limit) {
+        __m128i vfirst = _mm_set1_epi8((char)first);
+        __m128i vlast = _mm_set1_epi8((char)last);
+        __m128i h0 = _mm_loadu_si128((const __m128i *)(const void *)(hay + i));
+        __m128i h1 = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + last_off));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+        while (AG_UNLIKELY(mask != 0u)) {
+            size_t bit = (size_t)__builtin_ctz(mask);
+            const char *cand = hay + i + bit;
+            if (lit_mid_eq_cs(cand, needle, nlen)) {
+                return cand;
+            }
+            mask &= mask - 1u;
+        }
+        i += 16u;
+    }
+    for (; i < limit; ++i) {
+        if ((uint8_t)hay[i] == first && (uint8_t)hay[i + last_off] == last &&
+            lit_mid_eq_cs(hay + i, needle, nlen)) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+
+CSD_TARGET_AVX512 static const char *csd_find_lit_ci_avx512(const char *hay, size_t hlen,
+                                                            const char *needle_lower, size_t nlen) {
+    uint8_t first_lo = (uint8_t)needle_lower[0];
+    uint8_t last_lo = (uint8_t)needle_lower[nlen - 1u];
+    uint8_t m0 = (first_lo >= 'a' && first_lo <= 'z') ? 0x20u : 0x00u;
+    uint8_t m1 = (last_lo >= 'a' && last_lo <= 'z') ? 0x20u : 0x00u;
+    size_t last_off = nlen - 1u;
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0;
+
+    if (limit >= 64u) {
+        __m512i vfirst = _mm512_set1_epi8((char)first_lo);
+        __m512i vlast = _mm512_set1_epi8((char)last_lo);
+        __m512i vm0 = _mm512_set1_epi8((char)m0);
+        __m512i vm1 = _mm512_set1_epi8((char)m1);
+        for (; i + 64u <= limit; i += 64u) {
+            __m512i h0 = _mm512_or_si512(_mm512_loadu_si512((const void *)(hay + i)), vm0);
+            __m512i h1 =
+                _mm512_or_si512(_mm512_loadu_si512((const void *)(hay + i + last_off)), vm1);
+            uint64_t mask = (uint64_t)(_mm512_cmpeq_epi8_mask(h0, vfirst) &
+                                       _mm512_cmpeq_epi8_mask(h1, vlast));
+            while (AG_UNLIKELY(mask != 0u)) {
+                size_t bit = (size_t)__builtin_ctzll(mask);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                    return cand;
+                }
+                mask &= mask - 1ULL;
+            }
+        }
+    }
+    if (i + 32u <= limit) {
+        __m256i vfirst = _mm256_set1_epi8((char)first_lo);
+        __m256i vlast = _mm256_set1_epi8((char)last_lo);
+        __m256i vm0 = _mm256_set1_epi8((char)m0);
+        __m256i vm1 = _mm256_set1_epi8((char)m1);
+        __m256i h0 =
+            _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(const void *)(hay + i)), vm0);
+        __m256i h1 = _mm256_or_si256(
+            _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + last_off)), vm1);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+            _mm256_and_si256(_mm256_cmpeq_epi8(h0, vfirst), _mm256_cmpeq_epi8(h1, vlast)));
+        while (AG_UNLIKELY(mask != 0u)) {
+            size_t bit = (size_t)__builtin_ctz(mask);
+            const char *cand = hay + i + bit;
+            if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                return cand;
+            }
+            mask &= mask - 1u;
+        }
+        i += 32u;
+    }
+    if (i + 16u <= limit) {
+        __m128i vfirst = _mm_set1_epi8((char)first_lo);
+        __m128i vlast = _mm_set1_epi8((char)last_lo);
+        __m128i vm0 = _mm_set1_epi8((char)m0);
+        __m128i vm1 = _mm_set1_epi8((char)m1);
+        __m128i h0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(const void *)(hay + i)), vm0);
+        __m128i h1 = _mm_or_si128(
+            _mm_loadu_si128((const __m128i *)(const void *)(hay + i + last_off)), vm1);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
+        while (AG_UNLIKELY(mask != 0u)) {
+            size_t bit = (size_t)__builtin_ctz(mask);
+            const char *cand = hay + i + bit;
+            if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                return cand;
+            }
+            mask &= mask - 1u;
+        }
+        i += 16u;
+    }
+    for (; i < limit; ++i) {
+        if (((uint8_t)hay[i] | m0) == first_lo && ((uint8_t)hay[i + last_off] | m1) == last_lo &&
+            lit_mid_eq_ci(hay + i, needle_lower, nlen)) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+#endif // CSD_X86_DISPATCH || CSD_X86_STATIC_AVX512
+
+#endif // __x86_64__
+
+static const char *csd_simd_memchr(const char *buf, uint8_t needle, size_t len) {
+    if (len == 0u) {
+        return nullptr;
+    }
+#if defined(__x86_64__)
+#if defined(CSD_X86_STATIC_AVX512)
+    return csd_memchr_avx512(buf, needle, len);
+#elif defined(CSD_X86_STATIC_AVX2)
+    return csd_memchr_avx2(buf, needle, len);
+#else
+    uint32_t caps = csd_x86_detect_caps();
+    if (len >= 64u && (caps & CSD_X86_AVX512BW) != 0u) {
+        return csd_memchr_avx512(buf, needle, len);
+    }
+    if ((caps & CSD_X86_AVX2) != 0u) {
+        return csd_memchr_avx2(buf, needle, len);
+    }
+    return csd_memchr_sse2(buf, needle, len);
+#endif
+#else
+    return ag_simd_memchr(buf, needle, len);
+#endif
+}
+
+[[maybe_unused]] static const char *csd_simd_memrchr(const char *buf, uint8_t needle, size_t len) {
+    if (len == 0u) {
+        return nullptr;
+    }
+#if defined(__x86_64__)
+#if defined(CSD_X86_STATIC_AVX512)
+    return csd_memrchr_avx512(buf, needle, len);
+#elif defined(CSD_X86_STATIC_AVX2)
+    return csd_memrchr_avx2(buf, needle, len);
+#else
+    uint32_t caps = csd_x86_detect_caps();
+    if (len >= 64u && (caps & CSD_X86_AVX512BW) != 0u) {
+        return csd_memrchr_avx512(buf, needle, len);
+    }
+    if ((caps & CSD_X86_AVX2) != 0u) {
+        return csd_memrchr_avx2(buf, needle, len);
+    }
+    return csd_memrchr_sse2(buf, needle, len);
+#endif
+#else
+    size_t i = len;
+    while (i > 0u) {
+        --i;
+        if ((uint8_t)buf[i] == needle) {
+            return buf + i;
+        }
+    }
+    return nullptr;
+#endif
+}
+
+static const char *csd_find_lit_cs(const char *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (nlen == 0u) {
         return hay;
     }
     if (nlen > hlen) {
         return nullptr;
     }
+    if (nlen == 1u) {
+        return csd_simd_memchr(hay, (uint8_t)needle[0], hlen);
+    }
+#if defined(__x86_64__)
+#if defined(CSD_X86_STATIC_AVX512)
+    return csd_find_lit_cs_avx512(hay, hlen, needle, nlen);
+#elif defined(CSD_X86_STATIC_AVX2)
+    return csd_find_lit_cs_avx2(hay, hlen, needle, nlen);
+#else
+    uint32_t caps = csd_x86_detect_caps();
+    if (hlen >= 64u && (caps & CSD_X86_AVX512BW) != 0u) {
+        return csd_find_lit_cs_avx512(hay, hlen, needle, nlen);
+    }
+    if ((caps & CSD_X86_AVX2) != 0u) {
+        return csd_find_lit_cs_avx2(hay, hlen, needle, nlen);
+    }
+    return csd_find_lit_cs_sse2(hay, hlen, needle, nlen);
+#endif
+#else
+    uint8_t first = (uint8_t)needle[0];
+    uint8_t last = (uint8_t)needle[nlen - 1u];
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0u;
 
-    uint8_t first_lo = (uint8_t)needle_lower[0];
-    uint8_t last_lo = (uint8_t)needle_lower[nlen - 1];
-    bool first_alpha = (first_lo >= 'a' && first_lo <= 'z');
-    bool last_alpha = (last_lo >= 'a' && last_lo <= 'z');
-    size_t limit = hlen - nlen + 1;
-    size_t i = 0;
+#if defined(__aarch64__) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&         \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint8x16_t vfirst = vdupq_n_u8(first);
+    uint8x16_t vlast = vdupq_n_u8(last);
+    size_t last_off = nlen - 1u;
 
-#if defined(__aarch64__)
-    uint8x16_t vfirst = vdupq_n_u8(first_lo);
-    uint8x16_t vlast = vdupq_n_u8(last_lo);
-    uint8x16_t vmask20 = vdupq_n_u8(0x20u);
-    static const uint8_t k_bits[16] = {1, 2, 4, 8, 16, 32, 64, 128,
-                                       1, 2, 4, 8, 16, 32, 64, 128};
-    uint8x16_t vbits = vld1q_u8(k_bits);
-    while (i + 16 <= limit) {
+    while (i + 64u <= limit) {
+        const uint8_t *p0 = (const uint8_t *)(hay + i);
+        const uint8_t *p1 = p0 + last_off;
+        uint8x16_t eq0 = vandq_u8(vceqq_u8(vld1q_u8(p0), vfirst), vceqq_u8(vld1q_u8(p1), vlast));
+        uint8x16_t eq1 =
+            vandq_u8(vceqq_u8(vld1q_u8(p0 + 16), vfirst), vceqq_u8(vld1q_u8(p1 + 16), vlast));
+        uint8x16_t eq2 =
+            vandq_u8(vceqq_u8(vld1q_u8(p0 + 32), vfirst), vceqq_u8(vld1q_u8(p1 + 32), vlast));
+        uint8x16_t eq3 =
+            vandq_u8(vceqq_u8(vld1q_u8(p0 + 48), vfirst), vceqq_u8(vld1q_u8(p1 + 48), vlast));
+        uint8x16_t any = vorrq_u8(vorrq_u8(eq0, eq1), vorrq_u8(eq2, eq3));
+        if (AG_UNLIKELY(vmaxvq_u8(any) != 0u)) {
+            uint8x16_t eqs[4] = {eq0, eq1, eq2, eq3};
+            for (size_t k = 0; k < 4u; ++k) {
+                uint64_t m = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eqs[k]), 4)), 0);
+                while (m != 0u) {
+                    size_t bit = (size_t)((unsigned)__builtin_ctzll(m) >> 2);
+                    const char *cand = hay + i + k * 16u + bit;
+                    if (lit_mid_eq_cs(cand, needle, nlen)) {
+                        return cand;
+                    }
+                    m &= ~(0xFULL << (bit << 2));
+                }
+            }
+        }
+        i += 64u;
+    }
+
+    while (i + 16u <= limit) {
         uint8x16_t h0 = vld1q_u8((const uint8_t *)(hay + i));
-        uint8x16_t h1 = vld1q_u8((const uint8_t *)(hay + i + nlen - 1));
-        if (first_alpha) {
-            h0 = vorrq_u8(h0, vmask20);
-        }
-        if (last_alpha) {
-            h1 = vorrq_u8(h1, vmask20);
-        }
+        uint8x16_t h1 = vld1q_u8((const uint8_t *)(hay + i + last_off));
         uint8x16_t eq = vandq_u8(vceqq_u8(h0, vfirst), vceqq_u8(h1, vlast));
-        if (vmaxvq_u8(eq) != 0) {
-            uint8x16_t masked = vandq_u8(eq, vbits);
-            uint8x16_t p1 = vpaddq_u8(masked, masked);
-            uint8x16_t p2 = vpaddq_u8(p1, p1);
-            uint8x16_t p3 = vpaddq_u8(p2, p2);
-            uint16_t mask = vgetq_lane_u16(vreinterpretq_u16_u8(p3), 0);
-            while (mask != 0) {
-                int bit = __builtin_ctz(mask);
-                const char *cand = hay + i + (size_t)bit;
-                if (memeq_ci_lower(cand, needle_lower, nlen)) {
+        if (AG_UNLIKELY(vmaxvq_u8(eq) != 0u)) {
+            uint64_t m =
+                vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+            while (m != 0u) {
+                size_t bit = (size_t)((unsigned)__builtin_ctzll(m) >> 2);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_cs(cand, needle, nlen)) {
                     return cand;
                 }
-                mask &= (uint16_t)(mask - 1);
+                m &= ~(0xFULL << (bit << 2));
             }
         }
-        i += 16;
+        i += 16u;
     }
-#elif defined(__x86_64__) && defined(__SSE2__)
-    __m128i vfirst = _mm_set1_epi8((char)first_lo);
-    __m128i vlast = _mm_set1_epi8((char)last_lo);
-    __m128i vmask20 = _mm_set1_epi8(0x20);
-    while (i + 16 <= limit) {
-        __m128i h0 = _mm_loadu_si128((const __m128i *)(hay + i));
-        __m128i h1 = _mm_loadu_si128((const __m128i *)(hay + i + nlen - 1));
-        if (first_alpha) {
-            h0 = _mm_or_si128(h0, vmask20);
+#endif
+
+    while (i < limit) {
+        const char *p = (const char *)memchr(hay + i, first, limit - i);
+        if (p == nullptr) {
+            return nullptr;
         }
-        if (last_alpha) {
-            h1 = _mm_or_si128(h1, vmask20);
+        if ((uint8_t)p[nlen - 1u] == last && lit_mid_eq_cs(p, needle, nlen)) {
+            return p;
         }
-        int mask = _mm_movemask_epi8(
-            _mm_and_si128(_mm_cmpeq_epi8(h0, vfirst), _mm_cmpeq_epi8(h1, vlast)));
-        while (mask != 0) {
-            int bit = __builtin_ctz((unsigned)mask);
-            const char *cand = hay + i + (size_t)bit;
-            if (memeq_ci_lower(cand, needle_lower, nlen)) {
-                return cand;
+        i = (size_t)(p - hay) + 1u;
+    }
+    return nullptr;
+#endif
+}
+
+static const char *find_lit_ci(const char *hay, size_t hlen, const char *needle_lower,
+                               size_t nlen) {
+    if (nlen == 0u) {
+        return hay;
+    }
+    if (nlen > hlen) {
+        return nullptr;
+    }
+#if defined(__x86_64__)
+#if defined(CSD_X86_STATIC_AVX512)
+    return csd_find_lit_ci_avx512(hay, hlen, needle_lower, nlen);
+#elif defined(CSD_X86_STATIC_AVX2)
+    return csd_find_lit_ci_avx2(hay, hlen, needle_lower, nlen);
+#else
+    uint32_t caps = csd_x86_detect_caps();
+    if (hlen >= 64u && (caps & CSD_X86_AVX512BW) != 0u) {
+        return csd_find_lit_ci_avx512(hay, hlen, needle_lower, nlen);
+    }
+    if ((caps & CSD_X86_AVX2) != 0u) {
+        return csd_find_lit_ci_avx2(hay, hlen, needle_lower, nlen);
+    }
+    return csd_find_lit_ci_sse2(hay, hlen, needle_lower, nlen);
+#endif
+#else
+    uint8_t first_lo = (uint8_t)needle_lower[0];
+    uint8_t last_lo = (uint8_t)needle_lower[nlen - 1u];
+    bool first_alpha = (first_lo >= 'a' && first_lo <= 'z');
+    bool last_alpha = (last_lo >= 'a' && last_lo <= 'z');
+    size_t limit = hlen - nlen + 1u;
+    size_t i = 0u;
+
+#if defined(__aarch64__) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&         \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    uint8x16_t vfirst = vdupq_n_u8(first_lo);
+    uint8x16_t vlast = vdupq_n_u8(last_lo);
+    uint8x16_t vmask0 = vdupq_n_u8(first_alpha ? 0x20u : 0x00u);
+    uint8x16_t vmask1 = vdupq_n_u8(last_alpha ? 0x20u : 0x00u);
+    size_t last_off = nlen - 1u;
+
+    while (i + 64u <= limit) {
+        const uint8_t *p0 = (const uint8_t *)(hay + i);
+        const uint8_t *p1 = p0 + last_off;
+        uint8x16_t eq0 = vandq_u8(vceqq_u8(vorrq_u8(vld1q_u8(p0), vmask0), vfirst),
+                                  vceqq_u8(vorrq_u8(vld1q_u8(p1), vmask1), vlast));
+        uint8x16_t eq1 = vandq_u8(vceqq_u8(vorrq_u8(vld1q_u8(p0 + 16), vmask0), vfirst),
+                                  vceqq_u8(vorrq_u8(vld1q_u8(p1 + 16), vmask1), vlast));
+        uint8x16_t eq2 = vandq_u8(vceqq_u8(vorrq_u8(vld1q_u8(p0 + 32), vmask0), vfirst),
+                                  vceqq_u8(vorrq_u8(vld1q_u8(p1 + 32), vmask1), vlast));
+        uint8x16_t eq3 = vandq_u8(vceqq_u8(vorrq_u8(vld1q_u8(p0 + 48), vmask0), vfirst),
+                                  vceqq_u8(vorrq_u8(vld1q_u8(p1 + 48), vmask1), vlast));
+        uint8x16_t any = vorrq_u8(vorrq_u8(eq0, eq1), vorrq_u8(eq2, eq3));
+        if (AG_UNLIKELY(vmaxvq_u8(any) != 0u)) {
+            uint8x16_t eqs[4] = {eq0, eq1, eq2, eq3};
+            for (size_t k = 0; k < 4u; ++k) {
+                uint64_t m = vget_lane_u64(
+                    vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eqs[k]), 4)), 0);
+                while (m != 0u) {
+                    size_t bit = (size_t)((unsigned)__builtin_ctzll(m) >> 2);
+                    const char *cand = hay + i + k * 16u + bit;
+                    if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                        return cand;
+                    }
+                    m &= ~(0xFULL << (bit << 2));
+                }
             }
-            mask &= mask - 1;
         }
-        i += 16;
+        i += 64u;
+    }
+
+    while (i + 16u <= limit) {
+        uint8x16_t h0 = vorrq_u8(vld1q_u8((const uint8_t *)(hay + i)), vmask0);
+        uint8x16_t h1 = vorrq_u8(vld1q_u8((const uint8_t *)(hay + i + last_off)), vmask1);
+        uint8x16_t eq = vandq_u8(vceqq_u8(h0, vfirst), vceqq_u8(h1, vlast));
+        if (AG_UNLIKELY(vmaxvq_u8(eq) != 0u)) {
+            uint64_t m =
+                vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+            while (m != 0u) {
+                size_t bit = (size_t)((unsigned)__builtin_ctzll(m) >> 2);
+                const char *cand = hay + i + bit;
+                if (lit_mid_eq_ci(cand, needle_lower, nlen)) {
+                    return cand;
+                }
+                m &= ~(0xFULL << (bit << 2));
+            }
+        }
+        i += 16u;
     }
 #endif
 
     for (; i < limit; ++i) {
         if (ascii_lower((unsigned char)hay[i]) == first_lo &&
-            ascii_lower((unsigned char)hay[i + nlen - 1]) == last_lo &&
-            memeq_ci_lower(hay + i, needle_lower, nlen)) {
+            ascii_lower((unsigned char)hay[i + nlen - 1u]) == last_lo &&
+            lit_mid_eq_ci(hay + i, needle_lower, nlen)) {
             return hay + i;
         }
     }
     return nullptr;
+#endif
 }
 
 static bool has_word_boundaries(const char *hay, size_t hlen, size_t moff, size_t nlen) {
@@ -1538,19 +2402,16 @@ AG_INLINE const char *prefilter_find(const csd_engine_t *eng, const char *hay, s
     if (eng->prefilter_ci) {
         return find_lit_ci(hay, hlen, eng->prefilter_lower, eng->prefilter_len);
     }
-    return ag_simd_find_lit(hay, hlen, eng->prefilter, eng->prefilter_len);
+    return csd_find_lit_cs(hay, hlen, eng->prefilter, eng->prefilter_len);
 }
 
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
 AG_INLINE size_t find_prev_nl(const char *data, size_t floor_off, size_t pos) {
-    size_t i = pos;
-    while (i > floor_off) {
-        i--;
-        if (data[i] == '\n') {
-            return i + 1;
-        }
+    if (pos <= floor_off) {
+        return floor_off;
     }
-    return floor_off;
+    const char *p = csd_simd_memrchr(data + floor_off, '\n', pos - floor_off);
+    return p != nullptr ? (size_t)(p - data) + 1u : floor_off;
 }
 #endif
 
@@ -1596,7 +2457,7 @@ static bool replace_literal(const csd_engine_t *eng, const char *input, size_t i
             break;
         }
         hit = ci ? find_lit_ci(input + scan_pos, input_len - scan_pos, eng->lit_find_lower, nlen)
-                 : ag_simd_find_lit(input + scan_pos, input_len - scan_pos, needle, nlen);
+                 : csd_find_lit_cs(input + scan_pos, input_len - scan_pos, needle, nlen);
         if (hit == nullptr) {
             break;
         }
@@ -1613,73 +2474,135 @@ static bool replace_literal(const csd_engine_t *eng, const char *input, size_t i
     }
 
     out->len = 0;
-    size_t est = input_len + (rlen > nlen ? (rlen - nlen) * 8 : 0);
-    if (!ag_buf_reserve(out, est)) {
+    size_t est = input_len + (rlen > nlen ? 8192u : 16u);
+    if (!csd_buf_reserve_tight(out, est)) {
         return false;
     }
 
     size_t copy_from = 0;
     size_t count = 0;
-    while (hit != nullptr) {
-        size_t moff = (size_t)(hit - input);
-        if (moff > copy_from) {
-            if (!ag_buf_append(out, input + copy_from, moff - copy_from)) {
+    if (!ci && !word) {
+        while (hit != nullptr) {
+            size_t moff = (size_t)(hit - input);
+            if (!csd_buf_append_raw(out, input + copy_from, moff - copy_from)) {
                 return false;
             }
-        }
-        if (rlen > 0) {
-            if (!ag_buf_append(out, repl, rlen)) {
+            if (!csd_buf_append_raw(out, repl, rlen)) {
                 return false;
             }
-        }
-        count++;
-        copy_from = moff + nlen;
-        if (max_r > 0 && count >= max_r) {
-            break;
-        }
-        scan_pos = copy_from;
-        hit = nullptr;
-        while (scan_pos + nlen <= input_len) {
-            const char *cand =
-                ci ? find_lit_ci(input + scan_pos, input_len - scan_pos, eng->lit_find_lower, nlen)
-                   : ag_simd_find_lit(input + scan_pos, input_len - scan_pos, needle, nlen);
-            if (cand == nullptr) {
+            count++;
+            copy_from = moff + nlen;
+            if (max_r > 0 && count >= max_r) {
                 break;
             }
-            size_t coff = (size_t)(cand - input);
-            if (!word || has_word_boundaries(input, input_len, coff, nlen)) {
-                hit = cand;
+            hit = (copy_from + nlen <= input_len)
+                      ? csd_find_lit_cs(input + copy_from, input_len - copy_from, needle, nlen)
+                      : nullptr;
+        }
+    } else {
+        while (hit != nullptr) {
+            size_t moff = (size_t)(hit - input);
+            if (!csd_buf_append_raw(out, input + copy_from, moff - copy_from)) {
+                return false;
+            }
+            if (!csd_buf_append_raw(out, repl, rlen)) {
+                return false;
+            }
+            count++;
+            copy_from = moff + nlen;
+            if (max_r > 0 && count >= max_r) {
                 break;
             }
-            scan_pos = coff + 1;
+            scan_pos = copy_from;
+            hit = nullptr;
+            while (scan_pos + nlen <= input_len) {
+                const char *cand =
+                    ci ? find_lit_ci(input + scan_pos, input_len - scan_pos, eng->lit_find_lower,
+                                     nlen)
+                       : csd_find_lit_cs(input + scan_pos, input_len - scan_pos, needle, nlen);
+                if (cand == nullptr) {
+                    break;
+                }
+                size_t coff = (size_t)(cand - input);
+                if (!word || has_word_boundaries(input, input_len, coff, nlen)) {
+                    hit = cand;
+                    break;
+                }
+                scan_pos = coff + 1;
+            }
         }
     }
 
     if (copy_from < input_len) {
-        if (!ag_buf_append(out, input + copy_from, input_len - copy_from)) {
+        if (!csd_buf_append_raw(out, input + copy_from, input_len - copy_from)) {
             return false;
         }
     }
     if (out->data == nullptr) {
-        if (!ag_buf_reserve(out, 1)) {
+        if (!csd_buf_reserve_tight(out, 1u)) {
             return false;
         }
-        out->data[0] = '\0';
     }
+    out->data[out->len] = '\0';
     *out_replacements = count;
     return true;
 }
 
+static size_t replace_literal_inplace_cs(const csd_engine_t *eng, char *buf, size_t len) {
+    const char *needle = eng->lit_find;
+    size_t nlen = eng->lit_find_len;
+    const char *repl = eng->repl_lit_buf;
+    size_t pos = 0u;
+    size_t count = 0u;
+    while (pos + nlen <= len) {
+        const char *hit = csd_find_lit_cs(buf + pos, len - pos, needle, nlen);
+        if (hit == nullptr) {
+            break;
+        }
+        size_t moff = (size_t)(hit - buf);
+        memcpy(buf + moff, repl, nlen);
+        count++;
+        pos = moff + nlen;
+    }
+    return count;
+}
+
+static size_t count_literal_matches(const csd_engine_t *eng, const char *input, size_t input_len) {
+    const char *needle = eng->lit_find;
+    size_t nlen = eng->lit_find_len;
+    bool ci = (eng->flags & CSD_FLAG_ICASE) != 0;
+    bool word = (eng->mode == CSD_MODE_LITERAL_WORD);
+    size_t pos = 0u;
+    size_t count = 0u;
+    while (pos + nlen <= input_len) {
+        const char *hit =
+            ci ? find_lit_ci(input + pos, input_len - pos, eng->lit_find_lower, nlen)
+               : csd_find_lit_cs(input + pos, input_len - pos, needle, nlen);
+        if (hit == nullptr) {
+            break;
+        }
+        size_t moff = (size_t)(hit - input);
+        if (!word || has_word_boundaries(input, input_len, moff, nlen)) {
+            count++;
+            pos = moff + nlen;
+        } else {
+            pos = moff + 1u;
+        }
+    }
+    return count;
+}
+
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
-static bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
-                              const PCRE2_SIZE *ovector, int rc, ag_buf_t *out) {
+AG_INLINE bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
+                                 const PCRE2_SIZE *ovector, int rc, ag_buf_t *out) {
     if (eng->repl_is_plain) {
-        return eng->repl_lit_len == 0 || ag_buf_append(out, eng->repl_lit_buf, eng->repl_lit_len);
+        return eng->repl_lit_len == 0u ||
+               csd_buf_append_raw(out, eng->repl_lit_buf, eng->repl_lit_len);
     }
     for (size_t i = 0; i < eng->repl_seg_count; ++i) {
         const csd_repl_seg_t *seg = &eng->repl_segs[i];
         if (seg->kind == CSD_SEG_LIT) {
-            if (!ag_buf_append(out, eng->repl_lit_buf + seg->off, seg->len)) {
+            if (!csd_buf_append_raw(out, eng->repl_lit_buf + seg->off, seg->len)) {
                 return false;
             }
         } else {
@@ -1687,7 +2610,7 @@ static bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
                 PCRE2_SIZE s = ovector[2u * seg->grp];
                 PCRE2_SIZE e = ovector[2u * seg->grp + 1u];
                 if (s != PCRE2_UNSET && e != PCRE2_UNSET && e >= s) {
-                    if (e > s && !ag_buf_append(out, input + s, e - s)) {
+                    if (e > s && !csd_buf_append_raw(out, input + s, e - s)) {
                         return false;
                     }
                 }
@@ -1735,6 +2658,8 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
     // SIMD jumps straight to candidate prefix offsets before invoking PCRE2 JIT!
     if (eng->prefilter_len > 0 && eng->prefilter_is_prefix && !eng->has_bol_anchor) {
         bool bound_to_line = !eng->can_match_newline && !eng->has_eol_anchor;
+        size_t cached_line_end = 0;
+        bool has_cached_line = false;
         while (pos < input_len) {
             const char *hit = prefilter_find(eng, input + pos, input_len - pos);
             if (hit == nullptr) {
@@ -1743,10 +2668,16 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
             size_t cand = (size_t)(hit - input);
             size_t subj_end = input_len;
             if (bound_to_line) {
-                size_t after_lit = cand + eng->prefilter_len;
-                const char *nl =
-                    ag_simd_memchr(input + after_lit, '\n', input_len - after_lit);
-                subj_end = nl != nullptr ? (size_t)(nl - input) : input_len;
+                if (has_cached_line && cand < cached_line_end) {
+                    subj_end = cached_line_end;
+                } else {
+                    size_t after_lit = cand + eng->prefilter_len;
+                    const char *nl =
+                        csd_simd_memchr(input + after_lit, '\n', input_len - after_lit);
+                    subj_end = nl != nullptr ? (size_t)(nl - input) : input_len;
+                    cached_line_end = subj_end;
+                    has_cached_line = true;
+                }
             }
 
             int rc = exec_pcre2(eng, code, subj, subj_end, cand, 0, md);
@@ -1767,17 +2698,15 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
 
             if (!started_out) {
                 out->len = 0;
-                if (!ag_buf_reserve(out, input_len + 64)) {
+                if (!csd_buf_reserve_tight(out, input_len + 8192u)) {
                     ok = false;
                     break;
                 }
                 started_out = true;
             }
-            if (mstart > copy_from) {
-                if (!ag_buf_append(out, input + copy_from, mstart - copy_from)) {
-                    ok = false;
-                    break;
-                }
+            if (!csd_buf_append_raw(out, input + copy_from, mstart - copy_from)) {
+                ok = false;
+                break;
             }
             if (!append_pcre2_repl(eng, input, ov, rc, out)) {
                 ok = false;
@@ -1808,7 +2737,7 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
             size_t hit_off = (size_t)(hit - input);
             size_t line_start = find_prev_nl(input, floor_off, hit_off);
             size_t after_lit = hit_off + eng->prefilter_len;
-            const char *nl = ag_simd_memchr(input + after_lit, '\n', input_len - after_lit);
+            const char *nl = csd_simd_memchr(input + after_lit, '\n', input_len - after_lit);
             size_t line_end = nl != nullptr ? (size_t)(nl - input) : input_len;
             size_t line_len = line_end - line_start;
             PCRE2_SPTR lsubj = (PCRE2_SPTR)(input + line_start);
@@ -1827,17 +2756,15 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
 
                 if (!started_out) {
                     out->len = 0;
-                    if (!ag_buf_reserve(out, input_len + 64)) {
+                    if (!csd_buf_reserve_tight(out, input_len + (input_len / 16u) + 64u)) {
                         ok = false;
                         break;
                     }
                     started_out = true;
                 }
-                if (mstart > copy_from) {
-                    if (!ag_buf_append(out, input + copy_from, mstart - copy_from)) {
-                        ok = false;
-                        break;
-                    }
+                if (!csd_buf_append_raw(out, input + copy_from, mstart - copy_from)) {
+                    ok = false;
+                    break;
                 }
                 if (!append_pcre2_repl(eng, input + line_start, ov, rc, out)) {
                     ok = false;
@@ -1898,18 +2825,16 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
 
         if (!started_out) {
             out->len = 0;
-            if (!ag_buf_reserve(out, input_len + 64)) {
+            if (!csd_buf_reserve_tight(out, input_len + (input_len / 16u) + 64u)) {
                 ok = false;
                 break;
             }
             started_out = true;
         }
 
-        if (mstart > copy_from) {
-            if (!ag_buf_append(out, input + copy_from, mstart - copy_from)) {
-                ok = false;
-                break;
-            }
+        if (!csd_buf_append_raw(out, input + copy_from, mstart - copy_from)) {
+            ok = false;
+            break;
         }
         if (!append_pcre2_repl(eng, input, ov, rc, out)) {
             ok = false;
@@ -1946,15 +2871,18 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
 finalize:
     if (ok && started_out) {
         if (copy_from < input_len) {
-            if (!ag_buf_append(out, input + copy_from, input_len - copy_from)) {
+            if (!csd_buf_append_raw(out, input + copy_from, input_len - copy_from)) {
                 ok = false;
             }
         }
-        if (ok && out->data == nullptr) {
-            if (!ag_buf_reserve(out, 1)) {
-                ok = false;
-            } else {
-                out->data[0] = '\0';
+        if (ok) {
+            if (out->data == nullptr) {
+                if (!csd_buf_reserve_tight(out, 1u)) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                out->data[out->len] = '\0';
             }
         }
     }
@@ -2326,7 +3254,14 @@ static bool sw_activate_lazy_tmp(stream_writer_t *sw, size_t prefix_len, bool al
         if (n == 0) {
             break;
         }
-        if (!ag_write_all_fd(sw->fd, sw->buf, (size_t)n)) {
+        size_t got = (size_t)n;
+        if (alloc_buf && off + got == prefix_len && got < sw->cap) {
+            // Keep trailing sub-block bytes buffered so subsequent writes stay page-aligned
+            sw->len = got;
+            off += got;
+            break;
+        }
+        if (!ag_write_all_fd(sw->fd, sw->buf, got)) {
             if (err_buf != nullptr && err_cap > 0) {
                 (void)snprintf(err_buf, err_cap, "write failed for %s: %s", sw->target_path,
                                strerror(errno));
@@ -2334,7 +3269,7 @@ static bool sw_activate_lazy_tmp(stream_writer_t *sw, size_t prefix_len, bool al
             sw->err = true;
             return false;
         }
-        off += (size_t)n;
+        off += got;
     }
 
     if (!alloc_buf && sw->buf != nullptr) {
@@ -2385,18 +3320,61 @@ static bool sw_write(stream_writer_t *sw, const char *data, size_t len) {
     return true;
 }
 
-static bool sw_write_chunk(stream_writer_t *sw, const char *data, size_t len) {
-    if (!sw->activated || len == 0) {
+AG_INLINE bool sw_write_fast(stream_writer_t *sw, const char *data, size_t len) {
+    if (AG_LIKELY(sw->activated && len <= sw->cap - sw->len)) {
+        if (len > 0u) {
+            memcpy(sw->buf + sw->len, data, len);
+            sw->len += len;
+        }
         return true;
     }
-    if (len >= 65536u) {
-        if (!sw_flush(sw) || !ag_write_all_fd(sw->fd, data, len)) {
+    return sw_write(sw, data, len);
+}
+
+static bool sw_write_aligned(stream_writer_t *sw, const char *data, size_t len) {
+    if (!sw->activated || len == 0u) {
+        return true;
+    }
+    if (sw->cap == 0u) {
+        if (!ag_write_all_fd(sw->fd, data, len)) {
             sw->err = true;
             return false;
         }
         return true;
     }
-    return sw_write(sw, data, len);
+    if (sw->len > 0u) {
+        size_t space = sw->cap - sw->len;
+        if (len < space) {
+            memcpy(sw->buf + sw->len, data, len);
+            sw->len += len;
+            return true;
+        }
+        memcpy(sw->buf + sw->len, data, space);
+        if (!ag_write_all_fd(sw->fd, sw->buf, sw->cap)) {
+            sw->err = true;
+            return false;
+        }
+        sw->len = 0u;
+        data += space;
+        len -= space;
+    }
+    while (len >= sw->cap) {
+        if (!ag_write_all_fd(sw->fd, data, sw->cap)) {
+            sw->err = true;
+            return false;
+        }
+        data += sw->cap;
+        len -= sw->cap;
+    }
+    if (len > 0u) {
+        memcpy(sw->buf, data, len);
+        sw->len = len;
+    }
+    return true;
+}
+
+static bool sw_write_chunk(stream_writer_t *sw, const char *data, size_t len) {
+    return sw_write_aligned(sw, data, len);
 }
 
 static bool sw_finish(stream_writer_t *sw, bool ok, char *err_buf, size_t err_cap) {
@@ -2526,7 +3504,7 @@ static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_write
             size_t safe_end = is_eof ? total : (total - overlap);
             size_t pos = 0;
             while (pos < safe_end) {
-                const char *hit = ag_simd_find_lit(buf + pos, total - pos, needle, nlen);
+                const char *hit = csd_find_lit_cs(buf + pos, total - pos, needle, nlen);
                 if (hit == nullptr) {
                     pos = safe_end;
                     break;
@@ -2604,7 +3582,7 @@ static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_write
 
         while (pos < safe_end) {
             if (pos + nlen > total) {
-                if (sw->activated && !sw_write(sw, buf + pos, safe_end - pos)) {
+                if (sw->activated && !sw_write_fast(sw, buf + pos, safe_end - pos)) {
                     ok = false;
                     break;
                 }
@@ -2613,9 +3591,9 @@ static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_write
             }
             const char *hit =
                 ci ? find_lit_ci(buf + pos, total - pos, eng->lit_find_lower, nlen)
-                   : ag_simd_find_lit(buf + pos, total - pos, needle, nlen);
+                   : csd_find_lit_cs(buf + pos, total - pos, needle, nlen);
             if (hit == nullptr) {
-                if (sw->activated && !sw_write(sw, buf + pos, safe_end - pos)) {
+                if (sw->activated && !sw_write_fast(sw, buf + pos, safe_end - pos)) {
                     ok = false;
                     break;
                 }
@@ -2624,7 +3602,7 @@ static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_write
             }
             size_t moff = (size_t)(hit - buf);
             if (moff >= safe_end) {
-                if (sw->activated && !sw_write(sw, buf + pos, safe_end - pos)) {
+                if (sw->activated && !sw_write_fast(sw, buf + pos, safe_end - pos)) {
                     ok = false;
                     break;
                 }
@@ -2651,7 +3629,7 @@ static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_write
                 }
                 if (!left_ok || !right_ok) {
                     size_t adv = moff + 1;
-                    if (sw->activated && !sw_write(sw, buf + pos, adv - pos)) {
+                    if (sw->activated && !sw_write_fast(sw, buf + pos, adv - pos)) {
                         ok = false;
                         break;
                     }
@@ -2665,11 +3643,11 @@ static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_write
                     ok = false;
                     break;
                 }
-            } else if (sw->activated && moff > pos && !sw_write(sw, buf + pos, moff - pos)) {
+            } else if (sw->activated && moff > pos && !sw_write_fast(sw, buf + pos, moff - pos)) {
                 ok = false;
                 break;
             }
-            if (sw->activated && rlen > 0 && !sw_write(sw, repl, rlen)) {
+            if (sw->activated && rlen > 0 && !sw_write_fast(sw, repl, rlen)) {
                 ok = false;
                 break;
             }
@@ -2677,7 +3655,7 @@ static bool stream_literal_sink(const csd_engine_t *eng, int in_fd, stream_write
             pos = moff + nlen;
             if (max_r > 0 && count >= max_r) {
                 if (sw->activated) {
-                    if (pos < total && !sw_write(sw, buf + pos, total - pos)) {
+                    if (pos < total && !sw_write_fast(sw, buf + pos, total - pos)) {
                         ok = false;
                         break;
                     }
@@ -2794,11 +3772,12 @@ static bool stream_regex_lines_sink(const csd_engine_t *eng, int in_fd, stream_w
                 const char *src = chunk_count > 0 ? out_buf.data : in_buf.data;
                 size_t slen = chunk_count > 0 ? out_buf.len : proc_len;
                 if (strip_tail_nl && chunk_count > 0) {
-                    if (!ag_buf_append_ch(&out_buf, '\n')) {
+                    if (!csd_buf_append_raw(&out_buf, "\n", 1u)) {
                         set_err(err_buf, err_cap, "out of memory");
                         ok = false;
                         break;
                     }
+                    out_buf.data[out_buf.len] = '\0';
                     src = out_buf.data;
                     slen = out_buf.len;
                 } else if (strip_tail_nl) {
@@ -3099,329 +4078,656 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
 }
 
 // ============================================================================
-// Bounded-Ring Multi-Threaded Parallel Single-File Engine (>= 4 MiB)
+// 4-Worker Lock-Free 8-Slot 256 KiB pread() Ring (>= 4 MiB Regular Files)
 // ============================================================================
 
-constexpr size_t CSD_PARALLEL_MIN_SIZE = 4u * 1024u * 1024u;
-constexpr size_t CSD_PARALLEL_CHUNK_SIZE = 1024u * 1024u;
+static constexpr size_t CSD_PARALLEL_MIN_SIZE = 4u * 1024u * 1024u;
+static constexpr size_t CSD_RING_SLICE_SIZE = 256u * 1024u;
+static constexpr size_t CSD_RING_OVERLAP = 4096u;
+static constexpr size_t CSD_RING_BUF_MIN = 272u * 1024u;
+static constexpr uint32_t CSD_MAX_RING_WORKERS = 4u;
+static constexpr size_t CSD_RING_SLOTS = 8u;
+static constexpr size_t CSD_RING_MASK = CSD_RING_SLOTS - 1u;
+static constexpr size_t CSD_RING_SHRINK_LIMIT = 1024u * 1024u;
 
 typedef struct {
-    size_t start;
-    size_t end;
-} csd_span_t;
+    alignas(AG_CACHE_LINE) _Atomic size_t ready_idx;
+    alignas(AG_CACHE_LINE) _Atomic size_t free_idx;
+    alignas(AG_CACHE_LINE) _Atomic uint32_t space_waiters;
+    pthread_cond_t cv_space;
+    const csd_engine_t *eng;
+    int fd;
+    size_t fsize;
+    size_t raw_start;
+    size_t raw_end;
 
-typedef struct {
-    ag_buf_t out;
+    // Output payload buffer (either transformed output or zero-copy swapped-in read buffer)
+    ag_buf_t out_buf;
+    size_t emit_off;
+    size_t emit_len;
+    size_t file_start;
+    size_t base_len;
     size_t replacements;
-    bool passthrough;
-    bool ready;
-    bool ok;
+
+    bool empty;
+    bool raw_skipped;
+    bool oom;
+    bool io_err;
+    int err_no;
 } csd_ring_slot_t;
 
 typedef struct {
-    const csd_engine_t *eng;
-    const char *data;
-    const csd_span_t *spans;
-    size_t num_chunks;
-    csd_ring_slot_t *slots;
-    size_t ring_size;
-    bool count_only;
-
-    pthread_mutex_t mu;
-    pthread_cond_t cv_space;
+    alignas(AG_CACHE_LINE) _Atomic size_t next_idx;
+    alignas(AG_CACHE_LINE) _Atomic bool abort_flag;
+    alignas(AG_CACHE_LINE) _Atomic bool any_match;
+    alignas(AG_CACHE_LINE) _Atomic bool ready_waiter;
+    pthread_mutex_t wait_mu;
     pthread_cond_t cv_ready;
-    size_t next_chunk;
-    size_t written_chunk;
-    bool abort_flag;
-} csd_parallel_ctx_t;
 
-static void *csd_parallel_worker(void *arg) {
-#if defined(__APPLE__)
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
-    csd_parallel_ctx_t *ctx = (csd_parallel_ctx_t *)arg;
+    const csd_engine_t *eng;
+    size_t total_slices;
+    size_t fsize;
+    bool count_only;
+    bool is_in_place;
+    csd_ring_slot_t slots[CSD_RING_SLOTS];
+} csd_ring_ctx_t;
+
+static uint32_t csd_detect_ring_workers(size_t requested) {
+    if (requested == 1u) {
+        return 1u;
+    }
+    size_t n = requested;
+    if (n == 0u) {
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        n = (cpus > 1) ? (size_t)cpus : 1u;
+    }
+    if (n > (size_t)CSD_MAX_RING_WORKERS) {
+        n = (size_t)CSD_MAX_RING_WORKERS;
+    }
+    return (uint32_t)n;
+}
+
+static bool pread_exact(int fd, char *buf, size_t len, off_t off, size_t *got_out, int *err_out) {
+    size_t got = 0u;
+    while (got < len) {
+        ssize_t n = 0;
+        do {
+            n = pread(fd, buf + got, len - got, off + (off_t)got);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            *err_out = errno;
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    *got_out = got;
+    return true;
+}
+
+static bool copy_fd_range(int src_fd, stream_writer_t *sw, size_t off, size_t len, const char *path,
+                          char *err_buf, size_t err_cap) {
+    char tmp[65536];
+    size_t rem = len;
+    size_t cur = off;
+    while (rem > 0u) {
+        size_t want = rem < sizeof(tmp) ? rem : sizeof(tmp);
+        size_t got = 0u;
+        int err_no = 0;
+        if (!pread_exact(src_fd, tmp, want, (off_t)cur, &got, &err_no)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed for %s: %s", path, strerror(err_no));
+            }
+            return false;
+        }
+        if (got == 0u) {
+            break;
+        }
+        if (!sw_write_aligned(sw, tmp, got)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path, strerror(errno));
+            }
+            return false;
+        }
+        cur += got;
+        rem -= got;
+    }
+    return true;
+}
+
+static void csd_ring_process_slot(csd_ring_slot_t *slot, csd_worker_ctx_t *wctx, char **work_buf_io,
+                                  size_t *work_cap_io, ag_buf_t *count_scratch, bool count_only,
+                                  bool is_in_place, _Atomic bool *any_match) {
+    slot->oom = false;
+    slot->io_err = false;
+    slot->err_no = 0;
+    slot->replacements = 0u;
+    slot->emit_off = 0u;
+    slot->emit_len = 0u;
+    slot->base_len = 0u;
+    slot->file_start = slot->raw_start;
+    slot->raw_skipped = false;
+
+    if (slot->empty || slot->raw_start >= slot->raw_end) {
+        slot->empty = true;
+        return;
+    }
+
+    size_t read_from = (slot->raw_start > 0u) ? (slot->raw_start - 1u) : 0u;
+    size_t extra = 0u;
+    if (slot->raw_end < slot->fsize) {
+        size_t rem_file = slot->fsize - slot->raw_end;
+        extra = (rem_file < CSD_RING_OVERLAP) ? rem_file : CSD_RING_OVERLAP;
+    }
+    size_t init_want = (slot->raw_end - read_from) + extra;
+
+    if (*work_cap_io < init_want) {
+        size_t ncap = (init_want < CSD_RING_BUF_MIN) ? CSD_RING_BUF_MIN : init_want;
+        free(*work_buf_io);
+        *work_buf_io = (char *)malloc(ncap);
+        if (*work_buf_io == nullptr) {
+            *work_cap_io = 0u;
+            slot->oom = true;
+            return;
+        }
+        *work_cap_io = ncap;
+    }
+
+    char *wbuf = *work_buf_io;
+    size_t wcap = *work_cap_io;
+    size_t got = 0u;
+    if (!pread_exact(slot->fd, wbuf, init_want, (off_t)read_from, &got, &slot->err_no)) {
+        slot->io_err = true;
+        return;
+    }
+    if (got == 0u) {
+        slot->empty = true;
+        return;
+    }
+
+    // 1. Line-aligned start: boundary(raw_start) - read_from.
+    //    For raw_start > 0, this slice is non-empty iff '\n' exists in
+    //    file[raw_start - 1 .. raw_end - 2], i.e. wbuf[0 .. raw_end - raw_start).
+    size_t start_off = 0u;
+    if (slot->raw_start > 0u) {
+        size_t scan_lim = slot->raw_end - slot->raw_start;
+        if (scan_lim > got) {
+            scan_lim = got;
+        }
+        const char *nl = csd_simd_memchr(wbuf, '\n', scan_lim);
+        if (nl == nullptr) {
+            slot->empty = true;
+            return;
+        }
+        start_off = (size_t)(nl - wbuf) + 1u;
+    }
+
+    // 2. Line-aligned end: boundary(raw_end) - read_from.
+    size_t end_off = got;
+    if (slot->raw_end < slot->fsize) {
+        size_t tail_probe = (slot->raw_end - 1u) - read_from;
+        if (tail_probe < got) {
+            const char *nl = csd_simd_memchr(wbuf + tail_probe, '\n', got - tail_probe);
+            if (nl != nullptr) {
+                end_off = (size_t)(nl - wbuf) + 1u;
+            } else {
+                // Rare: line crossing raw_end exceeds CSD_RING_OVERLAP; extend until '\n' or EOF.
+                size_t file_pos = read_from + got;
+                size_t search_from = got;
+                bool found = false;
+                while (file_pos < slot->fsize && !found) {
+                    size_t step = slot->fsize - file_pos;
+                    if (step > 64u * 1024u) {
+                        step = 64u * 1024u;
+                    }
+                    if (got + step > wcap) {
+                        size_t ncap = 0u;
+                        if (ckd_mul(&ncap, wcap, 2u)) {
+                            slot->oom = true;
+                            return;
+                        }
+                        if (ncap < got + step) {
+                            ncap = got + step;
+                        }
+                        char *nb = (char *)realloc(wbuf, ncap);
+                        if (nb == nullptr) {
+                            slot->oom = true;
+                            return;
+                        }
+                        wbuf = nb;
+                        wcap = ncap;
+                        *work_buf_io = wbuf;
+                        *work_cap_io = wcap;
+                    }
+                    size_t got2 = 0u;
+                    if (!pread_exact(slot->fd, wbuf + got, step, (off_t)file_pos, &got2,
+                                     &slot->err_no)) {
+                        slot->io_err = true;
+                        return;
+                    }
+                    if (got2 == 0u) {
+                        break;
+                    }
+                    got += got2;
+                    file_pos += got2;
+                    const char *nl2 = csd_simd_memchr(wbuf + search_from, '\n', got - search_from);
+                    if (nl2 != nullptr) {
+                        end_off = (size_t)(nl2 - wbuf) + 1u;
+                        found = true;
+                    } else {
+                        search_from = got;
+                    }
+                }
+                if (!found) {
+                    end_off = got;
+                }
+            }
+        }
+    }
+
+    if (end_off <= start_off) {
+        slot->empty = true;
+        return;
+    }
+
+    char *base = wbuf + start_off;
+    size_t base_len = end_off - start_off;
+    slot->base_len = base_len;
+    slot->file_start = read_from + start_off;
+
+    const csd_engine_t *eng = slot->eng;
+    bool is_file_eof = (read_from + end_off == slot->fsize);
+    bool strip_tail_nl = (!is_file_eof && base_len > 0u && base[base_len - 1u] == '\n');
+    size_t proc_len = strip_tail_nl ? (base_len - 1u) : base_len;
+
+    // Fast path A: count-only (--check) -> zero per-slot output buffers!
+    if (count_only) {
+        if (eng->mode == CSD_MODE_LITERAL_CS || eng->mode == CSD_MODE_LITERAL_CI ||
+            eng->mode == CSD_MODE_LITERAL_WORD) {
+            slot->replacements = count_literal_matches(eng, base, proc_len);
+            return;
+        }
+        size_t cnt = 0u;
+        count_scratch->len = 0u;
+        if (!csd_engine_replace_limit(eng, wctx, base, proc_len, 0u, count_scratch, &cnt)) {
+            slot->oom = true;
+            return;
+        }
+        slot->replacements = cnt;
+        if (count_scratch->cap > CSD_RING_SHRINK_LIMIT) {
+            ag_buf_destroy(count_scratch);
+        }
+        return;
+    }
+
+    // Fast path B: same-length CS literal -> mutate in-place & zero-copy swap with slot buffer!
+    if (eng->mode == CSD_MODE_LITERAL_CS && eng->lit_find_len > 0u &&
+        eng->repl_lit_len == eng->lit_find_len) {
+        size_t cnt = replace_literal_inplace_cs(eng, base, proc_len);
+        slot->replacements = cnt;
+        if (cnt > 0u && is_in_place) {
+            atomic_store_explicit(any_match, true, memory_order_relaxed);
+        }
+        if (cnt == 0u && is_in_place && !atomic_load_explicit(any_match, memory_order_relaxed)) {
+            slot->raw_skipped = true;
+            return;
+        }
+        char *old_data = slot->out_buf.data;
+        size_t old_cap = slot->out_buf.cap;
+        slot->out_buf.data = wbuf;
+        slot->out_buf.cap = wcap;
+        slot->out_buf.len = 0u;
+        *work_buf_io = old_data;
+        *work_cap_io = old_cap;
+        slot->emit_off = start_off;
+        slot->emit_len = base_len;
+        return;
+    }
+
+    // General whole-chunk SIMD literal / PCRE2 JIT replacement
+    size_t cnt = 0u;
+    slot->out_buf.len = 0u;
+    bool ok = csd_engine_replace_limit(eng, wctx, base, proc_len, 0u, &slot->out_buf, &cnt);
+    if (!ok) {
+        slot->oom = true;
+        return;
+    }
+    slot->replacements = cnt;
+    if (cnt == 0u) {
+        if (is_in_place && !atomic_load_explicit(any_match, memory_order_relaxed)) {
+            slot->raw_skipped = true;
+            return;
+        }
+        // Zero-copy swap work_buf into slot->out_buf
+        char *old_data = slot->out_buf.data;
+        size_t old_cap = slot->out_buf.cap;
+        slot->out_buf.data = wbuf;
+        slot->out_buf.cap = wcap;
+        slot->out_buf.len = 0u;
+        *work_buf_io = old_data;
+        *work_cap_io = old_cap;
+        slot->emit_off = start_off;
+        slot->emit_len = base_len;
+        return;
+    }
+
+    if (is_in_place) {
+        atomic_store_explicit(any_match, true, memory_order_relaxed);
+    }
+    if (strip_tail_nl) {
+        if (!csd_buf_append_raw(&slot->out_buf, "\n", 1u)) {
+            slot->oom = true;
+            return;
+        }
+        slot->out_buf.data[slot->out_buf.len] = '\0';
+    }
+    slot->emit_off = 0u;
+    slot->emit_len = slot->out_buf.len;
+}
+
+static void *csd_ring_worker_main(void *arg) {
+    csd_ring_ctx_t *ctx = (csd_ring_ctx_t *)arg;
     csd_worker_ctx_t wctx;
     csd_worker_ctx_init(&wctx, ctx->eng);
 
+    char *work_buf = nullptr;
+    size_t work_cap = 0u;
+    ag_buf_t count_scratch;
+    ag_buf_init(&count_scratch);
+
     for (;;) {
-        (void)pthread_mutex_lock(&ctx->mu);
-        if (ctx->abort_flag || ctx->next_chunk >= ctx->num_chunks) {
-            (void)pthread_mutex_unlock(&ctx->mu);
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
             break;
         }
-        size_t cid = ctx->next_chunk++;
-        while (!ctx->abort_flag && cid >= ctx->written_chunk + ctx->ring_size) {
-            (void)pthread_cond_wait(&ctx->cv_space, &ctx->mu);
-        }
-        bool aborted = ctx->abort_flag;
-        (void)pthread_mutex_unlock(&ctx->mu);
-        if (aborted) {
+        size_t idx = atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
+        if (idx >= ctx->total_slices) {
             break;
         }
 
-        csd_ring_slot_t *slot = &ctx->slots[cid % ctx->ring_size];
-        csd_span_t sp = ctx->spans[cid];
-        size_t chunk_len = sp.end - sp.start;
-        bool strip_tail_nl =
-            (cid + 1 < ctx->num_chunks && chunk_len > 0 && ctx->data[sp.end - 1] == '\n');
-        size_t proc_len = strip_tail_nl ? (chunk_len - 1) : chunk_len;
+        csd_ring_slot_t *slot = &ctx->slots[idx & CSD_RING_MASK];
+        bool slot_free = false;
+        for (uint32_t s = 0u; s < 1024u; ++s) {
+            if (atomic_load_explicit(&slot->free_idx, memory_order_acquire) >= idx) {
+                slot_free = true;
+                break;
+            }
+            if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+                break;
+            }
+            csd_cpu_pause();
+        }
+        if (!slot_free) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            atomic_fetch_add_explicit(&slot->space_waiters, 1u, memory_order_seq_cst);
+            while (atomic_load_explicit(&slot->free_idx, memory_order_seq_cst) < idx &&
+                   !atomic_load_explicit(&ctx->abort_flag, memory_order_seq_cst)) {
+                (void)pthread_cond_wait(&slot->cv_space, &ctx->wait_mu);
+            }
+            atomic_fetch_sub_explicit(&slot->space_waiters, 1u, memory_order_release);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
+        }
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+            break;
+        }
 
-        size_t cnt = 0;
-        slot->out.len = 0;
-        bool ok = csd_engine_replace_limit(ctx->eng, &wctx, ctx->data + sp.start, proc_len, 0,
-                                           &slot->out, &cnt);
-        if (ok && cnt > 0 && strip_tail_nl) {
-            ok = ag_buf_append_ch(&slot->out, '\n');
-        }
-        slot->replacements = cnt;
-        slot->passthrough = (cnt == 0);
-        if (ctx->count_only) {
-            slot->out.len = 0;
-        }
-        slot->ok = ok;
+        size_t r_start = idx * CSD_RING_SLICE_SIZE;
+        size_t r_end = (ctx->fsize - r_start > CSD_RING_SLICE_SIZE)
+                           ? (r_start + CSD_RING_SLICE_SIZE)
+                           : ctx->fsize;
+        slot->raw_start = r_start;
+        slot->raw_end = r_end;
+        slot->empty = (r_start >= r_end);
 
-        (void)pthread_mutex_lock(&ctx->mu);
-        slot->ready = true;
-        if (!ok) {
-            ctx->abort_flag = true;
-            (void)pthread_cond_broadcast(&ctx->cv_space);
+        csd_ring_process_slot(slot, &wctx, &work_buf, &work_cap, &count_scratch, ctx->count_only,
+                              ctx->is_in_place, &ctx->any_match);
+
+        atomic_store_explicit(&slot->ready_idx, idx + 1u, memory_order_seq_cst);
+        if (AG_UNLIKELY(atomic_load_explicit(&ctx->ready_waiter, memory_order_seq_cst))) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            (void)pthread_cond_signal(&ctx->cv_ready);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
         }
-        (void)pthread_cond_signal(&ctx->cv_ready);
-        (void)pthread_mutex_unlock(&ctx->mu);
+
+        if (work_cap > CSD_RING_SHRINK_LIMIT) {
+            free(work_buf);
+            work_buf = nullptr;
+            work_cap = 0u;
+        }
     }
 
+    free(work_buf);
+    ag_buf_destroy(&count_scratch);
     csd_worker_ctx_destroy(&wctx);
     return nullptr;
 }
 
-static size_t build_line_chunks(const char *data, size_t len, size_t target_chunk,
-                                csd_span_t **spans_out) {
-    size_t max_chunks = (len / target_chunk) + 2;
-    csd_span_t *spans = (csd_span_t *)malloc(max_chunks * sizeof(csd_span_t));
-    if (spans == nullptr) {
-        return 0;
+static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t fsize,
+                                    csd_fast_mode_t mode, const char *path, mode_t file_mode,
+                                    int out_fd, size_t threads, size_t *out_replacements,
+                                    char *err_buf, size_t err_cap) {
+    uint32_t want_workers = csd_detect_ring_workers(threads);
+    size_t total_slices = (fsize + CSD_RING_SLICE_SIZE - 1u) / CSD_RING_SLICE_SIZE;
+    if (want_workers < 2u || total_slices < 2u) {
+        return stream_file_fd(eng, in_fd, mode, path, file_mode, out_fd, out_replacements, err_buf,
+                              err_cap);
     }
-    size_t count = 0;
-    size_t pos = 0;
-    while (pos < len) {
-        size_t end = pos + target_chunk;
-        if (end >= len) {
-            end = len;
-        } else {
-            const char *nl = ag_simd_memchr(data + end, '\n', len - end);
-            end = nl != nullptr ? (size_t)(nl - data) + 1 : len;
-        }
-        spans[count].start = pos;
-        spans[count].end = end;
-        count++;
-        pos = end;
-    }
-    *spans_out = spans;
-    return count;
-}
-
-static bool run_parallel_mapped(const csd_engine_t *eng, const char *path, mode_t file_mode,
-                                const char *mapped, size_t fsize, csd_fast_mode_t mode, int out_fd,
-                                size_t nthreads, size_t *out_replacements, char *err_buf,
-                                size_t err_cap) {
-    csd_span_t *spans = nullptr;
-    size_t num_chunks = build_line_chunks(mapped, fsize, CSD_PARALLEL_CHUNK_SIZE, &spans);
-    if (num_chunks <= 1) {
-        free(spans);
-        // Single giant line without newlines: fall back to serial
-        ag_buf_t out_buf;
-        ag_buf_init(&out_buf);
-        size_t cnt = 0;
-        bool ok = csd_engine_replace(eng, nullptr, mapped, fsize, &out_buf, &cnt);
-        if (!ok) {
-            set_err(err_buf, err_cap, "out of memory");
-            ag_buf_destroy(&out_buf);
-            return false;
-        }
-        *out_replacements = cnt;
-        if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
-            ok = csd_atomic_write_file(path, out_buf.data, out_buf.len, file_mode, err_buf,
-                                       err_cap);
-        } else if (mode == CSD_FAST_STDOUT) {
-            const char *src = cnt > 0 ? out_buf.data : mapped;
-            size_t slen = cnt > 0 ? out_buf.len : fsize;
-            if (slen > 0 && !ag_write_all_fd(out_fd, src, slen)) {
-                if (err_buf != nullptr && err_cap > 0) {
-                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
-                }
-                ok = false;
-            }
-        }
-        ag_buf_destroy(&out_buf);
-        return ok;
+    if ((size_t)want_workers > total_slices) {
+        want_workers = (uint32_t)total_slices;
     }
 
-    if (nthreads > num_chunks) {
-        nthreads = num_chunks;
-    }
-    if (nthreads > 16) {
-        nthreads = 16;
-    }
-    size_t ring_size = nthreads * 2;
-    if (ring_size > num_chunks) {
-        ring_size = num_chunks;
-    }
+#if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
+    (void)posix_fadvise(in_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
 
-    csd_ring_slot_t *slots = (csd_ring_slot_t *)calloc(ring_size, sizeof(csd_ring_slot_t));
-    pthread_t *tids = (pthread_t *)malloc(nthreads * sizeof(pthread_t));
-    if (slots == nullptr || tids == nullptr) {
-        free(slots);
-        free(tids);
-        free(spans);
+    void *ctx_raw = nullptr;
+    if (posix_memalign(&ctx_raw, AG_CACHE_LINE, sizeof(csd_ring_ctx_t)) != 0 ||
+        ctx_raw == nullptr) {
         set_err(err_buf, err_cap, "out of memory");
         return false;
     }
+    csd_ring_ctx_t *ctx = (csd_ring_ctx_t *)ctx_raw;
+    memset(ctx, 0, sizeof(*ctx));
 
-    csd_parallel_ctx_t ctx = {
-        .eng = eng,
-        .data = mapped,
-        .spans = spans,
-        .num_chunks = num_chunks,
-        .slots = slots,
-        .ring_size = ring_size,
-        .count_only = (mode == CSD_FAST_CHECK),
-    };
-    (void)pthread_mutex_init(&ctx.mu, nullptr);
-    (void)pthread_cond_init(&ctx.cv_space, nullptr);
-    (void)pthread_cond_init(&ctx.cv_ready, nullptr);
+    atomic_init(&ctx->next_idx, 0u);
+    atomic_init(&ctx->abort_flag, false);
+    atomic_init(&ctx->any_match, false);
+    atomic_init(&ctx->ready_waiter, false);
+    (void)pthread_mutex_init(&ctx->wait_mu, nullptr);
+    (void)pthread_cond_init(&ctx->cv_ready, nullptr);
+    ctx->eng = eng;
+    ctx->total_slices = total_slices;
+    ctx->fsize = fsize;
+    ctx->count_only = (mode == CSD_FAST_CHECK);
+    ctx->is_in_place = (mode == CSD_FAST_IN_PLACE);
 
-    size_t spawned = 0;
-    for (size_t t = 0; t < nthreads; ++t) {
-        if (pthread_create(&tids[t], nullptr, csd_parallel_worker, &ctx) != 0) {
+    for (size_t s = 0; s < CSD_RING_SLOTS; ++s) {
+        csd_ring_slot_t *slot = &ctx->slots[s];
+        atomic_init(&slot->ready_idx, 0u);
+        atomic_init(&slot->free_idx, s);
+        atomic_init(&slot->space_waiters, 0u);
+        (void)pthread_cond_init(&slot->cv_space, nullptr);
+        slot->eng = eng;
+        slot->fd = in_fd;
+        slot->fsize = fsize;
+        ag_buf_init(&slot->out_buf);
+    }
+
+    pthread_attr_t attr;
+    bool have_attr = (pthread_attr_init(&attr) == 0);
+#if defined(__APPLE__)
+    if (have_attr) {
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    }
+#endif
+    const pthread_attr_t *attr_ptr = have_attr ? &attr : nullptr;
+
+    pthread_t tids[CSD_MAX_RING_WORKERS];
+    uint32_t n_workers = 0u;
+    for (uint32_t k = 0; k < want_workers; ++k) {
+        if (pthread_create(&tids[k], attr_ptr, csd_ring_worker_main, ctx) == 0) {
+            n_workers++;
+        } else {
             break;
         }
-        spawned++;
     }
-    if (spawned == 0) {
-        (void)pthread_cond_destroy(&ctx.cv_ready);
-        (void)pthread_cond_destroy(&ctx.cv_space);
-        (void)pthread_mutex_destroy(&ctx.mu);
-        free(slots);
-        free(tids);
-        free(spans);
-        set_err(err_buf, err_cap, "pthread_create failed");
-        return false;
+    if (have_attr) {
+        (void)pthread_attr_destroy(&attr);
     }
 
-    int tmp_fd = -1;
-    char *tmp_path = nullptr;
-    size_t total_repl = 0;
+    if (n_workers == 0u) {
+        for (size_t s = 0; s < CSD_RING_SLOTS; ++s) {
+            (void)pthread_cond_destroy(&ctx->slots[s].cv_space);
+        }
+        (void)pthread_cond_destroy(&ctx->cv_ready);
+        (void)pthread_mutex_destroy(&ctx->wait_mu);
+        free(ctx);
+        return stream_file_fd(eng, in_fd, mode, path, file_mode, out_fd, out_replacements, err_buf,
+                              err_cap);
+    }
+
+    stream_writer_t sw;
+    if (mode == CSD_FAST_STDOUT) {
+        if (!sw_init_fd(&sw, out_fd)) {
+            atomic_store_explicit(&ctx->abort_flag, true, memory_order_seq_cst);
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            for (size_t s = 0; s < CSD_RING_SLOTS; ++s) {
+                (void)pthread_cond_signal(&ctx->slots[s].cv_space);
+            }
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
+            for (uint32_t k = 0; k < n_workers; ++k) {
+                (void)pthread_join(tids[k], nullptr);
+            }
+            for (size_t s = 0; s < CSD_RING_SLOTS; ++s) {
+                ag_buf_destroy(&ctx->slots[s].out_buf);
+                (void)pthread_cond_destroy(&ctx->slots[s].cv_space);
+            }
+            (void)pthread_cond_destroy(&ctx->cv_ready);
+            (void)pthread_mutex_destroy(&ctx->wait_mu);
+            free(ctx);
+            set_err(err_buf, err_cap, "out of memory");
+            return false;
+        }
+    } else if (mode == CSD_FAST_IN_PLACE) {
+        sw_init_lazy_tmp(&sw, in_fd, path, file_mode);
+    } else {
+        sw_init_count_only(&sw);
+    }
+
+    size_t total_repl = 0u;
     bool ok = true;
 
-    for (size_t w = 0; w < num_chunks; ++w) {
-        csd_ring_slot_t *slot = &slots[w % ring_size];
-        (void)pthread_mutex_lock(&ctx.mu);
-        while (!slot->ready && !ctx.abort_flag) {
-            (void)pthread_cond_wait(&ctx.cv_ready, &ctx.mu);
-        }
-        bool ready = slot->ready;
-        (void)pthread_mutex_unlock(&ctx.mu);
+    for (size_t idx = 0; idx < total_slices && ok; ++idx) {
+        csd_ring_slot_t *slot = &ctx->slots[idx & CSD_RING_MASK];
 
-        if (!ready || !slot->ok) {
-            ok = false;
+        bool slot_ready = false;
+        for (uint32_t s = 0u; s < 1024u; ++s) {
+            if (atomic_load_explicit(&slot->ready_idx, memory_order_acquire) >= idx + 1u) {
+                slot_ready = true;
+                break;
+            }
+            csd_cpu_pause();
+        }
+        if (!slot_ready) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            atomic_store_explicit(&ctx->ready_waiter, true, memory_order_seq_cst);
+            while (atomic_load_explicit(&slot->ready_idx, memory_order_seq_cst) < idx + 1u) {
+                (void)pthread_cond_wait(&ctx->cv_ready, &ctx->wait_mu);
+            }
+            atomic_store_explicit(&ctx->ready_waiter, false, memory_order_release);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
+        }
+
+        if (slot->oom) {
             set_err(err_buf, err_cap, "out of memory");
-            (void)pthread_mutex_lock(&ctx.mu);
-            ctx.abort_flag = true;
-            (void)pthread_cond_broadcast(&ctx.cv_space);
-            (void)pthread_mutex_unlock(&ctx.mu);
+            ok = false;
+            break;
+        }
+        if (slot->io_err) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed for %s: %s", path,
+                               strerror(slot->err_no));
+            }
+            ok = false;
             break;
         }
 
-        total_repl += slot->replacements;
-        csd_span_t sp = spans[w];
-        const char *wdata = slot->passthrough ? (mapped + sp.start) : slot->out.data;
-        size_t wlen = slot->passthrough ? (sp.end - sp.start) : slot->out.len;
-
-        if (mode == CSD_FAST_IN_PLACE) {
-            if (tmp_fd < 0 && slot->replacements > 0) {
-                tmp_fd = open_atomic_tmp(path, file_mode, &tmp_path, err_buf, err_cap);
-                if (tmp_fd < 0) {
-                    ok = false;
-                } else if (sp.start > 0 && !ag_write_all_fd(tmp_fd, mapped, sp.start)) {
+        if (!slot->empty) {
+            total_repl += slot->replacements;
+            if (mode == CSD_FAST_IN_PLACE) {
+                if (!sw.activated && slot->replacements > 0u) {
+                    if (!sw_activate_lazy_tmp(&sw, slot->file_start, true, err_buf, err_cap)) {
+                        ok = false;
+                    }
+                }
+                if (ok && sw.activated) {
+                    if (slot->raw_skipped) {
+                        if (!copy_fd_range(in_fd, &sw, slot->file_start, slot->base_len, path,
+                                           err_buf, err_cap)) {
+                            sw.err = true;
+                            ok = false;
+                        }
+                    } else if (slot->emit_len > 0u &&
+                               !sw_write_aligned(&sw, slot->out_buf.data + slot->emit_off,
+                                                 slot->emit_len)) {
+                        if (err_buf != nullptr && err_cap > 0) {
+                            (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path,
+                                           strerror(errno));
+                        }
+                        ok = false;
+                    }
+                }
+            } else if (mode == CSD_FAST_STDOUT) {
+                if (slot->emit_len > 0u &&
+                    !sw_write_aligned(&sw, slot->out_buf.data + slot->emit_off, slot->emit_len)) {
                     if (err_buf != nullptr && err_cap > 0) {
-                        (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path,
-                                       strerror(errno));
+                        (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
                     }
                     ok = false;
                 }
             }
-            if (ok && tmp_fd >= 0 && wlen > 0 && !ag_write_all_fd(tmp_fd, wdata, wlen)) {
-                if (err_buf != nullptr && err_cap > 0) {
-                    (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path,
-                                   strerror(errno));
-                }
-                ok = false;
-            }
-        } else if (mode == CSD_FAST_STDOUT) {
-            if (wlen > 0 && !ag_write_all_fd(out_fd, wdata, wlen)) {
-                if (err_buf != nullptr && err_cap > 0) {
-                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
-                }
-                ok = false;
-            }
         }
-
-        slot->ready = false;
-        slot->out.len = 0;
-
-        (void)pthread_mutex_lock(&ctx.mu);
-        ctx.written_chunk = w + 1;
-        if (!ok) {
-            ctx.abort_flag = true;
-        }
-        (void)pthread_cond_broadcast(&ctx.cv_space);
-        (void)pthread_mutex_unlock(&ctx.mu);
 
         if (!ok) {
             break;
         }
-    }
 
-    for (size_t t = 0; t < spawned; ++t) {
-        (void)pthread_join(tids[t], nullptr);
-    }
-
-    for (size_t s = 0; s < ring_size; ++s) {
-        ag_buf_destroy(&slots[s].out);
-    }
-    (void)pthread_cond_destroy(&ctx.cv_ready);
-    (void)pthread_cond_destroy(&ctx.cv_space);
-    (void)pthread_mutex_destroy(&ctx.mu);
-    free(slots);
-    free(tids);
-    free(spans);
-
-    if (tmp_fd >= 0) {
-        if (ok) {
-            if (close(tmp_fd) != 0) {
-                int saved = errno;
-                unlink(tmp_path);
-                if (err_buf != nullptr && err_cap > 0) {
-                    (void)snprintf(err_buf, err_cap, "close failed for %s: %s", path,
-                                   strerror(saved));
-                }
-                ok = false;
-            } else if (rename(tmp_path, path) != 0) {
-                int saved = errno;
-                unlink(tmp_path);
-                if (err_buf != nullptr && err_cap > 0) {
-                    (void)snprintf(err_buf, err_cap, "rename failed for %s: %s", path,
-                                   strerror(saved));
-                }
-                ok = false;
-            }
-        } else {
-            close(tmp_fd);
-            unlink(tmp_path);
+        // Release oversized transient buffers (e.g. after a giant > 1 MiB single line)
+        if (slot->out_buf.cap > CSD_RING_SHRINK_LIMIT) {
+            ag_buf_destroy(&slot->out_buf);
         }
-        free(tmp_path);
+
+        atomic_store_explicit(&slot->free_idx, idx + CSD_RING_SLOTS, memory_order_seq_cst);
+        if (AG_UNLIKELY(atomic_load_explicit(&slot->space_waiters, memory_order_seq_cst) > 0u)) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            (void)pthread_cond_broadcast(&slot->cv_space);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
+        }
     }
 
+    if (!ok) {
+        atomic_store_explicit(&ctx->abort_flag, true, memory_order_seq_cst);
+        (void)pthread_mutex_lock(&ctx->wait_mu);
+        for (size_t s = 0; s < CSD_RING_SLOTS; ++s) {
+            (void)pthread_cond_broadcast(&ctx->slots[s].cv_space);
+        }
+        (void)pthread_mutex_unlock(&ctx->wait_mu);
+    }
+
+    for (uint32_t k = 0; k < n_workers; ++k) {
+        (void)pthread_join(tids[k], nullptr);
+    }
+
+    for (size_t s = 0; s < CSD_RING_SLOTS; ++s) {
+        ag_buf_destroy(&ctx->slots[s].out_buf);
+        (void)pthread_cond_destroy(&ctx->slots[s].cv_space);
+    }
+    (void)pthread_cond_destroy(&ctx->cv_ready);
+    (void)pthread_mutex_destroy(&ctx->wait_mu);
+    free(ctx);
+
+    ok = sw_finish(&sw, ok, err_buf, err_cap);
     if (ok) {
         *out_replacements = total_repl;
     }
@@ -3457,8 +4763,8 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
     if (S_ISREG(st.st_mode) && st.st_size > 0) {
         size_t fsize = (size_t)st.st_size;
 
-        // Bounded 256 KiB streaming path for large regular files (>= 256 KiB):
-        // O(1) RSS (~2-3 MiB) without mmap'ing or buffering the full file in RAM.
+        // Bounded 256 KiB streaming / parallel pread() ring for large regular files (>= 256 KiB):
+        // O(1) RSS (~2-5 MiB) without mmap'ing or buffering the full file in RAM.
         if (fsize >= CSD_STREAM_CHUNK && eng->can_stream_lines) {
             if (skip_binary) {
                 bool is_bin = false;
@@ -3474,8 +4780,15 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
                     return true;
                 }
             }
-            bool ok = stream_file_fd(eng, fd, mode, path, st.st_mode, out_fd, out_replacements,
-                                     err_buf, err_cap);
+
+            bool ok = false;
+            if (fsize >= CSD_PARALLEL_MIN_SIZE && eng->max_replacements == 0u && threads != 1u) {
+                ok = run_parallel_pread_ring(eng, fd, fsize, mode, path, st.st_mode, out_fd,
+                                             threads, out_replacements, err_buf, err_cap);
+            } else {
+                ok = stream_file_fd(eng, fd, mode, path, st.st_mode, out_fd, out_replacements,
+                                    err_buf, err_cap);
+            }
             close(fd);
             return ok;
         }
@@ -3494,22 +4807,7 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
                 return true;
             }
 
-            size_t nt = threads;
-            if (nt == 0) {
-                long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-                nt = cpus > 0 ? (size_t)cpus : 4;
-                if (nt > 16) nt = 16;
-            }
-
-            if (fsize >= CSD_PARALLEL_MIN_SIZE && nt >= 2 && eng->can_parallel_chunks &&
-                eng->max_replacements == 0) {
-                bool ok = run_parallel_mapped(eng, path, st.st_mode, (const char *)mapped, fsize,
-                                              mode, out_fd, nt, out_replacements, err_buf, err_cap);
-                (void)munmap(mapped, fsize);
-                return ok;
-            }
-
-            // Serial mmap path (zero input copy)
+            // Serial mmap path (zero input copy) for small (< 256 KiB) or cross-line/--across inputs
             ag_buf_t out_buf;
             ag_buf_init(&out_buf);
             size_t cnt = 0;

@@ -186,7 +186,7 @@ typedef struct {
 } cjsonl_ht_slot_t;
 
 typedef struct {
-    uint8_t *ctrl;  // cap + 16 control bytes (0x80 = empty, 0x00..0x7F = H2)
+    uint8_t *ctrl;  // cap + 32 control bytes (0x80 = empty, 0x00..0x7F = H2)
     cjsonl_ht_slot_t *slots;
     size_t cap;  // Always power of 2 (>= 32)
     size_t len;
@@ -202,6 +202,7 @@ typedef struct {
 } cjsonl_group_result_t;
 
 // --- extract.c ---
+const char *cjsonl_find_byte(const char *buf, size_t len, uint8_t needle);
 void cjsonl_plan_init(cjsonl_plan_t *plan);
 void cjsonl_plan_destroy(cjsonl_plan_t *plan);
 uint16_t cjsonl_plan_add_path(cjsonl_plan_t *plan, const char *path, bool is_auto_ts);

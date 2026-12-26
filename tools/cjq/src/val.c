@@ -150,12 +150,8 @@ bool cjq_buf_append_json_str(cjq_buf_t *b, const char *s, size_t n) {
         const char *p = s;
         const char *end = s + n;
         while (p < end) {
-            const char *hit = cjq_simd_scan_str(p, end);
+            const char *hit = cjq_simd_scan_str_esc(p, end);
             if (hit > p) {
-                const char *del = cjq_simd_memchr(p, 0x7Fu, (size_t)(hit - p));
-                if (CJQ_UNLIKELY(del != nullptr)) {
-                    hit = del;
-                }
                 if (CJQ_UNLIKELY(!cjq_buf_append(b, p, (size_t)(hit - p)))) {
                     return false;
                 }
@@ -1168,6 +1164,69 @@ static bool cjq_val_fmt_rec(cjq_buf_t *dst, cjq_val_t v, const cjq_fmt_opts_t *o
     return false;
 }
 
+static bool cjq_val_fmt_compact_plain(cjq_buf_t *dst, cjq_val_t v, uint32_t depth) {
+    if (CJQ_UNLIKELY(depth > CJQ_VAL_MAX_DEPTH)) {
+        return cjq_buf_append(dst, "<skipped: too deep>", 19);
+    }
+    switch (v.kind) {
+    case CJQ_NULL:
+        return cjq_buf_append(dst, "null", 4);
+    case CJQ_FALSE:
+        return cjq_buf_append(dst, "false", 5);
+    case CJQ_TRUE:
+        return cjq_buf_append(dst, "true", 4);
+    case CJQ_INT:
+        return cjq_buf_append_i64(dst, v.u.i64);
+    case CJQ_NUM:
+        if (v.u.num->raw != nullptr && v.u.num->raw_len > 0) {
+            return cjq_buf_append(dst, v.u.num->raw, v.u.num->raw_len);
+        }
+        return cjq_buf_append_double(dst, v.u.num->d);
+    case CJQ_STR:
+        return cjq_buf_append_json_str(dst, v.u.str->ptr, v.u.str->len);
+    case CJQ_ARR: {
+        const cjq_arr_t *ar = v.u.arr;
+        if (ar->len == 0) {
+            return cjq_buf_append(dst, "[]", 2);
+        }
+        if (CJQ_UNLIKELY(!cjq_buf_append_ch(dst, '['))) {
+            return false;
+        }
+        for (uint32_t i = 0; i < ar->len; ++i) {
+            if (i > 0 && CJQ_UNLIKELY(!cjq_buf_append_ch(dst, ','))) {
+                return false;
+            }
+            if (CJQ_UNLIKELY(!cjq_val_fmt_compact_plain(dst, ar->items[i], depth + 1u))) {
+                return false;
+            }
+        }
+        return cjq_buf_append_ch(dst, ']');
+    }
+    case CJQ_OBJ: {
+        const cjq_obj_t *o = v.u.obj;
+        if (o->len == 0) {
+            return cjq_buf_append(dst, "{}", 2);
+        }
+        if (CJQ_UNLIKELY(!cjq_buf_append_ch(dst, '{'))) {
+            return false;
+        }
+        for (uint32_t i = 0; i < o->len; ++i) {
+            if (i > 0 && CJQ_UNLIKELY(!cjq_buf_append_ch(dst, ','))) {
+                return false;
+            }
+            const cjq_kv_t *kv = &o->pairs[i];
+            if (CJQ_UNLIKELY(!cjq_buf_append_json_str(dst, kv->key, kv->key_len) ||
+                             !cjq_buf_append_ch(dst, ':') ||
+                             !cjq_val_fmt_compact_plain(dst, kv->val, depth + 1u))) {
+                return false;
+            }
+        }
+        return cjq_buf_append_ch(dst, '}');
+    }
+    }
+    return false;
+}
+
 CJQ_NOINLINE bool cjq_val_fmt(cjq_buf_t *dst, cjq_val_t v, const cjq_fmt_opts_t *opts) {
     static const cjq_fmt_opts_t default_opts = {
         .compact = false,
@@ -1178,5 +1237,11 @@ CJQ_NOINLINE bool cjq_val_fmt(cjq_buf_t *dst, cjq_val_t v, const cjq_fmt_opts_t 
         .indent = 2,
     };
     const cjq_fmt_opts_t *o = opts != nullptr ? opts : &default_opts;
+    if (CJQ_LIKELY(o->compact && !o->use_color && !o->sort_keys)) {
+        if (o->raw_output && v.kind == CJQ_STR) {
+            return cjq_buf_append(dst, v.u.str->ptr, v.u.str->len);
+        }
+        return cjq_val_fmt_compact_plain(dst, v, 0);
+    }
     return cjq_val_fmt_rec(dst, v, o, 0);
 }

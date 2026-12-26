@@ -1049,6 +1049,263 @@ static void test_large_file_streaming_and_edge_cases(void) {
     rmdir(tmpdir);
 }
 
+static void test_parallel_pread_ring_edge_cases(void) {
+    char dir_tmpl[] = "/tmp/csd_ring_XXXXXX";
+    char *tmpdir = mkdtemp(dir_tmpl);
+    EXPECT(tmpdir != nullptr, "mkdtemp ring");
+    if (tmpdir == nullptr) return;
+
+    char path[512];
+    char out_par[512];
+    char out_st[512];
+    (void)snprintf(path, sizeof(path), "%s/ring_4_6m.txt", tmpdir);
+    (void)snprintf(out_par, sizeof(out_par), "%s/out_par.txt", tmpdir);
+    (void)snprintf(out_st, sizeof(out_st), "%s/out_st.txt", tmpdir);
+
+    // Build a >= 4.6 MiB fixture with:
+    //  1) ~1.8 MiB normal lines
+    //  2) >580 KiB giant single line (spanning >= 2 full 256 KiB slices -> empty intermediate slice!)
+    //  3) ~1.4 MiB normal lines (crossing > 3.2 MiB prefix)
+    //  4) late-only match markers after > 3.2 MiB (followed by ~1.1 MiB of non-matching tail)
+    //  5) EOF WITHOUT trailing newline
+    ag_buf_t big;
+    ag_buf_init(&big);
+
+    for (int i = 0; i < 36000; ++i) {
+        char line[96];
+        const char *sp = (i == 100 || i == 25000) ? " SPARSE_RING_1" : "";
+        int n = snprintf(line, sizeof(line), "idx=%06d fn helper_%d() cat scatter ERROR:%d%s\n", i,
+                         i % 23, 100 + (i % 50), sp);
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+
+    // Giant > 580 KiB single line (guaranteed to make >= 1 intermediate 256 KiB slice empty!)
+    (void)ag_buf_append_str(&big, "GIANT_RING_HEAD fn giant_head() SPARSE_RING_2 ");
+    char pad[1024];
+    memset(pad, 'z', sizeof(pad));
+    for (int k = 0; k < 290; ++k) {
+        (void)ag_buf_append(&big, pad, sizeof(pad));
+    }
+    (void)ag_buf_append_str(&big, " fn giant_mid() cat ERROR:777 SPARSE_RING_3 ");
+    for (int k = 0; k < 290; ++k) {
+        (void)ag_buf_append(&big, pad, sizeof(pad));
+    }
+    (void)ag_buf_append_str(&big, " fn giant_tail() GIANT_RING_TAIL\n");
+
+    for (int i = 0; i < 28000; ++i) {
+        char line[96];
+        const char *sp = (i == 5000) ? " SPARSE_RING_4" : "";
+        int n = snprintf(line, sizeof(line), "mid=%06d fn mid_%d() cat scatter ERROR:%d%s\n", i,
+                         i % 19, 200 + (i % 40), sp);
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+
+    size_t late_off = big.len;
+    EXPECT(late_off > 3u * 1024u * 1024u, "late match section starts after > 3 MiB");
+    (void)ag_buf_append_str(&big, "LATE_RING_MATCH_START late_fn=101\n");
+    (void)ag_buf_append_str(&big, "LATE_RING_MATCH_START late_fn=202\n");
+
+    // ~1.4 MiB trailing lines AFTER late match (exercises raw_skipped + copy_fd_range!)
+    for (int i = 0; i < 30000; ++i) {
+        char line[96];
+        const char *sp = (i == 1000 || i == 15000) ? " SPARSE_RING_5" : "";
+        int n = snprintf(line, sizeof(line), "tail=%06d fn tail_%d() cat scatter ERROR:%d%s\n", i,
+                         i % 17, 300 + (i % 30), sp);
+        (void)ag_buf_append(&big, line, (size_t)n);
+    }
+    (void)ag_buf_append_str(&big, "eof_ring_no_nl fn last_fn() cat ERROR:999 SPARSE_RING_6");
+
+    EXPECT(big.len > 4600u * 1024u, "ring fixture > 4.5 MiB");
+    EXPECT(big.data[big.len - 1] != '\n', "ring fixture ends without trailing newline");
+
+    int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    EXPECT(wfd >= 0 && ag_write_all_fd(wfd, big.data, big.len), "write 4.6 MiB ring fixture");
+    if (wfd >= 0) close(wfd);
+
+    struct {
+        const char *name;
+        const char *find;
+        const char *repl;
+        csd_compile_opts_t opts;
+    } cases[] = {
+        {"ring_fixed_grow", "fn ", "func ", {.fixed_strings = true}},
+        {"ring_fixed_same", "fn ", "FN ", {.fixed_strings = true}},
+        {"ring_fixed_shrink", "helper_", "h_", {.fixed_strings = true}},
+        {"ring_fixed_ci", "error:", "err=", {.fixed_strings = true, .flags = CSD_FLAG_ICASE}},
+        {"ring_fixed_word", "cat", "dog", {.fixed_strings = true, .flags = CSD_FLAG_WORD}},
+        {"ring_fixed_n5", "SPARSE_RING_", "HIT_", {.fixed_strings = true, .max_replacements = 5}},
+        {"ring_re_prefix_cap", "fn ([a-z_0-9]+)", "func $1", {}},
+        {"ring_re_interior_cap", "([a-z]+)_([0-9]+)\\(\\)", "$2:$1()", {}},
+        {"ring_re_icase", "error:([0-9]+)", "E[$1]", {.flags = CSD_FLAG_ICASE}},
+        {"ring_re_word", "cat", "dog", {.flags = CSD_FLAG_WORD}},
+        {"ring_re_multiline_bol", "^", "> ", {.flags = CSD_FLAG_MULTILINE}},
+        {"ring_re_multiline_eol", "$", ";", {.flags = CSD_FLAG_MULTILINE}},
+        {"ring_re_n5", "SPARSE_RING_([0-9]+)", "HIT_$1", {.max_replacements = 5}},
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+        {"ring_re_named_cap", "(?<k>idx)=(?<v>[0-9]+)", "${v}:${k}[$0]", {}},
+#endif
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, cases[i].find, strlen(cases[i].find), cases[i].repl,
+                                  strlen(cases[i].repl), cases[i].opts, err, sizeof(err)),
+               cases[i].name);
+
+        // 1. Single-threaded streaming reference (threads = 1)
+        int sfd = open(out_st, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        size_t st_cnt = 0;
+        bool skipped = false;
+        EXPECT(sfd >= 0 && csd_process_file_fast(&eng, path, CSD_FAST_STDOUT, false, sfd, 1,
+                                                 &st_cnt, &skipped, err, sizeof(err)),
+               "ring single-thread ref");
+        if (sfd >= 0) close(sfd);
+
+        // 2. 4-worker lock-free pread() ring (threads = 4)
+        int pfd = open(out_par, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        size_t par_cnt = 0;
+        EXPECT(pfd >= 0 && csd_process_file_fast(&eng, path, CSD_FAST_STDOUT, false, pfd, 4,
+                                                 &par_cnt, &skipped, err, sizeof(err)),
+               "ring 4-worker stdout");
+        if (pfd >= 0) close(pfd);
+        EXPECT(par_cnt == st_cnt && st_cnt > 0, "ring 4-worker count == single-thread count");
+
+        ag_buf_t got_st;
+        ag_buf_t got_par;
+        ag_buf_init(&got_st);
+        ag_buf_init(&got_par);
+        EXPECT(ag_read_file(out_st, &got_st) && ag_read_file(out_par, &got_par),
+               "read ring outputs");
+        EXPECT(got_par.len == got_st.len && memcmp(got_par.data, got_st.data, got_st.len) == 0,
+               "ring 4-worker matches single-thread byte-for-byte");
+
+        // 3. 4-worker --check count-only mode
+        size_t chk_cnt = 0;
+        EXPECT(csd_process_file_fast(&eng, path, CSD_FAST_CHECK, true, -1, 4, &chk_cnt, &skipped,
+                                     err, sizeof(err)),
+               "ring 4-worker check");
+        EXPECT(chk_cnt == st_cnt && !skipped, "ring 4-worker check count matches");
+
+        ag_buf_destroy(&got_st);
+        ag_buf_destroy(&got_par);
+        csd_engine_destroy(&eng);
+    }
+
+    // 4. Lazy in-place 0-match on >= 4.6 MiB file -> inode untouched!
+    {
+        struct stat st0;
+        EXPECT(stat(path, &st0) == 0, "stat ring 0-match before");
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "NO_SUCH_RING_TOKEN_XYZ", 22, "X", 1,
+                                  (csd_compile_opts_t){.fixed_strings = true}, err, sizeof(err)),
+               "compile ring 0-match");
+        size_t cnt = 99;
+        bool skipped = false;
+        EXPECT(csd_process_file_fast(&eng, path, CSD_FAST_IN_PLACE, true, -1, 4, &cnt, &skipped,
+                                     err, sizeof(err)),
+               "ring 0-match in-place");
+        struct stat st1;
+        EXPECT(stat(path, &st1) == 0 && st1.st_ino == st0.st_ino && cnt == 0 && !skipped,
+               "ring 0-match preserves inode");
+        csd_engine_destroy(&eng);
+    }
+
+    // 5. Lazy in-place late-match AFTER > 3.2 MiB unchanged prefix (followed by > 1 MiB tail!)
+    struct {
+        const char *name;
+        const char *find;
+        const char *repl;
+        csd_compile_opts_t opts;
+    } lazy_cases[] = {
+        {"ring_lazy_late_grow", "LATE_RING_MATCH_START", "LATE_RING_MATCH_EXPANDED",
+         {.fixed_strings = true}},
+        {"ring_lazy_late_same", "LATE_RING_MATCH_START", "LATE_RING_MATCH_EQUAL",
+         {.fixed_strings = true}},
+        {"ring_lazy_late_re", "late_fn=([0-9]+)", "LATE[$1]", {}},
+    };
+    for (size_t i = 0; i < sizeof(lazy_cases) / sizeof(lazy_cases[0]); ++i) {
+        char ipath[512];
+        (void)snprintf(ipath, sizeof(ipath), "%s/ring_lazy_%zu.txt", tmpdir, i);
+        int fd = open(ipath, O_WRONLY | O_CREAT | O_TRUNC, 0750);
+        EXPECT(fd >= 0 && ag_write_all_fd(fd, big.data, big.len) && fchmod(fd, 0750) == 0,
+               "write ring lazy file");
+        if (fd >= 0) close(fd);
+
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, lazy_cases[i].find, strlen(lazy_cases[i].find),
+                                  lazy_cases[i].repl, strlen(lazy_cases[i].repl),
+                                  lazy_cases[i].opts, err, sizeof(err)),
+               lazy_cases[i].name);
+
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        size_t exp_cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, big.data, big.len, &exp, &exp_cnt),
+               "ring lazy ref");
+
+        size_t got_cnt = 0;
+        bool skipped = false;
+        EXPECT(csd_process_file_fast(&eng, ipath, CSD_FAST_IN_PLACE, true, -1, 4, &got_cnt,
+                                     &skipped, err, sizeof(err)),
+               "ring lazy in-place");
+        EXPECT(got_cnt == exp_cnt && exp_cnt == 2 && !skipped, "ring lazy count == 2");
+
+        struct stat st;
+        EXPECT(stat(ipath, &st) == 0 && (st.st_mode & 0777) == 0750,
+               "ring lazy preserves 0750 perms");
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        EXPECT(ag_read_file(ipath, &got), "read ring lazy result");
+        EXPECT(got.len == exp.len && memcmp(got.data, exp.data, exp.len) == 0,
+               "ring lazy in-place matches serial byte-for-byte");
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        csd_engine_destroy(&eng);
+        unlink(ipath);
+    }
+
+    // 6. Large >= 4.5 MiB binary file skipped cleanly by --skip-binary
+    {
+        char bpath[512];
+        (void)snprintf(bpath, sizeof(bpath), "%s/ring_bin.bin", tmpdir);
+        int bfd = open(bpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        EXPECT(bfd >= 0 && ag_write_all_fd(bfd, "fn x\0bin\n", 9) &&
+                   ag_write_all_fd(bfd, big.data, big.len),
+               "write 4.6 MiB binary file");
+        if (bfd >= 0) close(bfd);
+
+        struct stat st0;
+        EXPECT(stat(bpath, &st0) == 0, "stat ring bin before");
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "fn ", 3, "func ", 5,
+                                  (csd_compile_opts_t){.fixed_strings = true}, err, sizeof(err)),
+               "compile ring bin");
+        size_t cnt = 99;
+        bool skipped = false;
+        EXPECT(csd_process_file_fast(&eng, bpath, CSD_FAST_IN_PLACE, true, -1, 4, &cnt, &skipped,
+                                     err, sizeof(err)),
+               "ring bin skip");
+        struct stat st1;
+        EXPECT(stat(bpath, &st1) == 0 && st1.st_ino == st0.st_ino && skipped && cnt == 0,
+               "ring bin skipped and inode untouched");
+
+        csd_engine_destroy(&eng);
+        unlink(bpath);
+    }
+
+    ag_buf_destroy(&big);
+    unlink(out_par);
+    unlink(out_st);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
 int main(void) {
     test_simd_literal_and_autodetect();
     test_regex_captures_and_escapes();
@@ -1062,6 +1319,7 @@ int main(void) {
     test_parallel_large_file();
     test_fuzz_regressions();
     test_large_file_streaming_and_edge_cases();
+    test_parallel_pread_ring_edge_cases();
 
     printf("csd_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

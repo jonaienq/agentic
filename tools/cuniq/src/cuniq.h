@@ -39,7 +39,8 @@ static inline void cuniq_cfg_init(cuniq_cfg_t *cfg) {
 [[nodiscard]] uint64_t cuniq_hash_bytes(const char *data, size_t len);
 [[nodiscard]] uint64_t cuniq_hash_bytes_icase(const char *data, size_t len);
 
-// SIMD-accelerated ASCII case-insensitive equality & delimiter search
+// SIMD-accelerated byte equality, ASCII case-insensitive equality & delimiter search
+[[nodiscard]] bool cuniq_bytes_eq(const char *a, const char *b, size_t len);
 [[nodiscard]] bool cuniq_eq_icase(const char *a, const char *b, size_t len);
 [[nodiscard]] const char *cuniq_find_delim(const char *buf, const char *end, uint8_t delim);
 
@@ -72,7 +73,7 @@ typedef struct {
 } cuniq_entry_t;
 
 typedef struct {
-    uint8_t *ctrl;       // slot_cap + 16 mirrored control bytes (0x80 = empty, 0x00..0x7F = h2)
+    uint8_t *ctrl;       // slot_cap + 32 mirrored control bytes (0x80 = empty, 0x00..0x7F = h2)
     uint32_t *slot_idx;  // slot_cap indices into entries[]
     size_t slot_cap;
     cuniq_entry_t *entries;

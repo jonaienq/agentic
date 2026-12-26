@@ -27,9 +27,6 @@
 #endif
 #elif defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#if !defined(_MSC_VER)
-#include <cpuid.h>
-#endif
 #elif defined(__riscv) && defined(__riscv_vector)
 #include <riscv_vector.h>
 #endif
@@ -44,6 +41,10 @@ static inline bool cjq_is_ws_u8(uint8_t c) {
 
 static inline bool cjq_is_str_special_u8(uint8_t c) {
     return c < 0x20u || c == '"' || c == '\\';
+}
+
+static inline bool cjq_is_str_esc_u8(uint8_t c) {
+    return c < 0x20u || c == '"' || c == '\\' || c == 0x7Fu;
 }
 
 static inline bool cjq_is_struct_u8(uint8_t c) {
@@ -67,6 +68,14 @@ static inline bool cjq_is_ident_u8(uint8_t c) {
 
 [[maybe_unused]] static inline const char *cjq_scan_str_scalar(const char *p, const char *end) {
     while (p < end && !cjq_is_str_special_u8((uint8_t)*p)) {
+        p++;
+    }
+    return p;
+}
+
+[[maybe_unused]] static inline const char *cjq_scan_str_esc_scalar(const char *p,
+                                                                   const char *end) {
+    while (p < end && !cjq_is_str_esc_u8((uint8_t)*p)) {
         p++;
     }
     return p;
@@ -206,6 +215,54 @@ static const char *cjq_scan_str_neon(const char *p, const char *end) {
         }
     }
     return cjq_scan_str_scalar(p, end);
+}
+
+static const char *cjq_scan_str_esc_neon(const char *p, const char *end) {
+    if ((size_t)(end - p) >= 16) {
+        const uint8x16_t v_quote = vdupq_n_u8('"');
+        const uint8x16_t v_bslash = vdupq_n_u8('\\');
+        const uint8x16_t v_ctrl = vdupq_n_u8(0x20);
+        const uint8x16_t v_del = vdupq_n_u8(0x7F);
+        // Fast 16-byte probe first for short JSON keys/strings (< 16 bytes)
+        {
+            uint8x16_t v = vld1q_u8((const uint8_t *)p);
+            uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash)),
+                                    vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_del)));
+            uint64_t bits = cjq_neon_movemask4(m);
+            if (CJQ_LIKELY(bits != 0)) {
+                return p + ((unsigned)__builtin_ctzll(bits) >> 2);
+            }
+            p += 16;
+        }
+        while ((size_t)(end - p) >= 32) {
+            uint8x16_t v0 = vld1q_u8((const uint8_t *)p);
+            uint8x16_t v1 = vld1q_u8((const uint8_t *)(p + 16));
+            uint8x16_t m0 = vorrq_u8(vorrq_u8(vceqq_u8(v0, v_quote), vceqq_u8(v0, v_bslash)),
+                                     vorrq_u8(vcltq_u8(v0, v_ctrl), vceqq_u8(v0, v_del)));
+            uint8x16_t m1 = vorrq_u8(vorrq_u8(vceqq_u8(v1, v_quote), vceqq_u8(v1, v_bslash)),
+                                     vorrq_u8(vcltq_u8(v1, v_ctrl), vceqq_u8(v1, v_del)));
+            uint64_t b0 = cjq_neon_movemask4(m0);
+            if (b0 != 0) {
+                return p + ((unsigned)__builtin_ctzll(b0) >> 2);
+            }
+            uint64_t b1 = cjq_neon_movemask4(m1);
+            if (b1 != 0) {
+                return p + 16 + ((unsigned)__builtin_ctzll(b1) >> 2);
+            }
+            p += 32;
+        }
+        while ((size_t)(end - p) >= 16) {
+            uint8x16_t v = vld1q_u8((const uint8_t *)p);
+            uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, v_quote), vceqq_u8(v, v_bslash)),
+                                    vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_del)));
+            uint64_t bits = cjq_neon_movemask4(m);
+            if (bits != 0) {
+                return p + ((unsigned)__builtin_ctzll(bits) >> 2);
+            }
+            p += 16;
+        }
+    }
+    return cjq_scan_str_esc_scalar(p, end);
 }
 
 static const char *cjq_scan_struct_neon(const char *p, const char *end) {
@@ -378,6 +435,24 @@ CJQ_TARGET_SVE2 static const char *cjq_scan_str_sve2(const char *p, const char *
     return end;
 }
 
+CJQ_TARGET_SVE2 static const char *cjq_scan_str_esc_sve2(const char *p, const char *end) {
+    size_t n = (size_t)(end - p);
+    size_t i = 0;
+    uint64_t vl = svcntb();
+    while (i < n) {
+        svbool_t pg = svwhilelt_b8_u64((uint64_t)i, (uint64_t)n);
+        svuint8_t v = svld1_u8(pg, (const uint8_t *)(p + i));
+        svbool_t m = svorr_b_z(
+            pg, svorr_b_z(pg, svcmpeq_n_u8(pg, v, '"'), svcmpeq_n_u8(pg, v, '\\')),
+            svorr_b_z(pg, svcmplt_n_u8(pg, v, 0x20), svcmpeq_n_u8(pg, v, 0x7F)));
+        if (svptest_any(pg, m)) {
+            return p + i + svcntp_b8(pg, svbrkb_z(pg, m));
+        }
+        i += vl;
+    }
+    return end;
+}
+
 CJQ_TARGET_SVE2 static const char *cjq_scan_struct_sve2(const char *p, const char *end) {
     size_t n = (size_t)(end - p);
     size_t i = 0;
@@ -509,6 +584,19 @@ const char *cjq_simd_scan_str(const char *p, const char *end) {
 #endif
 }
 
+const char *cjq_simd_scan_str_esc(const char *p, const char *end) {
+#if defined(CJQ_HAVE_COMPILE_SVE2)
+    return cjq_scan_str_esc_sve2(p, end);
+#elif defined(CJQ_HAVE_RUNTIME_SVE2)
+    if (cjq_has_sve2()) {
+        return cjq_scan_str_esc_sve2(p, end);
+    }
+    return cjq_scan_str_esc_neon(p, end);
+#else
+    return cjq_scan_str_esc_neon(p, end);
+#endif
+}
+
 const char *cjq_simd_memchr(const char *buf, uint8_t needle, size_t len) {
     if (len == 0) {
         return nullptr;
@@ -565,7 +653,72 @@ const char *cjq_simd_find_exact(const char *hay, size_t hlen, const char *needle
 
 #elif defined(__x86_64__) || defined(_M_X64)
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define CJQ_X86_STATIC_AVX512 1
+#define CJQ_TARGET_AVX512
+#elif defined(__AVX2__)
+#define CJQ_X86_STATIC_AVX2 1
+#define CJQ_TARGET_AVX2
+#else
+#define CJQ_X86_DISPATCH 1
+#define CJQ_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+#define CJQ_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+
+enum : uint32_t {
+    CJQ_X86_INIT = 1u << 0,
+    CJQ_X86_AVX2 = 1u << 1,
+    CJQ_X86_AVX512BW = 1u << 2,
+};
+
+static _Atomic uint32_t g_cjq_x86_caps = 0;
+
+static inline void cjq_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                             uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static inline uint64_t cjq_xgetbv0(void) {
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return ((uint64_t)edx << 32) | eax;
+}
+
+static uint32_t cjq_x86_detect_caps(void) {
+    uint32_t c = atomic_load_explicit(&g_cjq_x86_caps, memory_order_relaxed);
+    if (CJQ_LIKELY(c != 0u)) {
+        return c;
+    }
+    uint32_t caps = CJQ_X86_INIT;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    cjq_cpuid(0u, 0u, &eax, &ebx, &ecx, &edx);
+    if (eax >= 7u) {
+        cjq_cpuid(1u, 0u, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0u;
+        bool osxsave = (ecx & (1u << 27)) != 0u;
+        bool avx = (ecx & (1u << 28)) != 0u;
+        if (popcnt && osxsave && avx) {
+            uint64_t xcr0 = cjq_xgetbv0();
+            bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
+            bool zmm_ok = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            cjq_cpuid(7u, 0u, &eax, &ebx, &ecx, &edx);
+            if (ymm_ok && (ebx & (1u << 5)) != 0u) {
+                caps |= CJQ_X86_AVX2;
+            }
+            if (zmm_ok && (ebx & (1u << 16)) != 0u && (ebx & (1u << 30)) != 0u) {
+                caps |= CJQ_X86_AVX512BW;
+            }
+        }
+    }
+    atomic_store_explicit(&g_cjq_x86_caps, caps, memory_order_relaxed);
+    return caps;
+}
+#endif
+
 // --- SSE2 baseline ---
+#if defined(CJQ_X86_DISPATCH)
 
 static const char *cjq_skip_ws_sse2(const char *p, const char *end) {
     if (p >= end || !cjq_is_ws_u8((uint8_t)*p)) {
@@ -576,63 +729,85 @@ static const char *cjq_skip_ws_sse2(const char *p, const char *end) {
         return p;
     }
     p++;
-    if ((size_t)(end - p) >= 16) {
+    if ((size_t)(end - p) >= 16u) {
         const __m128i v_sp = _mm_set1_epi8(' ');
         const __m128i v_tb = _mm_set1_epi8('\t');
         const __m128i v_nl = _mm_set1_epi8('\n');
         const __m128i v_cr = _mm_set1_epi8('\r');
-        while ((size_t)(end - p) >= 16) {
-            __m128i v = _mm_loadu_si128((const __m128i *)p);
+        while ((size_t)(end - p) >= 16u) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
             __m128i ws = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_tb)),
                                       _mm_or_si128(_mm_cmpeq_epi8(v, v_nl), _mm_cmpeq_epi8(v, v_cr)));
             uint32_t non_ws = (uint32_t)(~_mm_movemask_epi8(ws)) & 0xFFFFu;
-            if (non_ws != 0) {
+            if (non_ws != 0u) {
                 return p + __builtin_ctz(non_ws);
             }
-            p += 16;
+            p += 16u;
         }
     }
     return cjq_skip_ws_scalar(p, end);
 }
 
 static const char *cjq_scan_str_sse2(const char *p, const char *end) {
-    if ((size_t)(end - p) >= 16) {
+    if ((size_t)(end - p) >= 16u) {
         const __m128i v_quote = _mm_set1_epi8('"');
         const __m128i v_bslash = _mm_set1_epi8('\\');
         const __m128i v_1f = _mm_set1_epi8(0x1F);
-        while ((size_t)(end - p) >= 16) {
-            __m128i v = _mm_loadu_si128((const __m128i *)p);
+        while ((size_t)(end - p) >= 16u) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
             __m128i lt20 = _mm_cmpeq_epi8(_mm_max_epu8(v, v_1f), v_1f);
             __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_quote),
                                                   _mm_cmpeq_epi8(v, v_bslash)),
                                      lt20);
             uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
-            if (mask != 0) {
+            if (mask != 0u) {
                 return p + __builtin_ctz(mask);
             }
-            p += 16;
+            p += 16u;
         }
     }
     return cjq_scan_str_scalar(p, end);
 }
 
+static const char *cjq_scan_str_esc_sse2(const char *p, const char *end) {
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_quote = _mm_set1_epi8('"');
+        const __m128i v_bslash = _mm_set1_epi8('\\');
+        const __m128i v_1f = _mm_set1_epi8(0x1F);
+        const __m128i v_del = _mm_set1_epi8(0x7F);
+        while ((size_t)(end - p) >= 16u) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+            __m128i lt20 = _mm_cmpeq_epi8(_mm_max_epu8(v, v_1f), v_1f);
+            __m128i m = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
+                _mm_or_si128(lt20, _mm_cmpeq_epi8(v, v_del)));
+            uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
+            if (mask != 0u) {
+                return p + __builtin_ctz(mask);
+            }
+            p += 16u;
+        }
+    }
+    return cjq_scan_str_esc_scalar(p, end);
+}
+
 static const char *cjq_scan_struct_sse2(const char *p, const char *end) {
-    if ((size_t)(end - p) >= 16) {
+    if ((size_t)(end - p) >= 16u) {
         const __m128i v_quote = _mm_set1_epi8('"');
         const __m128i v_bit20 = _mm_set1_epi8(0x20);
         const __m128i v_open = _mm_set1_epi8(0x7B);
         const __m128i v_close = _mm_set1_epi8(0x7D);
-        while ((size_t)(end - p) >= 16) {
-            __m128i v = _mm_loadu_si128((const __m128i *)p);
+        while ((size_t)(end - p) >= 16u) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
             __m128i o = _mm_or_si128(v, v_bit20);
             __m128i m = _mm_or_si128(_mm_cmpeq_epi8(v, v_quote),
                                      _mm_or_si128(_mm_cmpeq_epi8(o, v_open),
                                                   _mm_cmpeq_epi8(o, v_close)));
             uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
-            if (mask != 0) {
+            if (mask != 0u) {
                 return p + __builtin_ctz(mask);
             }
-            p += 16;
+            p += 16u;
         }
     }
     return cjq_scan_struct_scalar(p, end);
@@ -641,15 +816,15 @@ static const char *cjq_scan_struct_sse2(const char *p, const char *end) {
 static const char *cjq_memchr_sse2(const char *buf, uint8_t needle, size_t len) {
     const char *p = buf;
     const char *end = buf + len;
-    if (len >= 16) {
+    if (len >= 16u) {
         const __m128i vn = _mm_set1_epi8((char)needle);
-        while ((size_t)(end - p) >= 16) {
+        while ((size_t)(end - p) >= 16u) {
             uint32_t mask = (uint32_t)_mm_movemask_epi8(
-                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p), vn));
-            if (mask != 0) {
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)p), vn));
+            if (mask != 0u) {
                 return p + __builtin_ctz(mask);
             }
-            p += 16;
+            p += 16u;
         }
     }
     return cjq_memchr_scalar(p, needle, (size_t)(end - p));
@@ -657,13 +832,13 @@ static const char *cjq_memchr_sse2(const char *buf, uint8_t needle, size_t len) 
 
 static const char *cjq_memrchr_sse2(const char *buf, uint8_t needle, size_t len) {
     size_t rem = len;
-    if (rem >= 16) {
+    if (rem >= 16u) {
         const __m128i vn = _mm_set1_epi8((char)needle);
-        while (rem >= 16) {
-            rem -= 16;
+        while (rem >= 16u) {
+            rem -= 16u;
             uint32_t mask = (uint32_t)_mm_movemask_epi8(
-                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(buf + rem)), vn));
-            if (mask != 0) {
+                _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + rem)), vn));
+            if (mask != 0u) {
                 return buf + rem + (31u - (unsigned)__builtin_clz(mask));
             }
         }
@@ -673,38 +848,33 @@ static const char *cjq_memrchr_sse2(const char *buf, uint8_t needle, size_t len)
 
 static const char *cjq_find_exact_sse2(const char *hay, size_t hlen, const char *needle,
                                        size_t nlen) {
-    size_t limit = hlen - nlen + 1;
+    size_t limit = hlen - nlen + 1u;
     size_t i = 0;
-    if (limit >= 16) {
+    if (limit >= 16u) {
         const __m128i v_first = _mm_set1_epi8(needle[0]);
-        const __m128i v_last = _mm_set1_epi8(needle[nlen - 1]);
-        while (i + 16 <= limit) {
-            __m128i a = _mm_loadu_si128((const __m128i *)(hay + i));
-            __m128i b = _mm_loadu_si128((const __m128i *)(hay + i + nlen - 1));
+        const __m128i v_last = _mm_set1_epi8(needle[nlen - 1u]);
+        while (i + 16u <= limit) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(const void *)(hay + i));
+            __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + nlen - 1u));
             uint32_t mask = (uint32_t)_mm_movemask_epi8(
                 _mm_and_si128(_mm_cmpeq_epi8(a, v_first), _mm_cmpeq_epi8(b, v_last)));
-            while (mask != 0) {
+            while (mask != 0u) {
                 unsigned idx = (unsigned)__builtin_ctz(mask);
-                if (nlen <= 2 || memcmp(hay + i + idx + 1, needle + 1, nlen - 2) == 0) {
+                if (nlen <= 2u || memcmp(hay + i + idx + 1u, needle + 1u, nlen - 2u) == 0) {
                     return hay + i + idx;
                 }
                 mask &= mask - 1u;
             }
-            i += 16;
+            i += 16u;
         }
     }
     return cjq_find_exact_tail(hay, hlen, needle, nlen, i);
 }
 
-// --- AVX2 ---
+#endif // CJQ_X86_DISPATCH
 
-#if defined(__GNUC__) || defined(__clang__)
-#define CJQ_TARGET_AVX2 __attribute__((target("avx2")))
-#define CJQ_TARGET_AVX512BW __attribute__((target("avx512f,avx512bw")))
-#else
-#define CJQ_TARGET_AVX2
-#define CJQ_TARGET_AVX512BW
-#endif
+// --- AVX2 ---
+#if defined(CJQ_X86_DISPATCH) || defined(CJQ_X86_STATIC_AVX2)
 
 CJQ_TARGET_AVX2 static const char *cjq_skip_ws_avx2(const char *p, const char *end) {
     if (p >= end || !cjq_is_ws_u8((uint8_t)*p)) {
@@ -715,131 +885,249 @@ CJQ_TARGET_AVX2 static const char *cjq_skip_ws_avx2(const char *p, const char *e
         return p;
     }
     p++;
-    if ((size_t)(end - p) >= 32) {
+    if ((size_t)(end - p) >= 32u) {
         const __m256i ws_tbl = _mm256_setr_epi8(
             ' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t', '\n', 0, 0, '\r', 0, 0,
             ' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t', '\n', 0, 0, '\r', 0, 0);
         const __m256i lo_mask = _mm256_set1_epi8(0x0F);
-        while ((size_t)(end - p) >= 32) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)p);
-            __m256i is_ws = _mm256_cmpeq_epi8(v, _mm256_shuffle_epi8(ws_tbl, _mm256_and_si256(v, lo_mask)));
+        while ((size_t)(end - p) >= 32u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+            __m256i is_ws =
+                _mm256_cmpeq_epi8(v, _mm256_shuffle_epi8(ws_tbl, _mm256_and_si256(v, lo_mask)));
             uint32_t non_ws = ~(uint32_t)_mm256_movemask_epi8(is_ws);
-            if (non_ws != 0) {
+            if (non_ws != 0u) {
                 return p + __builtin_ctz(non_ws);
             }
-            p += 32;
+            p += 32u;
         }
     }
-    return cjq_skip_ws_sse2(p, end);
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_sp = _mm_set1_epi8(' ');
+        const __m128i v_tb = _mm_set1_epi8('\t');
+        const __m128i v_nl = _mm_set1_epi8('\n');
+        const __m128i v_cr = _mm_set1_epi8('\r');
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i ws = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_tb)),
+                                  _mm_or_si128(_mm_cmpeq_epi8(v, v_nl), _mm_cmpeq_epi8(v, v_cr)));
+        uint32_t non_ws = (uint32_t)(~_mm_movemask_epi8(ws)) & 0xFFFFu;
+        if (non_ws != 0u) {
+            return p + __builtin_ctz(non_ws);
+        }
+        p += 16u;
+    }
+    return cjq_skip_ws_scalar(p, end);
 }
 
 CJQ_TARGET_AVX2 static const char *cjq_scan_str_avx2(const char *p, const char *end) {
-    if ((size_t)(end - p) >= 32) {
+    if ((size_t)(end - p) >= 32u) {
         const __m256i v_quote = _mm256_set1_epi8('"');
         const __m256i v_bslash = _mm256_set1_epi8('\\');
         const __m256i v_1f = _mm256_set1_epi8(0x1F);
-        while ((size_t)(end - p) >= 32) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)p);
+        while ((size_t)(end - p) >= 32u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
             __m256i lt20 = _mm256_cmpeq_epi8(_mm256_max_epu8(v, v_1f), v_1f);
             __m256i m = _mm256_or_si256(
                 _mm256_or_si256(_mm256_cmpeq_epi8(v, v_quote), _mm256_cmpeq_epi8(v, v_bslash)),
                 lt20);
             uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
-            if (mask != 0) {
+            if (mask != 0u) {
                 return p + __builtin_ctz(mask);
             }
-            p += 32;
+            p += 32u;
         }
     }
-    return cjq_scan_str_sse2(p, end);
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_quote = _mm_set1_epi8('"');
+        const __m128i v_bslash = _mm_set1_epi8('\\');
+        const __m128i v_1f = _mm_set1_epi8(0x1F);
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i lt20 = _mm_cmpeq_epi8(_mm_max_epu8(v, v_1f), v_1f);
+        __m128i m = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)), lt20);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_scan_str_scalar(p, end);
+}
+
+CJQ_TARGET_AVX2 static const char *cjq_scan_str_esc_avx2(const char *p, const char *end) {
+    if ((size_t)(end - p) >= 32u) {
+        const __m256i v_quote = _mm256_set1_epi8('"');
+        const __m256i v_bslash = _mm256_set1_epi8('\\');
+        const __m256i v_1f = _mm256_set1_epi8(0x1F);
+        const __m256i v_del = _mm256_set1_epi8(0x7F);
+        while ((size_t)(end - p) >= 32u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+            __m256i lt20 = _mm256_cmpeq_epi8(_mm256_max_epu8(v, v_1f), v_1f);
+            __m256i m = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpeq_epi8(v, v_quote), _mm256_cmpeq_epi8(v, v_bslash)),
+                _mm256_or_si256(lt20, _mm256_cmpeq_epi8(v, v_del)));
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
+            if (mask != 0u) {
+                return p + __builtin_ctz(mask);
+            }
+            p += 32u;
+        }
+    }
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_quote = _mm_set1_epi8('"');
+        const __m128i v_bslash = _mm_set1_epi8('\\');
+        const __m128i v_1f = _mm_set1_epi8(0x1F);
+        const __m128i v_del = _mm_set1_epi8(0x7F);
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i lt20 = _mm_cmpeq_epi8(_mm_max_epu8(v, v_1f), v_1f);
+        __m128i m = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
+            _mm_or_si128(lt20, _mm_cmpeq_epi8(v, v_del)));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_scan_str_esc_scalar(p, end);
 }
 
 CJQ_TARGET_AVX2 static const char *cjq_scan_struct_avx2(const char *p, const char *end) {
-    if ((size_t)(end - p) >= 32) {
+    if ((size_t)(end - p) >= 32u) {
         const __m256i v_quote = _mm256_set1_epi8('"');
         const __m256i v_bit20 = _mm256_set1_epi8(0x20);
         const __m256i v_open = _mm256_set1_epi8(0x7B);
         const __m256i v_close = _mm256_set1_epi8(0x7D);
-        while ((size_t)(end - p) >= 32) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)p);
+        while ((size_t)(end - p) >= 32u) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
             __m256i o = _mm256_or_si256(v, v_bit20);
             __m256i m = _mm256_or_si256(
                 _mm256_cmpeq_epi8(v, v_quote),
                 _mm256_or_si256(_mm256_cmpeq_epi8(o, v_open), _mm256_cmpeq_epi8(o, v_close)));
             uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
-            if (mask != 0) {
+            if (mask != 0u) {
                 return p + __builtin_ctz(mask);
             }
-            p += 32;
+            p += 32u;
         }
     }
-    return cjq_scan_struct_sse2(p, end);
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_quote = _mm_set1_epi8('"');
+        const __m128i v_bit20 = _mm_set1_epi8(0x20);
+        const __m128i v_open = _mm_set1_epi8(0x7B);
+        const __m128i v_close = _mm_set1_epi8(0x7D);
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i o = _mm_or_si128(v, v_bit20);
+        __m128i m = _mm_or_si128(
+            _mm_cmpeq_epi8(v, v_quote),
+            _mm_or_si128(_mm_cmpeq_epi8(o, v_open), _mm_cmpeq_epi8(o, v_close)));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_scan_struct_scalar(p, end);
 }
 
 CJQ_TARGET_AVX2 static const char *cjq_memchr_avx2(const char *buf, uint8_t needle, size_t len) {
     const char *p = buf;
     const char *end = buf + len;
-    if (len >= 32) {
+    if (len >= 32u) {
         const __m256i vn = _mm256_set1_epi8((char)needle);
-        while ((size_t)(end - p) >= 32) {
+        while ((size_t)(end - p) >= 32u) {
             uint32_t mask = (uint32_t)_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)p), vn));
-            if (mask != 0) {
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)p), vn));
+            if (mask != 0u) {
                 return p + __builtin_ctz(mask);
             }
-            p += 32;
+            p += 32u;
         }
     }
-    return cjq_memchr_sse2(p, needle, (size_t)(end - p));
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)p), vn));
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_memchr_scalar(p, needle, (size_t)(end - p));
 }
 
 CJQ_TARGET_AVX2 static const char *cjq_memrchr_avx2(const char *buf, uint8_t needle, size_t len) {
     size_t rem = len;
-    if (rem >= 32) {
+    if (rem >= 32u) {
         const __m256i vn = _mm256_set1_epi8((char)needle);
-        while (rem >= 32) {
-            rem -= 32;
+        while (rem >= 32u) {
+            rem -= 32u;
             uint32_t mask = (uint32_t)_mm256_movemask_epi8(
-                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(buf + rem)), vn));
-            if (mask != 0) {
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(buf + rem)),
+                                  vn));
+            if (mask != 0u) {
                 return buf + rem + (31u - (unsigned)__builtin_clz(mask));
             }
         }
     }
-    return cjq_memrchr_sse2(buf, needle, rem);
+    if (rem >= 16u) {
+        rem -= 16u;
+        const __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + rem)), vn));
+        if (mask != 0u) {
+            return buf + rem + (31u - (unsigned)__builtin_clz(mask));
+        }
+    }
+    return cjq_memrchr_scalar(buf, needle, rem);
 }
 
 CJQ_TARGET_AVX2 static const char *cjq_find_exact_avx2(const char *hay, size_t hlen,
                                                        const char *needle, size_t nlen) {
-    size_t limit = hlen - nlen + 1;
+    size_t limit = hlen - nlen + 1u;
     size_t i = 0;
-    if (limit >= 32) {
+    if (limit >= 32u) {
         const __m256i v_first = _mm256_set1_epi8(needle[0]);
-        const __m256i v_last = _mm256_set1_epi8(needle[nlen - 1]);
-        while (i + 32 <= limit) {
-            __m256i a = _mm256_loadu_si256((const __m256i *)(hay + i));
-            __m256i b = _mm256_loadu_si256((const __m256i *)(hay + i + nlen - 1));
+        const __m256i v_last = _mm256_set1_epi8(needle[nlen - 1u]);
+        while (i + 32u <= limit) {
+            __m256i a = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i));
+            __m256i b = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + nlen - 1u));
             uint32_t mask = (uint32_t)_mm256_movemask_epi8(
                 _mm256_and_si256(_mm256_cmpeq_epi8(a, v_first), _mm256_cmpeq_epi8(b, v_last)));
-            while (mask != 0) {
+            while (mask != 0u) {
                 unsigned idx = (unsigned)__builtin_ctz(mask);
-                if (nlen <= 2 || memcmp(hay + i + idx + 1, needle + 1, nlen - 2) == 0) {
+                if (nlen <= 2u || memcmp(hay + i + idx + 1u, needle + 1u, nlen - 2u) == 0) {
                     return hay + i + idx;
                 }
                 mask &= mask - 1u;
             }
-            i += 32;
+            i += 32u;
         }
     }
-    if (i >= limit) {
-        return nullptr;
+    if (i + 16u <= limit) {
+        const __m128i v_first = _mm_set1_epi8(needle[0]);
+        const __m128i v_last = _mm_set1_epi8(needle[nlen - 1u]);
+        __m128i a = _mm_loadu_si128((const __m128i *)(const void *)(hay + i));
+        __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + nlen - 1u));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(a, v_first), _mm_cmpeq_epi8(b, v_last)));
+        while (mask != 0u) {
+            unsigned idx = (unsigned)__builtin_ctz(mask);
+            if (nlen <= 2u || memcmp(hay + i + idx + 1u, needle + 1u, nlen - 2u) == 0) {
+                return hay + i + idx;
+            }
+            mask &= mask - 1u;
+        }
+        i += 16u;
     }
-    return cjq_find_exact_sse2(hay + i, hlen - i, needle, nlen);
+    return cjq_find_exact_tail(hay, hlen, needle, nlen, i);
 }
 
-// --- AVX-512BW ---
+#endif // CJQ_X86_DISPATCH || CJQ_X86_STATIC_AVX2
 
-CJQ_TARGET_AVX512BW static const char *cjq_skip_ws_avx512(const char *p, const char *end) {
+// --- AVX-512BW ---
+#if defined(CJQ_X86_DISPATCH) || defined(CJQ_X86_STATIC_AVX512)
+
+CJQ_TARGET_AVX512 static const char *cjq_skip_ws_avx512(const char *p, const char *end) {
     if (p >= end || !cjq_is_ws_u8((uint8_t)*p)) {
         return p;
     }
@@ -848,176 +1136,347 @@ CJQ_TARGET_AVX512BW static const char *cjq_skip_ws_avx512(const char *p, const c
         return p;
     }
     p++;
-    if ((size_t)(end - p) >= 64) {
+    if ((size_t)(end - p) >= 64u) {
         const __m512i v_sp = _mm512_set1_epi8(' ');
         const __m512i v_tb = _mm512_set1_epi8('\t');
         const __m512i v_nl = _mm512_set1_epi8('\n');
         const __m512i v_cr = _mm512_set1_epi8('\r');
-        while ((size_t)(end - p) >= 64) {
+        while ((size_t)(end - p) >= 64u) {
             __m512i v = _mm512_loadu_si512((const void *)p);
             __mmask64 ws = _mm512_cmpeq_epi8_mask(v, v_sp) | _mm512_cmpeq_epi8_mask(v, v_tb) |
                            _mm512_cmpeq_epi8_mask(v, v_nl) | _mm512_cmpeq_epi8_mask(v, v_cr);
             uint64_t non_ws = ~(uint64_t)ws;
-            if (non_ws != 0) {
+            if (non_ws != 0u) {
                 return p + __builtin_ctzll(non_ws);
             }
-            p += 64;
+            p += 64u;
         }
     }
-    return cjq_skip_ws_avx2(p, end);
+    if ((size_t)(end - p) >= 32u) {
+        const __m256i ws_tbl = _mm256_setr_epi8(
+            ' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t', '\n', 0, 0, '\r', 0, 0,
+            ' ', 0, 0, 0, 0, 0, 0, 0, 0, '\t', '\n', 0, 0, '\r', 0, 0);
+        const __m256i lo_mask = _mm256_set1_epi8(0x0F);
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        __m256i is_ws =
+            _mm256_cmpeq_epi8(v, _mm256_shuffle_epi8(ws_tbl, _mm256_and_si256(v, lo_mask)));
+        uint32_t non_ws = ~(uint32_t)_mm256_movemask_epi8(is_ws);
+        if (non_ws != 0u) {
+            return p + __builtin_ctz(non_ws);
+        }
+        p += 32u;
+    }
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_sp = _mm_set1_epi8(' ');
+        const __m128i v_tb = _mm_set1_epi8('\t');
+        const __m128i v_nl = _mm_set1_epi8('\n');
+        const __m128i v_cr = _mm_set1_epi8('\r');
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i ws = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_tb)),
+                                  _mm_or_si128(_mm_cmpeq_epi8(v, v_nl), _mm_cmpeq_epi8(v, v_cr)));
+        uint32_t non_ws = (uint32_t)(~_mm_movemask_epi8(ws)) & 0xFFFFu;
+        if (non_ws != 0u) {
+            return p + __builtin_ctz(non_ws);
+        }
+        p += 16u;
+    }
+    return cjq_skip_ws_scalar(p, end);
 }
 
-CJQ_TARGET_AVX512BW static const char *cjq_scan_str_avx512(const char *p, const char *end) {
-    if ((size_t)(end - p) >= 64) {
+CJQ_TARGET_AVX512 static const char *cjq_scan_str_avx512(const char *p, const char *end) {
+    if ((size_t)(end - p) >= 64u) {
         const __m512i v_quote = _mm512_set1_epi8('"');
         const __m512i v_bslash = _mm512_set1_epi8('\\');
         const __m512i v_ctrl = _mm512_set1_epi8(0x20);
-        while ((size_t)(end - p) >= 64) {
+        while ((size_t)(end - p) >= 64u) {
             __m512i v = _mm512_loadu_si512((const void *)p);
             uint64_t mask = (uint64_t)(_mm512_cmpeq_epi8_mask(v, v_quote) |
                                        _mm512_cmpeq_epi8_mask(v, v_bslash) |
                                        _mm512_cmplt_epu8_mask(v, v_ctrl));
-            if (mask != 0) {
+            if (mask != 0u) {
                 return p + __builtin_ctzll(mask);
             }
-            p += 64;
+            p += 64u;
         }
     }
-    return cjq_scan_str_avx2(p, end);
+    if ((size_t)(end - p) >= 32u) {
+        const __m256i v_quote = _mm256_set1_epi8('"');
+        const __m256i v_bslash = _mm256_set1_epi8('\\');
+        const __m256i v_1f = _mm256_set1_epi8(0x1F);
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        __m256i lt20 = _mm256_cmpeq_epi8(_mm256_max_epu8(v, v_1f), v_1f);
+        __m256i m = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, v_quote), _mm256_cmpeq_epi8(v, v_bslash)), lt20);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 32u;
+    }
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_quote = _mm_set1_epi8('"');
+        const __m128i v_bslash = _mm_set1_epi8('\\');
+        const __m128i v_1f = _mm_set1_epi8(0x1F);
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i lt20 = _mm_cmpeq_epi8(_mm_max_epu8(v, v_1f), v_1f);
+        __m128i m = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)), lt20);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_scan_str_scalar(p, end);
 }
 
-CJQ_TARGET_AVX512BW static const char *cjq_scan_struct_avx512(const char *p, const char *end) {
-    if ((size_t)(end - p) >= 64) {
+CJQ_TARGET_AVX512 static const char *cjq_scan_str_esc_avx512(const char *p, const char *end) {
+    if ((size_t)(end - p) >= 64u) {
+        const __m512i v_quote = _mm512_set1_epi8('"');
+        const __m512i v_bslash = _mm512_set1_epi8('\\');
+        const __m512i v_ctrl = _mm512_set1_epi8(0x20);
+        const __m512i v_del = _mm512_set1_epi8(0x7F);
+        while ((size_t)(end - p) >= 64u) {
+            __m512i v = _mm512_loadu_si512((const void *)p);
+            uint64_t mask = (uint64_t)(_mm512_cmpeq_epi8_mask(v, v_quote) |
+                                       _mm512_cmpeq_epi8_mask(v, v_bslash) |
+                                       _mm512_cmplt_epu8_mask(v, v_ctrl) |
+                                       _mm512_cmpeq_epi8_mask(v, v_del));
+            if (mask != 0u) {
+                return p + __builtin_ctzll(mask);
+            }
+            p += 64u;
+        }
+    }
+    if ((size_t)(end - p) >= 32u) {
+        const __m256i v_quote = _mm256_set1_epi8('"');
+        const __m256i v_bslash = _mm256_set1_epi8('\\');
+        const __m256i v_1f = _mm256_set1_epi8(0x1F);
+        const __m256i v_del = _mm256_set1_epi8(0x7F);
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        __m256i lt20 = _mm256_cmpeq_epi8(_mm256_max_epu8(v, v_1f), v_1f);
+        __m256i m = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, v_quote), _mm256_cmpeq_epi8(v, v_bslash)),
+            _mm256_or_si256(lt20, _mm256_cmpeq_epi8(v, v_del)));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 32u;
+    }
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_quote = _mm_set1_epi8('"');
+        const __m128i v_bslash = _mm_set1_epi8('\\');
+        const __m128i v_1f = _mm_set1_epi8(0x1F);
+        const __m128i v_del = _mm_set1_epi8(0x7F);
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i lt20 = _mm_cmpeq_epi8(_mm_max_epu8(v, v_1f), v_1f);
+        __m128i m = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
+            _mm_or_si128(lt20, _mm_cmpeq_epi8(v, v_del)));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_scan_str_esc_scalar(p, end);
+}
+
+CJQ_TARGET_AVX512 static const char *cjq_scan_struct_avx512(const char *p, const char *end) {
+    if ((size_t)(end - p) >= 64u) {
         const __m512i v_quote = _mm512_set1_epi8('"');
         const __m512i v_bit20 = _mm512_set1_epi8(0x20);
         const __m512i v_open = _mm512_set1_epi8(0x7B);
         const __m512i v_close = _mm512_set1_epi8(0x7D);
-        while ((size_t)(end - p) >= 64) {
+        while ((size_t)(end - p) >= 64u) {
             __m512i v = _mm512_loadu_si512((const void *)p);
             __m512i o = _mm512_or_si512(v, v_bit20);
             uint64_t mask = (uint64_t)(_mm512_cmpeq_epi8_mask(v, v_quote) |
                                        _mm512_cmpeq_epi8_mask(o, v_open) |
                                        _mm512_cmpeq_epi8_mask(o, v_close));
-            if (mask != 0) {
+            if (mask != 0u) {
                 return p + __builtin_ctzll(mask);
             }
-            p += 64;
+            p += 64u;
         }
     }
-    return cjq_scan_struct_avx2(p, end);
+    if ((size_t)(end - p) >= 32u) {
+        const __m256i v_quote = _mm256_set1_epi8('"');
+        const __m256i v_bit20 = _mm256_set1_epi8(0x20);
+        const __m256i v_open = _mm256_set1_epi8(0x7B);
+        const __m256i v_close = _mm256_set1_epi8(0x7D);
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)p);
+        __m256i o = _mm256_or_si256(v, v_bit20);
+        __m256i m = _mm256_or_si256(
+            _mm256_cmpeq_epi8(v, v_quote),
+            _mm256_or_si256(_mm256_cmpeq_epi8(o, v_open), _mm256_cmpeq_epi8(o, v_close)));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 32u;
+    }
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i v_quote = _mm_set1_epi8('"');
+        const __m128i v_bit20 = _mm_set1_epi8(0x20);
+        const __m128i v_open = _mm_set1_epi8(0x7B);
+        const __m128i v_close = _mm_set1_epi8(0x7D);
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
+        __m128i o = _mm_or_si128(v, v_bit20);
+        __m128i m = _mm_or_si128(
+            _mm_cmpeq_epi8(v, v_quote),
+            _mm_or_si128(_mm_cmpeq_epi8(o, v_open), _mm_cmpeq_epi8(o, v_close)));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(m);
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_scan_struct_scalar(p, end);
 }
 
-CJQ_TARGET_AVX512BW static const char *cjq_memchr_avx512(const char *buf, uint8_t needle,
-                                                         size_t len) {
+CJQ_TARGET_AVX512 static const char *cjq_memchr_avx512(const char *buf, uint8_t needle,
+                                                       size_t len) {
     const char *p = buf;
     const char *end = buf + len;
-    if (len >= 64) {
+    if (len >= 64u) {
         const __m512i vn = _mm512_set1_epi8((char)needle);
-        while ((size_t)(end - p) >= 64) {
+        while ((size_t)(end - p) >= 64u) {
             uint64_t mask =
                 (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)p), vn);
-            if (mask != 0) {
+            if (mask != 0u) {
                 return p + __builtin_ctzll(mask);
             }
-            p += 64;
+            p += 64u;
         }
     }
-    return cjq_memchr_avx2(p, needle, (size_t)(end - p));
+    if ((size_t)(end - p) >= 32u) {
+        const __m256i vn = _mm256_set1_epi8((char)needle);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)p), vn));
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 32u;
+    }
+    if ((size_t)(end - p) >= 16u) {
+        const __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)p), vn));
+        if (mask != 0u) {
+            return p + __builtin_ctz(mask);
+        }
+        p += 16u;
+    }
+    return cjq_memchr_scalar(p, needle, (size_t)(end - p));
 }
 
-CJQ_TARGET_AVX512BW static const char *cjq_memrchr_avx512(const char *buf, uint8_t needle,
-                                                          size_t len) {
+CJQ_TARGET_AVX512 static const char *cjq_memrchr_avx512(const char *buf, uint8_t needle,
+                                                        size_t len) {
     size_t rem = len;
-    if (rem >= 64) {
+    if (rem >= 64u) {
         const __m512i vn = _mm512_set1_epi8((char)needle);
-        while (rem >= 64) {
-            rem -= 64;
+        while (rem >= 64u) {
+            rem -= 64u;
             uint64_t mask = (uint64_t)_mm512_cmpeq_epi8_mask(
                 _mm512_loadu_si512((const void *)(buf + rem)), vn);
-            if (mask != 0) {
+            if (mask != 0u) {
                 return buf + rem + (63u - (unsigned)__builtin_clzll(mask));
             }
         }
     }
-    return cjq_memrchr_avx2(buf, needle, rem);
+    if (rem >= 32u) {
+        rem -= 32u;
+        const __m256i vn = _mm256_set1_epi8((char)needle);
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(buf + rem)), vn));
+        if (mask != 0u) {
+            return buf + rem + (31u - (unsigned)__builtin_clz(mask));
+        }
+    }
+    if (rem >= 16u) {
+        rem -= 16u;
+        const __m128i vn = _mm_set1_epi8((char)needle);
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(buf + rem)), vn));
+        if (mask != 0u) {
+            return buf + rem + (31u - (unsigned)__builtin_clz(mask));
+        }
+    }
+    return cjq_memrchr_scalar(buf, needle, rem);
 }
 
-CJQ_TARGET_AVX512BW static const char *cjq_find_exact_avx512(const char *hay, size_t hlen,
-                                                             const char *needle, size_t nlen) {
-    size_t limit = hlen - nlen + 1;
+CJQ_TARGET_AVX512 static const char *cjq_find_exact_avx512(const char *hay, size_t hlen,
+                                                           const char *needle, size_t nlen) {
+    size_t limit = hlen - nlen + 1u;
     size_t i = 0;
-    if (limit >= 64) {
+    if (limit >= 64u) {
         const __m512i v_first = _mm512_set1_epi8(needle[0]);
-        const __m512i v_last = _mm512_set1_epi8(needle[nlen - 1]);
-        while (i + 64 <= limit) {
+        const __m512i v_last = _mm512_set1_epi8(needle[nlen - 1u]);
+        while (i + 64u <= limit) {
             __m512i a = _mm512_loadu_si512((const void *)(hay + i));
-            __m512i b = _mm512_loadu_si512((const void *)(hay + i + nlen - 1));
+            __m512i b = _mm512_loadu_si512((const void *)(hay + i + nlen - 1u));
             uint64_t mask =
                 (uint64_t)(_mm512_cmpeq_epi8_mask(a, v_first) & _mm512_cmpeq_epi8_mask(b, v_last));
-            while (mask != 0) {
+            while (mask != 0u) {
                 unsigned idx = (unsigned)__builtin_ctzll(mask);
-                if (nlen <= 2 || memcmp(hay + i + idx + 1, needle + 1, nlen - 2) == 0) {
+                if (nlen <= 2u || memcmp(hay + i + idx + 1u, needle + 1u, nlen - 2u) == 0) {
                     return hay + i + idx;
                 }
                 mask &= mask - 1ULL;
             }
-            i += 64;
+            i += 64u;
         }
     }
-    if (i >= limit) {
-        return nullptr;
-    }
-    return cjq_find_exact_avx2(hay + i, hlen - i, needle, nlen);
-}
-
-#if !defined(__AVX512BW__)
-static _Atomic int cjq_x86_isa_level = 0; // 0=uninit, 1=SSE2, 2=AVX2, 3=AVX-512BW
-
-static inline int cjq_detect_x86_isa(void) {
-    int lvl = atomic_load_explicit(&cjq_x86_isa_level, memory_order_relaxed);
-    if (CJQ_LIKELY(lvl != 0)) {
-        return lvl;
-    }
-    lvl = 1; // SSE2 guaranteed on x86-64
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    __cpuid(0, eax, ebx, ecx, edx);
-    if (eax >= 7u) {
-        __cpuid(1, eax, ebx, ecx, edx);
-        bool has_osxsave = (ecx & (1u << 27)) != 0;
-        bool has_avx = (ecx & (1u << 28)) != 0;
-        if (has_osxsave && has_avx) {
-            uint32_t xlo = 0, xhi = 0;
-            __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
-            bool ymm_ok = (xlo & 0x6u) == 0x6u;
-            bool zmm_ok = (xlo & 0xE6u) == 0xE6u;
-            __cpuid_count(7, 0, eax, ebx, ecx, edx);
-            if (ymm_ok && (ebx & (1u << 5)) != 0) {
-                lvl = 2; // AVX2
-                if (zmm_ok && (ebx & (1u << 16)) != 0 && (ebx & (1u << 30)) != 0) {
-                    lvl = 3; // AVX-512F + AVX-512BW
-                }
+    if (i + 32u <= limit) {
+        const __m256i v_first = _mm256_set1_epi8(needle[0]);
+        const __m256i v_last = _mm256_set1_epi8(needle[nlen - 1u]);
+        __m256i a = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i));
+        __m256i b = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + nlen - 1u));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(
+            _mm256_and_si256(_mm256_cmpeq_epi8(a, v_first), _mm256_cmpeq_epi8(b, v_last)));
+        while (mask != 0u) {
+            unsigned idx = (unsigned)__builtin_ctz(mask);
+            if (nlen <= 2u || memcmp(hay + i + idx + 1u, needle + 1u, nlen - 2u) == 0) {
+                return hay + i + idx;
             }
+            mask &= mask - 1u;
         }
+        i += 32u;
     }
-    atomic_store_explicit(&cjq_x86_isa_level, lvl, memory_order_relaxed);
-    return lvl;
+    if (i + 16u <= limit) {
+        const __m128i v_first = _mm_set1_epi8(needle[0]);
+        const __m128i v_last = _mm_set1_epi8(needle[nlen - 1u]);
+        __m128i a = _mm_loadu_si128((const __m128i *)(const void *)(hay + i));
+        __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + nlen - 1u));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(a, v_first), _mm_cmpeq_epi8(b, v_last)));
+        while (mask != 0u) {
+            unsigned idx = (unsigned)__builtin_ctz(mask);
+            if (nlen <= 2u || memcmp(hay + i + idx + 1u, needle + 1u, nlen - 2u) == 0) {
+                return hay + i + idx;
+            }
+            mask &= mask - 1u;
+        }
+        i += 16u;
+    }
+    return cjq_find_exact_tail(hay, hlen, needle, nlen, i);
 }
-#endif
+
+#endif // CJQ_X86_DISPATCH || CJQ_X86_STATIC_AVX512
 
 static const char *cjq_simd_scan_struct(const char *p, const char *end) {
-#if defined(__AVX512BW__)
+#if defined(CJQ_X86_STATIC_AVX512)
     return cjq_scan_struct_avx512(p, end);
-#elif defined(__AVX2__)
-    if (cjq_detect_x86_isa() >= 3) {
-        return cjq_scan_struct_avx512(p, end);
-    }
+#elif defined(CJQ_X86_STATIC_AVX2)
     return cjq_scan_struct_avx2(p, end);
 #else
-    int isa = cjq_detect_x86_isa();
-    if (isa >= 3) {
+    uint32_t caps = cjq_x86_detect_caps();
+    if ((size_t)(end - p) >= 64u && (caps & CJQ_X86_AVX512BW) != 0u) {
         return cjq_scan_struct_avx512(p, end);
     }
-    if (isa >= 2) {
+    if ((caps & CJQ_X86_AVX2) != 0u) {
         return cjq_scan_struct_avx2(p, end);
     }
     return cjq_scan_struct_sse2(p, end);
@@ -1025,19 +1484,16 @@ static const char *cjq_simd_scan_struct(const char *p, const char *end) {
 }
 
 const char *cjq_simd_skip_ws(const char *p, const char *end) {
-#if defined(__AVX512BW__)
+#if defined(CJQ_X86_STATIC_AVX512)
     return cjq_skip_ws_avx512(p, end);
-#elif defined(__AVX2__)
-    if (cjq_detect_x86_isa() >= 3) {
-        return cjq_skip_ws_avx512(p, end);
-    }
+#elif defined(CJQ_X86_STATIC_AVX2)
     return cjq_skip_ws_avx2(p, end);
 #else
-    int isa = cjq_detect_x86_isa();
-    if (isa >= 3) {
+    uint32_t caps = cjq_x86_detect_caps();
+    if ((size_t)(end - p) >= 64u && (caps & CJQ_X86_AVX512BW) != 0u) {
         return cjq_skip_ws_avx512(p, end);
     }
-    if (isa >= 2) {
+    if ((caps & CJQ_X86_AVX2) != 0u) {
         return cjq_skip_ws_avx2(p, end);
     }
     return cjq_skip_ws_sse2(p, end);
@@ -1045,42 +1501,53 @@ const char *cjq_simd_skip_ws(const char *p, const char *end) {
 }
 
 const char *cjq_simd_scan_str(const char *p, const char *end) {
-#if defined(__AVX512BW__)
+#if defined(CJQ_X86_STATIC_AVX512)
     return cjq_scan_str_avx512(p, end);
-#elif defined(__AVX2__)
-    if (cjq_detect_x86_isa() >= 3) {
-        return cjq_scan_str_avx512(p, end);
-    }
+#elif defined(CJQ_X86_STATIC_AVX2)
     return cjq_scan_str_avx2(p, end);
 #else
-    int isa = cjq_detect_x86_isa();
-    if (isa >= 3) {
+    uint32_t caps = cjq_x86_detect_caps();
+    if ((size_t)(end - p) >= 64u && (caps & CJQ_X86_AVX512BW) != 0u) {
         return cjq_scan_str_avx512(p, end);
     }
-    if (isa >= 2) {
+    if ((caps & CJQ_X86_AVX2) != 0u) {
         return cjq_scan_str_avx2(p, end);
     }
     return cjq_scan_str_sse2(p, end);
 #endif
 }
 
+const char *cjq_simd_scan_str_esc(const char *p, const char *end) {
+#if defined(CJQ_X86_STATIC_AVX512)
+    return cjq_scan_str_esc_avx512(p, end);
+#elif defined(CJQ_X86_STATIC_AVX2)
+    return cjq_scan_str_esc_avx2(p, end);
+#else
+    uint32_t caps = cjq_x86_detect_caps();
+    if ((size_t)(end - p) >= 64u && (caps & CJQ_X86_AVX512BW) != 0u) {
+        return cjq_scan_str_esc_avx512(p, end);
+    }
+    if ((caps & CJQ_X86_AVX2) != 0u) {
+        return cjq_scan_str_esc_avx2(p, end);
+    }
+    return cjq_scan_str_esc_sse2(p, end);
+#endif
+}
+
 const char *cjq_simd_memchr(const char *buf, uint8_t needle, size_t len) {
-    if (len == 0) {
+    if (len == 0u) {
         return nullptr;
     }
-#if defined(__AVX512BW__)
+#if defined(CJQ_X86_STATIC_AVX512)
     return cjq_memchr_avx512(buf, needle, len);
-#elif defined(__AVX2__)
-    if (cjq_detect_x86_isa() >= 3) {
-        return cjq_memchr_avx512(buf, needle, len);
-    }
+#elif defined(CJQ_X86_STATIC_AVX2)
     return cjq_memchr_avx2(buf, needle, len);
 #else
-    int isa = cjq_detect_x86_isa();
-    if (isa >= 3) {
+    uint32_t caps = cjq_x86_detect_caps();
+    if (len >= 64u && (caps & CJQ_X86_AVX512BW) != 0u) {
         return cjq_memchr_avx512(buf, needle, len);
     }
-    if (isa >= 2) {
+    if ((caps & CJQ_X86_AVX2) != 0u) {
         return cjq_memchr_avx2(buf, needle, len);
     }
     return cjq_memchr_sse2(buf, needle, len);
@@ -1088,22 +1555,19 @@ const char *cjq_simd_memchr(const char *buf, uint8_t needle, size_t len) {
 }
 
 const char *cjq_simd_memrchr(const char *buf, uint8_t needle, size_t len) {
-    if (len == 0) {
+    if (len == 0u) {
         return nullptr;
     }
-#if defined(__AVX512BW__)
+#if defined(CJQ_X86_STATIC_AVX512)
     return cjq_memrchr_avx512(buf, needle, len);
-#elif defined(__AVX2__)
-    if (cjq_detect_x86_isa() >= 3) {
-        return cjq_memrchr_avx512(buf, needle, len);
-    }
+#elif defined(CJQ_X86_STATIC_AVX2)
     return cjq_memrchr_avx2(buf, needle, len);
 #else
-    int isa = cjq_detect_x86_isa();
-    if (isa >= 3) {
+    uint32_t caps = cjq_x86_detect_caps();
+    if (len >= 64u && (caps & CJQ_X86_AVX512BW) != 0u) {
         return cjq_memrchr_avx512(buf, needle, len);
     }
-    if (isa >= 2) {
+    if ((caps & CJQ_X86_AVX2) != 0u) {
         return cjq_memrchr_avx2(buf, needle, len);
     }
     return cjq_memrchr_sse2(buf, needle, len);
@@ -1111,28 +1575,25 @@ const char *cjq_simd_memrchr(const char *buf, uint8_t needle, size_t len) {
 }
 
 const char *cjq_simd_find_exact(const char *hay, size_t hlen, const char *needle, size_t nlen) {
-    if (nlen == 0) {
+    if (nlen == 0u) {
         return hay;
     }
     if (nlen > hlen) {
         return nullptr;
     }
-    if (nlen == 1) {
+    if (nlen == 1u) {
         return cjq_simd_memchr(hay, (uint8_t)needle[0], hlen);
     }
-#if defined(__AVX512BW__)
+#if defined(CJQ_X86_STATIC_AVX512)
     return cjq_find_exact_avx512(hay, hlen, needle, nlen);
-#elif defined(__AVX2__)
-    if (cjq_detect_x86_isa() >= 3) {
-        return cjq_find_exact_avx512(hay, hlen, needle, nlen);
-    }
+#elif defined(CJQ_X86_STATIC_AVX2)
     return cjq_find_exact_avx2(hay, hlen, needle, nlen);
 #else
-    int isa = cjq_detect_x86_isa();
-    if (isa >= 3) {
+    uint32_t caps = cjq_x86_detect_caps();
+    if (hlen >= 64u && (caps & CJQ_X86_AVX512BW) != 0u) {
         return cjq_find_exact_avx512(hay, hlen, needle, nlen);
     }
-    if (isa >= 2) {
+    if ((caps & CJQ_X86_AVX2) != 0u) {
         return cjq_find_exact_avx2(hay, hlen, needle, nlen);
     }
     return cjq_find_exact_sse2(hay, hlen, needle, nlen);
@@ -1177,6 +1638,27 @@ const char *cjq_simd_scan_str(const char *p, const char *end) {
             __riscv_vmor_mm_b2(__riscv_vmseq_vx_u8m4_b2(v, '"', vl),
                                __riscv_vmseq_vx_u8m4_b2(v, '\\', vl), vl),
             __riscv_vmsltu_vx_u8m4_b2(v, 0x20, vl), vl);
+        long idx = __riscv_vfirst_m_b2(m, vl);
+        if (idx >= 0) {
+            return p + idx;
+        }
+        p += vl;
+        rem -= vl;
+    }
+    return end;
+}
+
+const char *cjq_simd_scan_str_esc(const char *p, const char *end) {
+    size_t rem = (size_t)(end - p);
+    while (rem > 0) {
+        size_t vl = __riscv_vsetvl_e8m4(rem);
+        vuint8m4_t v = __riscv_vle8_v_u8m4((const uint8_t *)p, vl);
+        vbool2_t m = __riscv_vmor_mm_b2(
+            __riscv_vmor_mm_b2(__riscv_vmseq_vx_u8m4_b2(v, '"', vl),
+                               __riscv_vmseq_vx_u8m4_b2(v, '\\', vl), vl),
+            __riscv_vmor_mm_b2(__riscv_vmsltu_vx_u8m4_b2(v, 0x20, vl),
+                               __riscv_vmseq_vx_u8m4_b2(v, 0x7F, vl), vl),
+            vl);
         long idx = __riscv_vfirst_m_b2(m, vl);
         if (idx >= 0) {
             return p + idx;
@@ -1288,6 +1770,10 @@ const char *cjq_simd_scan_str(const char *p, const char *end) {
     return cjq_scan_str_scalar(p, end);
 }
 
+const char *cjq_simd_scan_str_esc(const char *p, const char *end) {
+    return cjq_scan_str_esc_scalar(p, end);
+}
+
 const char *cjq_simd_memchr(const char *buf, uint8_t needle, size_t len) {
     return cjq_memchr_scalar(buf, needle, len);
 }
@@ -1371,46 +1857,16 @@ CJQ_INLINE uint64_t cjq_neon_movemask64(uint8x16_t m0, uint8x16_t m1, uint8x16_t
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
 #define CJQ_HAVE_SIMD64_STRUCT 1
 
-CJQ_INLINE void cjq_simd64_classify(const char *p, uint64_t *bs_mask, uint64_t *quote_mask,
-                                    uint64_t *open_mask, uint64_t *close_mask, uint64_t *comma_mask,
-                                    uint64_t *ctrl_mask) {
-#if defined(__aarch64__) || defined(_M_ARM64)
-    uint8x16_t v0 = vld1q_u8((const uint8_t *)p);
-    uint8x16_t v1 = vld1q_u8((const uint8_t *)(p + 16));
-    uint8x16_t v2 = vld1q_u8((const uint8_t *)(p + 32));
-    uint8x16_t v3 = vld1q_u8((const uint8_t *)(p + 48));
+#if defined(__x86_64__) || defined(_M_X64)
 
-    const uint8x16_t v_bs = vdupq_n_u8('\\');
-    const uint8x16_t v_qt = vdupq_n_u8('"');
-    const uint8x16_t v_20 = vdupq_n_u8(0x20);
-    const uint8x16_t v_op = vdupq_n_u8(0x7B);
-    const uint8x16_t v_cl = vdupq_n_u8(0x7D);
-
-    *bs_mask = cjq_neon_movemask64(vceqq_u8(v0, v_bs), vceqq_u8(v1, v_bs), vceqq_u8(v2, v_bs),
-                                   vceqq_u8(v3, v_bs));
-    *quote_mask = cjq_neon_movemask64(vceqq_u8(v0, v_qt), vceqq_u8(v1, v_qt), vceqq_u8(v2, v_qt),
-                                      vceqq_u8(v3, v_qt));
-
-    uint8x16_t o0 = vorrq_u8(v0, v_20);
-    uint8x16_t o1 = vorrq_u8(v1, v_20);
-    uint8x16_t o2 = vorrq_u8(v2, v_20);
-    uint8x16_t o3 = vorrq_u8(v3, v_20);
-    *open_mask = cjq_neon_movemask64(vceqq_u8(o0, v_op), vceqq_u8(o1, v_op), vceqq_u8(o2, v_op),
-                                     vceqq_u8(o3, v_op));
-    *close_mask = cjq_neon_movemask64(vceqq_u8(o0, v_cl), vceqq_u8(o1, v_cl), vceqq_u8(o2, v_cl),
-                                      vceqq_u8(o3, v_cl));
-    if (comma_mask != nullptr) {
-        const uint8x16_t v_cm = vdupq_n_u8(',');
-        *comma_mask = cjq_neon_movemask64(vceqq_u8(v0, v_cm), vceqq_u8(v1, v_cm),
-                                          vceqq_u8(v2, v_cm), vceqq_u8(v3, v_cm));
-    }
-    *ctrl_mask = cjq_neon_movemask64(vcltq_u8(v0, v_20), vcltq_u8(v1, v_20), vcltq_u8(v2, v_20),
-                                     vcltq_u8(v3, v_20));
-#else
-    __m128i v0 = _mm_loadu_si128((const __m128i *)p);
-    __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 16));
-    __m128i v2 = _mm_loadu_si128((const __m128i *)(p + 32));
-    __m128i v3 = _mm_loadu_si128((const __m128i *)(p + 48));
+#if defined(CJQ_X86_DISPATCH)
+static void cjq_simd64_classify_sse2(const char *p, uint64_t *bs_mask, uint64_t *quote_mask,
+                                     uint64_t *open_mask, uint64_t *close_mask,
+                                     uint64_t *comma_mask, uint64_t *ctrl_mask) {
+    __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
+    __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32));
+    __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
 
     const __m128i v_bs = _mm_set1_epi8('\\');
     const __m128i v_qt = _mm_set1_epi8('"');
@@ -1448,6 +1904,118 @@ CJQ_INLINE void cjq_simd64_classify(const char *p, uint64_t *bs_mask, uint64_t *
                                 _mm_cmpeq_epi8(_mm_subs_epu8(v2, v_1f), v_00),
                                 _mm_cmpeq_epi8(_mm_subs_epu8(v3, v_1f), v_00));
 #undef CJQ_X86_MASK64
+}
+#endif
+
+#if defined(CJQ_X86_DISPATCH) || defined(CJQ_X86_STATIC_AVX2)
+CJQ_TARGET_AVX2 static void cjq_simd64_classify_avx2(const char *p, uint64_t *bs_mask,
+                                                     uint64_t *quote_mask, uint64_t *open_mask,
+                                                     uint64_t *close_mask, uint64_t *comma_mask,
+                                                     uint64_t *ctrl_mask) {
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)p);
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 32));
+
+    const __m256i v_bs = _mm256_set1_epi8('\\');
+    const __m256i v_qt = _mm256_set1_epi8('"');
+    const __m256i v_20 = _mm256_set1_epi8(0x20);
+    const __m256i v_op = _mm256_set1_epi8(0x7B);
+    const __m256i v_cl = _mm256_set1_epi8(0x7D);
+    const __m256i v_00 = _mm256_setzero_si256();
+    const __m256i v_1f = _mm256_set1_epi8(0x1F);
+
+#define CJQ_AVX2_MASK64(e0, e1)                                                                    \
+    ((uint64_t)(uint32_t)_mm256_movemask_epi8(e0) |                                                \
+     ((uint64_t)(uint32_t)_mm256_movemask_epi8(e1) << 32))
+
+    *bs_mask = CJQ_AVX2_MASK64(_mm256_cmpeq_epi8(v0, v_bs), _mm256_cmpeq_epi8(v1, v_bs));
+    *quote_mask = CJQ_AVX2_MASK64(_mm256_cmpeq_epi8(v0, v_qt), _mm256_cmpeq_epi8(v1, v_qt));
+
+    __m256i o0 = _mm256_or_si256(v0, v_20);
+    __m256i o1 = _mm256_or_si256(v1, v_20);
+    *open_mask = CJQ_AVX2_MASK64(_mm256_cmpeq_epi8(o0, v_op), _mm256_cmpeq_epi8(o1, v_op));
+    *close_mask = CJQ_AVX2_MASK64(_mm256_cmpeq_epi8(o0, v_cl), _mm256_cmpeq_epi8(o1, v_cl));
+    if (comma_mask != nullptr) {
+        const __m256i v_cm = _mm256_set1_epi8(',');
+        *comma_mask = CJQ_AVX2_MASK64(_mm256_cmpeq_epi8(v0, v_cm), _mm256_cmpeq_epi8(v1, v_cm));
+    }
+    *ctrl_mask = CJQ_AVX2_MASK64(_mm256_cmpeq_epi8(_mm256_subs_epu8(v0, v_1f), v_00),
+                                 _mm256_cmpeq_epi8(_mm256_subs_epu8(v1, v_1f), v_00));
+#undef CJQ_AVX2_MASK64
+}
+#endif
+
+#if defined(CJQ_X86_DISPATCH) || defined(CJQ_X86_STATIC_AVX512)
+CJQ_TARGET_AVX512 static void cjq_simd64_classify_avx512(const char *p, uint64_t *bs_mask,
+                                                         uint64_t *quote_mask, uint64_t *open_mask,
+                                                         uint64_t *close_mask, uint64_t *comma_mask,
+                                                         uint64_t *ctrl_mask) {
+    __m512i v = _mm512_loadu_si512((const void *)p);
+    __m512i o = _mm512_or_si512(v, _mm512_set1_epi8(0x20));
+    *bs_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('\\'));
+    *quote_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('"'));
+    *open_mask = (uint64_t)_mm512_cmpeq_epi8_mask(o, _mm512_set1_epi8(0x7B));
+    *close_mask = (uint64_t)_mm512_cmpeq_epi8_mask(o, _mm512_set1_epi8(0x7D));
+    if (comma_mask != nullptr) {
+        *comma_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(','));
+    }
+    *ctrl_mask = (uint64_t)_mm512_cmplt_epu8_mask(v, _mm512_set1_epi8(0x20));
+}
+#endif
+
+#endif // __x86_64__ || _M_X64
+
+CJQ_INLINE void cjq_simd64_classify(const char *p, uint64_t *bs_mask, uint64_t *quote_mask,
+                                    uint64_t *open_mask, uint64_t *close_mask, uint64_t *comma_mask,
+                                    uint64_t *ctrl_mask) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint8x16_t v0 = vld1q_u8((const uint8_t *)p);
+    uint8x16_t v1 = vld1q_u8((const uint8_t *)(p + 16));
+    uint8x16_t v2 = vld1q_u8((const uint8_t *)(p + 32));
+    uint8x16_t v3 = vld1q_u8((const uint8_t *)(p + 48));
+
+    const uint8x16_t v_bs = vdupq_n_u8('\\');
+    const uint8x16_t v_qt = vdupq_n_u8('"');
+    const uint8x16_t v_20 = vdupq_n_u8(0x20);
+    const uint8x16_t v_op = vdupq_n_u8(0x7B);
+    const uint8x16_t v_cl = vdupq_n_u8(0x7D);
+
+    *bs_mask = cjq_neon_movemask64(vceqq_u8(v0, v_bs), vceqq_u8(v1, v_bs), vceqq_u8(v2, v_bs),
+                                   vceqq_u8(v3, v_bs));
+    *quote_mask = cjq_neon_movemask64(vceqq_u8(v0, v_qt), vceqq_u8(v1, v_qt), vceqq_u8(v2, v_qt),
+                                      vceqq_u8(v3, v_qt));
+
+    uint8x16_t o0 = vorrq_u8(v0, v_20);
+    uint8x16_t o1 = vorrq_u8(v1, v_20);
+    uint8x16_t o2 = vorrq_u8(v2, v_20);
+    uint8x16_t o3 = vorrq_u8(v3, v_20);
+    *open_mask = cjq_neon_movemask64(vceqq_u8(o0, v_op), vceqq_u8(o1, v_op), vceqq_u8(o2, v_op),
+                                     vceqq_u8(o3, v_op));
+    *close_mask = cjq_neon_movemask64(vceqq_u8(o0, v_cl), vceqq_u8(o1, v_cl), vceqq_u8(o2, v_cl),
+                                      vceqq_u8(o3, v_cl));
+    if (comma_mask != nullptr) {
+        const uint8x16_t v_cm = vdupq_n_u8(',');
+        *comma_mask = cjq_neon_movemask64(vceqq_u8(v0, v_cm), vceqq_u8(v1, v_cm),
+                                          vceqq_u8(v2, v_cm), vceqq_u8(v3, v_cm));
+    }
+    *ctrl_mask = cjq_neon_movemask64(vcltq_u8(v0, v_20), vcltq_u8(v1, v_20), vcltq_u8(v2, v_20),
+                                     vcltq_u8(v3, v_20));
+#elif defined(CJQ_X86_STATIC_AVX512)
+    cjq_simd64_classify_avx512(p, bs_mask, quote_mask, open_mask, close_mask, comma_mask,
+                               ctrl_mask);
+#elif defined(CJQ_X86_STATIC_AVX2)
+    cjq_simd64_classify_avx2(p, bs_mask, quote_mask, open_mask, close_mask, comma_mask, ctrl_mask);
+#else
+    uint32_t caps = cjq_x86_detect_caps();
+    if ((caps & CJQ_X86_AVX512BW) != 0u) {
+        cjq_simd64_classify_avx512(p, bs_mask, quote_mask, open_mask, close_mask, comma_mask,
+                                   ctrl_mask);
+    } else if ((caps & CJQ_X86_AVX2) != 0u) {
+        cjq_simd64_classify_avx2(p, bs_mask, quote_mask, open_mask, close_mask, comma_mask,
+                                 ctrl_mask);
+    } else {
+        cjq_simd64_classify_sse2(p, bs_mask, quote_mask, open_mask, close_mask, comma_mask,
+                                 ctrl_mask);
+    }
 #endif
 }
 #endif

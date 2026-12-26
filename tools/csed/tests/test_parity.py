@@ -367,6 +367,88 @@ def main():
         exp_ip2 = b"".join(exp_ip.splitlines(True)[:-1])
         check("reg600_inplace_vm_dollar_d", rc == 0 and out == b"" and got_ip2 == exp_ip2, f"rc={rc} err={err!r}")
 
+        # 16. >= 4.5 MiB parallel ring regular files (including >560 KiB giant line creating empty
+        #     intermediate 256 KiB slices, EOF without trailing newline, -z, regex capture, -i)
+        ring_giant_path = os.path.join(td, "ring_giant.txt")
+        ring_giant_bytes = (
+            "".join(
+                f"pre={i:06d} fn item_{i % 31} status={200 + (i % 7)} abc {'NEEDLE' if i % 40 == 0 else 'ok'}\n"
+                for i in range(1, 52001)
+            )
+            + "BIGLINE_START fn giant_head status=201 "
+            + ("0123456789abcdefghij" * 30000)
+            + " fn giant_tail status=404 BIGLINE_END\n"
+            + "".join(
+                f"post={i:06d} fn omega_{i % 29} status={200 + (i % 7)} abc {'NEEDLE' if i % 45 == 0 else 'ok'}\n"
+                for i in range(1, 52001)
+            )
+            + "tail_no_nl fn final_item abc"
+        ).encode("utf-8")
+        assert len(ring_giant_bytes) >= int(4.5 * 1024 * 1024)
+        with open(ring_giant_path, "wb") as f:
+            f.write(ring_giant_bytes)
+
+        for cname, cargs in [
+            ("ring45m_subst_grow", ["s/fn /func /g"]),
+            ("ring45m_subst_shrink", ["s/status=/s=/g"]),
+            ("ring45m_subst_eq", ["s/fn /FN /g"]),
+            ("ring45m_re_capture", ["-E", r"s/fn ([a-z_]+)/func \1/g"]),
+            ("ring45m_del_fn", ["/fn /d"]),
+            ("ring45m_del_giant", ["/BIGLINE_START/d"]),
+            ("ring45m_keep_giant", ["/BIGLINE_START/!d"]),
+            ("ring45m_re_del", ["-E", "/status=20[23]/d"]),
+            ("ring45m_translit", ["y/abc/ABC/"]),
+        ]:
+            check_file_vs_stdin_and_gsed(cname, cargs, ring_giant_path, ring_giant_bytes)
+
+        # >= 4.5 MiB -z NUL-delimited file with >560 KiB giant NUL record + no trailing NUL
+        ring_nul_path = os.path.join(td, "ring_nul.bin")
+        ring_nul_bytes = (
+            b"".join(
+                f"zpre={i:06d} fn zitem_{i % 23} status={200 + (i % 5)} abc {'NEEDLE' if i % 50 == 0 else 'ok'}\0".encode("utf-8")
+                for i in range(1, 52001)
+            )
+            + b"ZGIANT_START fn zgiant_a "
+            + (b"abcdefghij0123456789" * 30000)
+            + b" fn zgiant_b ZGIANT_END\0"
+            + b"".join(
+                f"zpost={i:06d} fn ztail_{i % 19} status={200 + (i % 5)} abc {'NEEDLE' if i % 55 == 0 else 'ok'}\0".encode("utf-8")
+                for i in range(1, 52001)
+            )
+            + b"ztail_no_nul fn zend abc"
+        )
+        assert len(ring_nul_bytes) >= int(4.5 * 1024 * 1024)
+        with open(ring_nul_path, "wb") as f:
+            f.write(ring_nul_bytes)
+
+        for cname, cargs in [
+            ("ring45m_z_subst", ["-z", "s/fn /func /g"]),
+            ("ring45m_z_re_capture", ["-z", "-E", r"s/fn ([a-z_]+)/func \1/g"]),
+            ("ring45m_z_del", ["-z", "/NEEDLE/d"]),
+            ("ring45m_z_translit", ["-z", "y/abc/ABC/"]),
+        ]:
+            check_file_vs_stdin_and_gsed(cname, cargs, ring_nul_path, ring_nul_bytes)
+
+        # -i in-place on >= 4.5 MiB ring file (subst, regex capture, /pat/d, y///)
+        ip_ring = os.path.join(td, "ip_ring.txt")
+        for cname, cargs in [
+            ("ring45m_inplace_subst", ["s/fn /func /g"]),
+            ("ring45m_inplace_re_cap", ["-E", r"s/fn ([a-z_]+)/func \1/g"]),
+            ("ring45m_inplace_del", ["/NEEDLE/d"]),
+            ("ring45m_inplace_translit", ["y/abc/ABC/"]),
+        ]:
+            with open(ip_ring, "wb") as f:
+                f.write(ring_giant_bytes)
+            rc_ref, exp_ref, err_ref = run_cmd([csed_bin] + cargs, stdin_bytes=ring_giant_bytes)
+            rc_ip, out_ip, err_ip = run_cmd([csed_bin, "-i"] + cargs + [ip_ring])
+            with open(ip_ring, "rb") as f:
+                got_ip_ring = f.read()
+            check(
+                cname,
+                rc_ref == 0 and rc_ip == 0 and out_ip == b"" and got_ip_ring == exp_ref,
+                f"rc_ref={rc_ref} rc_ip={rc_ip} len={len(got_ip_ring)} vs {len(exp_ref)} err={err_ip!r} ref_err={err_ref!r}",
+            )
+
     gsed_note = f" (diff vs {gsed_bin})" if gsed_bin else " (standalone)"
     print(f"csed_parity_tests{gsed_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

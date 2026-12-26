@@ -57,6 +57,13 @@ bool crg_pattern_has_word_or_line(const crg_pattern_t *p);
 bool crg_pattern_may_match_nul(const crg_pattern_t *p);
 bool crg_pattern_never_matches(const crg_pattern_t *p);
 
+// Extract a sound disjunction of >=3-byte mandatory literals for trigram index pruning.
+// A file can match `p` ONLY IF it contains at least one literal in `(*out_lits)[0..*out_count-1]`
+// (case-insensitively on ASCII). Returns false if no sound >=3-byte literal set exists.
+// If `p` can never match, returns true with `*out_count == 0`.
+bool crg_pattern_get_index_literals(const crg_pattern_t *p, const char *const **out_lits,
+                                    const size_t **out_lens, size_t *out_count);
+
 // Allocate/free per-worker scratch (PCRE2 match_data + JIT stack)
 crg_pat_scratch_t *crg_pat_scratch_new(const crg_pattern_t *p);
 void crg_pat_scratch_free(crg_pat_scratch_t *s);

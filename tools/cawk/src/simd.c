@@ -1104,13 +1104,23 @@ void cawk_simd_count_char_nf(const char *buf, size_t len, char sep, uint8_t *io_
 
 #elif defined(__x86_64__)
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define CAWK_X86_STATIC_AVX512 1
+#define CAWK_TARGET_AVX512
+#elif defined(__AVX2__)
+#define CAWK_X86_STATIC_AVX2 1
+#define CAWK_TARGET_AVX2
+#else
+#define CAWK_X86_DISPATCH 1
+#define CAWK_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+#define CAWK_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+
 enum : uint32_t {
     CAWK_X86_INIT = 1u << 0,
     CAWK_X86_AVX2 = 1u << 1,
     CAWK_X86_AVX512BW = 1u << 2,
 };
 
-#if !defined(__AVX512BW__) || !defined(__AVX512F__)
 static _Atomic uint32_t g_x86_caps = 0;
 
 static inline void cawk_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
@@ -1137,9 +1147,10 @@ static uint32_t x86_detect_caps(void) {
     cawk_cpuid(0, 0, &eax, &ebx, &ecx, &edx);
     if (eax >= 7) {
         cawk_cpuid(1, 0, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0;
         bool osxsave = (ecx & (1u << 27)) != 0;
         bool avx = (ecx & (1u << 28)) != 0;
-        if (osxsave && avx) {
+        if (popcnt && osxsave && avx) {
             uint64_t xcr0 = cawk_xgetbv0();
             bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
             bool zmm_ok = (xcr0 & 0xE6ULL) == 0xE6ULL;
@@ -1158,7 +1169,7 @@ static uint32_t x86_detect_caps(void) {
 #endif
 
 // --- SSE2 kernels (baseline x86-64) ---
-#if !defined(__AVX2__) && !(defined(__AVX512F__) && defined(__AVX512BW__))
+#if defined(CAWK_X86_DISPATCH)
 
 static const char *memchr_sse2(const char *buf, uint8_t needle, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -1315,10 +1326,9 @@ static const char *find_lit_sse2(const cawk_lit_finder_t *f, const char *hay, si
 #endif // SSE2 fallback
 
 // --- AVX2 kernels ---
-#if !(defined(__AVX512F__) && defined(__AVX512BW__))
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX2)
 
-__attribute__((target("avx2"))) static const char *memchr_avx2(const char *buf, uint8_t needle,
-                                                               size_t len) {
+CAWK_TARGET_AVX2 static const char *memchr_avx2(const char *buf, uint8_t needle, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     const uint8_t *end = p + len;
     __m256i vn = _mm256_set1_epi8((char)needle);
@@ -1340,8 +1350,7 @@ __attribute__((target("avx2"))) static const char *memchr_avx2(const char *buf, 
     return nullptr;
 }
 
-__attribute__((target("avx2"))) static const char *memrchr_avx2(const char *buf, uint8_t needle,
-                                                                size_t len) {
+CAWK_TARGET_AVX2 static const char *memrchr_avx2(const char *buf, uint8_t needle, size_t len) {
     const uint8_t *start = (const uint8_t *)buf;
     const uint8_t *p = start + len;
     __m256i vn = _mm256_set1_epi8((char)needle);
@@ -1363,8 +1372,7 @@ __attribute__((target("avx2"))) static const char *memrchr_avx2(const char *buf,
     return nullptr;
 }
 
-__attribute__((target("avx2"))) static const char *skip_sp_tab_avx2(const char *p,
-                                                                    const char *end) {
+CAWK_TARGET_AVX2 static const char *skip_sp_tab_avx2(const char *p, const char *end) {
     __m256i vsp = _mm256_set1_epi8(' ');
     __m256i vtab = _mm256_set1_epi8('\t');
     const uint8_t *cur = (const uint8_t *)p;
@@ -1385,8 +1393,7 @@ __attribute__((target("avx2"))) static const char *skip_sp_tab_avx2(const char *
     return (const char *)cur;
 }
 
-__attribute__((target("avx2"))) static const char *find_sp_tab_avx2(const char *p,
-                                                                    const char *end) {
+CAWK_TARGET_AVX2 static const char *find_sp_tab_avx2(const char *p, const char *end) {
     __m256i vsp = _mm256_set1_epi8(' ');
     __m256i vtab = _mm256_set1_epi8('\t');
     const uint8_t *cur = (const uint8_t *)p;
@@ -1407,7 +1414,7 @@ __attribute__((target("avx2"))) static const char *find_sp_tab_avx2(const char *
     return (const char *)cur;
 }
 
-__attribute__((target("avx2"))) static size_t count_nl_avx2(const char *buf, size_t len) {
+CAWK_TARGET_AVX2 static size_t count_nl_avx2(const char *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     const uint8_t *end = p + len;
     __m256i vnl = _mm256_set1_epi8('\n');
@@ -1446,8 +1453,8 @@ __attribute__((target("avx2"))) static size_t count_nl_avx2(const char *buf, siz
     return total;
 }
 
-__attribute__((target("avx2"))) static const char *find_lit_avx2(const cawk_lit_finder_t *f,
-                                                                 const char *hay, size_t len) {
+CAWK_TARGET_AVX2 static const char *find_lit_avx2(const cawk_lit_finder_t *f, const char *hay,
+                                                  size_t len) {
     const size_t nlen = f->len;
     const size_t off0 = f->off0;
     const size_t off1 = f->off1;
@@ -1484,8 +1491,8 @@ __attribute__((target("avx2"))) static const char *find_lit_avx2(const cawk_lit_
 #endif // AVX2
 
 // --- AVX-512BW kernels ---
-__attribute__((target("avx512f,avx512bw"))) static const char *
-memchr_avx512(const char *buf, uint8_t needle, size_t len) {
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX512)
+CAWK_TARGET_AVX512 static const char *memchr_avx512(const char *buf, uint8_t needle, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     const uint8_t *end = p + len;
     __m512i vn = _mm512_set1_epi8((char)needle);
@@ -1507,8 +1514,7 @@ memchr_avx512(const char *buf, uint8_t needle, size_t len) {
     return nullptr;
 }
 
-__attribute__((target("avx512f,avx512bw"))) static const char *
-memrchr_avx512(const char *buf, uint8_t needle, size_t len) {
+CAWK_TARGET_AVX512 static const char *memrchr_avx512(const char *buf, uint8_t needle, size_t len) {
     const uint8_t *start = (const uint8_t *)buf;
     const uint8_t *p = start + len;
     __m512i vn = _mm512_set1_epi8((char)needle);
@@ -1530,8 +1536,7 @@ memrchr_avx512(const char *buf, uint8_t needle, size_t len) {
     return nullptr;
 }
 
-__attribute__((target("avx512f,avx512bw"))) static const char *
-skip_sp_tab_avx512(const char *p, const char *end) {
+CAWK_TARGET_AVX512 static const char *skip_sp_tab_avx512(const char *p, const char *end) {
     __m512i vsp = _mm512_set1_epi8(' ');
     __m512i vtab = _mm512_set1_epi8('\t');
     const uint8_t *cur = (const uint8_t *)p;
@@ -1553,8 +1558,7 @@ skip_sp_tab_avx512(const char *p, const char *end) {
     return (const char *)cur;
 }
 
-__attribute__((target("avx512f,avx512bw"))) static const char *
-find_sp_tab_avx512(const char *p, const char *end) {
+CAWK_TARGET_AVX512 static const char *find_sp_tab_avx512(const char *p, const char *end) {
     __m512i vsp = _mm512_set1_epi8(' ');
     __m512i vtab = _mm512_set1_epi8('\t');
     const uint8_t *cur = (const uint8_t *)p;
@@ -1575,8 +1579,7 @@ find_sp_tab_avx512(const char *p, const char *end) {
     return (const char *)cur;
 }
 
-__attribute__((target("avx512f,avx512bw"))) static size_t count_nl_avx512(const char *buf,
-                                                                          size_t len) {
+CAWK_TARGET_AVX512 static size_t count_nl_avx512(const char *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     const uint8_t *end = p + len;
     __m512i vnl = _mm512_set1_epi8('\n');
@@ -1606,8 +1609,8 @@ __attribute__((target("avx512f,avx512bw"))) static size_t count_nl_avx512(const 
     return total;
 }
 
-__attribute__((target("avx512f,avx512bw"))) static const char *
-find_lit_avx512(const cawk_lit_finder_t *f, const char *hay, size_t len) {
+CAWK_TARGET_AVX512 static const char *find_lit_avx512(const cawk_lit_finder_t *f, const char *hay,
+                                                      size_t len) {
     const size_t nlen = f->len;
     const size_t off0 = f->off0;
     const size_t off1 = f->off1;
@@ -1640,14 +1643,12 @@ find_lit_avx512(const cawk_lit_finder_t *f, const char *hay, size_t len) {
     }
     return nullptr;
 }
+#endif // AVX-512BW
 
 const char *cawk_simd_memchr(const char *buf, uint8_t needle, size_t len) {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(CAWK_X86_STATIC_AVX512)
     return memchr_avx512(buf, needle, len);
-#elif defined(__AVX2__)
-    if (len >= 64 && (x86_detect_caps() & CAWK_X86_AVX512BW)) {
-        return memchr_avx512(buf, needle, len);
-    }
+#elif defined(CAWK_X86_STATIC_AVX2)
     return memchr_avx2(buf, needle, len);
 #else
     uint32_t caps = x86_detect_caps();
@@ -1662,12 +1663,9 @@ const char *cawk_simd_memchr(const char *buf, uint8_t needle, size_t len) {
 }
 
 const char *cawk_simd_memrchr(const char *buf, uint8_t needle, size_t len) {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(CAWK_X86_STATIC_AVX512)
     return memrchr_avx512(buf, needle, len);
-#elif defined(__AVX2__)
-    if (len >= 64 && (x86_detect_caps() & CAWK_X86_AVX512BW)) {
-        return memrchr_avx512(buf, needle, len);
-    }
+#elif defined(CAWK_X86_STATIC_AVX2)
     return memrchr_avx2(buf, needle, len);
 #else
     uint32_t caps = x86_detect_caps();
@@ -1682,12 +1680,9 @@ const char *cawk_simd_memrchr(const char *buf, uint8_t needle, size_t len) {
 }
 
 const char *cawk_simd_skip_sp_tab(const char *p, const char *end) {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(CAWK_X86_STATIC_AVX512)
     return skip_sp_tab_avx512(p, end);
-#elif defined(__AVX2__)
-    if ((size_t)(end - p) >= 64 && (x86_detect_caps() & CAWK_X86_AVX512BW)) {
-        return skip_sp_tab_avx512(p, end);
-    }
+#elif defined(CAWK_X86_STATIC_AVX2)
     return skip_sp_tab_avx2(p, end);
 #else
     uint32_t caps = x86_detect_caps();
@@ -1702,12 +1697,9 @@ const char *cawk_simd_skip_sp_tab(const char *p, const char *end) {
 }
 
 const char *cawk_simd_find_sp_tab(const char *p, const char *end) {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(CAWK_X86_STATIC_AVX512)
     return find_sp_tab_avx512(p, end);
-#elif defined(__AVX2__)
-    if ((size_t)(end - p) >= 64 && (x86_detect_caps() & CAWK_X86_AVX512BW)) {
-        return find_sp_tab_avx512(p, end);
-    }
+#elif defined(CAWK_X86_STATIC_AVX2)
     return find_sp_tab_avx2(p, end);
 #else
     uint32_t caps = x86_detect_caps();
@@ -1722,12 +1714,9 @@ const char *cawk_simd_find_sp_tab(const char *p, const char *end) {
 }
 
 size_t cawk_simd_count_nl(const char *buf, size_t len) {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(CAWK_X86_STATIC_AVX512)
     return count_nl_avx512(buf, len);
-#elif defined(__AVX2__)
-    if (len >= 64 && (x86_detect_caps() & CAWK_X86_AVX512BW)) {
-        return count_nl_avx512(buf, len);
-    }
+#elif defined(CAWK_X86_STATIC_AVX2)
     return count_nl_avx2(buf, len);
 #else
     uint32_t caps = x86_detect_caps();
@@ -1751,12 +1740,9 @@ const char *cawk_simd_find_lit(const cawk_lit_finder_t *f, const char *hay, size
     if (f->len == 1) {
         return cawk_simd_memchr(hay, f->b0, len);
     }
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(CAWK_X86_STATIC_AVX512)
     return find_lit_avx512(f, hay, len);
-#elif defined(__AVX2__)
-    if (len >= 64 && (x86_detect_caps() & CAWK_X86_AVX512BW)) {
-        return find_lit_avx512(f, hay, len);
-    }
+#elif defined(CAWK_X86_STATIC_AVX2)
     return find_lit_avx2(f, hay, len);
 #else
     uint32_t caps = x86_detect_caps();
@@ -1770,6 +1756,7 @@ const char *cawk_simd_find_lit(const cawk_lit_finder_t *f, const char *hay, size
 #endif
 }
 
+#if defined(CAWK_X86_DISPATCH)
 static const char *ws_field_range_sse2(const char *p, const char *end, uint32_t k,
                                        const char **out_fs, const char **out_fe) {
     const uint8_t *cur = (const uint8_t *)p;
@@ -1907,9 +1894,11 @@ find_nl:
     return (const char *)(cur + 1);
 }
 
-__attribute__((target("avx2"))) static const char *
-ws_field_range_avx2(const char *p, const char *end, uint32_t k, const char **out_fs,
-                    const char **out_fe) {
+#endif // ws_field_range_sse2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX2)
+CAWK_TARGET_AVX2 static const char *ws_field_range_avx2(const char *p, const char *end, uint32_t k,
+                                                        const char **out_fs, const char **out_fe) {
     const uint8_t *cur = (const uint8_t *)p;
     const uint8_t *e = (const uint8_t *)end;
     const __m256i vsp = _mm256_set1_epi8(' ');
@@ -2045,6 +2034,148 @@ find_nl:
     return (const char *)(cur + 1);
 }
 
+#endif // ws_field_range_avx2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX512)
+CAWK_TARGET_AVX512 static const char *ws_field_range_avx512(const char *p, const char *end,
+                                                            uint32_t k, const char **out_fs,
+                                                            const char **out_fe) {
+    const uint8_t *cur = (const uint8_t *)p;
+    const uint8_t *e = (const uint8_t *)end;
+    const __m512i vsp = _mm512_set1_epi8(' ');
+    const __m512i vtab = _mm512_set1_epi8('\t');
+    const __m512i vnl = _mm512_set1_epi8('\n');
+
+    uint32_t rem = k;
+    uint64_t prev_ws = 1ULL;
+
+    while (cur + 64 <= e) {
+        __m512i v = _mm512_loadu_si512((const void *)cur);
+        uint64_t ws_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vsp) |
+                           (uint64_t)_mm512_cmpeq_epi8_mask(v, vtab);
+        uint64_t nl_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vnl);
+
+        if (CAWK_LIKELY(nl_mask == 0ULL)) {
+            uint64_t starts = (~ws_mask) & ((ws_mask << 1) | prev_ws);
+            uint32_t cnt = (uint32_t)__builtin_popcountll(starts);
+            if (cnt < rem) {
+                rem -= cnt;
+                prev_ws = ws_mask >> 63;
+                cur += 64;
+                continue;
+            }
+            while (rem > 1u) {
+                starts &= starts - 1ULL;
+                --rem;
+            }
+            unsigned s_off = (unsigned)__builtin_ctzll(starts);
+            *out_fs = (const char *)(cur + s_off);
+            uint64_t after = ws_mask & (~0ULL << s_off);
+            if (CAWK_LIKELY(after != 0ULL)) {
+                *out_fe = (const char *)(cur + (unsigned)__builtin_ctzll(after));
+                cur += 64;
+                goto find_nl;
+            }
+            cur += 64;
+            goto find_fe;
+        } else {
+            unsigned nl_pos = (unsigned)__builtin_ctzll(nl_mask);
+            const char *next_line = (const char *)(cur + nl_pos + 1u);
+            uint64_t line_mask = (1ULL << nl_pos) - 1ULL;
+            uint64_t ws = ws_mask & line_mask;
+            uint64_t starts = (~ws_mask & line_mask) & ((ws << 1) | prev_ws);
+            uint32_t cnt = (uint32_t)__builtin_popcountll(starts);
+            if (CAWK_UNLIKELY(cnt < rem)) {
+                *out_fs = (const char *)(cur + nl_pos);
+                *out_fe = (const char *)(cur + nl_pos);
+                return next_line;
+            }
+            while (rem > 1u) {
+                starts &= starts - 1ULL;
+                --rem;
+            }
+            unsigned s_off = (unsigned)__builtin_ctzll(starts);
+            *out_fs = (const char *)(cur + s_off);
+            uint64_t after = (ws_mask | nl_mask) & (~0ULL << s_off);
+            *out_fe = (const char *)(cur + (unsigned)__builtin_ctzll(after));
+            return next_line;
+        }
+    }
+
+    if (!prev_ws) {
+        while (*cur != ' ' && *cur != '\t' && *cur != '\n') {
+            ++cur;
+        }
+    }
+    for (;;) {
+        while (*cur == ' ' || *cur == '\t') {
+            ++cur;
+        }
+        if (*cur == '\n') {
+            *out_fs = (const char *)cur;
+            *out_fe = (const char *)cur;
+            return (const char *)(cur + 1);
+        }
+        if (rem == 1u) {
+            *out_fs = (const char *)cur;
+            while (*cur != ' ' && *cur != '\t' && *cur != '\n') {
+                ++cur;
+            }
+            *out_fe = (const char *)cur;
+            while (*cur != '\n') {
+                ++cur;
+            }
+            return (const char *)(cur + 1);
+        }
+        --rem;
+        while (*cur != ' ' && *cur != '\t' && *cur != '\n') {
+            ++cur;
+        }
+    }
+
+find_fe:
+    while (cur + 64 <= e) {
+        __m512i v = _mm512_loadu_si512((const void *)cur);
+        uint64_t ws_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vsp) |
+                           (uint64_t)_mm512_cmpeq_epi8_mask(v, vtab);
+        uint64_t nl_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vnl);
+        uint64_t stop = ws_mask | nl_mask;
+        if (stop != 0ULL) {
+            *out_fe = (const char *)(cur + (unsigned)__builtin_ctzll(stop));
+            if (nl_mask != 0ULL) {
+                return (const char *)(cur + (unsigned)__builtin_ctzll(nl_mask) + 1u);
+            }
+            cur += 64;
+            goto find_nl;
+        }
+        cur += 64;
+    }
+    while (*cur != ' ' && *cur != '\t' && *cur != '\n') {
+        ++cur;
+    }
+    *out_fe = (const char *)cur;
+    while (*cur != '\n') {
+        ++cur;
+    }
+    return (const char *)(cur + 1);
+
+find_nl:
+    while (cur + 64 <= e) {
+        uint64_t m =
+            (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)cur), vnl);
+        if (m != 0ULL) {
+            return (const char *)(cur + (unsigned)__builtin_ctzll(m) + 1u);
+        }
+        cur += 64;
+    }
+    while (*cur != '\n') {
+        ++cur;
+    }
+    return (const char *)(cur + 1);
+}
+#endif // ws_field_range_avx512
+
+#if defined(CAWK_X86_DISPATCH)
 static const char *char_field_range_sse2(const char *p, const char *end, char sep, uint32_t k,
                                          const char **out_fs, const char **out_fe) {
     const uint8_t *cur = (const uint8_t *)p;
@@ -2157,9 +2288,12 @@ find_nl:
     return (const char *)(cur + 1);
 }
 
-__attribute__((target("avx2"))) static const char *
-char_field_range_avx2(const char *p, const char *end, char sep, uint32_t k, const char **out_fs,
-                      const char **out_fe) {
+#endif // char_field_range_sse2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX2)
+CAWK_TARGET_AVX2 static const char *char_field_range_avx2(const char *p, const char *end, char sep,
+                                                          uint32_t k, const char **out_fs,
+                                                          const char **out_fe) {
     const uint8_t *cur = (const uint8_t *)p;
     const uint8_t *e = (const uint8_t *)end;
     const uint8_t u_sep = (uint8_t)sep;
@@ -2270,6 +2404,125 @@ find_nl:
     return (const char *)(cur + 1);
 }
 
+#endif // char_field_range_avx2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX512)
+CAWK_TARGET_AVX512 static const char *char_field_range_avx512(const char *p, const char *end,
+                                                              char sep, uint32_t k,
+                                                              const char **out_fs,
+                                                              const char **out_fe) {
+    const uint8_t *cur = (const uint8_t *)p;
+    const uint8_t *e = (const uint8_t *)end;
+    const uint8_t u_sep = (uint8_t)sep;
+    const __m512i vsep = _mm512_set1_epi8(sep);
+    const __m512i vnl = _mm512_set1_epi8('\n');
+
+    if (k == 1u) {
+        *out_fs = p;
+        goto find_fe;
+    }
+    uint32_t rem = k - 1u;
+    while (cur + 64 <= e) {
+        __m512i v = _mm512_loadu_si512((const void *)cur);
+        uint64_t sep_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vsep);
+        uint64_t nl_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vnl);
+        if (CAWK_LIKELY(nl_mask == 0ULL)) {
+            uint32_t cnt = (uint32_t)__builtin_popcountll(sep_mask);
+            if (cnt < rem) {
+                rem -= cnt;
+                cur += 64;
+                continue;
+            }
+            while (rem > 1u) {
+                sep_mask &= sep_mask - 1ULL;
+                --rem;
+            }
+            unsigned d_off = (unsigned)__builtin_ctzll(sep_mask);
+            *out_fs = (const char *)(cur + d_off + 1u);
+            uint64_t after = sep_mask & (sep_mask - 1ULL);
+            if (CAWK_LIKELY(after != 0ULL)) {
+                *out_fe = (const char *)(cur + (unsigned)__builtin_ctzll(after));
+                cur += 64;
+                goto find_nl;
+            }
+            cur += 64;
+            goto find_fe;
+        } else {
+            unsigned nl_pos = (unsigned)__builtin_ctzll(nl_mask);
+            const char *next_line = (const char *)(cur + nl_pos + 1u);
+            uint64_t seps = sep_mask & ((1ULL << nl_pos) - 1ULL);
+            uint32_t cnt = (uint32_t)__builtin_popcountll(seps);
+            if (CAWK_UNLIKELY(cnt < rem)) {
+                *out_fs = (const char *)(cur + nl_pos);
+                *out_fe = (const char *)(cur + nl_pos);
+                return next_line;
+            }
+            while (rem > 1u) {
+                seps &= seps - 1ULL;
+                --rem;
+            }
+            unsigned d_off = (unsigned)__builtin_ctzll(seps);
+            *out_fs = (const char *)(cur + d_off + 1u);
+            uint64_t after = (seps & (seps - 1ULL)) | nl_mask;
+            *out_fe = (const char *)(cur + (unsigned)__builtin_ctzll(after));
+            return next_line;
+        }
+    }
+    for (; rem > 0u; --rem) {
+        while (*cur != u_sep && *cur != '\n') {
+            ++cur;
+        }
+        if (*cur == '\n') {
+            *out_fs = (const char *)cur;
+            *out_fe = (const char *)cur;
+            return (const char *)(cur + 1);
+        }
+        ++cur;
+    }
+    *out_fs = (const char *)cur;
+
+find_fe:
+    while (cur + 64 <= e) {
+        __m512i v = _mm512_loadu_si512((const void *)cur);
+        uint64_t sep_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vsep);
+        uint64_t nl_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vnl);
+        uint64_t stop = sep_mask | nl_mask;
+        if (stop != 0ULL) {
+            *out_fe = (const char *)(cur + (unsigned)__builtin_ctzll(stop));
+            if (nl_mask != 0ULL) {
+                return (const char *)(cur + (unsigned)__builtin_ctzll(nl_mask) + 1u);
+            }
+            cur += 64;
+            goto find_nl;
+        }
+        cur += 64;
+    }
+    while (*cur != u_sep && *cur != '\n') {
+        ++cur;
+    }
+    *out_fe = (const char *)cur;
+    while (*cur != '\n') {
+        ++cur;
+    }
+    return (const char *)(cur + 1);
+
+find_nl:
+    while (cur + 64 <= e) {
+        uint64_t m =
+            (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)cur), vnl);
+        if (m != 0ULL) {
+            return (const char *)(cur + (unsigned)__builtin_ctzll(m) + 1u);
+        }
+        cur += 64;
+    }
+    while (*cur != '\n') {
+        ++cur;
+    }
+    return (const char *)(cur + 1);
+}
+#endif // char_field_range_avx512
+
+#if defined(CAWK_X86_DISPATCH)
 static void count_ws_words_sse2(const char *buf, size_t len, uint8_t *io_prev_delim,
                                 uint64_t *out_words, uint64_t *out_lines) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -2308,10 +2561,12 @@ static void count_ws_words_sse2(const char *buf, size_t len, uint8_t *io_prev_de
     *out_lines = lines;
 }
 
-__attribute__((target("avx2"))) static void count_ws_words_avx2(const char *buf, size_t len,
-                                                                uint8_t *io_prev_delim,
-                                                                uint64_t *out_words,
-                                                                uint64_t *out_lines) {
+#endif // count_ws_words_sse2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX2)
+CAWK_TARGET_AVX2 static void count_ws_words_avx2(const char *buf, size_t len,
+                                                 uint8_t *io_prev_delim, uint64_t *out_words,
+                                                 uint64_t *out_lines) {
     const uint8_t *p = (const uint8_t *)buf;
     const uint8_t *end = p + len;
     const __m256i vsp = _mm256_set1_epi8(' ');
@@ -2350,6 +2605,49 @@ __attribute__((target("avx2"))) static void count_ws_words_avx2(const char *buf,
     *out_lines = lines;
 }
 
+#endif // count_ws_words_avx2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX512)
+CAWK_TARGET_AVX512 static void count_ws_words_avx512(const char *buf, size_t len,
+                                                     uint8_t *io_prev_delim, uint64_t *out_words,
+                                                     uint64_t *out_lines) {
+    const uint8_t *p = (const uint8_t *)buf;
+    const uint8_t *end = p + len;
+    const __m512i vsp = _mm512_set1_epi8(' ');
+    const __m512i vtab = _mm512_set1_epi8('\t');
+    const __m512i vnl = _mm512_set1_epi8('\n');
+    uint64_t prev_d = *io_prev_delim ? 1ULL : 0ULL;
+    uint64_t words = 0;
+    uint64_t lines = 0;
+
+    while (p + 64 <= end) {
+        __m512i v = _mm512_loadu_si512((const void *)p);
+        uint64_t nl_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vnl);
+        uint64_t d_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vsp) |
+                          (uint64_t)_mm512_cmpeq_epi8_mask(v, vtab) | nl_mask;
+        uint64_t starts = (~d_mask) & ((d_mask << 1) | prev_d);
+        words += (uint64_t)__builtin_popcountll(starts);
+        lines += (uint64_t)__builtin_popcountll(nl_mask);
+        prev_d = d_mask >> 63;
+        p += 64;
+    }
+    while (p < end) {
+        uint8_t c = *p++;
+        uint64_t is_nl = (c == '\n');
+        uint64_t is_d = (c == ' ' || c == '\t' || is_nl);
+        if (prev_d && !is_d) {
+            words++;
+        }
+        lines += is_nl;
+        prev_d = is_d;
+    }
+    *io_prev_delim = (uint8_t)prev_d;
+    *out_words = words;
+    *out_lines = lines;
+}
+#endif // count_ws_words_avx512
+
+#if defined(CAWK_X86_DISPATCH)
 static void count_char_nf_sse2(const char *buf, size_t len, char sep, uint8_t *io_prev_nl,
                                uint64_t *out_nf, uint64_t *out_lines) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -2391,10 +2689,12 @@ static void count_char_nf_sse2(const char *buf, size_t len, char sep, uint8_t *i
     *out_lines = lines;
 }
 
-__attribute__((target("avx2"))) static void count_char_nf_avx2(const char *buf, size_t len,
-                                                               char sep, uint8_t *io_prev_nl,
-                                                               uint64_t *out_nf,
-                                                               uint64_t *out_lines) {
+#endif // count_char_nf_sse2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX2)
+CAWK_TARGET_AVX2 static void count_char_nf_avx2(const char *buf, size_t len, char sep,
+                                                uint8_t *io_prev_nl, uint64_t *out_nf,
+                                                uint64_t *out_lines) {
     const uint8_t *p = (const uint8_t *)buf;
     const uint8_t *end = p + len;
     const uint8_t u_sep = (uint8_t)sep;
@@ -2433,13 +2733,64 @@ __attribute__((target("avx2"))) static void count_char_nf_avx2(const char *buf, 
     *out_nf = nf;
     *out_lines = lines;
 }
+#endif // count_char_nf_avx2
+
+#if defined(CAWK_X86_DISPATCH) || defined(CAWK_X86_STATIC_AVX512)
+CAWK_TARGET_AVX512 static void count_char_nf_avx512(const char *buf, size_t len, char sep,
+                                                    uint8_t *io_prev_nl, uint64_t *out_nf,
+                                                    uint64_t *out_lines) {
+    const uint8_t *p = (const uint8_t *)buf;
+    const uint8_t *end = p + len;
+    const uint8_t u_sep = (uint8_t)sep;
+    const __m512i vsep = _mm512_set1_epi8(sep);
+    const __m512i vnl = _mm512_set1_epi8('\n');
+    uint64_t prev_nl = *io_prev_nl ? 1ULL : 0ULL;
+    uint64_t nf = 0;
+    uint64_t lines = 0;
+
+    while (p + 64 <= end) {
+        __m512i v = _mm512_loadu_si512((const void *)p);
+        uint64_t sep_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vsep);
+        uint64_t nl_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, vnl);
+        uint64_t starts = (~nl_mask) & ((nl_mask << 1) | prev_nl);
+        nf += (uint64_t)__builtin_popcountll(sep_mask) + (uint64_t)__builtin_popcountll(starts);
+        lines += (uint64_t)__builtin_popcountll(nl_mask);
+        prev_nl = nl_mask >> 63;
+        p += 64;
+    }
+    while (p < end) {
+        uint8_t c = *p++;
+        if (c == '\n') {
+            lines++;
+            prev_nl = 1ULL;
+        } else {
+            if (prev_nl) {
+                nf++;
+            }
+            if (c == u_sep) {
+                nf++;
+            }
+            prev_nl = 0ULL;
+        }
+    }
+    *io_prev_nl = (uint8_t)prev_nl;
+    *out_nf = nf;
+    *out_lines = lines;
+}
+#endif // count_char_nf_avx512
 
 const char *cawk_simd_ws_field_range(const char *p, const char *end, uint32_t k,
                                      const char **out_fs, const char **out_fe) {
-#if defined(__AVX2__)
+#if defined(CAWK_X86_STATIC_AVX512)
+    return ws_field_range_avx512(p, end, k, out_fs, out_fe);
+#elif defined(CAWK_X86_STATIC_AVX2)
     return ws_field_range_avx2(p, end, k, out_fs, out_fe);
 #else
-    if (x86_detect_caps() & CAWK_X86_AVX2) {
+    uint32_t caps = x86_detect_caps();
+    if ((size_t)(end - p) >= 64 && (caps & CAWK_X86_AVX512BW)) {
+        return ws_field_range_avx512(p, end, k, out_fs, out_fe);
+    }
+    if (caps & CAWK_X86_AVX2) {
         return ws_field_range_avx2(p, end, k, out_fs, out_fe);
     }
     return ws_field_range_sse2(p, end, k, out_fs, out_fe);
@@ -2448,10 +2799,16 @@ const char *cawk_simd_ws_field_range(const char *p, const char *end, uint32_t k,
 
 const char *cawk_simd_char_field_range(const char *p, const char *end, char sep, uint32_t k,
                                        const char **out_fs, const char **out_fe) {
-#if defined(__AVX2__)
+#if defined(CAWK_X86_STATIC_AVX512)
+    return char_field_range_avx512(p, end, sep, k, out_fs, out_fe);
+#elif defined(CAWK_X86_STATIC_AVX2)
     return char_field_range_avx2(p, end, sep, k, out_fs, out_fe);
 #else
-    if (x86_detect_caps() & CAWK_X86_AVX2) {
+    uint32_t caps = x86_detect_caps();
+    if ((size_t)(end - p) >= 64 && (caps & CAWK_X86_AVX512BW)) {
+        return char_field_range_avx512(p, end, sep, k, out_fs, out_fe);
+    }
+    if (caps & CAWK_X86_AVX2) {
         return char_field_range_avx2(p, end, sep, k, out_fs, out_fe);
     }
     return char_field_range_sse2(p, end, sep, k, out_fs, out_fe);
@@ -2460,10 +2817,17 @@ const char *cawk_simd_char_field_range(const char *p, const char *end, char sep,
 
 void cawk_simd_count_ws_words(const char *buf, size_t len, uint8_t *io_prev_delim,
                               uint64_t *out_words, uint64_t *out_lines) {
-#if defined(__AVX2__)
+#if defined(CAWK_X86_STATIC_AVX512)
+    count_ws_words_avx512(buf, len, io_prev_delim, out_words, out_lines);
+#elif defined(CAWK_X86_STATIC_AVX2)
     count_ws_words_avx2(buf, len, io_prev_delim, out_words, out_lines);
 #else
-    if (x86_detect_caps() & CAWK_X86_AVX2) {
+    uint32_t caps = x86_detect_caps();
+    if (len >= 64 && (caps & CAWK_X86_AVX512BW)) {
+        count_ws_words_avx512(buf, len, io_prev_delim, out_words, out_lines);
+        return;
+    }
+    if (caps & CAWK_X86_AVX2) {
         count_ws_words_avx2(buf, len, io_prev_delim, out_words, out_lines);
         return;
     }
@@ -2473,10 +2837,17 @@ void cawk_simd_count_ws_words(const char *buf, size_t len, uint8_t *io_prev_deli
 
 void cawk_simd_count_char_nf(const char *buf, size_t len, char sep, uint8_t *io_prev_nl,
                              uint64_t *out_nf, uint64_t *out_lines) {
-#if defined(__AVX2__)
+#if defined(CAWK_X86_STATIC_AVX512)
+    count_char_nf_avx512(buf, len, sep, io_prev_nl, out_nf, out_lines);
+#elif defined(CAWK_X86_STATIC_AVX2)
     count_char_nf_avx2(buf, len, sep, io_prev_nl, out_nf, out_lines);
 #else
-    if (x86_detect_caps() & CAWK_X86_AVX2) {
+    uint32_t caps = x86_detect_caps();
+    if (len >= 64 && (caps & CAWK_X86_AVX512BW)) {
+        count_char_nf_avx512(buf, len, sep, io_prev_nl, out_nf, out_lines);
+        return;
+    }
+    if (caps & CAWK_X86_AVX2) {
         count_char_nf_avx2(buf, len, sep, io_prev_nl, out_nf, out_lines);
         return;
     }

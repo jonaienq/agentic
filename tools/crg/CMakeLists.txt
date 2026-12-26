@@ -6,6 +6,7 @@ add_executable(crg
     src/ignore.c
     src/output.c
     src/search.c
+    src/cache.c
     src/walk.c
 )
 target_include_directories(crg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -19,6 +20,7 @@ add_executable(crg_tests
     src/cli.c
     src/output.c
     src/search.c
+    src/cache.c
 )
 target_include_directories(crg_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 agentic_configure_target(crg_tests NEEDS_PCRE2 PCRE2_PREFIX CRG)

@@ -97,6 +97,8 @@ typedef struct {
     crg_binary_mode_t binary_mode;
     crg_mmap_mode_t mmap_mode;
     uint32_t threads;      // -j / --threads (0 = auto)
+    bool use_cache;        // --cache / CRG_CACHE=1 (opt-in trigram index cache)
+    bool cache_set;        // true if --cache / --no-cache was explicitly given on CLI
 
     // Output mode & formatting
     bool stdout_is_tty;

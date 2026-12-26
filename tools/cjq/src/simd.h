@@ -13,6 +13,11 @@ const char *cjq_simd_skip_ws(const char *p, const char *end);
 // Returns pointer to that byte, or end if none found.
 const char *cjq_simd_scan_str(const char *p, const char *end);
 
+// Scan inside a string starting at p for the first byte that requires JSON escaping or terminates
+// a JSON string: '"', '\\', < 0x20, or 0x7F (DEL).
+// Returns pointer to that byte, or end if none found.
+const char *cjq_simd_scan_str_esc(const char *p, const char *end);
+
 // Fast forward byte search
 const char *cjq_simd_memchr(const char *buf, uint8_t needle, size_t len);
 const char *cjq_simd_memrchr(const char *buf, uint8_t needle, size_t len);
