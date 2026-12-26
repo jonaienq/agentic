@@ -35,6 +35,10 @@ This replaces any `AGENTS.md` in the current folder:
 curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/AGENTS.md -o AGENTS.md
 ```
 
+## Contributing
+
+Commits follow [Conventional Commits](CONTRIBUTING.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
