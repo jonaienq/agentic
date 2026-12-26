@@ -17,12 +17,16 @@ jobs:
       - name: Install dependencies
         run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja pcre2
 
-      - name: Configure & build portable release
+      - name: Configure & build PGO portable release
         run: |
-          cd tools
-          cmake --preset portable-release -DCMAKE_C_COMPILER=clang
-          cmake --build --preset portable-release
-          ctest --test-dir build/portable-release --output-on-failure
+          SRC_DIR=tools \
+          BUILD_DIR=tools/build/portable-release \
+          CC=clang \
+          NATIVE_ARCH=OFF \
+          STATIC=OFF \
+          ENABLE_LTO=ON \
+            ./tools/scripts/pgo_build.sh
+          ctest --test-dir tools/build/portable-release --output-on-failure
 
       - name: Package tarball
         env:
@@ -58,7 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build static portable musl tarball in Alpine container
+      - name: Build static portable PGO musl tarball in Alpine container
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -66,9 +70,13 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work -e TAG -e TARGET alpine:latest sh -c '
             set -eu
             apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git binutils tar
-            cmake -S tools -B tools/build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
-              -DAGENTIC_NATIVE_ARCH=OFF -DAGENTIC_STATIC=ON -DAGENTIC_ENABLE_LTO=ON
-            cmake --build tools/build/static
+            SRC_DIR=tools \
+            BUILD_DIR=tools/build/static \
+            CC=gcc \
+            NATIVE_ARCH=OFF \
+            STATIC=ON \
+            ENABLE_LTO=ON \
+              ./tools/scripts/pgo_build.sh
             ctest --test-dir tools/build/static --output-on-failure
             PKG="agentic-${TAG}-${TARGET}"
             mkdir -p "${PKG}/bin" "${PKG}/doc" "${PKG}/completions"

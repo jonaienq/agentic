@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(agentic VERSION 0.3.4 LANGUAGES C)
+project(agentic VERSION 0.3.5 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -10,7 +10,31 @@ option(AGENTIC_ENABLE_LTO "Enable Link-Time Optimization in Release" ON)
 option(AGENTIC_ENABLE_PCRE2 "Use PCRE2 JIT if installed (lazy dlopen by default)" ON)
 option(AGENTIC_STATIC "Build statically linked executables" OFF)
 option(AGENTIC_PGO_GENERATE "Build with PGO profile generation" OFF)
-set(AGENTIC_PGO_USE "" CACHE FILEPATH "Path to merged PGO profdata file")
+set(AGENTIC_PGO_DIR "${CMAKE_BINARY_DIR}/pgo-data" CACHE PATH "Directory for GCC PGO profile data")
+set(AGENTIC_PGO_USE "" CACHE STRING "Path to merged PGO profdata file (Clang) or profile directory (GCC)")
+
+if(AGENTIC_PGO_GENERATE AND NOT AGENTIC_PGO_USE STREQUAL "")
+    message(FATAL_ERROR "AGENTIC_PGO_GENERATE and AGENTIC_PGO_USE cannot both be set")
+endif()
+
+set(AGENTIC_IS_SANITIZER OFF)
+if(CMAKE_C_FLAGS MATCHES "-fsanitize"
+   OR CMAKE_C_FLAGS_RELEASE MATCHES "-fsanitize"
+   OR CMAKE_C_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize")
+    set(AGENTIC_IS_SANITIZER ON)
+endif()
+
+if((CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo") AND NOT AGENTIC_IS_SANITIZER)
+    if(AGENTIC_PGO_GENERATE)
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+            message(STATUS "PGO: Clang IR instrumentation enabled (-fprofile-instr-generate)")
+        elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            message(STATUS "PGO: GCC instrumentation enabled (${AGENTIC_PGO_DIR})")
+        endif()
+    elseif(NOT AGENTIC_PGO_USE STREQUAL "")
+        message(STATUS "PGO: profile-guided optimization enabled (${AGENTIC_PGO_USE})")
+    endif()
+endif()
 
 include(CheckCCompilerFlag)
 find_package(Threads REQUIRED)
@@ -112,6 +136,56 @@ function(agentic_configure_target tgt)
             else()
                 target_compile_options(${tgt} PRIVATE -flto=auto)
                 target_link_options(${tgt} PRIVATE -flto=auto)
+            endif()
+        endif()
+        if(NOT AGENTIC_IS_SANITIZER)
+            if(AGENTIC_PGO_GENERATE)
+                # Disable fast _exit() paths during instrumentation so runtime
+                # atexit() handlers flush .profraw / .gcda profile counters.
+                target_compile_definitions(${tgt} PRIVATE
+                    AGENTIC_PGO_GENERATE=1
+                    CFD_PGO_GENERATE=1
+                    CRG_PGO_GENERATE=1
+                    CJQ_PGO_GENERATE=1
+                    CAWK_PGO_GENERATE=1
+                    CDU_PGO_GENERATE=1
+                )
+                if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+                    target_compile_options(${tgt} PRIVATE -fprofile-instr-generate)
+                    target_link_options(${tgt} PRIVATE -fprofile-instr-generate)
+                elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+                    target_compile_options(${tgt} PRIVATE
+                        -fprofile-generate=${AGENTIC_PGO_DIR}
+                        -fprofile-prefix-path=${CMAKE_BINARY_DIR}
+                        -fprofile-update=atomic
+                    )
+                    target_link_options(${tgt} PRIVATE
+                        -fprofile-generate=${AGENTIC_PGO_DIR}
+                        -fprofile-update=atomic
+                    )
+                endif()
+            elseif(NOT AGENTIC_PGO_USE STREQUAL "")
+                if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+                    target_compile_options(${tgt} PRIVATE
+                        -fprofile-instr-use=${AGENTIC_PGO_USE}
+                        -Wno-profile-instr-out-of-date
+                        -Wno-profile-instr-unprofiled
+                    )
+                elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+                    target_compile_options(${tgt} PRIVATE
+                        -fprofile-use=${AGENTIC_PGO_USE}
+                        -fprofile-prefix-path=${CMAKE_BINARY_DIR}
+                        -fprofile-correction
+                        -Wno-missing-profile
+                        -Wno-coverage-mismatch
+                    )
+                    target_link_options(${tgt} PRIVATE
+                        -fprofile-use=${AGENTIC_PGO_USE}
+                        -fprofile-correction
+                        -Wno-missing-profile
+                        -Wno-coverage-mismatch
+                    )
+                endif()
             endif()
         endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

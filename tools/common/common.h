@@ -32,8 +32,9 @@
 #define AG_HAS_UBSAN_FEAT 0
 #endif
 
-#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) &&          \
-    !defined(__SANITIZE_UNDEFINED__) && !AG_HAS_ASAN_FEAT && !AG_HAS_TSAN_FEAT && !AG_HAS_UBSAN_FEAT
+#if defined(NDEBUG) && !defined(AGENTIC_PGO_GENERATE) && !defined(__SANITIZE_ADDRESS__) &&          \
+    !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_UNDEFINED__) && !AG_HAS_ASAN_FEAT &&       \
+    !AG_HAS_TSAN_FEAT && !AG_HAS_UBSAN_FEAT
 #define AG_FAST_EXIT_ALLOWED 1
 #else
 #define AG_FAST_EXIT_ALLOWED 0
