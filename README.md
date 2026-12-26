@@ -6,6 +6,7 @@ Everything for working with coding agents, in one repository.
 |---|---|
 | [`tools/`](tools/README.md) | 15 fast command-line tools in C23, for search, JSON, YAML, text and disk work. |
 | [`roles/`](roles/README.md) | Agent roles for Pi and Claude Code. The first two are a UI designer and a UI critic. |
+| [`workflows/`](workflows/README.md) | Workflows for Pi. The first one, `/design-ui`, designs a screen with enforced screenshots, reviews and a critic. |
 | [`AGENTS.md`](AGENTS.md) | Generic working rules for coding agents. Copy it into any project. |
 
 ## Install the tools
@@ -26,6 +27,10 @@ curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | 
 git clone https://github.com/jonaienq/agentic && cd agentic
 roles/install.sh pi             # or: roles/install.sh claude-code
 ```
+
+## Install the workflow
+
+It needs the roles and one Pi package. See the [workflow guide](workflows/README.md#install).
 
 ## Use the rules
 

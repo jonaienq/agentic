@@ -5,7 +5,7 @@
 Use [Conventional Commits](https://www.conventionalcommits.org): `<type>(<scope>): <summary>`, without emoji.
 
 - **Types:** `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`.
-- **Scope:** optional. Use the tool name (`crg`, `cjq`), `tools` or `roles`.
+- **Scope:** optional. Use the tool name (`crg`, `cjq`), `tools`, `roles` or `workflows`.
 - **Summary:** imperative, lower case, no final period.
 - **Breaking change:** add `!` before the colon, and say in the body what users must change.
 

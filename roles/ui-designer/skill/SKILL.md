@@ -35,6 +35,10 @@ looks right is not evidence. A UI task with no screenshot you have read is not d
 "nothing material", the platform checks pass, and every capture was taken after the last edit. After 5
 critic rounds with an open finding, stop and report it as unfinished. Never call it done.
 
+**In Pi, a new screen, a redesign or a whole flow can run as the `designUi` workflow** (`/design-ui <what and
+where>`), when it is installed. A script then checks the captures and starts the reviewers and the critic. An
+agent inside that workflow never starts it again.
+
 A one-property fix may skip steps 7 and 8. It never skips 4 and 5.
 
 ## Pick one platform guide
