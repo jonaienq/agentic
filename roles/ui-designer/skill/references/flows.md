@@ -40,8 +40,13 @@ what did not change, and how to go on. Prefer undo to a confirmation for small r
 ## Missing facts
 
 If the product does not say which source, what is overwritten or what happens next, that is an **open
-question**. Report it to the person who asked. Do not invent the answer, and do not write copy that hides
-the gap.
+question**. Do not invent the answer, and do not write copy that hides the gap.
+
+- When the answer changes what you build for the main task, ask before you build.
+- Otherwise build on a stated assumption and report it.
+- Report the gap to the person who asked, not to the user of the screen. An action that was asked for stays
+  on the screen and looks finished, also when its backend is only a placeholder today. Never remove it,
+  weaken its label or write "this does not work" to be honest.
 
 ## Check
 
