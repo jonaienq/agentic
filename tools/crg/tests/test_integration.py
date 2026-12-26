@@ -1858,6 +1858,61 @@ def suite_walk_sort_io(h: Harness) -> None:
                 assert_error(h.run(argv, cwd=root), 2, label)
 
         h.test(cat, "cli_compat_and_error_matrix", t_cli_compat_and_errors)
+
+        def t_stream_large_file_j1_parity() -> None:
+            d = mk_temp_dir("crg_stream_j1_")
+            try:
+                # >600 KiB text file with UTF-8 BOM and a >280 KiB single line (exceeds 256 KiB stream buf)
+                lines = [b"alpha beta HIT one\n", b"plain filler line 1234567890\n"] * 6000
+                long_line = b"X" * (280 * 1024) + b" HIT longline\n"
+                lines.insert(1500, long_line)
+                lines.append(b"trailing no newline HIT")
+                bom_data = b"\xef\xbb\xbf" + b"".join(lines)
+                big_p = os.path.join(d, "big_bom.txt")
+                with open(big_p, "wb") as f:
+                    f.write(bom_data)
+
+                # Byte-for-byte parity between 256 KiB streaming (-j1) and explicit --mmap (-j1 --mmap)
+                for flags in (
+                    [],
+                    ["-n"],
+                    ["-b"],
+                    ["-c"],
+                    ["--count-matches"],
+                    ["-l"],
+                    ["--files-without-match"],
+                    ["-q"],
+                    ["-v"],
+                    ["-c", "--include-zero"],
+                ):
+                    for pat in ("HIT", "NEVER_MATCHES_XYZ"):
+                        r_stream = h.run(["-j1", *flags, pat, big_p], cwd=d)
+                        r_mmap = h.run(["-j1", "--mmap", *flags, pat, big_p], cwd=d)
+                        assert_eq(r_stream.rc, r_mmap.rc, f"rc {flags} {pat}")
+                        assert_eq(r_stream.stdout, r_mmap.stdout, f"stdout {flags} {pat}")
+
+                # Late NUL byte past 300 KiB (explicit vs implicit directory walk)
+                late_nul_p = os.path.join(d, "late_nul.dat")
+                with open(late_nul_p, "wb") as f:
+                    f.write(b"first HIT line\n" + (b"filler line 0123456789abcdef\n" * 12000) + b"bin\x00tail HIT\n")
+                for flags in ([], ["-c"], ["-l"]):
+                    r_s = h.run(["-j1", *flags, "HIT", late_nul_p], cwd=d)
+                    r_m = h.run(["-j1", "--mmap", *flags, "HIT", late_nul_p], cwd=d)
+                    assert_eq(r_s.rc, r_m.rc, f"late_nul explicit rc {flags}")
+                    assert_eq(r_s.stdout, r_m.stdout, f"late_nul explicit stdout {flags}")
+                # Implicit directory walk with late NUL
+                sub = os.path.join(d, "sub")
+                os.makedirs(sub)
+                shutil.copyfile(late_nul_p, os.path.join(sub, "late_nul.dat"))
+                for flags in ([], ["-c"], ["-l"]):
+                    r_s = h.run(["-j1", *flags, "HIT", sub], cwd=d)
+                    r_m = h.run(["-j1", "--mmap", *flags, "HIT", sub], cwd=d)
+                    assert_eq(r_s.rc, r_m.rc, f"late_nul implicit rc {flags}")
+                    assert_eq(r_s.stdout, r_m.stdout, f"late_nul implicit stdout {flags}")
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+
+        h.test(cat, "stream_large_file_j1_parity", t_stream_large_file_j1_parity)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
