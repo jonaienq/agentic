@@ -19,6 +19,7 @@ jobs:
 
       - name: Configure & build portable release
         run: |
+          cd tools
           cmake --preset portable-release -DCMAKE_C_COMPILER=clang
           cmake --build --preset portable-release
           ctest --test-dir build/portable-release --output-on-failure
@@ -30,12 +31,12 @@ jobs:
           PKG="agentic-${TAG}-aarch64-apple-darwin"
           mkdir -p "${PKG}/bin" "${PKG}/doc" "${PKG}/completions"
           for t in cfd crg cjq cawk cdu cyq cflock csd cjsonl ctypos cwt csed csort cuniq cwc; do
-            cp "build/portable-release/tools/${t}/${t}" "${PKG}/bin/${t}"
+            cp "tools/build/portable-release/${t}/${t}" "${PKG}/bin/${t}"
             strip "${PKG}/bin/${t}"
             if [ -d "tools/${t}/doc" ]; then cp tools/${t}/doc/*.1 "${PKG}/doc/" 2>/dev/null || true; fi
             if [ -d "tools/${t}/completions" ]; then cp tools/${t}/completions/* "${PKG}/completions/" 2>/dev/null || true; fi
           done
-          cp LICENSE README.md "${PKG}/"
+          cp LICENSE tools/README.md "${PKG}/"
           tar -czf "${PKG}.tar.gz" "${PKG}"
 
       - uses: actions/upload-artifact@v4
@@ -65,19 +66,19 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work -e TAG -e TARGET alpine:latest sh -c '
             set -eu
             apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git binutils tar
-            cmake -B build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
+            cmake -S tools -B tools/build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
               -DAGENTIC_NATIVE_ARCH=OFF -DAGENTIC_STATIC=ON -DAGENTIC_ENABLE_LTO=ON
-            cmake --build build/static
-            ctest --test-dir build/static --output-on-failure
+            cmake --build tools/build/static
+            ctest --test-dir tools/build/static --output-on-failure
             PKG="agentic-${TAG}-${TARGET}"
             mkdir -p "${PKG}/bin" "${PKG}/doc" "${PKG}/completions"
             for t in cfd crg cjq cawk cdu cyq cflock csd cjsonl ctypos cwt csed csort cuniq cwc; do
-              cp "build/static/tools/${t}/${t}" "${PKG}/bin/${t}"
+              cp "tools/build/static/${t}/${t}" "${PKG}/bin/${t}"
               strip "${PKG}/bin/${t}"
               if [ -d "tools/${t}/doc" ]; then cp tools/${t}/doc/*.1 "${PKG}/doc/" 2>/dev/null || true; fi
               if [ -d "tools/${t}/completions" ]; then cp tools/${t}/completions/* "${PKG}/completions/" 2>/dev/null || true; fi
             done
-            cp LICENSE README.md "${PKG}/"
+            cp LICENSE tools/README.md "${PKG}/"
             tar -czf "${PKG}.tar.gz" "${PKG}"
           '
 
@@ -114,7 +115,7 @@ jobs:
               -e "s/__SHA256_DARWIN_ARM64__/${SHA_DARWIN_ARM64}/g" \
               -e "s/__SHA256_LINUX_AMD64__/${SHA_LINUX_AMD64}/g" \
               -e "s/__SHA256_LINUX_ARM64__/${SHA_LINUX_ARM64}/g" \
-              ../packaging/homebrew/agentic.rb.in > agentic.rb
+              ../tools/packaging/homebrew/agentic.rb.in > agentic.rb
           cat agentic.rb
 
       - name: Create GitHub Release

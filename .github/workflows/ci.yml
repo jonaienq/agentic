@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+defaults:
+  run:
+    working-directory: tools
+
 jobs:
   build-and-test:
     strategy:

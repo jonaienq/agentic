@@ -135,25 +135,25 @@ agentic_configure_target(agentic_common)
 enable_testing()
 
 # Core filesystem, search & structured-data tools
-add_subdirectory(tools/cfd)
-add_subdirectory(tools/crg)
-add_subdirectory(tools/cjq)
-add_subdirectory(tools/cawk)
-add_subdirectory(tools/cdu)
+add_subdirectory(cfd)
+add_subdirectory(crg)
+add_subdirectory(cjq)
+add_subdirectory(cawk)
+add_subdirectory(cdu)
 
 # Agentic workflow tools
-add_subdirectory(tools/cyq)
-add_subdirectory(tools/cflock)
-add_subdirectory(tools/csd)
-add_subdirectory(tools/cjsonl)
-add_subdirectory(tools/ctypos)
-add_subdirectory(tools/cwt)
+add_subdirectory(cyq)
+add_subdirectory(cflock)
+add_subdirectory(csd)
+add_subdirectory(cjsonl)
+add_subdirectory(ctypos)
+add_subdirectory(cwt)
 
 # Streaming text & pipeline tools
-add_subdirectory(tools/csed)
-add_subdirectory(tools/csort)
-add_subdirectory(tools/cuniq)
-add_subdirectory(tools/cwc)
+add_subdirectory(csed)
+add_subdirectory(csort)
+add_subdirectory(cuniq)
+add_subdirectory(cwc)
 
 if(Python3_Interpreter_FOUND)
     add_test(

@@ -25,7 +25,7 @@ case "${os}:${arch}" in
         ;;
     *)
         echo "error: unsupported platform ${os}/${arch}" >&2
-        echo "Build from source: https://github.com/${REPO}#building" >&2
+        echo "Build from source: https://github.com/${REPO}/tree/main/tools#building" >&2
         exit 1
         ;;
 esac
