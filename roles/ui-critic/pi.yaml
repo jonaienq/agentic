@@ -1,0 +1,6 @@
+name: ui-critic
+description: "Read-only design critic. Judges rendered screenshots against a written contract and returns the single highest-impact problem, or 'nothing material'. Use after a UI change, from a context that did not build it. Never edits."
+tools: read, grep, find, ls
+thinking: high
+inheritProjectContext: false
+inheritSkills: false
