@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(agentic VERSION 0.3.3 LANGUAGES C)
+project(agentic VERSION 0.3.4 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
