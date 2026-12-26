@@ -4,7 +4,8 @@ The critic runs in a fresh context and did not write the code. It returns one fi
 
 ## Send
 
-- The contract: user, primary task, required states, tokens, what must not change.
+- The contract: user, primary task, flow, required states, tokens, what must not change. Mark your own
+  layout choices as a plan that binds nobody, or the critic will accept a weakness because you planned it.
 - Absolute paths of the captures, each labeled with size, theme and state.
 - The before capture and any reference the user supplied.
 - The list of issues already fixed.

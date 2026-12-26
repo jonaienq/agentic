@@ -1,6 +1,6 @@
 ---
 name: ui-designer
-description: Design, build, fix or critique any user interface (web app, dashboard, landing page, mobile web, iOS, Android, React Native, macOS). Routes to one platform guide and only the design skills the job needs, then enforces a screenshot, self-critique, fix loop until the result passes. Use for any visual, layout, motion, interaction or UI copy work.
+description: Design, build, fix or critique any user interface (web app, dashboard, landing page, mobile web, iOS, Android, React Native, macOS). Routes to one platform guide and only the design skills the job needs, then enforces a screenshot, self-critique, fix loop until the result passes. Use for any user flow, navigation, visual, layout, motion, interaction or UI copy work.
 ---
 
 # UI designer
@@ -15,7 +15,10 @@ looks right is not evidence. A UI task with no screenshot you have read is not d
 
 1. **Contract.** Before editing, write down: who uses this and where, the one primary task, the states
    it needs, the existing tokens and components, what must not change. For a redesign, add the one idea
-   that makes it belong to this product and no other.
+   that makes it belong to this product and no other. Keep your own layout ideas apart: they are a plan,
+   not a requirement. List missing product facts as open questions. When the work changes a page, a
+   navigation item, a multi-step task or an action with consequences, settle the flow first
+   ([flows.md](references/flows.md)).
 2. **Before shot.** Capture the current state at every size that matters. Read it.
 3. **Build** in code with real or realistic data.
 4. **Shoot and read.** Open every PNG. Look at the whole first, then crop to details.
@@ -43,6 +46,9 @@ A one-property fix may skip steps 7 and 8. It never skips 4 and 5.
 | Web on a phone, PWA, touch, gestures | [mobile-web.md](references/mobile-web.md), plus the matching web guide |
 | iOS, iPadOS, Android, React Native, Expo | [mobile-native.md](references/mobile-native.md) |
 | macOS app, Electron, Tauri | [desktop.md](references/desktop.md) |
+
+Any of them, when the work touches journeys, navigation or page structure: add
+[flows.md](references/flows.md).
 
 No guide fits (a game, a terminal UI, a custom toolkit)? Keep the loop, follow that platform's own rules, and
 capture with its own tools.
@@ -114,4 +120,4 @@ say "AI made that"? Then it is not done.
 ## Report
 
 Files changed; what improved for the user; before and after screenshot paths; each round's finding and
-fix; checks run with results; what is unverified; the weakest thing left.
+fix; checks run with results; what is unverified; open questions about the product; the weakest thing left.
