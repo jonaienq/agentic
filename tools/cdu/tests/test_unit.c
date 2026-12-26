@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -297,6 +298,87 @@ static void test_deep_tree_and_path_builder(void) {
     cdu_forest_destroy(&f);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. Out-of-range parent index in cdu_forest_add_node must not leave dangling parent OOB
+    {
+        cdu_forest_t f;
+        cdu_forest_init(&f);
+        uint32_t bad_root = cdu_forest_add_node(&f, 9999u, "orphan", 6, CDU_NODE_FILE);
+        CHECK(bad_root == 0, "out-of-range parent normalized to root");
+        CHECK(f.nodes[bad_root].parent == CDU_NO_NODE, "orphan parent normalized to CDU_NO_NODE");
+        cdu_buf_t pbuf;
+        cdu_buf_init(&pbuf);
+        cdu_forest_build_path(&f, bad_root, &pbuf);
+        CHECK(pbuf.len == 6 && memcmp(pbuf.data, "orphan", 6) == 0, "orphan build_path safe");
+        cdu_buf_destroy(&pbuf);
+        cdu_forest_destroy(&f);
+    }
+
+    // 2. Malformed & extreme ncdu JSON import cases (negative whitespace, deep nesting, uint64 max)
+    char tmp_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), "/tmp/cdu_fuzz_reg_%ld.json", (long)getpid());
+
+    // 2a. Reject invalid "- 42" negative integer with space after '-'
+    {
+        FILE *fp = fopen(tmp_path, "wb");
+        CHECK(fp != nullptr, "open temp ncdu json 2a");
+        if (fp != nullptr) {
+            fputs("[1,0,{},[{\"name\":\"/r\",\"mtime\":- 42}]]", fp);
+            fclose(fp);
+            cdu_forest_t f;
+            cdu_forest_init(&f);
+            CHECK(cdu_ncdu_import(tmp_path, &f, false) != 0, "reject '- 42' in ncdu mtime");
+            cdu_forest_destroy(&f);
+        }
+    }
+
+    // 2b. Reject excessive nesting (> NCDU_MAX_NESTING = 8192) iteratively without stack overflow
+    {
+        FILE *fp = fopen(tmp_path, "wb");
+        CHECK(fp != nullptr, "open temp ncdu json 2b");
+        if (fp != nullptr) {
+            fputs("[1,0,{},", fp);
+            for (int i = 0; i < 8300; ++i) {
+                fputs("[{\"name\":\"d\"},", fp);
+            }
+            fputs("{\"name\":\"f\"}", fp);
+            for (int i = 0; i < 8300; ++i) {
+                fputc(']', fp);
+            }
+            fputc(']', fp);
+            fclose(fp);
+            cdu_forest_t f;
+            cdu_forest_init(&f);
+            CHECK(cdu_ncdu_import(tmp_path, &f, false) != 0, "reject >8192 ncdu nesting cleanly");
+            cdu_forest_destroy(&f);
+        }
+    }
+
+    // 2c. Extreme UINT64_MAX sizes, INT64_MIN/MAX mtimes, lone surrogates & raw non-UTF-8 bytes
+    {
+        FILE *fp = fopen(tmp_path, "wb");
+        CHECK(fp != nullptr, "open temp ncdu json 2c");
+        if (fp != nullptr) {
+            const char doc[] =
+                "[1,0,{},[{\"name\":\"/r\\uD800\\u0041\\uDC00\",\"dev\":1},"
+                "{\"name\":\"a\",\"asize\":18446744073709551615,\"dsize\":18446744073709551615,"
+                "\"mtime\":-9223372036854775808},"
+                "{\"name\":\"b\",\"asize\":18446744073709551615,\"dsize\":18446744073709551615,"
+                "\"mtime\":9223372036854775807}]]";
+            fwrite(doc, 1, sizeof(doc) - 1, fp);
+            fclose(fp);
+            cdu_forest_t f;
+            cdu_forest_init(&f);
+            CHECK(cdu_ncdu_import(tmp_path, &f, false) == 0, "import extreme ncdu sizes cleanly");
+            CHECK(f.root_count == 1 && f.nodes[f.roots[0]].sub_disk_bytes == UINT64_MAX,
+                  "saturating rollup on UINT64_MAX ncdu entries");
+            cdu_forest_destroy(&f);
+        }
+    }
+
+    (void)unlink(tmp_path);
+}
+
 int main(void) {
     test_glob_matcher();
     test_size_and_block_parsers();
@@ -304,6 +386,7 @@ int main(void) {
     test_cli_flags_and_conflicts();
     test_forest_lca_hardlinks_and_seeded_rollup();
     test_deep_tree_and_path_builder();
+    test_fuzz_regressions();
     printf("cdu unit tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

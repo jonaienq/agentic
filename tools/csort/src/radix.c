@@ -105,10 +105,13 @@ csort_pool_t *csort_pool_create(size_t num_threads) {
     if (num_threads > 64u) {
         num_threads = 64u;
     }
-    csort_pool_t *pool = (csort_pool_t *)calloc(1u, sizeof(csort_pool_t));
-    if (pool == nullptr) {
+    void *pool_raw = nullptr;
+    if (posix_memalign(&pool_raw, AG_CACHE_LINE, sizeof(csort_pool_t)) != 0 ||
+        pool_raw == nullptr) {
         return nullptr;
     }
+    memset(pool_raw, 0, sizeof(csort_pool_t));
+    csort_pool_t *pool = (csort_pool_t *)pool_raw;
     pthread_mutex_init(&pool->mu, nullptr);
     pthread_cond_init(&pool->cv_work, nullptr);
     pthread_cond_init(&pool->cv_done, nullptr);
@@ -1014,13 +1017,17 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
     }
     if (nthreads > 64u) nthreads = 64u;
 
-    par_radix_worker_t *workers =
-        (par_radix_worker_t *)calloc(nthreads, sizeof(par_radix_worker_t));
-    if (workers == nullptr) {
+    size_t workers_bytes = 0;
+    void *workers_raw = nullptr;
+    if (ckd_mul(&workers_bytes, nthreads, sizeof(par_radix_worker_t)) ||
+        posix_memalign(&workers_raw, AG_CACHE_LINE, workers_bytes) != 0 ||
+        workers_raw == nullptr) {
         msd_sort32_serial(dst, tmp, n, init_shift, init_depth, 0u, false, init_exact, init_diff,
                           plan, base);
         return;
     }
+    memset(workers_raw, 0, workers_bytes);
+    par_radix_worker_t *workers = (par_radix_worker_t *)workers_raw;
 
     // Threshold separating BFS parallel-split jobs from L2-resident serial leaf jobs
     size_t par_thresh = (n * 3u) / (nthreads * 2u);

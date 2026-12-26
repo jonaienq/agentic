@@ -497,6 +497,154 @@ static void test_discovery_size_sort_and_format(const char *root) {
     g_passed++;
 }
 
+static void test_fuzz_regressions(const char *root) {
+    char repo[CWT_MAX_PATH];
+    char gitdir[CWT_MAX_PATH];
+    char path[CWT_MAX_PATH];
+    snprintf(repo, sizeof(repo), "%s/fuzz_reg_repo", root);
+    snprintf(gitdir, sizeof(gitdir), "%s/.git", repo);
+    ASSERT_TRUE(mkdir(repo, 0755) == 0);
+    ASSERT_TRUE(mkdir(gitdir, 0755) == 0);
+
+    // HEAD pointing to a deterministic commit OID so staged-diff & pack reader paths run
+    snprintf(path, sizeof(path), "%s/HEAD", gitdir);
+    ASSERT_TRUE(write_text_file(path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"));
+
+    cwt_config_t cfg = default_cfg();
+    cfg.check_untracked = true;
+    cwt_entry_t entry;
+    ag_arena_t scratch;
+    ag_arena_init(&scratch, 65536);
+
+    // 1. Exact minimized libFuzzer reproducer: corrupt v2 index with num_entries=0x01410000
+    //    (previously triggered 1.6 GB OOM allocation in tracked_set_init).
+    static const uint8_t k_oom_index_repro[94] = {
+        0x44, 0x49, 0x52, 0x43, 0x00, 0x00, 0x00, 0x02, 0x01, 0x41, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x30, 0x0a, 0xe9, 0x09, 0x20, 0xc4, 0x7c, 0xfc, 0x30,
+        0x0a, 0xe9, 0x09, 0x20, 0xc4, 0x7c, 0xfc, 0xcb, 0xd0, 0x64, 0x1f, 0x5a, 0xce, 0x45,
+        0x36, 0x6a, 0x76, 0xcb, 0x05, 0x43, 0xeb, 0x64, 0x69, 0x72, 0x4d, 0x9d, 0xa4, 0x39,
+        0xb6, 0x95, 0xb7, 0xd7, 0xc6, 0x14, 0x87, 0x8d, 0x2c, 0x16,
+    };
+    snprintf(path, sizeof(path), "%s/index", gitdir);
+    {
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)k_oom_index_repro, sizeof(k_oom_index_repro)));
+        close(fd);
+    }
+    memset(&entry, 0, sizeof(entry));
+    ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+
+    // 2. Corrupt v2 index with missing NUL terminator after name_len_field (would OOB-read in fstatat)
+    {
+        uint8_t bad_nonul[12 + 64 + 20];
+        memset(bad_nonul, 'X', sizeof(bad_nonul));
+        memcpy(bad_nonul, "DIRC", 4);
+        bad_nonul[4] = 0; bad_nonul[5] = 0; bad_nonul[6] = 0; bad_nonul[7] = 2; // version 2
+        bad_nonul[8] = 0; bad_nonul[9] = 0; bad_nonul[10] = 0; bad_nonul[11] = 1; // 1 entry
+        // flags at offset 12 + 60 = 72: stage 0, name_len = 2
+        bad_nonul[72] = 0x00; bad_nonul[73] = 0x02;
+        // name bytes at 74,75 = "ab", byte 76 = 'X' (NOT NUL!)
+        bad_nonul[74] = 'a'; bad_nonul[75] = 'b';
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)bad_nonul, sizeof(bad_nonul)));
+        close(fd);
+    }
+    memset(&entry, 0, sizeof(entry));
+    ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+
+    // 3. Corrupt v4 index with strip_len > prev_len and overflowing varint
+    {
+        uint8_t bad_v4[12 + 62 + 16 + 20];
+        memset(bad_v4, 0, sizeof(bad_v4));
+        memcpy(bad_v4, "DIRC", 4);
+        bad_v4[7] = 4; // version 4
+        bad_v4[11] = 1; // 1 entry
+        // 16 high-bit continuation bytes (overflows 64-bit bijective varint)
+        memset(bad_v4 + 12 + 62, 0xFF, 15);
+        bad_v4[12 + 62 + 15] = 0x00;
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)bad_v4, sizeof(bad_v4)));
+        close(fd);
+    }
+    memset(&entry, 0, sizeof(entry));
+    ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+
+    // 4. Corrupt packfile with OBJ_OFS_DELTA whose delta payload starts with >9-byte varint
+    //    (exact 0xd4 repeat pattern from libFuzzer shift-out-of-bounds UBSan reproducer).
+    {
+        char objdir[CWT_MAX_PATH], packdir[CWT_MAX_PATH];
+        snprintf(objdir, sizeof(objdir), "%s/objects", gitdir);
+        snprintf(packdir, sizeof(packdir), "%s/objects/pack", gitdir);
+        ASSERT_TRUE(mkdir(objdir, 0755) == 0);
+        ASSERT_TRUE(mkdir(packdir, 0755) == 0);
+
+        // Minimal valid 0-entry v2 index so staged-diff reaches read_head_tree_oid -> read_packed_object
+        uint8_t empty_idx[12 + 20] = {};
+        memcpy(empty_idx, "DIRC", 4);
+        empty_idx[7] = 2;
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)empty_idx, sizeof(empty_idx)));
+        close(fd);
+
+        // Build packfile:
+        //   offset 12: base commit (type 1, stored zlib "hello world")
+        //   offset 34: OBJ_OFS_DELTA (type 6, neg_ofs=22 -> offset 12, stored zlib 16x 0xd4 delta varint)
+        uint8_t pack[128] = {};
+        memcpy(pack, "PACK", 4);
+        pack[7] = 2;
+        pack[11] = 2;
+        // Base at offset 12 (len = 1 + 2 + 5 + 11 + 4 = 23 -> next at 35)
+        size_t p = 12;
+        pack[p++] = 0x1B; // type 1 (commit), size 11
+        pack[p++] = 0x78; pack[p++] = 0x01; // zlib hdr
+        pack[p++] = 0x01; pack[p++] = 0x0B; pack[p++] = 0x00; pack[p++] = 0xF4; pack[p++] = 0xFF;
+        memcpy(pack + p, "hello world", 11); p += 11;
+        p += 4; // adler32 placeholder
+        size_t delta_off = p; // 35
+        // Delta entry at offset 35: OBJ_OFS_DELTA with neg_ofs = 23 (35 - 23 = 12)
+        pack[p++] = 0x60 | 0x10; // type 6, size 16
+        pack[p++] = (uint8_t)(delta_off - 12); // neg_ofs = 23
+        pack[p++] = 0x78; pack[p++] = 0x01;
+        pack[p++] = 0x01; pack[p++] = 0x10; pack[p++] = 0x00; pack[p++] = 0xEF; pack[p++] = 0xFF;
+        memset(pack + p, 0xd4, 16); p += 16; // triggers shift >= 64 without varint shift guard!
+        p += 4;
+
+        char ppath[CWT_MAX_PATH];
+        snprintf(ppath, sizeof(ppath), "%s/test.pack", packdir);
+        fd = open(ppath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)pack, p));
+        close(fd);
+
+        // Build packfile v2 .idx mapping aa..aa -> delta_off
+        uint8_t idxv2[8 + 1024 + 20 + 4 + 4 + 40] = {};
+        idxv2[0] = 0xFF; idxv2[1] = 't'; idxv2[2] = 'O'; idxv2[3] = 'c';
+        idxv2[7] = 2;
+        for (int b = 0xaa; b < 256; ++b) {
+            idxv2[8 + b * 4 + 3] = 1;
+        }
+        memset(idxv2 + 8 + 1024, 0xaa, 20);
+        idxv2[8 + 1024 + 20 + 4 + 3] = (uint8_t)delta_off;
+        snprintf(ppath, sizeof(ppath), "%s/test.idx", packdir);
+        fd = open(ppath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)idxv2, sizeof(idxv2)));
+        close(fd);
+
+        memset(&entry, 0, sizeof(entry));
+        ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+    }
+
+    ag_arena_destroy(&scratch);
+    g_passed++;
+}
+
 int main(void) {
     test_path_normalize();
 
@@ -509,6 +657,7 @@ int main(void) {
 
     test_git_repo_worktrees_and_index_versions(root);
     test_discovery_size_sort_and_format(root);
+    test_fuzz_regressions(root);
 
     rm_rf(root);
 

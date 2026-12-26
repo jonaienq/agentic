@@ -237,7 +237,12 @@ static double select_percentile_desc(double *vals, size_t n, double p, size_t *a
         *active_len = lo_idx;
     }
     double v_lo = vals[lo_idx];
-    return v_lo + (pos - (double)lo_idx) * (v_hi - v_lo);
+    double t = pos - (double)lo_idx;
+    double interp = v_lo + t * (v_hi - v_lo);
+    if (!isfinite(interp)) {
+        interp = (1.0 - t) * v_lo + t * v_hi;
+    }
+    return interp;
 }
 
 void cjsonl_compute_stats_with_bounds(double *vals, size_t n, double sum, double min_v,
@@ -648,7 +653,10 @@ static int cmp_group_by_count(const void *pa, const void *pb) {
 static int cmp_group_by_p99(const void *pa, const void *pb) {
     const cjsonl_group_result_t *a = (const cjsonl_group_result_t *)pa;
     const cjsonl_group_result_t *b = (const cjsonl_group_result_t *)pb;
-    if (a->stats.p99 != b->stats.p99) return (a->stats.p99 > b->stats.p99) ? -1 : 1;
+    bool a_nan = isnan(a->stats.p99);
+    bool b_nan = isnan(b->stats.p99);
+    if (a_nan != b_nan) return a_nan ? 1 : -1;
+    if (!a_nan && a->stats.p99 != b->stats.p99) return (a->stats.p99 > b->stats.p99) ? -1 : 1;
     return cmp_group_by_count(pa, pb);
 }
 

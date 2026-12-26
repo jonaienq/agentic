@@ -1200,12 +1200,15 @@ int cdu_tui_run(const cdu_config_t *cfg, cdu_forest_t *imported) {
         }
         tui_state_refresh(&st, CDU_NO_NODE);
     } else {
-        job = calloc(1, sizeof(tui_scan_job_t));
-        if (job == nullptr) {
+        void *job_raw = nullptr;
+        if (posix_memalign(&job_raw, CDU_CACHE_LINE, sizeof(tui_scan_job_t)) != 0 ||
+            job_raw == nullptr) {
             tui_term_restore(&term);
             fprintf(stderr, "cdu: out of memory\n");
             return 1;
         }
+        memset(job_raw, 0, sizeof(tui_scan_job_t));
+        job = (tui_scan_job_t *)job_raw;
         job->cfg = cfg;
         cdu_forest_init(&job->forest);
         cdu_progress_init(&job->progress);

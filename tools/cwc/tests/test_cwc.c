@@ -578,6 +578,68 @@ static void test_locale_and_invalid_utf8(void) {
     }
 }
 
+static void test_fuzz_regressions(void) {
+    constexpr uint32_t ALL =
+        CWC_FLAG_LINES | CWC_FLAG_WORDS | CWC_FLAG_BYTES | CWC_FLAG_CHARS | CWC_FLAG_MAX_LINE;
+
+    // 1. Regression for SWAR count_lines_swar borrow false positive on "\n\v" (0x0A followed by 0x0B)
+    const uint8_t swar_repro[16] = {
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x16, 0x17,
+        0x00, 0x00, 0x0d, 0x16, 0x0b, 0x0c, 0xd3, 0xd4,
+    };
+    CHECK(cwc_count_lines(swar_repro, sizeof(swar_repro)) == 1u);
+    cwc_counts_t r_simd = scan_single_simd(swar_repro, sizeof(swar_repro), ALL);
+    cwc_counts_t r_scal = scan_single_scalar(swar_repro, sizeof(swar_repro), ALL);
+    CHECK(r_simd.lines == 1u && counts_equal(r_simd, r_scal, ALL));
+
+    // 2. Regression for SWAR count_lines_swar 8-bit horizontal sum overflow (>= 256 newlines in 2040B)
+    uint8_t many_nl[2866];
+    memset(many_nl, '\n', sizeof(many_nl));
+    CHECK(cwc_count_lines(many_nl, sizeof(many_nl)) == sizeof(many_nl));
+    cwc_counts_t m_simd = scan_single_simd(many_nl, sizeof(many_nl), CWC_FLAG_LINES);
+    cwc_counts_t m_scal = scan_single_scalar(many_nl, sizeof(many_nl), CWC_FLAG_LINES);
+    CHECK(m_simd.lines == sizeof(many_nl) && m_scal.lines == sizeof(many_nl));
+
+    // 3. Multi-byte UTF-8 straddling the 4096-byte SIMD block boundary + 3-way monoid associativity
+    uint8_t big_utf8[4200];
+    memset(big_utf8, 'a', sizeof(big_utf8));
+    // 4-byte emoji starting at byte 4094 (straddles 4096)
+    big_utf8[4094] = 0xF0u;
+    big_utf8[4095] = 0x9Fu;
+    big_utf8[4096] = 0x9Au;
+    big_utf8[4097] = 0x80u;
+    big_utf8[4098] = '\t';
+    big_utf8[4199] = '\n';
+
+    cwc_counts_t u_simd = scan_single_simd(big_utf8, sizeof(big_utf8), ALL);
+    cwc_counts_t u_scal = scan_single_scalar(big_utf8, sizeof(big_utf8), ALL);
+    CHECK(counts_equal(u_simd, u_scal, ALL));
+    CHECK(u_simd.chars == sizeof(big_utf8) - 3u);
+
+    // 3-way monoid associativity across C locale arbitrary splits
+    uint32_t fl_c = ALL | CWC_FLAG_C_LOCALE;
+    cwc_chunk_res_t c1, c2, c3, whole;
+    cwc_scan_chunk(big_utf8, 4095u, fl_c, &c1);
+    cwc_scan_chunk(big_utf8 + 4095u, 4u, fl_c, &c2);
+    cwc_scan_chunk(big_utf8 + 4099u, sizeof(big_utf8) - 4099u, fl_c, &c3);
+    cwc_scan_chunk(big_utf8, sizeof(big_utf8), fl_c, &whole);
+
+    cwc_chunk_res_t lhs = c1;
+    cwc_chunk_combine(&lhs, &c2, fl_c);
+    cwc_chunk_combine(&lhs, &c3, fl_c);
+    cwc_chunk_res_t rhs = c2;
+    cwc_chunk_combine(&rhs, &c3, fl_c);
+    cwc_chunk_res_t rhs2 = c1;
+    cwc_chunk_combine(&rhs2, &rhs, fl_c);
+
+    cwc_fold_t f1, f2, fw;
+    cwc_fold_init(&f1); cwc_fold_merge(&f1, &lhs, fl_c);
+    cwc_fold_init(&f2); cwc_fold_merge(&f2, &rhs2, fl_c);
+    cwc_fold_init(&fw); cwc_fold_merge(&fw, &whole, fl_c);
+    CHECK(counts_equal(cwc_fold_finish(&f1), cwc_fold_finish(&fw), fl_c));
+    CHECK(counts_equal(cwc_fold_finish(&f2), cwc_fold_finish(&fw), fl_c));
+}
+
 int main(void) {
     test_basic_edge_cases();
     test_utf8_and_max_line();
@@ -586,6 +648,7 @@ int main(void) {
     test_associative_chunk_folding();
     test_parallel_mmap_large_file();
     test_cli_engine_features();
+    test_fuzz_regressions();
 
     printf("cwc_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

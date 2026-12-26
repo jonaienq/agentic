@@ -343,6 +343,122 @@ static void test_json_stream_parse(void) {
     cjq_arena_destroy(&ea);
 }
 
+static void test_fuzz_regressions(void) {
+    cjq_arena_t ast_a;
+    cjq_arena_t ev_a;
+    cjq_arena_init(&ast_a, 16384);
+    cjq_arena_init(&ev_a, 32768);
+    char err[256];
+
+    // 1. Infinite recursion in user functions must fail cleanly without stack overflow
+    static const char *const rec_filters[] = {
+        "def f: f; f",
+        "def f(x): f(x | x); f(.)",
+    };
+    for (size_t i = 0; i < sizeof(rec_filters) / sizeof(rec_filters[0]); ++i) {
+        cjq_arena_reset(&ast_a);
+        cjq_arena_reset(&ev_a);
+        cjq_ast_t *ast =
+            cjq_filter_parse(&ast_a, rec_filters[i], strlen(rec_filters[i]), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &ev_a, nullptr);
+            collect_t c = {.a = &ev_a, .count = 0};
+            bool ok = cjq_eval(&ctx, ast, cjq_null(), collect_emit, &c);
+            CHECK(!ok && ctx.has_error);
+        }
+    }
+
+    // 2. Deep combinations (iterative, no stack overflow) and huge combinations(k) guard
+    {
+        cjq_arena_reset(&ast_a);
+        cjq_arena_reset(&ev_a);
+        const char *flt = "[range(5000) | [1]] | combinations | length";
+        cjq_ast_t *ast = cjq_filter_parse(&ast_a, flt, strlen(flt), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &ev_a, nullptr);
+            collect_t c = {.a = &ev_a, .count = 0};
+            CHECK(cjq_eval(&ctx, ast, cjq_null(), collect_emit, &c));
+            CHECK(c.count == 1 && c.items[0].kind == CJQ_INT && c.items[0].u.i64 == 5000);
+        }
+
+        cjq_arena_reset(&ast_a);
+        cjq_arena_reset(&ev_a);
+        const char *huge_k = "[1] | combinations(4294967296)";
+        ast = cjq_filter_parse(&ast_a, huge_k, strlen(huge_k), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &ev_a, nullptr);
+            collect_t c = {.a = &ev_a, .count = 0};
+            CHECK(!cjq_eval(&ctx, ast, cjq_null(), collect_emit, &c) && ctx.has_error);
+        }
+    }
+
+    // 3. Deeply nested array traversal: iterative flatten & recurse, depth-capped paths/leaf_paths
+    {
+        cjq_arena_reset(&ast_a);
+        cjq_arena_reset(&ev_a);
+        const char *flt = "reduce range(5000) as $_ ([1];[.]) | flatten";
+        cjq_ast_t *ast = cjq_filter_parse(&ast_a, flt, strlen(flt), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &ev_a, nullptr);
+            collect_t c = {.a = &ev_a, .count = 0};
+            CHECK(cjq_eval(&ctx, ast, cjq_null(), collect_emit, &c));
+            CHECK(c.count == 1 && c.items[0].kind == CJQ_ARR && c.items[0].u.arr->len == 1);
+        }
+
+        cjq_arena_reset(&ast_a);
+        cjq_arena_reset(&ev_a);
+        const char *flt_r = "reduce range(5000) as $_ ([1];[.]) | [.. | numbers]";
+        ast = cjq_filter_parse(&ast_a, flt_r, strlen(flt_r), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &ev_a, nullptr);
+            collect_t c = {.a = &ev_a, .count = 0};
+            CHECK(cjq_eval(&ctx, ast, cjq_null(), collect_emit, &c));
+            CHECK(c.count == 1 && c.items[0].kind == CJQ_ARR && c.items[0].u.arr->len == 1);
+        }
+
+        cjq_arena_reset(&ast_a);
+        cjq_arena_reset(&ev_a);
+        const char *flt_p = "reduce range(5000) as $_ ([1];[.]) | paths";
+        ast = cjq_filter_parse(&ast_a, flt_p, strlen(flt_p), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &ev_a, nullptr);
+            collect_t c = {.a = &ev_a, .count = 0};
+            CHECK(!cjq_eval(&ctx, ast, cjq_null(), collect_emit, &c) && ctx.has_error);
+        }
+    }
+
+    // 4. Floating-point range absorption must terminate instead of infinite looping
+    {
+        cjq_arena_reset(&ast_a);
+        cjq_arena_reset(&ev_a);
+        const char *flt = "[range(1e20; 1e21; 1)]";
+        cjq_ast_t *ast = cjq_filter_parse(&ast_a, flt, strlen(flt), err, sizeof(err));
+        CHECK(ast != nullptr);
+        if (ast != nullptr) {
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &ev_a, nullptr);
+            collect_t c = {.a = &ev_a, .count = 0};
+            CHECK(cjq_eval(&ctx, ast, cjq_null(), collect_emit, &c));
+            CHECK(c.count == 1 && c.items[0].kind == CJQ_ARR && c.items[0].u.arr->len == 1);
+        }
+    }
+
+    cjq_arena_destroy(&ev_a);
+    cjq_arena_destroy(&ast_a);
+}
+
 int main(void) {
     test_simd();
     test_arena();
@@ -350,6 +466,7 @@ int main(void) {
     test_fast_path_planner();
     test_eval_basics();
     test_json_stream_parse();
+    test_fuzz_regressions();
 
     if (g_fails > 0) {
         fprintf(stderr, "cjq_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

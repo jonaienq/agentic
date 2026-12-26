@@ -64,9 +64,8 @@ void cflock_format_iso8601(int64_t epoch_sec, char out[32]) {
         memcpy(out, "1970-01-01T00:00:00Z", 21);
         return;
     }
-    int year = tm_utc.tm_year + 1900;
-    if (year < 0) year = 0;
-    if (year > 9999) year = 9999;
+    int64_t year64 = (int64_t)tm_utc.tm_year + 1900LL;
+    int year = year64 < 0 ? 0 : (year64 > 9999 ? 9999 : (int)year64);
     out[0] = (char)('0' + (year / 1000) % 10);
     out[1] = (char)('0' + (year / 100) % 10);
     out[2] = (char)('0' + (year / 10) % 10);
@@ -117,34 +116,54 @@ bool cflock_parse_timeout_ns(const char *str, int64_t *out_ns) {
     }
 
     // Cap at 10^9 seconds (~31.7 years) so nanoseconds safely fit in int64_t (max ~9.2e9s).
-    constexpr int64_t k_max_sec = 1000000000LL;
-    constexpr int64_t k_ns_per_sec = 1000000000LL;
+    constexpr int64_t k_max_ns = 1000000000LL * 1000000000LL;
+    constexpr int64_t k_exp_clamp = 1000000LL;
 
-    int64_t whole = 0;
+    // Parse normalized base-10 mantissa (up to 18 significant digits) + decimal exponent so
+    // scientific notation like "0.0000000001e10" or "0.0000000001e100" is exact and never
+    // silently collapses to 0 ns (non-blocking) or overflows.
+    uint64_t mantissa = 0;
+    int sig_digits = 0;
+    int64_t dec_exp = 0;
     bool saw_digit = false;
+    bool nonzero_tail = false;
+
     while (*p >= '0' && *p <= '9') {
         saw_digit = true;
-        int d = (int)(*p - '0');
-        if (whole > (k_max_sec - d) / 10) {
-            return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (mantissa == 0 && d == 0) {
+            // Skip leading zeros
+        } else if (sig_digits < 18) {
+            mantissa = mantissa * 10ULL + d;
+            sig_digits++;
+        } else {
+            if (d != 0) {
+                nonzero_tail = true;
+            }
+            if (dec_exp < k_exp_clamp) {
+                dec_exp++;
+            }
         }
-        whole = whole * 10 + d;
         ++p;
     }
 
-    int64_t frac_ns = 0;
-    int64_t scale = 100000000LL; // 10^8 ns for first fractional digit
-    bool frac_nonzero_tail = false;
     if (*p == '.') {
         ++p;
         while (*p >= '0' && *p <= '9') {
             saw_digit = true;
-            int d = (int)(*p - '0');
-            if (scale > 0) {
-                frac_ns += (int64_t)d * scale;
-                scale /= 10;
+            uint64_t d = (uint64_t)(*p - '0');
+            if (mantissa == 0 && d == 0) {
+                if (dec_exp > -k_exp_clamp) {
+                    dec_exp--;
+                }
+            } else if (sig_digits < 18) {
+                mantissa = mantissa * 10ULL + d;
+                sig_digits++;
+                if (dec_exp > -k_exp_clamp) {
+                    dec_exp--;
+                }
             } else if (d != 0) {
-                frac_nonzero_tail = true;
+                nonzero_tail = true;
             }
             ++p;
         }
@@ -154,7 +173,7 @@ bool cflock_parse_timeout_ns(const char *str, int64_t *out_ns) {
         return false;
     }
 
-    int exp10 = 0;
+    int64_t exp10 = 0;
     if (*p == 'e' || *p == 'E') {
         ++p;
         bool neg_exp = false;
@@ -168,8 +187,8 @@ bool cflock_parse_timeout_ns(const char *str, int64_t *out_ns) {
             return false;
         }
         while (*p >= '0' && *p <= '9') {
-            int d = (int)(*p - '0');
-            if (exp10 < 1000) {
+            int64_t d = (int64_t)(*p - '0');
+            if (exp10 < k_exp_clamp) {
                 exp10 = exp10 * 10 + d;
             }
             ++p;
@@ -183,33 +202,48 @@ bool cflock_parse_timeout_ns(const char *str, int64_t *out_ns) {
         return false;
     }
 
-    int64_t total_ns = 0;
-    if (ckd_mul(&total_ns, whole, k_ns_per_sec) || ckd_add(&total_ns, total_ns, frac_ns)) {
-        return false;
+    if (mantissa == 0) {
+        *out_ns = 0;
+        return true;
     }
 
-    if (exp10 > 0) {
-        for (int i = 0; i < exp10; ++i) {
+    // Value in nanoseconds = mantissa * 10^(dec_exp + exp10 + 9) (+ tiny nonzero_tail)
+    int64_t ns_exp = dec_exp + exp10 + 9;
+    int64_t total_ns = (int64_t)mantissa;
+
+    if (ns_exp > 0) {
+        if (ns_exp > 18) {
+            return false;
+        }
+        for (int64_t i = 0; i < ns_exp; ++i) {
             if (ckd_mul(&total_ns, total_ns, 10)) {
                 return false;
             }
         }
-    } else if (exp10 < 0) {
-        bool lost_nonzero = frac_nonzero_tail;
-        for (int i = 0; i < -exp10; ++i) {
-            if (total_ns % 10 != 0) {
-                lost_nonzero = true;
-            }
-            total_ns /= 10;
+        // Any dropped tail digits with positive ns_exp would have added at least 1 ns;
+        // if total_ns is already at the cap, adding tail overflows the cap.
+        if (nonzero_tail && total_ns == k_max_ns) {
+            return false;
         }
-        if (total_ns == 0 && lost_nonzero) {
+    } else if (ns_exp < 0) {
+        int64_t shift = -ns_exp;
+        if (shift > 18) {
             total_ns = 1;
+        } else {
+            bool lost_nonzero = nonzero_tail;
+            for (int64_t i = 0; i < shift; ++i) {
+                if (total_ns % 10 != 0) {
+                    lost_nonzero = true;
+                }
+                total_ns /= 10;
+            }
+            if (total_ns == 0 && lost_nonzero) {
+                total_ns = 1;
+            }
         }
-    } else if (total_ns == 0 && frac_nonzero_tail) {
-        total_ns = 1;
     }
 
-    if (total_ns > k_max_sec * k_ns_per_sec) {
+    if (total_ns > k_max_ns) {
         return false;
     }
     *out_ns = total_ns;
@@ -671,6 +705,9 @@ static bool json_parse_string(json_cur_t *c, char *dst, size_t dst_cap) {
                 }
                 c->pos += 4;
                 unsigned cp = (unsigned)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                if (cp == 0) {
+                    return false;
+                }
                 if (cp < 0x80) {
                     decoded = (char)cp;
                 } else {
@@ -998,8 +1035,8 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
                 res = CFLOCK_ACQ_CONFLICT;
                 break;
             }
-            // Round up to microseconds, cap per-slice tv_sec safely below macOS 100M limit.
-            int64_t rem_us = (rem_ns + 999LL) / 1000LL;
+            // Round up to microseconds without signed overflow, cap per-slice tv_sec safely below macOS 100M limit.
+            int64_t rem_us = (rem_ns / 1000LL) + ((rem_ns % 1000LL) != 0 ? 1LL : 0LL);
             if (rem_us < 1) rem_us = 1;
             constexpr int64_t k_max_slice_sec = 10000000LL;
             int64_t sec = rem_us / 1000000LL;

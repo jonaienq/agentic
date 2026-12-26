@@ -127,6 +127,9 @@ static ct_regex_t *ct_regex_compile(const char *pat, size_t len, bool *used_pcre
         int errcode = 0;
         PCRE2_SIZE erroff = 0;
         uint32_t opts = PCRE2_UTF | PCRE2_MULTILINE;
+#if defined(PCRE2_MATCH_INVALID_UTF)
+        opts |= PCRE2_MATCH_INVALID_UTF;
+#endif
         re->pcre = g_pcre2.compile((PCRE2_SPTR)pat, (PCRE2_SIZE)len, opts, &errcode, &erroff,
                                    nullptr);
         if (re->pcre != nullptr) {
@@ -150,6 +153,14 @@ static ct_regex_t *ct_regex_compile(const char *pat, size_t len, bool *used_pcre
 #endif
 
     // POSIX ERE fallback
+    (void)used_pcre2;
+    if (len > 0 && memchr(pat, '\0', len) != nullptr) {
+        if (err_buf != nullptr && err_cap > 0) {
+            snprintf(err_buf, err_cap, "invalid POSIX regex: embedded NUL byte");
+        }
+        free(re);
+        return nullptr;
+    }
     char *zpat = (char *)malloc(len + 1);
     if (zpat == nullptr) {
         free(re);
@@ -226,6 +237,8 @@ bool ct_regex_matches_token(ct_regex_t *re, ct_regex_scratch_t *s,
         int rc = g_pcre2.match(re->pcre, (PCRE2_SPTR)tok, (PCRE2_SIZE)len, 0, 0, s->md, nullptr);
         return rc >= 0;
     }
+#else
+    (void)s;
 #endif
     if (re->posix_valid) {
         char stack_buf[256];
@@ -284,31 +297,67 @@ size_t ct_regex_find_spans(ct_regex_t *re, ct_regex_scratch_t *s,
                 off = mend;
             } else {
                 off = mend + 1;
+                while (off < len && (((unsigned char)buf[off] & 0xC0U) == 0x80U)) {
+                    off++;
+                }
             }
         }
         return added;
     }
+#else
+    (void)s;
 #endif
     if (re->posix_valid) {
-        // buf is guaranteed NUL-terminated by reader / caller
+        // Make a NUL-terminated copy so non-NUL-terminated buffers cannot OOB-read in regexec(),
+        // and iterate across any embedded NUL bytes beyond CT_BINARY_CHECK_BYTES.
+        char stack_z[4096];
+        char *zbuf = stack_z;
+        if (len >= sizeof(stack_z)) {
+            zbuf = (char *)malloc(len + 1);
+            if (zbuf == nullptr) {
+                return added;
+            }
+        }
+        memcpy(zbuf, buf, len);
+        zbuf[len] = '\0';
+
         size_t off = 0;
         while (off < len) {
-            regmatch_t pm;
-            int eflags = off > 0 ? REG_NOTBOL : 0;
-            if (regexec(&re->posix, buf + off, 1, &pm, eflags) != 0) {
-                break;
+            if (zbuf[off] == '\0') {
+                off++;
+                continue;
             }
-            size_t mstart = off + (size_t)pm.rm_so;
-            size_t mend = off + (size_t)pm.rm_eo;
-            if (mend > mstart) {
-                if (!push_span(spans, spans_len, spans_cap, mstart, mend)) {
+            const char *nul = (const char *)memchr(zbuf + off, '\0', len - off);
+            size_t seg_end = nul != nullptr ? (size_t)(nul - zbuf) : len;
+            while (off < seg_end) {
+                regmatch_t pm;
+                int eflags = off > 0 ? REG_NOTBOL : 0;
+                if (regexec(&re->posix, zbuf + off, 1, &pm, eflags) != 0) {
                     break;
                 }
-                added++;
-                off = mend;
-            } else {
-                off = mend + 1;
+                if (pm.rm_so < 0 || pm.rm_eo < pm.rm_so) {
+                    break;
+                }
+                size_t mstart = off + (size_t)pm.rm_so;
+                size_t mend = off + (size_t)pm.rm_eo;
+                if (mend > seg_end) {
+                    mend = seg_end;
+                }
+                if (mend > mstart) {
+                    if (!push_span(spans, spans_len, spans_cap, mstart, mend)) {
+                        if (zbuf != stack_z) free(zbuf);
+                        return added;
+                    }
+                    added++;
+                    off = mend;
+                } else {
+                    off = mend + 1;
+                }
             }
+            off = seg_end + 1;
+        }
+        if (zbuf != stack_z) {
+            free(zbuf);
         }
     }
     return added;
@@ -959,6 +1008,11 @@ static bool toml_parse_inline_dict_table(toml_cur_t *c, ct_config_t *cfg, bool i
     return ok;
 }
 
+static bool buf_eq(const ag_buf_t *b, const char *lit) {
+    size_t n = strlen(lit);
+    return b->len == n && b->data != nullptr && memcmp(b->data, lit, n) == 0;
+}
+
 static toml_section_t classify_section(const char *s, size_t len) {
     if (len == 5 && memcmp(s, "files", 5) == 0) return SEC_FILES;
     if (len == 7 && memcmp(s, "default", 7) == 0) return SEC_DEFAULT;
@@ -1055,9 +1109,9 @@ bool ct_config_parse_buf(ct_config_t *cfg, const char *data, size_t len,
 
         const char *ks = key.data != nullptr ? key.data : "";
         if (sec == SEC_FILES) {
-            if (!has_subkey && strcmp(ks, "extend-exclude") == 0) {
+            if (!has_subkey && buf_eq(&key, "extend-exclude")) {
                 ok = toml_parse_string_array(&cur, cfg, ARR_EXCLUDE, err_buf, err_cap);
-            } else if (!has_subkey && strcmp(ks, "ignore-hidden") == 0) {
+            } else if (!has_subkey && buf_eq(&key, "ignore-hidden")) {
                 bool b = true;
                 if (toml_parse_bool(&cur, &b)) {
                     cfg->ignore_hidden_set = true;
@@ -1065,7 +1119,7 @@ bool ct_config_parse_buf(ct_config_t *cfg, const char *data, size_t len,
                 } else {
                     toml_skip_value(&cur);
                 }
-            } else if (!has_subkey && strcmp(ks, "ignore-vcs") == 0) {
+            } else if (!has_subkey && buf_eq(&key, "ignore-vcs")) {
                 bool b = true;
                 if (toml_parse_bool(&cur, &b)) {
                     cfg->ignore_vcs_set = true;
@@ -1077,26 +1131,26 @@ bool ct_config_parse_buf(ct_config_t *cfg, const char *data, size_t len,
                 toml_skip_value(&cur);
             }
         } else if (sec == SEC_DEFAULT) {
-            if (!has_subkey && strcmp(ks, "extend-ignore-re") == 0) {
+            if (!has_subkey && buf_eq(&key, "extend-ignore-re")) {
                 ok = toml_parse_string_array(&cur, cfg, ARR_IGNORE_RE, err_buf, err_cap);
-            } else if (!has_subkey && strcmp(ks, "extend-ignore-identifiers-re") == 0) {
+            } else if (!has_subkey && buf_eq(&key, "extend-ignore-identifiers-re")) {
                 ok = toml_parse_string_array(&cur, cfg, ARR_IGNORE_IDENT_RE, err_buf, err_cap);
-            } else if (!has_subkey && strcmp(ks, "extend-ignore-words-re") == 0) {
+            } else if (!has_subkey && buf_eq(&key, "extend-ignore-words-re")) {
                 ok = toml_parse_string_array(&cur, cfg, ARR_IGNORE_WORD_RE, err_buf, err_cap);
-            } else if (!has_subkey && strcmp(ks, "extend-identifiers") == 0 &&
+            } else if (!has_subkey && buf_eq(&key, "extend-identifiers") &&
                        cur.pos < cur.len && cur.src[cur.pos] == '{') {
                 ok = toml_parse_inline_dict_table(&cur, cfg, true, err_buf, err_cap);
-            } else if (!has_subkey && strcmp(ks, "extend-words") == 0 &&
+            } else if (!has_subkey && buf_eq(&key, "extend-words") &&
                        cur.pos < cur.len && cur.src[cur.pos] == '{') {
                 ok = toml_parse_inline_dict_table(&cur, cfg, false, err_buf, err_cap);
-            } else if (has_subkey && strcmp(ks, "extend-identifiers") == 0) {
+            } else if (has_subkey && buf_eq(&key, "extend-identifiers")) {
                 if (!toml_parse_string(&cur, &val, err_buf, err_cap)) {
                     ok = false;
                 } else {
                     ok = ct_dict_set_identifier(&cfg->dict, subkey.data ? subkey.data : "",
                                                 subkey.len, val.data ? val.data : "", val.len);
                 }
-            } else if (has_subkey && strcmp(ks, "extend-words") == 0) {
+            } else if (has_subkey && buf_eq(&key, "extend-words")) {
                 if (!toml_parse_string(&cur, &val, err_buf, err_cap)) {
                     ok = false;
                 } else {

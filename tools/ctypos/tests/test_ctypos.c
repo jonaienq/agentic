@@ -551,6 +551,98 @@ static void test_filesystem_walk_gitignore_write_and_cli_exit_codes(void) {
     rm_rf_tmp(tmpdir);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. Non-NUL-terminated buffer with extend-ignore-re (catches POSIX regexec OOB read under ASan)
+    {
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        const char *toml = "[default]\nextend-ignore-re = [\"SKIP_.*\"]\n";
+        char err[256] = {0};
+        ASSERT_TRUE(ct_config_parse_buf(&cfg, toml, strlen(toml), err, sizeof(err)));
+
+        const char *src = "SKIP_teh recieve teh\n";
+        size_t slen = strlen(src);
+        char *exact = (char *)malloc(slen); // intentionally NOT NUL-terminated
+        ASSERT_TRUE(exact != nullptr);
+        memcpy(exact, src, slen);
+
+        ct_regex_scratch_t *scratch = ct_regex_scratch_create(&cfg);
+        ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER};
+        ct_results_t res;
+        ct_results_init(&res);
+        ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, scratch, "a.txt", 5, exact, slen, &res, nullptr));
+        ASSERT_EQ_U64(res.len, 0);
+
+        ct_results_destroy(&res);
+        ct_regex_scratch_destroy(scratch);
+        free(exact);
+        ct_config_destroy(&cfg);
+    }
+
+    // 2. Zero-length regex match on multi-byte UTF-8 must not abort on continuation bytes
+    {
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        const char *toml = "[default]\nextend-ignore-re = [\"^\", \"SKIP_teh\"]\n";
+        char err[256] = {0};
+        ASSERT_TRUE(ct_config_parse_buf(&cfg, toml, strlen(toml), err, sizeof(err)));
+
+        const char *src = "\xc3\xa9 SKIP_teh recieve\n";
+        ct_regex_scratch_t *scratch = ct_regex_scratch_create(&cfg);
+        ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER};
+        ct_results_t res;
+        ct_results_init(&res);
+        ASSERT_TRUE(
+            ct_scan_buffer(&cfg, &opts, scratch, "utf8.txt", 8, src, strlen(src), &res, nullptr));
+        ASSERT_EQ_U64(res.len, 1);
+        ASSERT_STREQ(res.items[0].typo, "recieve");
+
+        ct_results_destroy(&res);
+        ct_regex_scratch_destroy(scratch);
+        ct_config_destroy(&cfg);
+    }
+
+    // 3. Embedded NUL in TOML quoted key must not spoof config keys via strcmp()
+    {
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        const char toml[] = "[files]\n\"extend-exclude\0spoof\" = [\"*.c\"]\n";
+        char err[256] = {0};
+        ASSERT_TRUE(ct_config_parse_buf(&cfg, toml, sizeof(toml) - 1, err, sizeof(err)));
+        ASSERT_EQ_U64(cfg.excludes.len, 0);
+        ct_config_destroy(&cfg);
+    }
+
+    // 4. Embedded NUL past CT_BINARY_CHECK_BYTES (8192) with extend-ignore-re must not crash or OOB
+    {
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        const char *toml = "[default]\nextend-ignore-re = [\"SKIP_.*\"]\n";
+        char err[256] = {0};
+        ASSERT_TRUE(ct_config_parse_buf(&cfg, toml, strlen(toml), err, sizeof(err)));
+
+        size_t total = 8400;
+        char *buf = (char *)malloc(total);
+        ASSERT_TRUE(buf != nullptr);
+        memset(buf, ' ', total);
+        buf[8300] = '\0';
+        memcpy(buf + 8301, "SKIP_teh\nrecieve\n", 17);
+
+        ct_regex_scratch_t *scratch = ct_regex_scratch_create(&cfg);
+        ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER};
+        ct_results_t res;
+        ct_results_init(&res);
+        ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, scratch, "big.txt", 7, buf, total, &res, nullptr));
+        ASSERT_EQ_U64(res.len, 1);
+        ASSERT_STREQ(res.items[0].typo, "recieve");
+
+        ct_results_destroy(&res);
+        ct_regex_scratch_destroy(scratch);
+        free(buf);
+        ct_config_destroy(&cfg);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_builtin_dict_invariants);
     RUN_TEST(test_case_preservation);
@@ -559,6 +651,7 @@ int main(void) {
     RUN_TEST(test_typos_toml_config);
     RUN_TEST(test_output_formats);
     RUN_TEST(test_filesystem_walk_gitignore_write_and_cli_exit_codes);
+    RUN_TEST(test_fuzz_regressions);
 
     printf("ctypos_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

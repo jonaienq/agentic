@@ -640,6 +640,46 @@ static void test_parallel_chunk_stitching(void) {
     }
 }
 
+static void test_fuzz_edge_cases(void) {
+    // 1. Huge -f / -s / -w values (SIZE_MAX / SIZE_MAX - 1) must never overflow key extraction
+    cuniq_cfg_t cfg;
+    cuniq_cfg_init(&cfg);
+    cfg.skip_fields = SIZE_MAX;
+    cfg.skip_chars = SIZE_MAX;
+    cfg.has_check_chars = true;
+    cfg.check_chars = SIZE_MAX;
+    const char *sample = "  alpha\tbeta\ngamma";
+    const char *kp = nullptr;
+    size_t klen = 0;
+    cuniq_extract_key(&cfg, sample, strlen(sample), &kp, &klen);
+    CHECK(kp == sample + strlen(sample) && klen == 0u);
+
+    cfg.skip_fields = 0u;
+    cfg.skip_chars = SIZE_MAX - 1u;
+    cuniq_extract_key(&cfg, sample, strlen(sample), &kp, &klen);
+    CHECK(kp == sample + strlen(sample) && klen == 0u);
+
+    // 2. Embedded NULs with newline delimiter, 0-byte lines, and missing trailing newline
+    cuniq_cfg_init(&cfg);
+    const char nul_in[] = {'a', '\0', 'b', '\n', 'a', '\0', 'b', '\n', '\n', '\n', 'a', '\0', 'c'};
+    const char nul_exp[] = {'a', '\0', 'b', '\n', '\n', 'a', '\0', 'c', '\n'};
+    check_both(&cfg, nul_in, sizeof(nul_in), nul_exp, sizeof(nul_exp));
+
+    // 3. SwissTable --top with 0 and UINT64_MAX plus -i across SIMD boundaries (16/32/64B)
+    cuniq_cfg_init(&cfg);
+    cfg.unsorted = true;
+    cfg.has_top = true;
+    cfg.top_n = 0u;
+    cfg.count = true;
+    check_both(&cfg, "x\nx\ny\n", 6u, "", 0u);
+
+    cfg.top_n = UINT64_MAX;
+    cfg.ignore_case = true;
+    const char *ic = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\nabcdefghijklmnopqrstuvwxyz0123456789\n";
+    const char *ic_exp = "      2 AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\n";
+    check_both(&cfg, ic, strlen(ic), ic_exp, strlen(ic_exp));
+}
+
 int main(void) {
     test_simd_icase_and_hash();
     test_fmt_count();
@@ -650,6 +690,7 @@ int main(void) {
     test_long_lines_and_rehash();
     test_same_file_inplace();
     test_parallel_chunk_stitching();
+    test_fuzz_edge_cases();
 
     printf("cuniq_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

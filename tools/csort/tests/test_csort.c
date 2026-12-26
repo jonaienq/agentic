@@ -575,6 +575,108 @@ static void test_parallel_radix_stress_and_rec64(void) {
     ag_buf_destroy(&dummy);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. csort_parse_size must reject leading whitespace / sign wraparound and integer overflow
+    size_t sz = 0;
+    CHECK(!csort_parse_size(" -5b", &sz));
+    CHECK(!csort_parse_size(" +10K", &sz));
+    CHECK(!csort_parse_size(" 64M", &sz));
+    CHECK(!csort_parse_size("\t1K", &sz));
+    CHECK(!csort_parse_size("99999999999999999999", &sz));
+    CHECK(!csort_parse_size("18446744073709551615K", &sz));
+
+    csort_key_t k;
+    char err[128];
+    CHECK(!csort_parse_keydef("99999999999999999999.999999999", &k, err, sizeof(err)));
+    CHECK(!csort_parse_keydef("1,18446744073709551616", &k, err, sizeof(err)));
+
+    // 2. Extreme subnormal / tiny & huge decimals must preserve strict monotonicity under -n and -h
+    ag_buf_t tiny;
+    ag_buf_init(&tiny);
+    // 1e-309 (308 zeros), 1e-351 (350 zeros), 1e-308 (307 zeros), plus negatives
+    const size_t zero_counts[] = {308u, 350u, 307u, 309u, 320u};
+    for (size_t i = 0; i < sizeof(zero_counts) / sizeof(zero_counts[0]); ++i) {
+        CHECK(ag_buf_append_str(&tiny, "0."));
+        for (size_t z = 0; z < zero_counts[i]; ++z) CHECK(ag_buf_append_ch(&tiny, '0'));
+        CHECK(ag_buf_append_str(&tiny, "1\n"));
+        CHECK(ag_buf_append_str(&tiny, "-0."));
+        for (size_t z = 0; z < zero_counts[i]; ++z) CHECK(ag_buf_append_ch(&tiny, '0'));
+        CHECK(ag_buf_append_str(&tiny, "1\n"));
+    }
+    CHECK(ag_buf_append_str(&tiny, "0\n-0.0\n0.0000000000000000000999999999999999999\n0.0000000000000000001\n"));
+
+    csort_cfg_t ncfg;
+    csort_cfg_init(&ncfg);
+    ncfg.global_opts = CSORT_OPT_NUMERIC;
+    ncfg.threads = 1u;
+    csort_plan_t nplan;
+    csort_plan_init(&nplan, &ncfg);
+
+    csort_rec32_t *recs = nullptr;
+    size_t rcnt = 0;
+    CHECK(csort_index_and_sort32_pool(&nplan, nullptr, tiny.data, tiny.len, &recs, &rcnt));
+    CHECK(rcnt == 14u);
+    for (size_t i = 1u; i < rcnt; ++i) {
+        int c = csort_cmp_lines(&nplan, tiny.data + recs[i - 1u].off, recs[i - 1u].len,
+                                tiny.data + recs[i].off, recs[i].len);
+        CHECK(c <= 0);
+    }
+    free(recs);
+
+    // Same extreme decimals with -h suffix
+    ag_buf_t htiny;
+    ag_buf_init(&htiny);
+    for (size_t i = 0; i < sizeof(zero_counts) / sizeof(zero_counts[0]); ++i) {
+        CHECK(ag_buf_append_str(&htiny, "0."));
+        for (size_t z = 0; z < zero_counts[i]; ++z) CHECK(ag_buf_append_ch(&htiny, '0'));
+        CHECK(ag_buf_append_str(&htiny, "1K\n"));
+    }
+    csort_cfg_t hcfg;
+    csort_cfg_init(&hcfg);
+    hcfg.global_opts = CSORT_OPT_HNUMERIC;
+    hcfg.threads = 1u;
+    csort_plan_t hplan;
+    csort_plan_init(&hplan, &hcfg);
+    recs = nullptr;
+    rcnt = 0;
+    CHECK(csort_index_and_sort32_pool(&hplan, nullptr, htiny.data, htiny.len, &recs, &rcnt));
+    CHECK(rcnt == 5u);
+    for (size_t i = 1u; i < rcnt; ++i) {
+        int c = csort_cmp_lines(&hplan, htiny.data + recs[i - 1u].off, recs[i - 1u].len,
+                                htiny.data + recs[i].off, recs[i].len);
+        CHECK(c <= 0);
+    }
+    free(recs);
+
+    // 3. Multi-key -u with >= 64 lines containing embedded NULs (previously emitted duplicates when
+    //    fast LEX->next-key cascade aborted partway through a bucket and left .key partially mutated)
+    ag_buf_t nul_in;
+    ag_buf_init(&nul_in);
+    const char line_nul[5] = {'a', '\0', ',', '1', '\n'};
+    for (int i = 0; i < 32; ++i) CHECK(ag_buf_append(&nul_in, line_nul, sizeof(line_nul)));
+    CHECK(ag_buf_append(&nul_in, "a,1\n", 4u));
+    for (int i = 0; i < 32; ++i) CHECK(ag_buf_append(&nul_in, line_nul, sizeof(line_nul)));
+
+    csort_cfg_t ucfg;
+    csort_cfg_init(&ucfg);
+    ucfg.has_sep = true;
+    ucfg.sep = ',';
+    ucfg.unique = true;
+    CHECK(csort_parse_keydef("1,1", &ucfg.keys[ucfg.key_count++], err, sizeof(err)));
+    CHECK(csort_parse_keydef("2,2", &ucfg.keys[ucfg.key_count++], err, sizeof(err)));
+
+    ag_buf_t uout;
+    ag_buf_init(&uout);
+    CHECK(run_mem_input(&ucfg, nul_in.data, nul_in.len, &uout) == 0);
+    const char expected_u[9] = {'a', ',', '1', '\n', 'a', '\0', ',', '1', '\n'};
+    CHECK(uout.len == sizeof(expected_u) && memcmp(uout.data, expected_u, sizeof(expected_u)) == 0);
+
+    ag_buf_destroy(&tiny);
+    ag_buf_destroy(&htiny);
+    ag_buf_destroy(&nul_in);
+    ag_buf_destroy(&uout);
+}
+
 int main(void) {
     test_parse_keydef_and_size();
     test_simd_count_delim();
@@ -583,6 +685,7 @@ int main(void) {
     test_keys_and_stability();
     test_check_merge_inplace_and_external();
     test_parallel_radix_stress_and_rec64();
+    test_fuzz_regressions();
 
     printf("csort_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

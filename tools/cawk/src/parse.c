@@ -813,6 +813,7 @@ static cawk_expr_t *scan_regex_literal(cawk_parser_t *p) {
                 parse_error(p, start_line, "out of memory");
                 return nullptr;
             }
+            memset(e, 0, sizeof(*e));
             e->kind = CAWK_EXPR_REGEX;
             e->u.str.ptr = pat;
             e->u.str.len = (uint32_t)blen;

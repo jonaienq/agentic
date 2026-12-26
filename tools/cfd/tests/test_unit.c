@@ -1,8 +1,11 @@
 #include "common.h"
 #include "deque.h"
+#include "git_index.h"
 #include "matcher.h"
+#include "output.h"
 #include "simd.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -12,7 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -1016,6 +1021,108 @@ static void test_deque_mt(void) {
     free(ctx);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. ReDoS-safe brace & star globs, unclosed '[', trailing backslash
+    char err[128];
+    TEST_CHECK(!cfd_glob_validate("[abc", 4, err, sizeof(err)));
+    TEST_CHECK(!cfd_glob_validate("[z-a]", 5, err, sizeof(err)));
+    TEST_CHECK(cfd_glob_validate("foo\\", 4, err, sizeof(err)));
+    TEST_CHECK(!cfd_glob_match("[abc", 4, "a", 1, false, false));
+    TEST_CHECK(cfd_glob_match("[abc", 4, "[abc", 4, false, false));
+    TEST_CHECK(!cfd_glob_match("{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}*z", 42,
+                               "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 40, false, false));
+    TEST_CHECK(cfd_glob_match("a\\", 2, "a\\", 2, false, false));
+
+    // 2. Malformed Git index v2 / v4 / empty-entry / directory-as-index handling
+    char tmpl[] = "/tmp/cfd_fuzz_reg_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    TEST_CHECK(root != nullptr);
+    if (root == nullptr) {
+        return;
+    }
+
+    char gitdir[512];
+    char idxpath[512];
+    snprintf(gitdir, sizeof(gitdir), "%s/.git", root);
+    snprintf(idxpath, sizeof(idxpath), "%s/index", gitdir);
+    TEST_CHECK(mkdir(gitdir, 0700) == 0);
+
+    const char *roots[1] = {root};
+    cfd_config_t cfg = {0};
+    cfg.paths = roots;
+    cfg.num_paths = 1;
+    cfg.tracked = true;
+    cfg.hidden = true;
+    cfg.quiet = true;
+    cfg.color = CFD_TRI_NEVER;
+    cfg.hyperlink = CFD_TRI_NEVER;
+
+    cfd_matcher_t matcher = {0};
+    TEST_CHECK(cfd_matcher_init(&matcher, nullptr, 0, CFD_PAT_MODE_REGEX, CFD_CASE_SMART, false,
+                                nullptr, 0, err, sizeof(err)));
+
+    // Case A: huge num_entries in 94-byte v2 index
+    static const uint8_t k_corrupt_v2[94] = {
+        0x44, 0x49, 0x52, 0x43, 0x00, 0x00, 0x00, 0x02, 0x01, 0x41, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x30, 0x0a, 0xe9, 0x09, 0x20, 0xc4, 0x7c, 0xfc, 0x30,
+        0x0a, 0xe9, 0x09, 0x20, 0xc4, 0x7c, 0xfc, 0xcb, 0xd0, 0x64, 0x1f, 0x5a, 0xce, 0x45,
+        0x36, 0x6a, 0x76, 0xcb, 0x05, 0x43, 0xeb, 0x64, 0x69, 0x72, 0x4d, 0x9d, 0xa4, 0x39,
+        0xb6, 0x95, 0xb7, 0xd7, 0xc6, 0x14, 0x87, 0x8d, 0x2c, 0x16,
+    };
+    {
+        int fd = open(idxpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        TEST_CHECK(fd >= 0);
+        if (fd >= 0) {
+            TEST_CHECK(write(fd, k_corrupt_v2, sizeof(k_corrupt_v2)) == (ssize_t)sizeof(k_corrupt_v2));
+            close(fd);
+        }
+        _Atomic int stop = 0;
+        cfd_output_t out = {0};
+        TEST_CHECK(cfd_output_init(&out, &cfg, &matcher, &stop));
+        (void)cfd_run_tracked(&cfg, &matcher, &out, &stop);
+        cfd_output_destroy(&out);
+    }
+
+    // Case B: v4 index with overflowing varint and empty path entry
+    {
+        uint8_t bad_v4[12 + 62 + 16] = {0};
+        memcpy(bad_v4, "DIRC", 4);
+        bad_v4[7] = 4;
+        bad_v4[11] = 2;
+        memset(bad_v4 + 12 + 62, 0xFF, 15);
+        bad_v4[12 + 62 + 15] = 0x00;
+        int fd = open(idxpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        TEST_CHECK(fd >= 0);
+        if (fd >= 0) {
+            TEST_CHECK(write(fd, bad_v4, sizeof(bad_v4)) == (ssize_t)sizeof(bad_v4));
+            close(fd);
+        }
+        _Atomic int stop = 0;
+        cfd_output_t out = {0};
+        TEST_CHECK(cfd_output_init(&out, &cfg, &matcher, &stop));
+        (void)cfd_run_tracked(&cfg, &matcher, &out, &stop);
+        cfd_output_destroy(&out);
+    }
+
+    // Case C: non-regular .git/index (directory) must fail cleanly without uninitialized stat UB
+    unlink(idxpath);
+    TEST_CHECK(mkdir(idxpath, 0700) == 0);
+    {
+        _Atomic int stop = 0;
+        cfd_output_t out = {0};
+        TEST_CHECK(cfd_output_init(&out, &cfg, &matcher, &stop));
+        TEST_CHECK(cfd_run_tracked(&cfg, &matcher, &out, &stop) != 0);
+        cfd_output_destroy(&out);
+    }
+
+    cfd_matcher_destroy(&matcher);
+    rmdir(idxpath);
+    rmdir(gitdir);
+    rmdir(root);
+}
+
 int main(void) {
     printf("Running cfd unit tests...\n");
 
@@ -1026,6 +1133,7 @@ int main(void) {
     test_matcher();
     test_deque_single();
     test_deque_mt();
+    test_fuzz_regressions();
 
     if (g_failures == 0) {
         printf("ALL PASS (%d checks)\n", g_checks);

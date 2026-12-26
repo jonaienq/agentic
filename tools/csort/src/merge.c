@@ -762,7 +762,6 @@ static void gather32_worker(void *arg) {
     size_t end = t->end;
     unsigned char delim = plan->cfg.delim;
     bool unique = plan->cfg.unique;
-    bool has_key = (plan->fast_mode != CSORT_FAST_NONE);
     bool whole_lex = plan->whole_line_lex;
 
     // Exact byte sizing pass (sequential over 16B descriptors only; zero random DRAM reads)
@@ -803,18 +802,16 @@ static void gather32_worker(void *arg) {
                 __builtin_prefetch(buf + recs[i + 16u].off, 0, 0);
             }
             if (i > 0u) {
-                if (!has_key || recs[i].key == recs[i - 1u].key) {
-                    bool dup = false;
-                    if (whole_lex) {
-                        dup = (recs[i].len == recs[i - 1u].len) &&
-                              (recs[i].len == 0u ||
-                               memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
-                    } else {
-                        dup = (csort_cmp_keys(plan, buf + recs[i - 1u].off, recs[i - 1u].len,
-                                              buf + recs[i].off, recs[i].len) == 0);
-                    }
-                    if (dup) continue;
+                bool dup = false;
+                if (whole_lex) {
+                    dup = (recs[i].len == recs[i - 1u].len) &&
+                          (recs[i].len == 0u ||
+                           memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
+                } else {
+                    dup = (csort_cmp_keys(plan, buf + recs[i - 1u].off, recs[i - 1u].len,
+                                          buf + recs[i].off, recs[i].len) == 0);
                 }
+                if (dup) continue;
             }
             size_t len = recs[i].len;
             if (len > 0u) {
@@ -836,7 +833,6 @@ static bool write_sorted32_serial(const csort_plan_t *plan, const char *buf,
 
     unsigned char delim = plan->cfg.delim;
     bool unique = plan->cfg.unique;
-    bool has_key = (plan->fast_mode != CSORT_FAST_NONE);
     bool whole_lex = plan->whole_line_lex;
 
     for (size_t i = 0; i < count; ++i) {
@@ -844,18 +840,16 @@ static bool write_sorted32_serial(const csort_plan_t *plan, const char *buf,
             __builtin_prefetch(buf + recs[i + 16u].off, 0, 0);
         }
         if (unique && i > 0u) {
-            if (!has_key || recs[i].key == recs[i - 1u].key) {
-                bool dup = false;
-                if (whole_lex) {
-                    dup = (recs[i].len == recs[i - 1u].len) &&
-                          (recs[i].len == 0u ||
-                           memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
-                } else {
-                    dup = (csort_cmp_keys(plan, buf + recs[i - 1u].off, recs[i - 1u].len,
-                                          buf + recs[i].off, recs[i].len) == 0);
-                }
-                if (dup) continue;
+            bool dup = false;
+            if (whole_lex) {
+                dup = (recs[i].len == recs[i - 1u].len) &&
+                      (recs[i].len == 0u ||
+                       memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
+            } else {
+                dup = (csort_cmp_keys(plan, buf + recs[i - 1u].off, recs[i - 1u].len,
+                                      buf + recs[i].off, recs[i].len) == 0);
             }
+            if (dup) continue;
         }
         if (!out_writer_line(&writer, buf + recs[i].off, recs[i].len, delim)) {
             out_writer_destroy(&writer);
@@ -1059,16 +1053,28 @@ static bool run_list_push(const csort_plan_t *plan, run_list_t *rl, int fd) {
     }
 
     if (rl->count == rl->cap) {
-        size_t ncap = (rl->cap == 0u) ? 16u : (rl->cap * 2u);
-        int *nfds = (int *)realloc(rl->fds, ncap * sizeof(int));
-        bool *nowns = (bool *)realloc(rl->owns, ncap * sizeof(bool));
-        if (nfds == nullptr || nowns == nullptr) {
-            free(nfds);
-            free(nowns);
+        size_t ncap = (rl->cap == 0u) ? 16u : 0u;
+        if (ncap == 0u && ckd_mul(&ncap, rl->cap, 2u)) {
+            close(fd);
+            return false;
+        }
+        size_t fd_bytes = 0;
+        size_t own_bytes = 0;
+        if (ckd_mul(&fd_bytes, ncap, sizeof(int)) || ckd_mul(&own_bytes, ncap, sizeof(bool))) {
+            close(fd);
+            return false;
+        }
+        int *nfds = (int *)realloc(rl->fds, fd_bytes);
+        if (nfds == nullptr) {
             close(fd);
             return false;
         }
         rl->fds = nfds;
+        bool *nowns = (bool *)realloc(rl->owns, own_bytes);
+        if (nowns == nullptr) {
+            close(fd);
+            return false;
+        }
         rl->owns = nowns;
         rl->cap = ncap;
     }

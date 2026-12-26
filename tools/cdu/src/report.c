@@ -1629,6 +1629,7 @@ static int report_tree(const cdu_config_t *cfg, const cdu_forest_t *f) {
                     size_t nc = (size_t)fr.depth + 64;
                     bool *na = realloc(anc_cont, nc * sizeof(bool));
                     if (na != nullptr) {
+                        memset(na + anc_cap, 0, (nc - anc_cap) * sizeof(bool));
                         anc_cont = na;
                         anc_cap = nc;
                     }
@@ -1845,9 +1846,13 @@ static int report_json(const cdu_config_t *cfg, const cdu_forest_t *f) {
     size_t emit_count = all.len < limit ? all.len : limit;
     bool truncated = total_entries > (uint64_t)emit_count;
 
-    const cdu_node_t *first_root = &f->nodes[f->roots[0]];
-    const char *rraw = f->names + first_root->name_off;
-    size_t rlen = first_root->name_len;
+    const char *rraw = fallback_root;
+    size_t rlen = strlen(rraw);
+    if (f->root_count > 0 && f->roots[0] < f->node_count) {
+        const cdu_node_t *first_root = &f->nodes[f->roots[0]];
+        rraw = f->names + first_root->name_off;
+        rlen = first_root->name_len;
+    }
 
     (void)cdu_buf_append_str(&w.buf, "{\"root\":");
     append_json_utf8_str(&w.buf, rraw, rlen);

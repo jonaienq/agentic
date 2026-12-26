@@ -1,6 +1,7 @@
 #include "cjsonl.h"
 
 #include <fcntl.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -531,6 +532,65 @@ static void test_parallel_pread_large_file(void) {
     unlink(tmpl);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. Malformed JSON array containing '}' must NOT infinite-loop in scan_array
+    {
+        cjsonl_plan_t plan;
+        cjsonl_plan_init(&plan);
+        (void)cjsonl_plan_add_path(&plan, "items.0.val", false);
+        (void)cjsonl_plan_add_path(&plan, "items.1.val", false);
+        (void)cjsonl_plan_add_path(&plan, "level", false);
+
+        const char *malformed1 =
+            "{\"level\":\"error\",\"items\":[{\"vid\":1,\"name\":\"a\\nb\"},\"items\":00:00Z\"}";
+        const char *malformed2 = "{\"items\":[}";
+        const char *malformed3 = "{\"items\":[1,}";
+
+        cjsonl_row_t row;
+        cjsonl_extract_line(&plan, malformed1, strlen(malformed1), &row);
+        CHECK(row.vals[2].kind == CJSONL_VAL_STRING);
+        cjsonl_extract_line(&plan, malformed2, strlen(malformed2), &row);
+        CHECK(row.vals[0].kind == CJSONL_VAL_MISSING);
+        cjsonl_extract_line(&plan, malformed3, strlen(malformed3), &row);
+        CHECK(row.vals[1].kind == CJSONL_VAL_MISSING);
+
+        cjsonl_plan_destroy(&plan);
+    }
+
+    // 2. Extreme finite doubles in R-7 quantile interpolation must not overflow to Inf/NaN
+    {
+        double extremes[2] = {-DBL_MAX, DBL_MAX};
+        cjsonl_stats_t st;
+        cjsonl_compute_stats(extremes, 2, &st);
+        CHECK(st.count == 2u);
+        CHECK(isfinite(st.p50));
+        CHECK(isfinite(st.p99));
+        CHECK(isfinite(st.p999));
+
+        cjsonl_ht_t ht;
+        cjsonl_ht_init(&ht, true);
+        CHECK(cjsonl_ht_add_sample(&ht, "g1", 2, -DBL_MAX));
+        CHECK(cjsonl_ht_add_sample(&ht, "g1", 2, DBL_MAX));
+        CHECK(cjsonl_ht_add_sample(&ht, "g2", 2, 1.0));
+        size_t ng = 0;
+        cjsonl_group_result_t *res = cjsonl_ht_finalize(&ht, true, &ng);
+        CHECK(res != nullptr && ng == 2u);
+        free(res);
+        cjsonl_ht_destroy(&ht);
+    }
+
+    // 3. Edge timestamps and truncated escape sequences
+    {
+        int64_t ts = 0;
+        CHECK(!cjsonl_parse_ts_ns("-9223372036854775808", 20, &ts));
+        CHECK(!cjsonl_parse_ts_ns("9999999999999999999", 19, &ts));
+
+        char ubuf[16];
+        size_t n = cjsonl_unescape_json_str("\\uD83D\\u", 8, ubuf, sizeof(ubuf));
+        CHECK(n <= sizeof(ubuf));
+    }
+}
+
 int main(void) {
     test_zero_dom_extract();
     test_predicates();
@@ -539,6 +599,7 @@ int main(void) {
     test_robin_hood_groupby();
     test_cli_modes_and_slicing();
     test_parallel_pread_large_file();
+    test_fuzz_regressions();
 
     printf("cjsonl_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

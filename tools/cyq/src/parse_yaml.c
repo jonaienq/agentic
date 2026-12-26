@@ -12,6 +12,8 @@ typedef struct {
     cyq_val_t *val;
 } yaml_anchor_t;
 
+constexpr size_t CYQ_YAML_ALIAS_BUDGET = 250000;
+
 typedef struct {
     const char *src;
     size_t len;
@@ -23,6 +25,7 @@ typedef struct {
     yaml_anchor_t *anchors;
     size_t anchor_len;
     size_t anchor_cap;
+    size_t alias_budget;
 } yaml_p_t;
 
 typedef enum : uint8_t {
@@ -978,14 +981,27 @@ static cyq_val_t *yp_parse_flow_seq(yaml_p_t *p, int depth) {
     }
 }
 
-static bool yp_merge_into_map(ag_arena_t *a, cyq_val_t *dst, const cyq_val_t *src) {
+static cyq_val_t *yp_clone_alias(yaml_p_t *p, const cyq_val_t *orig) {
+    cyq_val_t *c = cyq_val_clone_budget(p->arena, orig, &p->alias_budget);
+    if (c == nullptr && p->alias_budget == 0) {
+        cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1,
+                    "yaml: alias expansion limit exceeded");
+    }
+    return c;
+}
+
+static bool yp_merge_into_map(yaml_p_t *p, cyq_val_t *dst, const cyq_val_t *src, int depth) {
     if (src == nullptr) return true;
+    if (depth > CYQ_MAX_DEPTH) {
+        cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: merge nesting too deep");
+        return false;
+    }
     if (src->type == CYQ_MAP) {
         for (size_t i = 0; i < src->u.map.len; ++i) {
             const cyq_kv_t *e = &src->u.map.entries[i];
             if (cyq_map_find(dst, e->key, e->key_len) == nullptr) {
-                cyq_val_t *cloned = cyq_val_clone(a, e->val);
-                if (cloned == nullptr || !cyq_map_set(a, dst, e->key, e->key_len, cloned)) {
+                cyq_val_t *cloned = yp_clone_alias(p, e->val);
+                if (cloned == nullptr || !cyq_map_set(p->arena, dst, e->key, e->key_len, cloned)) {
                     return false;
                 }
             }
@@ -995,7 +1011,7 @@ static bool yp_merge_into_map(ag_arena_t *a, cyq_val_t *dst, const cyq_val_t *sr
     if (src->type == CYQ_ARRAY) {
         for (size_t i = 0; i < src->u.arr.len; ++i) {
             if (src->u.arr.items[i] != nullptr && src->u.arr.items[i]->type == CYQ_MAP) {
-                if (!yp_merge_into_map(a, dst, src->u.arr.items[i])) return false;
+                if (!yp_merge_into_map(p, dst, src->u.arr.items[i], depth + 1)) return false;
             }
         }
         return true;
@@ -1064,7 +1080,7 @@ static cyq_val_t *yp_parse_flow_map(yaml_p_t *p, int depth) {
 
         if (!key_quoted && klen == 2 && memcmp(kptr, "<<", 2) == 0 &&
             (val->type == CYQ_MAP || val->type == CYQ_ARRAY)) {
-            if (!yp_merge_into_map(p->arena, map, val)) return nullptr;
+            if (!yp_merge_into_map(p, map, val, 0)) return nullptr;
         } else {
             if (!cyq_map_set(p->arena, map, kptr, klen, val)) return nullptr;
         }
@@ -1120,7 +1136,7 @@ static cyq_val_t *yp_parse_flow_node(yaml_p_t *p, int depth) {
                         (int)(p->pos - start), p->src + start);
             return nullptr;
         }
-        return cyq_val_clone(p->arena, orig);
+        return yp_clone_alias(p, orig);
     }
     if (c == '[') {
         v = yp_parse_flow_seq(p, depth);
@@ -1363,7 +1379,7 @@ static cyq_val_t *yp_parse_inline_or_nested(yaml_p_t *p, int parent_indent, bool
         }
         yp_skip_comment_to_eol(p);
         yp_consume_eol(p);
-        v = cyq_val_clone(p->arena, orig);
+        v = yp_clone_alias(p, orig);
     } else if (c == '|' || c == '>') {
         v = yp_parse_block_scalar(p, parent_indent);
     } else if (c == '[') {
@@ -1541,7 +1557,7 @@ static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth) {
 
         if (!key_quoted && klen == 2 && memcmp(kptr, "<<", 2) == 0 &&
             (val->type == CYQ_MAP || val->type == CYQ_ARRAY)) {
-            if (!yp_merge_into_map(p->arena, map, val)) return nullptr;
+            if (!yp_merge_into_map(p, map, val, 0)) return nullptr;
         } else {
             if (!cyq_map_set(p->arena, map, kptr, klen, val)) return nullptr;
         }
@@ -1609,6 +1625,7 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
         .anchors = nullptr,
         .anchor_len = 0,
         .anchor_cap = 0,
+        .alias_budget = CYQ_YAML_ALIAS_BUDGET,
     };
 
     if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
@@ -1637,6 +1654,7 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
 
         // Anchors are per-document in YAML 1.2
         p.anchor_len = 0;
+        p.alias_budget = CYQ_YAML_ALIAS_BUDGET;
 
         bool explicit_start = false;
         if (yp_at_doc_start(&p)) {

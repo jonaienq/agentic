@@ -1231,6 +1231,7 @@ static cyq_val_t *eval_mul_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
     }
     if (is_str_like(a) && b->type == CYQ_INT) {
         if (b->u.i <= 0) return cyq_val_null(ev->arena);
+        if (a->u.s.len == 0) return cyq_val_str(ev->arena, "", 0);
         size_t total = 0;
         if (ckd_mul(&total, a->u.s.len, (size_t)b->u.i) || total > (16u << 20)) {
             cyq_err_set(ev->err, 0, 0, "query: string repetition too large");
@@ -1564,6 +1565,10 @@ static bool mutate_at_steps(q_eval_t *ev, cyq_val_t *root, cyq_val_t **slot, con
         }
         if ((size_t)pos >= (*slot)->u.arr.len) {
             if (is_del) return true;
+            if (pos > 1000000) {
+                cyq_err_set(ev->err, 0, 0, "query: array index out of bounds");
+                return false;
+            }
             while ((*slot)->u.arr.len <= (size_t)pos) {
                 if (!cyq_arr_push(ev->arena, *slot, cyq_val_null(ev->arena))) return false;
             }
@@ -1697,6 +1702,9 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
             return cyq_list_push(out, cyq_val_int(ev->arena, (int64_t)in->u.map.len));
         }
         if (in->type == CYQ_INT) {
+            if (in->u.i == INT64_MIN) {
+                return cyq_list_push(out, cyq_val_float(ev->arena, -(double)INT64_MIN));
+            }
             int64_t v = in->u.i < 0 ? -in->u.i : in->u.i;
             return cyq_list_push(out, cyq_val_int(ev->arena, v));
         }
@@ -2436,6 +2444,8 @@ static bool eval_expr(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_val_
                     if (a->type == CYQ_INT && b->type == CYQ_INT) {
                         if (b->u.i == 0) {
                             cyq_err_set(ev->err, 0, 0, "query: modulo by zero");
+                        } else if (a->u.i == INT64_MIN && b->u.i == -1) {
+                            res = cyq_val_int(ev->arena, 0);
                         } else {
                             res = cyq_val_int(ev->arena, a->u.i % b->u.i);
                         }

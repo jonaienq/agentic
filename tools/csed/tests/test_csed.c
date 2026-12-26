@@ -576,6 +576,101 @@ static void test_streaming_pipes(void) {
     ag_buf_destroy(&big);
 }
 
+static void test_fuzz_regressions(void) {
+    char err[256] = {};
+
+    // 1. Infinite branch loop `:a;s/x/y/;ta;b a` must terminate with runtime error (no hang)
+    {
+        csed_prog_t prog;
+        csed_run_opts_t opts = {};
+        check_true("reg_loop_parse",
+                   csed_parse_program(&prog, ":a;s/x/y/;ta;b a", 16, opts, err, sizeof(err)));
+        ag_buf_t out;
+        ag_buf_init(&out);
+        int code = 0;
+        bool ok = csed_exec_buffer(&prog, &opts, "xxx\n", 4, &out, &code, err, sizeof(err));
+        check_true("reg_loop_fails_cleanly", !ok && strstr(err, "loop") != nullptr);
+        ag_buf_destroy(&out);
+        csed_prog_destroy(&prog);
+    }
+
+    // 2. Self-restarting `D` loop `s/$/\nx/;D` must terminate cleanly
+    {
+        csed_prog_t prog;
+        csed_run_opts_t opts = {};
+        const char *script = "s/$/\\nx/;D";
+        check_true("reg_D_loop_parse",
+                   csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err)));
+        ag_buf_t out;
+        ag_buf_init(&out);
+        int code = 0;
+        bool ok = csed_exec_buffer(&prog, &opts, "a\n", 2, &out, &code, err, sizeof(err));
+        check_true("reg_D_loop_fails_cleanly", !ok && err[0] != '\0');
+        ag_buf_destroy(&out);
+        csed_prog_destroy(&prog);
+    }
+
+    // 3. Exponential pattern/hold growth `GGGGGGGGGGGxGGGGGGG` must hit space cap (no OOM)
+    {
+        csed_prog_t prog;
+        csed_run_opts_t opts = {.null_data = true};
+        const char *script = "GGGGGGGGGGGxGGGGGGG";
+        const char input[] = "a\0b\0c\0d\0e\0f\0g\0h\0i\0j\0k\0l\0";
+        check_true("reg_oom_parse",
+                   csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err)));
+        ag_buf_t out;
+        ag_buf_init(&out);
+        int code = 0;
+        bool ok =
+            csed_exec_buffer(&prog, &opts, input, sizeof(input) - 1, &out, &code, err, sizeof(err));
+        check_true("reg_oom_bounded", !ok && err[0] != '\0');
+        ag_buf_destroy(&out);
+        csed_prog_destroy(&prog);
+    }
+
+    // 3b. Exponential D-restart + hold-append blowup `;h;Hgx;;;lG;;=;D` must terminate quickly
+    {
+        csed_prog_t prog;
+        csed_run_opts_t opts = {};
+        const char *script = ";h;Hgx;;;lG;;=;D";
+        const char *input = "one\ntwo\nthree\n";
+        check_true("reg_D_blowup_parse",
+                   csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err)));
+        ag_buf_t out;
+        ag_buf_init(&out);
+        int code = 0;
+        bool ok = csed_exec_buffer(&prog, &opts, input, strlen(input), &out, &code, err,
+                                   sizeof(err));
+        check_true("reg_D_blowup_bounded", !ok && err[0] != '\0');
+        ag_buf_destroy(&out);
+        csed_prog_destroy(&prog);
+    }
+
+    // 4. Modulo-by-zero / huge line numbers / exact non-NUL-terminated buffers
+    run_case("reg_step_zero", "0~0s/a/b/", "a\nb\n", "a\nb\n");
+    run_case("reg_rel_tilde_zero", "1,~0s/a/b/", "a\na\n", "b\na\n");
+    run_case("reg_huge_line_range", "1,999999999999999999999d", "a\nb\n", "");
+    run_case("reg_huge_rel_plus", "1,+999999999999999999999s/a/b/", "a\na\n", "b\nb\n");
+
+    // 5. UTF-8 multi-byte optional quantifier & inline modifier prefilter soundness (PCRE2)
+    run_case_ere("reg_utf8_opt_prefilter", "s/\xc3\xa9?/X/g", "ab\n", "XaXbX\n");
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+    run_case_ere("reg_inline_icase_prefilter", "s/(?i)abc/X/g", "ABC\n", "X\n");
+#endif
+
+    // 6. Exact heap-allocated non-NUL-terminated input slice (catches 1-byte OOB under ASan)
+    {
+        char *exact = (char *)malloc(5);
+        check_true("reg_exact_alloc", exact != nullptr);
+        if (exact != nullptr) {
+            memcpy(exact, "a1b2c", 5);
+            csed_run_opts_t opts = {.extended = true, .unbuffered = true};
+            run_case_opts("reg_exact_non_nul", "s/[0-9]+/N/g", opts, exact, 5, "aNbNc", 5, 0);
+            free(exact);
+        }
+    }
+}
+
 int main(void) {
     test_substitutions();
     test_translit();
@@ -587,6 +682,7 @@ int main(void) {
     test_files_r_w_and_streaming();
     test_streaming_pipes();
     test_errors();
+    test_fuzz_regressions();
 
     printf("csed_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

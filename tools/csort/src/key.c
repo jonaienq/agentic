@@ -105,8 +105,7 @@ static uint64_t detect_total_ram(void) {
 }
 
 bool csort_parse_size(const char *spec, size_t *out_bytes) {
-    if (spec == nullptr || *spec == '\0') return false;
-    if (*spec == '-' || *spec == '+') return false;
+    if (spec == nullptr || !is_digit_byte((unsigned char)*spec)) return false;
     errno = 0;
     char *ep = nullptr;
     unsigned long long val = strtoull(spec, &ep, 10);
@@ -612,13 +611,33 @@ AG_INLINE uint64_t encode_double_u64(double d) {
     return bits ^ 0x8000000000000000ULL;
 }
 
-static const double k_pow10[23] = {
-    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
-    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+static const uint64_t k_pow10_u64[14] = {
+    1ULL,
+    10ULL,
+    100ULL,
+    1000ULL,
+    10000ULL,
+    100000ULL,
+    1000000ULL,
+    10000000ULL,
+    100000000ULL,
+    1000000000ULL,
+    10000000000ULL,
+    100000000000ULL,
+    1000000000000ULL,
+    10000000000000ULL,
 };
 
-static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, int *unit_out,
-                                    bool *exact_int_out) {
+// Pure-integer order-preserving decimal encoder for -n and -h.
+// Guarantees strict weak monotonicity with csort_cmp_numeric / csort_cmp_human for arbitrary
+// decimal lengths and exponents (zero floating-point rounding or subnormal underflow hazards).
+//
+// Layout of 63-bit magnitude `mag` (for non-zero numbers; 0 maps to 0x8000000000000000):
+//   -n: [19-bit biased exp10][44-bit 13-digit normalized mantissa]
+//   -h: [4-bit unit+1][15-bit biased exp10][44-bit 13-digit normalized mantissa]
+// Positive numbers map to (0x8000000000000000 + mag), negative to (0x8000000000000000 - mag).
+static uint64_t encode_dec_u64(const char *s, size_t len, bool parse_unit, bool rev,
+                               bool *exact_out) {
     size_t i = 0;
     while (i < len && is_blank_byte((unsigned char)s[i])) i++;
 
@@ -632,108 +651,96 @@ static double fast_parse_dec_double(const char *s, size_t len, bool parse_unit, 
     while (i < len && s[i] == '0') i++;
 
     uint64_t mant = 0;
-    int sig_digits = 0;
-    int exp10 = 0;
+    size_t sig_digits = 0;
+    size_t int_digits = 0;
+    size_t lead_frac_zeros = 0;
+    bool truncated = false;
 
     while (i < len && is_digit_byte((unsigned char)s[i])) {
-        if (sig_digits < 18) {
-            mant = mant * 10ULL + (uint64_t)(s[i] - '0');
+        unsigned d = (unsigned)(s[i] - '0');
+        if (int_digits < 1000000u) int_digits++;
+        if (sig_digits < 13u) {
+            mant = mant * 10ULL + (uint64_t)d;
             sig_digits++;
-        } else {
-            if (exp10 < 1000) exp10++;
+        } else if (d != 0u) {
+            truncated = true;
         }
         i++;
     }
 
-    bool saw_dot = false;
     if (AG_UNLIKELY(i < len && s[i] == '.')) {
-        saw_dot = true;
         i++;
-        if (sig_digits == 0) {
+        if (int_digits == 0u) {
             while (i < len && s[i] == '0') {
-                if (exp10 > -1000) exp10--;
+                if (lead_frac_zeros < 1000000u) lead_frac_zeros++;
                 i++;
             }
         }
-        int pending_zeros = 0;
         while (i < len && is_digit_byte((unsigned char)s[i])) {
-            unsigned char ch = (unsigned char)s[i];
-            if (ch == '0') {
-                pending_zeros++;
-            } else {
-                while (pending_zeros > 0) {
-                    if (sig_digits < 18) {
-                        mant *= 10ULL;
-                        sig_digits++;
-                        if (exp10 > -1000) exp10--;
-                    }
-                    pending_zeros--;
-                }
-                if (sig_digits < 18) {
-                    mant = mant * 10ULL + (uint64_t)(ch - '0');
-                    sig_digits++;
-                    if (exp10 > -1000) exp10--;
-                }
+            unsigned d = (unsigned)(s[i] - '0');
+            if (sig_digits < 13u) {
+                mant = mant * 10ULL + (uint64_t)d;
+                sig_digits++;
+            } else if (d != 0u) {
+                truncated = true;
             }
             i++;
         }
     }
 
+    if (sig_digits == 0u) {
+        if (exact_out != nullptr) *exact_out = true;
+        uint64_t key = 0x8000000000000000ULL;
+        return rev ? ~key : key;
+    }
+
     bool any_digit = (i > digit_start && !(i == digit_start + 1u && s[digit_start] == '.'));
-    if (unit_out != nullptr) {
-        *unit_out = (parse_unit && any_digit && mant != 0ULL && i < len)
-                        ? parse_unit_suffix((unsigned char)s[i])
-                        : 0;
-    }
-    if (exact_int_out != nullptr) {
-        *exact_int_out = (!saw_dot && sig_digits <= 15 && exp10 == 0);
-    }
-    if (mant == 0ULL) {
-        return 0.0;
+    int unit = (parse_unit && any_digit && i < len) ? parse_unit_suffix((unsigned char)s[i]) : 0;
+
+    mant *= k_pow10_u64[13u - sig_digits];
+    int64_t exp10 = (int_digits > 0u) ? ((int64_t)int_digits - 1)
+                                      : -((int64_t)lead_frac_zeros + 1);
+
+    uint64_t mag = 0;
+    if (!parse_unit) {
+        constexpr int64_t k_exp_min = -262143;
+        constexpr int64_t k_exp_max = 262142;
+        constexpr int64_t k_exp_bias = 262144;
+        uint64_t bexp = 0;
+        if (exp10 < k_exp_min) {
+            bexp = 0ULL;
+            mant = 1ULL;
+            truncated = true;
+        } else if (exp10 > k_exp_max) {
+            bexp = 524287ULL;
+            mant = 0ULL;
+            truncated = true;
+        } else {
+            bexp = (uint64_t)(exp10 + k_exp_bias);
+        }
+        mag = (bexp << 44) | mant;
+    } else {
+        constexpr int64_t k_hexp_min = -16383;
+        constexpr int64_t k_hexp_max = 16382;
+        constexpr int64_t k_hexp_bias = 16384;
+        uint64_t bexp = 0;
+        if (exp10 < k_hexp_min) {
+            bexp = 0ULL;
+            mant = 1ULL;
+            truncated = true;
+        } else if (exp10 > k_hexp_max) {
+            bexp = 32767ULL;
+            mant = 0ULL;
+            truncated = true;
+        } else {
+            bexp = (uint64_t)(exp10 + k_hexp_bias);
+        }
+        uint64_t ufield = (uint64_t)(unit + 1) & 0xFULL;
+        mag = (ufield << 59) | (bexp << 44) | mant;
     }
 
-    double v = (double)mant;
-    if (exp10 > 0) {
-        if (exp10 <= 22) {
-            v *= k_pow10[exp10];
-        } else if (exp10 > 310) {
-            v = HUGE_VAL;
-        } else {
-            v *= pow(10.0, (double)exp10);
-        }
-    } else if (exp10 < 0) {
-        int ae = -exp10;
-        if (ae <= 22) {
-            v /= k_pow10[ae];
-        } else if (ae > 340) {
-            v = DBL_MIN;
-        } else {
-            v /= pow(10.0, (double)ae);
-        }
-        if (v == 0.0) {
-            v = DBL_MIN;
-        }
-    }
-    return neg ? -v : v;
-}
-
-static uint64_t encode_human_u64(const char *s, size_t len, bool rev) {
-    int unit = 0;
-    double d = fast_parse_dec_double(s, len, true, &unit, nullptr);
-    uint64_t key = 0x8000000000000000ULL;
-    if (d > 0.0) {
-        uint64_t bits = 0;
-        memcpy(&bits, &d, sizeof(bits));
-        uint64_t mag = bits >> 4; // 59 bits (11 exp + 48 mantissa)
-        key = 0x8000000000000000ULL | (((uint64_t)(unit + 1) & 0xFULL) << 59) | mag;
-    } else if (d < 0.0) {
-        double ad = -d;
-        uint64_t bits = 0;
-        memcpy(&bits, &ad, sizeof(bits));
-        uint64_t mag = bits >> 4;
-        uint64_t pk = (((uint64_t)(unit + 1) & 0xFULL) << 59) | mag;
-        key = (~pk) & 0x7FFFFFFFFFFFFFFFULL;
-    }
+    if (exact_out != nullptr) *exact_out = !truncated;
+    uint64_t key = neg ? (0x8000000000000000ULL - mag) : (0x8000000000000000ULL + mag);
     return rev ? ~key : key;
 }
 
@@ -987,18 +994,13 @@ static uint64_t pack_slice_mode(csort_fast_mode_t mode, const char *kp, size_t k
             return pack_lex_prefix(kp, klen, fold, rev);
         case CSORT_FAST_DICT:
             return pack_dict_prefix(kp, klen, fold, rev);
-        case CSORT_FAST_NUM: {
-            bool exact = false;
-            double d = fast_parse_dec_double(kp, klen, false, nullptr, &exact);
-            if (exact_out != nullptr) *exact_out = exact;
-            uint64_t k = encode_double_u64(d);
-            return rev ? ~k : k;
-        }
+        case CSORT_FAST_NUM:
+            return encode_dec_u64(kp, klen, false, rev, exact_out);
         case CSORT_FAST_GNUM:
             if (exact_out != nullptr) *exact_out = true;
             return encode_gnum_u64(kp, klen, rev);
         case CSORT_FAST_HNUM:
-            return encode_human_u64(kp, klen, rev);
+            return encode_dec_u64(kp, klen, true, rev, exact_out);
         case CSORT_FAST_NONE:
         default:
             return 0ULL;

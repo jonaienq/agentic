@@ -845,9 +845,17 @@ static bool translate_for_posix(const char *pat, size_t len, bool extended, bool
 }
 
 // ============================================================================
-// ============================================================================
 // Mandatory Literal Prefilter Extractor (on PCRE2-normalized pattern)
 // ============================================================================
+
+static bool is_pure_ascii(const char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if ((unsigned char)s[i] >= 0x80u) return false;
+    }
+    return true;
+}
+
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
 
 typedef struct {
     char best_lit[64];
@@ -1101,6 +1109,14 @@ static void pf_walk(const char *pat, size_t start, size_t end, bool icase, p2_pr
                 is_lit = true;
                 lit_ch = nx;
             }
+        } else if ((unsigned char)c >= 0x80u) {
+            // Treat multi-byte UTF-8 sequence as a single non-literal atom so trailing
+            // quantifiers apply to the entire codepoint.
+            is_lit = false;
+            atom_end = i + 1;
+            while (atom_end < end && (((unsigned char)pat[atom_end] & 0xC0u) == 0x80u)) {
+                atom_end++;
+            }
         } else if (!pf_is_meta(c)) {
             is_lit = true;
             lit_ch = c;
@@ -1135,13 +1151,16 @@ static void extract_pcre2_prefilter(const char *p2pat, size_t len, bool icase, p
     memset(pf, 0, sizeof(*pf));
     if (len == 0) return;
 
-    // Scan anchors and detect top-level alternation
+    // Scan anchors and detect top-level alternation or unsafe PCRE2 inline modifiers
     int depth = 0;
     bool top_alt = false;
     for (size_t i = 0; i < len; ++i) {
         char c = p2pat[i];
         if (c == '\\' && i + 1 < len) {
             char nx = p2pat[i + 1];
+            if (nx == 'K' || nx == 'Q') {
+                return;
+            }
             if (nx == 'b' || nx == 'B') {
                 pf->has_bol_anchor = true;
                 pf->has_eol_anchor = true;
@@ -1156,8 +1175,19 @@ static void extract_pcre2_prefilter(const char *p2pat, size_t len, bool icase, p
         }
         if (c == '^') pf->has_bol_anchor = true;
         else if (c == '$') pf->has_eol_anchor = true;
-        else if (c == '(') depth++;
-        else if (c == ')') {
+        else if (c == '(') {
+            if (i + 2 < len && p2pat[i + 1] == '?') {
+                char q = p2pat[i + 2];
+                bool is_look = (q == '=' || q == '!') ||
+                               (q == '<' && i + 3 < len &&
+                                (p2pat[i + 3] == '=' || p2pat[i + 3] == '!'));
+                if (q != ':' && !is_look) {
+                    // Inline modifier (?i)/(?s)/(?m)/(?x) or special PCRE2 group: bail out
+                    return;
+                }
+            }
+            depth++;
+        } else if (c == ')') {
             if (depth > 0) depth--;
         } else if (c == '|' && depth == 0) {
             top_alt = true;
@@ -1182,13 +1212,6 @@ static void extract_pcre2_prefilter(const char *p2pat, size_t len, bool icase, p
     pf->has_eol_anchor |= full_eol;
 }
 
-static bool is_pure_ascii(const char *s, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        if ((unsigned char)s[i] >= 0x80u) return false;
-    }
-    return true;
-}
-
 static bool store_prefilter(csed_regex_t *re, const p2_prefilter_t *pf, bool icase) {
     re->has_bol_anchor = pf->has_bol_anchor;
     re->has_eol_anchor = pf->has_eol_anchor;
@@ -1211,6 +1234,8 @@ static bool store_prefilter(csed_regex_t *re, const p2_prefilter_t *pf, bool ica
     re->prefilter_is_prefix = pf->best_is_prefix;
     return true;
 }
+
+#endif // AGENTIC_HAVE_PCRE2
 
 // ============================================================================
 // Public Regex Compile / Destroy / Match
@@ -1565,7 +1590,7 @@ bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx, const char
 
     // POSIX <regex.h> fallback
     static const char k_empty_str[1] = {0};
-    const char *subj = subject != nullptr ? subject : k_empty_str;
+    const char *subj = (subject != nullptr && subject_len > 0) ? subject : k_empty_str;
     regmatch_t pm[CSED_MAX_GROUPS];
     int eflags = 0;
     if (eff_start > 0 && (!re->multiline || subj[eff_start - 1] != '\n')) {
@@ -1582,10 +1607,10 @@ bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx, const char
     char stack_copy[1024];
     char *heap_copy = nullptr;
     size_t slice_len = subject_len - eff_start;
-    const char *sptr = subj + eff_start;
-    if (slice_len > 0 && subj[subject_len] != '\0') {
+    const char *sptr = k_empty_str;
+    if (slice_len > 0) {
         if (slice_len < sizeof(stack_copy)) {
-            memcpy(stack_copy, sptr, slice_len);
+            memcpy(stack_copy, subj + eff_start, slice_len);
             stack_copy[slice_len] = '\0';
             sptr = stack_copy;
         } else {
@@ -1593,7 +1618,7 @@ bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx, const char
             if (heap_copy == nullptr) {
                 return false;
             }
-            memcpy(heap_copy, sptr, slice_len);
+            memcpy(heap_copy, subj + eff_start, slice_len);
             heap_copy[slice_len] = '\0';
             sptr = heap_copy;
         }

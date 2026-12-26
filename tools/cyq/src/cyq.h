@@ -119,6 +119,7 @@ bool cyq_map_set(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len,
 bool cyq_map_del(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len);
 
 [[nodiscard]] cyq_val_t *cyq_val_clone(ag_arena_t *a, const cyq_val_t *v);
+[[nodiscard]] cyq_val_t *cyq_val_clone_budget(ag_arena_t *a, const cyq_val_t *v, size_t *budget);
 bool cyq_val_equal(const cyq_val_t *a, const cyq_val_t *b);
 int cyq_val_compare(const cyq_val_t *a, const cyq_val_t *b);
 bool cyq_val_truthy(const cyq_val_t *v);

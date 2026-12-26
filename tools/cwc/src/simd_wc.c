@@ -348,6 +348,7 @@ static uint64_t count_lines_swar(const uint8_t *buf, size_t len) {
     size_t i = 0;
     constexpr uint64_t NL_MASK = 0x0A0A0A0A0A0A0A0AULL;
     constexpr uint64_t LO_BITS = 0x0101010101010101ULL;
+    constexpr uint64_t MASK_7F = 0x7F7F7F7F7F7F7F7FULL;
     constexpr uint64_t HI_BITS = 0x8080808080808080ULL;
 
     while (i + 8u <= len) {
@@ -360,11 +361,16 @@ static uint64_t count_lines_swar(const uint8_t *buf, size_t len) {
             uint64_t w;
             memcpy(&w, buf + i, sizeof(w));
             uint64_t x = w ^ NL_MASK;
-            uint64_t m = ((x - LO_BITS) & ~x & HI_BITS) >> 7;
+            // Borrow-free per-byte zero detector (avoids false positives on "\n\v")
+            uint64_t inv = ~x;
+            uint64_t m = (((inv & MASK_7F) + LO_BITS) & inv & HI_BITS) >> 7;
             acc += m;
             i += 8u;
         }
-        total += (acc * LO_BITS) >> 56;
+        // Safe 16-bit widening horizontal sum (max 8 * 255 = 2040, never overflows 8 bits)
+        acc = (acc & 0x00FF00FF00FF00FFULL) + ((acc >> 8) & 0x00FF00FF00FF00FFULL);
+        acc = (acc & 0x0000FFFF0000FFFFULL) + ((acc >> 16) & 0x0000FFFF0000FFFFULL);
+        total += (acc + (acc >> 32)) & 0xFFFFULL;
     }
     for (; i < len; ++i) {
         total += (uint64_t)(buf[i] == '\n');

@@ -925,7 +925,9 @@ static const char *scan_array(scan_ctx_t *ctx, uint16_t node_id, const char *p, 
             p++;
             continue;
         }
+        if (*p == '}') return end;  // Malformed array
 
+        const char *before = p;
         uint16_t matched_edge = CJSONL_INVALID_NODE;
         for (uint16_t ei = node->first_edge; ei != CJSONL_INVALID_NODE;
              ei = plan->edges[ei].next_sib) {
@@ -964,6 +966,7 @@ static const char *scan_array(scan_ctx_t *ctx, uint16_t node_id, const char *p, 
 
             if (ctx->rejected || (ctx->done && !need_end)) return p;
         }
+        if (p <= before) return end;
         idx++;
     }
     return end;

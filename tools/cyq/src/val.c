@@ -320,7 +320,13 @@ bool cyq_map_del(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len)
     return true;
 }
 
-static cyq_val_t *val_clone_rec(ag_arena_t *a, const cyq_val_t *v, int depth) {
+static cyq_val_t *val_clone_rec(ag_arena_t *a, const cyq_val_t *v, int depth, size_t *budget) {
+    if (budget != nullptr) {
+        if (*budget == 0) {
+            return nullptr;
+        }
+        (*budget)--;
+    }
     if (v == nullptr) {
         return cyq_val_null(a);
     }
@@ -348,7 +354,7 @@ static cyq_val_t *val_clone_rec(ag_arena_t *a, const cyq_val_t *v, int depth) {
         if (arr == nullptr) return nullptr;
         arr->flags = v->flags;
         for (size_t i = 0; i < v->u.arr.len; ++i) {
-            cyq_val_t *item = val_clone_rec(a, v->u.arr.items[i], depth + 1);
+            cyq_val_t *item = val_clone_rec(a, v->u.arr.items[i], depth + 1, budget);
             if (item == nullptr || !cyq_arr_push(a, arr, item)) return nullptr;
         }
         return arr;
@@ -359,7 +365,7 @@ static cyq_val_t *val_clone_rec(ag_arena_t *a, const cyq_val_t *v, int depth) {
         map->flags = v->flags;
         for (size_t i = 0; i < v->u.map.len; ++i) {
             const cyq_kv_t *e = &v->u.map.entries[i];
-            cyq_val_t *val = val_clone_rec(a, e->val, depth + 1);
+            cyq_val_t *val = val_clone_rec(a, e->val, depth + 1, budget);
             if (val == nullptr || !cyq_map_set(a, map, e->key, e->key_len, val)) return nullptr;
         }
         return map;
@@ -369,7 +375,11 @@ static cyq_val_t *val_clone_rec(ag_arena_t *a, const cyq_val_t *v, int depth) {
 }
 
 cyq_val_t *cyq_val_clone(ag_arena_t *a, const cyq_val_t *v) {
-    return val_clone_rec(a, v, 0);
+    return val_clone_rec(a, v, 0, nullptr);
+}
+
+cyq_val_t *cyq_val_clone_budget(ag_arena_t *a, const cyq_val_t *v, size_t *budget) {
+    return val_clone_rec(a, v, 0, budget);
 }
 
 static int type_rank(cyq_type_t t) {

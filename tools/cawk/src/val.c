@@ -367,6 +367,75 @@ double cawk_val_to_num(const cawk_val_t *v) {
     return 0.0;
 }
 
+// Validate user-controlled OFMT/CONVFMT format string before passing to snprintf(..., double).
+// Prevents format-string vulnerabilities (%s/%n/%p/%*/$ or multiple specifiers).
+static const char *sanitize_num_fmt(const char *fmt) {
+    if (fmt == nullptr || fmt[0] == '\0') {
+        return "%.6g";
+    }
+    size_t len = 0;
+    int spec_count = 0;
+    const char *p = fmt;
+    while (*p != '\0') {
+        if (++len > 256) {
+            return "%.6g";
+        }
+        if (*p != '%') {
+            ++p;
+            continue;
+        }
+        ++p;
+        if (*p == '%') {
+            ++p;
+            continue;
+        }
+        if (++spec_count > 1) {
+            return "%.6g";
+        }
+        // Optional flags
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
+            ++p;
+        }
+        // Optional width (digits only, capped)
+        int width = 0;
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            if (width > 1000) {
+                return "%.6g";
+            }
+            ++p;
+        }
+        // Optional .precision (digits only, capped)
+        if (*p == '.') {
+            ++p;
+            int prec = 0;
+            while (*p >= '0' && *p <= '9') {
+                prec = prec * 10 + (*p - '0');
+                if (prec > 1000) {
+                    return "%.6g";
+                }
+                ++p;
+            }
+        }
+        // Must end with a standard double conversion specifier
+        switch (*p) {
+        case 'e':
+        case 'E':
+        case 'f':
+        case 'F':
+        case 'g':
+        case 'G':
+        case 'a':
+        case 'A':
+            ++p;
+            break;
+        default:
+            return "%.6g";
+        }
+    }
+    return spec_count == 1 ? fmt : "%.6g";
+}
+
 void cawk_fmt_num(cawk_buf_t *dst, double d, const char *fmt) {
     if (d == 0.0) {
         d = 0.0; // Normalize -0.0 to +0.0 per POSIX/onetrueawk
@@ -378,7 +447,7 @@ void cawk_fmt_num(cawk_buf_t *dst, double d, const char *fmt) {
             return;
         }
     }
-    const char *f = (fmt != nullptr && fmt[0] != '\0') ? fmt : "%.6g";
+    const char *f = sanitize_num_fmt(fmt);
     char tmp[128];
     int n = snprintf(tmp, sizeof(tmp), f, d);
     if (n <= 0) {
@@ -411,7 +480,7 @@ static const char *fmt_num_to_stack(char buf[128], double d, const char *fmt, si
             return buf;
         }
     }
-    const char *f = (fmt != nullptr && fmt[0] != '\0') ? fmt : "%.6g";
+    const char *f = sanitize_num_fmt(fmt);
     int n = snprintf(buf, 128, f, d);
     if (n <= 0) {
         *out_len = 0;

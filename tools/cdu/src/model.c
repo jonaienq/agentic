@@ -129,6 +129,7 @@ uint32_t cdu_forest_add_node(cdu_forest_t *f, uint32_t parent, const char *name,
         n->next_sibling = pn->first_child;
         pn->first_child = idx;
     } else {
+        n->parent = CDU_NO_NODE;
         n->depth = 0;
         n->flags = CDU_NF_ROOT;
     }
@@ -186,7 +187,7 @@ void cdu_forest_build_path(const cdu_forest_t *f, uint32_t idx, cdu_buf_t *out) 
     size_t heap_cap = 0;
 
     uint32_t cur = idx;
-    while (cur != CDU_NO_NODE) {
+    while (cur != CDU_NO_NODE && cur < f->node_count) {
         if (stack_len < STACK_CAP) {
             stack_chain[stack_len++] = cur;
         } else {

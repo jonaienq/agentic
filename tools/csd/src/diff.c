@@ -1,5 +1,6 @@
 #include "csd.h"
 
+#include <limits.h>
 #include <stdio.h>
 
 typedef struct {
@@ -102,7 +103,30 @@ static bool compute_middle_ops(const diff_line_t *old_lines, size_t old_base, si
 
     // Bounded Myers O((N+M)D) shortest edit script
     constexpr int MAX_MYERS_D = 1024;
-    int max_d = (n + m < (size_t)MAX_MYERS_D) ? (int)(n + m) : MAX_MYERS_D;
+    size_t max_ops = 0;
+    size_t ops_bytes = 0;
+    if (ckd_add(&max_ops, n, m) || ckd_mul(&ops_bytes, max_ops, sizeof(diff_op_t))) {
+        return false;
+    }
+
+    if (n > (size_t)(INT_MAX / 2) || m > (size_t)(INT_MAX / 2)) {
+        diff_op_t *ops = (diff_op_t *)malloc(ops_bytes);
+        if (ops == nullptr) return false;
+        size_t cnt = 0;
+        for (size_t i = 0; i < n; ++i) {
+            ops[cnt++] =
+                (diff_op_t){.kind = DIFF_OP_DEL, .old_idx = old_base + i, .new_idx = new_base};
+        }
+        for (size_t j = 0; j < m; ++j) {
+            ops[cnt++] =
+                (diff_op_t){.kind = DIFF_OP_INS, .old_idx = old_base + n, .new_idx = new_base + j};
+        }
+        *out_ops = ops;
+        *out_count = cnt;
+        return true;
+    }
+
+    int max_d = (max_ops < (size_t)MAX_MYERS_D) ? (int)max_ops : MAX_MYERS_D;
     int offset = max_d + 2;
     size_t v_len = (size_t)(2 * max_d + 5);
 
@@ -151,8 +175,7 @@ static bool compute_middle_ops(const diff_line_t *old_lines, size_t old_base, si
     }
 
     bool ok = true;
-    size_t max_ops = n + m;
-    diff_op_t *ops = (diff_op_t *)malloc(max_ops * sizeof(diff_op_t));
+    diff_op_t *ops = (diff_op_t *)malloc(ops_bytes);
     if (ops == nullptr) {
         ok = false;
     } else if (found_d < 0) {
@@ -342,6 +365,9 @@ bool csd_unified_diff(const char *path, const char *old_data, size_t old_len, co
         ok &= ag_buf_append_ch(out, '\n');
 
         // Emit hunks with `context_lines` context, merging overlapping hunks
+        size_t eff_ctx = context_lines > total_ops ? total_ops : context_lines;
+        size_t merge_gap = 0;
+        bool merge_all = ckd_mul(&merge_gap, eff_ctx, 2u);
         size_t pos = 0;
         while (ok && pos < total_ops) {
             while (pos < total_ops && all_ops[pos].kind == DIFF_OP_EQ) {
@@ -351,12 +377,12 @@ bool csd_unified_diff(const char *path, const char *old_data, size_t old_len, co
                 break;
             }
 
-            size_t hunk_start = pos > context_lines ? pos - context_lines : 0;
+            size_t hunk_start = pos > eff_ctx ? pos - eff_ctx : 0;
             size_t last_change = pos;
             size_t scan = pos + 1;
             while (scan < total_ops) {
                 if (all_ops[scan].kind != DIFF_OP_EQ) {
-                    if (scan - last_change - 1 <= 2 * context_lines) {
+                    if (merge_all || scan - last_change - 1 <= merge_gap) {
                         last_change = scan;
                     } else {
                         break;
@@ -364,8 +390,8 @@ bool csd_unified_diff(const char *path, const char *old_data, size_t old_len, co
                 }
                 scan++;
             }
-            size_t hunk_end = last_change + 1 + context_lines;
-            if (hunk_end > total_ops) {
+            size_t hunk_end = 0;
+            if (ckd_add(&hunk_end, last_change + 1, eff_ctx) || hunk_end > total_ops) {
                 hunk_end = total_ops;
             }
 

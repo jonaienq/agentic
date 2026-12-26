@@ -461,12 +461,83 @@ static void test_parser_static_hints_and_fast_paths(void) {
     cawk_arena_destroy(&a);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. CAWK-1: scan_regex_literal zero-initializes expr->paren (UBSan invalid bool load)
+    {
+        cawk_arena_t a;
+        cawk_arena_init(&a, 16384);
+        cawk_ast_prog_t ast = {};
+        char err[256];
+        const char *repro1 = "/alphi%=f', Na/%=f', Na/, /gBEGAN, /gBEGAN { x a=";
+        CHECK(!cawk_parse(&a, repro1, strlen(repro1), &ast, err, sizeof(err)),
+              "reject regex lvalue fuzz reproducer cleanly");
+        const char *repro2 = "/abc/ %= 1";
+        CHECK(!cawk_parse(&a, repro2, strlen(repro2), &ast, err, sizeof(err)),
+              "reject /abc/ %= 1 without reading uninitialized bool");
+        cawk_arena_destroy(&a);
+    }
+
+    // 2. CAWK-3: cawk_fmt_num rejects unsafe OFMT/CONVFMT format strings (%s, %n, %p, huge width)
+    {
+        cawk_buf_t b;
+        cawk_buf_init(&b);
+        cawk_fmt_num(&b, 1.5, "%s%s%s%n");
+        CHECK(b.len == 3 && memcmp(b.data, "1.5", 3) == 0,
+              "unsafe OFMT %s%n falls back safely to %.6g");
+        b.len = 0;
+        cawk_fmt_num(&b, 1.5, "%99999999f");
+        CHECK(b.len == 3 && memcmp(b.data, "1.5", 3) == 0,
+              "excessive OFMT width falls back safely to %.6g");
+        b.len = 0;
+        cawk_fmt_num(&b, 1.5, "%.2f");
+        CHECK(b.len == 4 && memcmp(b.data, "1.50", 4) == 0, "valid OFMT %.2f preserved");
+        cawk_buf_destroy(&b);
+    }
+
+    // 3. CAWK-2 & CAWK-4: VM execution of float-cast-overflow, printf *, OFMT, NF overflow, ARGC
+    {
+        static const char *const safe_progs[] = {
+            "BEGIN { x = sprintf(\"%*.*e %d %u %c\", 92233720368547758075, 255, 3.14, 1e30, -1e30, 1e30) }",
+            "BEGIN { x = sprintf(\"%*.*s\", -999999999999999999999, -5, \"hi\") }",
+            "BEGIN { OFMT = \"%s%n%p\"; CONVFMT = \"%s%n\"; x = (1.5 \"\") }",
+            "BEGIN { x = substr(\"abc\", -1e30, 1e30); y = substr(\"abc\", 1e30, -1e30) }",
+            "BEGIN { srand(1e30); srand(-1e30); srand(0/0) }",
+            "BEGIN { NF = 1e30 }",
+            "BEGIN { ARGC = 1e30 }",
+            "BEGIN { exit (0/0) }",
+        };
+        for (size_t i = 0; i < sizeof(safe_progs) / sizeof(safe_progs[0]); ++i) {
+            cawk_arena_t a;
+            cawk_arena_init(&a, 16384);
+            cawk_ast_prog_t ast = {};
+            char err[256];
+            CHECK(cawk_parse(&a, safe_progs[i], strlen(safe_progs[i]), &ast, err, sizeof(err)),
+                  "parse fuzz regression AWK program");
+            cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr, "compile fuzz regression AWK program");
+            if (prog != nullptr) {
+                cawk_config_t cfg = {
+                    .safe_mode = true,
+                    .argv0 = "cawk",
+                    .step_limit = 4096,
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 0 || rc == 2, "run fuzz regression AWK program safely");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+        }
+    }
+}
+
 int main(void) {
     test_simd_primitives();
     test_values_and_posix_rules();
     test_robin_hood_arrays();
     test_regex_and_leftmost_longest();
     test_parser_static_hints_and_fast_paths();
+    test_fuzz_regressions();
 
     printf("cawk unit tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

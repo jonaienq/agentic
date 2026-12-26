@@ -557,6 +557,86 @@ static void test_glushkov_and_min_len(void) {
     }
 }
 
+static void test_fuzz_regressions(void) {
+    char err[128];
+
+    // 1. Word boundary (-w) at offset 0, offset == len, empty buffer, and embedded NUL bytes
+    {
+        const char *pats[] = {"foo"};
+        crg_pattern_opts_t opts = {
+            .patterns = pats,
+            .pattern_count = 1,
+            .case_mode = CRG_CASE_SENSITIVE,
+            .fixed_strings = true,
+            .word_regexp = true,
+        };
+        crg_pattern_t *p = crg_pattern_compile(&opts, err, sizeof(err));
+        CHECK(p != nullptr);
+        crg_pat_scratch_t *sc = crg_pat_scratch_new(p);
+        crg_match_span_t sp = {0, 0};
+        CHECK(crg_pattern_find_next(p, sc, "foo", 3, 0, &sp) && sp.start == 0 && sp.end == 3);
+        CHECK(!crg_pattern_find_next(p, sc, "foo", 3, 3, &sp));
+        CHECK(!crg_pattern_find_next(p, sc, "", 0, 0, &sp));
+        const char bin_buf[] = {'\0', 'f', 'o', 'o', '\0', 'b', 'a', 'r'};
+        CHECK(crg_pattern_find_next(p, sc, bin_buf, sizeof(bin_buf), 0, &sp) &&
+              sp.start == 1 && sp.end == 4);
+        crg_pat_scratch_free(sc);
+        crg_pattern_destroy(p);
+    }
+
+    // 2. Multi-pattern Aho-Corasick (>64 literals) + case-insensitive matching
+    {
+        char storage[70][20];
+        const char *pats[70];
+        for (size_t i = 0; i < 70; ++i) {
+            snprintf(storage[i], sizeof(storage[i]), "key_%02zu_tok", i);
+            pats[i] = storage[i];
+        }
+        crg_pattern_opts_t opts = {
+            .patterns = pats,
+            .pattern_count = 70,
+            .case_mode = CRG_CASE_INSENSITIVE,
+            .fixed_strings = true,
+        };
+        crg_pattern_t *p = crg_pattern_compile(&opts, err, sizeof(err));
+        CHECK(p != nullptr && crg_pattern_kind(p) == CRG_PAT_AHO);
+        crg_pat_scratch_t *sc = crg_pat_scratch_new(p);
+        crg_match_span_t sp = {0, 0};
+        const char *hay = "prefix KEY_69_TOK suffix";
+        CHECK(crg_pattern_find_next(p, sc, hay, strlen(hay), 0, &sp));
+        CHECK(sp.start == 7 && sp.end == 17);
+        crg_pat_scratch_free(sc);
+        crg_pattern_destroy(p);
+    }
+
+    // 3. Adversarial replacement templates (unclosed ${, huge group index, trailing $, $$)
+    {
+        const char *pats[] = {"(foo)"};
+        crg_pattern_opts_t opts = {
+            .patterns = pats,
+            .pattern_count = 1,
+            .case_mode = CRG_CASE_SENSITIVE,
+        };
+        crg_pattern_t *p = crg_pattern_compile(&opts, err, sizeof(err));
+        CHECK(p != nullptr);
+        crg_pat_scratch_t *sc = crg_pat_scratch_new(p);
+        const char *repls[] = {"$", "${", "${}", "$99999999999999999999", "$$|$&|$1|${1}"};
+        for (size_t i = 0; i < sizeof(repls) / sizeof(repls[0]); ++i) {
+            char *dst = nullptr;
+            size_t dlen = 0, dcap = 0;
+            CHECK(crg_pattern_replace_line(p, sc, "foo bar foo", 11, repls[i], strlen(repls[i]),
+                                           &dst, &dlen, &dcap));
+            free(dst);
+        }
+        crg_pat_scratch_free(sc);
+        crg_pattern_destroy(p);
+    }
+
+    // 4. ReDoS-safe brace & star glob stress
+    CHECK(!crg_glob_match("{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}*z", 42,
+                          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 40, false));
+}
+
 int main(void) {
     test_simd_memchr_and_nl();
     test_simd_lit_finder();
@@ -565,6 +645,7 @@ int main(void) {
     test_pattern_tiers();
     test_glushkov_and_min_len();
     test_glob();
+    test_fuzz_regressions();
 
     if (g_fails > 0) {
         fprintf(stderr, "crg_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

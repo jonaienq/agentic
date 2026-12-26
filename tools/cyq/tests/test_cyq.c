@@ -689,6 +689,69 @@ static void test_large_map_hash_buckets(void) {
     ag_arena_destroy(&a);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. CYQ-1: YAML billion-laughs alias bomb must fail cleanly within alias expansion budget
+    {
+        ag_arena_t a;
+        ag_arena_init(&a, 16384);
+        ag_buf_t bomb;
+        ag_buf_init(&bomb);
+        ASSERT_TRUE(ag_buf_append_str(&bomb, "a0: &a0 [1, 2, 3, 4]\n"));
+        for (int i = 1; i < 25; ++i) {
+            char line[128];
+            int n = snprintf(line, sizeof(line), "a%d: &a%d [*a%d, *a%d, *a%d, *a%d]\n", i, i,
+                             i - 1, i - 1, i - 1, i - 1);
+            ASSERT_TRUE(n > 0 && ag_buf_append(&bomb, line, (size_t)n));
+        }
+        cyq_val_list_t docs;
+        cyq_list_init(&docs);
+        cyq_err_t err = {};
+        ASSERT_TRUE(!cyq_parse_yaml(&a, bomb.data, bomb.len, &docs, &err));
+        ASSERT_TRUE(strstr(err.msg, "alias expansion limit") != nullptr);
+        cyq_list_destroy(&docs);
+        ag_buf_destroy(&bomb);
+        ag_arena_destroy(&a);
+    }
+
+    // 2. CYQ-2: INT64_MIN % -1 and INT64_MIN | length must not trigger signed overflow UB
+    {
+        ag_arena_t a;
+        ag_arena_init(&a, 16384);
+        cyq_val_t *root = cyq_val_null(&a);
+        cyq_val_t *r1 = eval_one(&a, root, "(-9223372036854775807 - 1) % -1");
+        ASSERT_TRUE(r1 != nullptr && r1->type == CYQ_INT && r1->u.i == 0);
+
+        cyq_val_t *r2 = eval_one(&a, root, "(-9223372036854775807 - 1) | length");
+        ASSERT_TRUE(r2 != nullptr && r2->type == CYQ_FLOAT && r2->u.f > 9e18);
+        ag_arena_destroy(&a);
+    }
+
+    // 3. CYQ-3: Huge array index assignment fails cleanly without OOM
+    {
+        ag_arena_t a;
+        ag_arena_init(&a, 16384);
+        cyq_err_t err = {};
+        cyq_val_t *doc = cyq_parse_json(&a, "{\"a\":[]}", 8, &err);
+        ASSERT_TRUE(doc != nullptr);
+        cyq_expr_t *ex = cyq_query_compile(&a, ".a[100000000] = 1", 17, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_val_list_t out;
+        cyq_list_init(&out);
+        ASSERT_TRUE(!cyq_query_eval(&a, ex, doc, &out, &err));
+        cyq_list_destroy(&out);
+        ag_arena_destroy(&a);
+    }
+
+    // 4. CYQ-4: Empty string * INT64_MAX terminates in O(1) instead of infinite loop
+    {
+        ag_arena_t a;
+        ag_arena_init(&a, 16384);
+        cyq_val_t *r = eval_one(&a, cyq_val_null(&a), "\"\" * 9223372036854775807");
+        ASSERT_TRUE(r != nullptr && r->type == CYQ_STR && r->u.s.len == 0);
+        ag_arena_destroy(&a);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_json_basic);
     RUN_TEST(test_json_multidoc);
@@ -701,6 +764,7 @@ int main(void) {
     RUN_TEST(test_mutations_and_autovivify);
     RUN_TEST(test_format_detect_and_emit);
     RUN_TEST(test_large_map_hash_buckets);
+    RUN_TEST(test_fuzz_regressions);
 
     printf("\nRan %d tests, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

@@ -25,6 +25,10 @@ typedef struct {
 
     bool show_help;
     bool show_version;
+
+    // Optional execution step budget & error silencing (0/false = unlimited/normal CLI)
+    uint64_t step_limit;
+    bool quiet_errors;
 } cawk_config_t;
 
 int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg);

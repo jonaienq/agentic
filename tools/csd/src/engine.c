@@ -756,6 +756,7 @@ static void scan_regex_properties(const char *pat, size_t len, uint32_t flags,
             case 'Q':
                 a->can_match_newline = true;
                 a->ascii_only = false;
+                a->bail_prefilter = true;
                 break;
             case 'b':
             case 'B':
@@ -1010,6 +1011,14 @@ static void extract_prefilter_seq(const char *pat, size_t start, size_t end, boo
             } else {
                 // Class/assertion/backref: not a literal
                 is_lit = false;
+            }
+        } else if ((unsigned char)c >= 0x80u) {
+            // Treat multi-byte UTF-8 sequence as a single non-literal atom so trailing
+            // quantifiers like `é?` apply to the entire codepoint.
+            is_lit = false;
+            atom_end = i + 1;
+            while (atom_end < end && (((unsigned char)pat[atom_end] & 0xC0u) == 0x80u)) {
+                atom_end++;
             }
         } else if (!is_regex_metachar(c)) {
             is_lit = true;
@@ -1526,6 +1535,7 @@ AG_INLINE const char *prefilter_find(const csd_engine_t *eng, const char *hay, s
     return ag_simd_find_lit(hay, hlen, eng->prefilter, eng->prefilter_len);
 }
 
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
 AG_INLINE size_t find_prev_nl(const char *data, size_t floor_off, size_t pos) {
     size_t i = pos;
     while (i > floor_off) {
@@ -1536,6 +1546,7 @@ AG_INLINE size_t find_prev_nl(const char *data, size_t floor_off, size_t pos) {
     }
     return floor_off;
 }
+#endif
 
 static bool replace_literal(const csd_engine_t *eng, const char *input, size_t input_len,
                             size_t max_r, ag_buf_t *out, size_t *out_replacements) {
@@ -1985,20 +1996,29 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
 
     const regex_t *re = (const regex_t *)eng->posix_re;
 
-    // Ensure NUL-terminated buffer for POSIX regexec
+    // Never read input[input_len] (input may be an exact-size mmap/heap buffer without NUL).
+    // Use REG_STARTEND when available; otherwise copy into a NUL-terminated buffer.
+    static const char k_empty[1] = {0};
     char *owned_copy = nullptr;
-    const char *src = input;
-    if (input == nullptr) {
-        src = "";
-    } else if (input[input_len] != '\0') {
-        owned_copy = (char *)malloc(input_len + 1);
-        if (owned_copy == nullptr) {
-            return false;
+    const char *src = (input != nullptr && input_len > 0) ? input : k_empty;
+#ifndef REG_STARTEND
+    char stack_copy[1024];
+    if (input != nullptr && input_len > 0) {
+        if (input_len < sizeof(stack_copy)) {
+            memcpy(stack_copy, input, input_len);
+            stack_copy[input_len] = '\0';
+            src = stack_copy;
+        } else {
+            owned_copy = (char *)malloc(input_len + 1);
+            if (owned_copy == nullptr) {
+                return false;
+            }
+            memcpy(owned_copy, input, input_len);
+            owned_copy[input_len] = '\0';
+            src = owned_copy;
         }
-        memcpy(owned_copy, input, input_len);
-        owned_copy[input_len] = '\0';
-        src = owned_copy;
     }
+#endif
 
     constexpr size_t MAX_POSIX_GROUPS = 100;
     regmatch_t pmatch[MAX_POSIX_GROUPS];
@@ -2019,13 +2039,27 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
         if (pos > 0 && src[pos - 1] != '\n') {
             eflags |= REG_NOTBOL;
         }
+#ifdef REG_STARTEND
+        pmatch[0].rm_so = (regoff_t)pos;
+        pmatch[0].rm_eo = (regoff_t)input_len;
+        eflags |= REG_STARTEND;
+        int rc = regexec(re, src, nmatch, pmatch, eflags);
+#else
         int rc = regexec(re, src + pos, nmatch, pmatch, eflags);
+#endif
         if (rc != 0) {
             break;
         }
+#ifdef REG_STARTEND
+        size_t mstart = (size_t)pmatch[0].rm_so;
+        size_t mend = (size_t)pmatch[0].rm_eo;
+        const char *repl_base = src;
+#else
         size_t mstart = pos + (size_t)pmatch[0].rm_so;
         size_t mend = pos + (size_t)pmatch[0].rm_eo;
-        if (mstart > input_len) {
+        const char *repl_base = src + pos;
+#endif
+        if (mstart > input_len || mend > input_len || mend < mstart) {
             break;
         }
         if (mstart == mend && mstart == pos && prev_nonempty) {
@@ -2052,7 +2086,7 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
                 break;
             }
         }
-        if (!append_posix_repl(eng, src + pos, pmatch, nmatch, out)) {
+        if (!append_posix_repl(eng, repl_base, pmatch, nmatch, out)) {
             ok = false;
             break;
         }

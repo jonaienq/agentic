@@ -32,7 +32,7 @@ static void print_usage(FILE *fp) {
 }
 
 static bool parse_u32_arg(const char *s, uint32_t *out) {
-    if (s == nullptr || *s == '\0' || *s == '-') {
+    if (s == nullptr || *s < '0' || *s > '9') {
         return false;
     }
     errno = 0;

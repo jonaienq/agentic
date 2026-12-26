@@ -783,6 +783,79 @@ static void test_close_flag_prevents_grandchild_inheritance(void) {
     CHECK(!locked);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. UBSan signed-integer-overflow reproducer in cflock_format_iso8601 (tm_year == INT_MAX)
+    {
+        char iso[32];
+        cflock_format_iso8601(67768036191676799LL, iso);
+        CHECK(iso[19] == 'Z' && iso[20] == '\0');
+        cflock_format_iso8601(INT64_MAX, iso);
+        CHECK(iso[19] == 'Z' && iso[20] == '\0');
+        cflock_format_iso8601(INT64_MIN, iso);
+        CHECK(iso[19] == 'Z' && iso[20] == '\0');
+        cflock_format_iso8601(-67768040609740800LL, iso);
+        CHECK(iso[19] == 'Z' && iso[20] == '\0');
+    }
+
+    // 2. Scientific notation precision & overflow regressions in cflock_parse_timeout_ns
+    {
+        int64_t ns = -1;
+        CHECK(cflock_parse_timeout_ns("0.0000000001e10", &ns));
+        CHECK_EQ_I64(ns, 1000000000LL);
+
+        CHECK(cflock_parse_timeout_ns("0.0000000001e1", &ns));
+        CHECK_EQ_I64(ns, 1LL);
+
+        CHECK(cflock_parse_timeout_ns("1000000000000e-9", &ns));
+        CHECK_EQ_I64(ns, 1000000000000LL);
+
+        CHECK(cflock_parse_timeout_ns("1e-999999", &ns));
+        CHECK_EQ_I64(ns, 1LL);
+
+        CHECK(cflock_parse_timeout_ns("0e999999", &ns));
+        CHECK_EQ_I64(ns, 0LL);
+
+        // Must reject overflows that previously silently collapsed to 0 ns!
+        CHECK(!cflock_parse_timeout_ns("0.0000000001e100", &ns));
+        CHECK(!cflock_parse_timeout_ns("1000000000.0000000001", &ns));
+        CHECK(!cflock_parse_timeout_ns("1e+999999", &ns));
+        CHECK(!cflock_parse_timeout_ns("-0", &ns));
+        CHECK(!cflock_parse_timeout_ns("NaN", &ns));
+        CHECK(!cflock_parse_timeout_ns("Inf", &ns));
+        CHECK(!cflock_parse_timeout_ns("-Inf", &ns));
+    }
+
+    // 3. Embedded \u0000 in JSON metadata must be rejected (cannot spoof "pid" key)
+    {
+        cflock_meta_t meta;
+        const char *spoof = "{\"pid\\u0000evil\":1234}";
+        cflock_parse_meta_json(spoof, strlen(spoof), &meta);
+        CHECK(!meta.valid);
+
+        const char *nul_label = "{\"pid\":1234,\"label\":\"a\\u0000b\"}";
+        cflock_parse_meta_json(nul_label, strlen(nul_label), &meta);
+        CHECK(!meta.valid);
+
+        // Extreme int64 pid / since_epoch + non-NUL-terminated buffer
+        const char *extreme = "{\"pid\":9223372036854775807,\"since_epoch\":-9223372036854775808}";
+        size_t elen = strlen(extreme);
+        char *exact = (char *)malloc(elen);
+        CHECK(exact != nullptr);
+        if (exact != nullptr) {
+            memcpy(exact, extreme, elen);
+            cflock_parse_meta_json(exact, elen, &meta);
+            CHECK(meta.valid);
+            CHECK_EQ_I64(meta.pid, INT64_MAX);
+            CHECK_EQ_I64(meta.since_epoch, INT64_MIN);
+            ag_buf_t out;
+            ag_buf_init(&out);
+            CHECK(cflock_format_status(true, &meta, true, INT64_MAX, &out));
+            ag_buf_destroy(&out);
+            free(exact);
+        }
+    }
+}
+
 static void cleanup_temp_dir(void) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", g_tmpdir);
@@ -802,6 +875,7 @@ int main(void) {
     test_no_meta_preserves_file_data();
     test_shell_cmd_and_fd_unlock_and_dir_and_close();
     test_close_flag_prevents_grandchild_inheritance();
+    test_fuzz_regressions();
 
     cleanup_temp_dir();
 

@@ -30,8 +30,15 @@
 
 extern char **environ;
 
-constexpr uint32_t CJQ_EVAL_MAX_DEPTH = 1024;
+#if defined(__SANITIZE_ADDRESS__) || CJQ_HAS_ASAN_FEAT
+constexpr uint32_t CJQ_EVAL_MAX_DEPTH = 192;
+constexpr uint32_t CJQ_PATH_REC_MAX_DEPTH = 1024;
+#else
+constexpr uint32_t CJQ_EVAL_MAX_DEPTH = 384;
+constexpr uint32_t CJQ_PATH_REC_MAX_DEPTH = 4096;
+#endif
 constexpr uint32_t CJQ_DATA_MAX_DEPTH = 10000;
+constexpr int64_t CJQ_MAX_COMBINATIONS_K = 65536LL;
 constexpr size_t CJQ_MAX_STR_REPEAT = 256ULL * 1024ULL * 1024ULL;
 constexpr int64_t CJQ_MAX_ARRAY_EXPAND = 10000000LL;
 constexpr uint32_t CJQ_RE_CACHE_SIZE = 4;
@@ -3693,18 +3700,51 @@ static cjq_val_t build_env_obj(cjq_arena_t *a) {
     return obj;
 }
 
-static bool emit_recurse_default(cjq_val_t v, cjq_emit_fn emit, void *udata) {
-    if (!emit(v, udata)) return false;
-    if (v.kind == CJQ_ARR) {
-        for (uint32_t i = 0; i < v.u.arr->len; ++i) {
-            if (!emit_recurse_default(v.u.arr->items[i], emit, udata)) return false;
+static bool emit_recurse_default(cjq_val_t root, cjq_emit_fn emit, void *udata) {
+    typedef struct {
+        cjq_val_t val;
+        uint32_t idx;
+    } rec_frame_t;
+
+    if (!emit(root, udata)) return false;
+    if (root.kind != CJQ_ARR && root.kind != CJQ_OBJ) return true;
+
+    size_t cap = 64;
+    size_t sp = 0;
+    rec_frame_t *stk = (rec_frame_t *)malloc(cap * sizeof(rec_frame_t));
+    if (stk == nullptr) return false;
+    stk[sp++] = (rec_frame_t){.val = root, .idx = 0};
+
+    bool ok = true;
+    while (sp > 0) {
+        rec_frame_t *top = &stk[sp - 1];
+        uint32_t n = (top->val.kind == CJQ_ARR) ? top->val.u.arr->len : top->val.u.obj->len;
+        if (top->idx >= n) {
+            sp--;
+            continue;
         }
-    } else if (v.kind == CJQ_OBJ) {
-        for (uint32_t i = 0; i < v.u.obj->len; ++i) {
-            if (!emit_recurse_default(v.u.obj->pairs[i].val, emit, udata)) return false;
+        cjq_val_t child = (top->val.kind == CJQ_ARR) ? top->val.u.arr->items[top->idx++]
+                                                     : top->val.u.obj->pairs[top->idx++].val;
+        if (!emit(child, udata)) {
+            ok = false;
+            break;
+        }
+        if (child.kind == CJQ_ARR || child.kind == CJQ_OBJ) {
+            if (sp == cap) {
+                size_t ncap = cap * 2;
+                rec_frame_t *nstk = (rec_frame_t *)realloc(stk, ncap * sizeof(rec_frame_t));
+                if (nstk == nullptr) {
+                    ok = false;
+                    break;
+                }
+                stk = nstk;
+                cap = ncap;
+            }
+            stk[sp++] = (rec_frame_t){.val = child, .idx = 0};
         }
     }
-    return true;
+    free(stk);
+    return ok;
 }
 
 typedef struct {
@@ -3924,39 +3964,104 @@ static bool eval_walk_fn(eval_state_t *st, eval_env_t env, const cjq_ast_t *f_as
     return ok;
 }
 
-static bool flatten_rec(cjq_arena_t *a, cjq_val_t arr, double depth, bool unbounded,
-                        cjq_val_t dst) {
-    uint32_t n = (arr.kind == CJQ_ARR) ? arr.u.arr->len : arr.u.obj->len;
-    for (uint32_t i = 0; i < n; ++i) {
-        cjq_val_t el = (arr.kind == CJQ_ARR) ? arr.u.arr->items[i] : arr.u.obj->pairs[i].val;
-        if (el.kind == CJQ_ARR && (unbounded || depth > 0.0)) {
-            if (!flatten_rec(a, el, unbounded ? 0.0 : depth - 1.0, unbounded, dst)) return false;
+static bool flatten_iter(cjq_arena_t *a, cjq_val_t root, double depth, bool unbounded,
+                         cjq_val_t dst) {
+    typedef struct {
+        cjq_val_t val;
+        uint32_t idx;
+        double rem_depth;
+    } flat_frame_t;
+
+    size_t cap = 64;
+    size_t sp = 0;
+    flat_frame_t *stk = (flat_frame_t *)malloc(cap * sizeof(flat_frame_t));
+    if (stk == nullptr) return false;
+    stk[sp++] = (flat_frame_t){.val = root, .idx = 0, .rem_depth = depth};
+
+    bool ok = true;
+    while (sp > 0) {
+        flat_frame_t *top = &stk[sp - 1];
+        uint32_t n = (top->val.kind == CJQ_ARR) ? top->val.u.arr->len : top->val.u.obj->len;
+        if (top->idx >= n) {
+            sp--;
+            continue;
+        }
+        cjq_val_t el = (top->val.kind == CJQ_ARR) ? top->val.u.arr->items[top->idx++]
+                                                  : top->val.u.obj->pairs[top->idx++].val;
+        if (el.kind == CJQ_ARR && (unbounded || top->rem_depth > 0.0)) {
+            double next_d = unbounded ? 0.0 : top->rem_depth - 1.0;
+            if (sp == cap) {
+                size_t ncap = cap * 2;
+                flat_frame_t *nstk = (flat_frame_t *)realloc(stk, ncap * sizeof(flat_frame_t));
+                if (nstk == nullptr) {
+                    ok = false;
+                    break;
+                }
+                stk = nstk;
+                cap = ncap;
+            }
+            stk[sp++] = (flat_frame_t){.val = el, .idx = 0, .rem_depth = next_d};
         } else {
-            if (!cjq_arr_push(a, dst, el)) return false;
+            if (!cjq_arr_push(a, dst, el)) {
+                ok = false;
+                break;
+            }
         }
     }
-    return true;
+    free(stk);
+    return ok;
 }
 
-static bool emit_combinations_rec(cjq_arena_t *a, const cjq_arr_t *outer, uint32_t idx,
-                                  cjq_val_t *buf, cjq_emit_fn emit, void *udata) {
-    if (idx >= outer->len) {
-        cjq_val_t tuple = cjq_arr_new(a, outer->len);
-        for (uint32_t i = 0; i < outer->len; ++i) {
-            cjq_arr_push(a, tuple, buf[i]);
+static bool emit_combinations_iter(cjq_arena_t *a, const cjq_arr_t *outer, cjq_emit_fn emit,
+                                   void *udata) {
+    uint32_t n = outer->len;
+    if (n == 0) {
+        return emit(cjq_arr_new(a, 0), udata);
+    }
+    uint32_t *pos = (uint32_t *)calloc(n, sizeof(uint32_t));
+    if (pos == nullptr) return false;
+
+    bool ok = true;
+    for (;;) {
+        cjq_val_t tuple = cjq_arr_new(a, n);
+        if (tuple.kind != CJQ_ARR) {
+            ok = false;
+            break;
         }
-        return emit(tuple, udata);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!cjq_arr_push(a, tuple, outer->items[i].u.arr->items[pos[i]])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok || !emit(tuple, udata)) {
+            ok = false;
+            break;
+        }
+        uint32_t d = n;
+        while (d > 0) {
+            d--;
+            pos[d]++;
+            if (pos[d] < outer->items[d].u.arr->len) {
+                break;
+            }
+            pos[d] = 0;
+            if (d == 0) {
+                free(pos);
+                return true;
+            }
+        }
     }
-    cjq_val_t row = outer->items[idx];
-    for (uint32_t i = 0; i < row.u.arr->len; ++i) {
-        buf[idx] = row.u.arr->items[i];
-        if (!emit_combinations_rec(a, outer, idx + 1, buf, emit, udata)) return false;
-    }
-    return true;
+    free(pos);
+    return ok;
 }
 
 static bool emit_paths_rec(eval_state_t *st, eval_env_t env, const cjq_ast_t *pred_ast,
-                           cjq_val_t val, cjq_val_t prefix, cjq_emit_fn emit, void *udata) {
+                           cjq_val_t val, cjq_val_t prefix, uint32_t rec_depth, cjq_emit_fn emit,
+                           void *udata) {
+    if (CJQ_UNLIKELY(rec_depth > CJQ_PATH_REC_MAX_DEPTH)) {
+        return raise_err(st, "maximum recursion depth exceeded");
+    }
     cjq_arena_t *a = st->ctx->arena;
     if (prefix.u.arr->len > 0) {
         if (pred_ast == nullptr) {
@@ -3974,7 +4079,8 @@ static bool emit_paths_rec(eval_state_t *st, eval_env_t env, const cjq_ast_t *pr
     if (val.kind == CJQ_ARR) {
         for (uint32_t i = 0; i < val.u.arr->len; ++i) {
             cjq_val_t np = path_append_seg(a, prefix, cjq_int((int64_t)i));
-            if (!emit_paths_rec(st, env, pred_ast, val.u.arr->items[i], np, emit, udata)) {
+            if (!emit_paths_rec(st, env, pred_ast, val.u.arr->items[i], np, rec_depth + 1u, emit,
+                                udata)) {
                 return false;
             }
         }
@@ -3982,21 +4088,29 @@ static bool emit_paths_rec(eval_state_t *st, eval_env_t env, const cjq_ast_t *pr
         for (uint32_t i = 0; i < val.u.obj->len; ++i) {
             const cjq_kv_t *kv = &val.u.obj->pairs[i];
             cjq_val_t np = path_append_seg(a, prefix, cjq_str_copy(a, kv->key, kv->key_len));
-            if (!emit_paths_rec(st, env, pred_ast, kv->val, np, emit, udata)) return false;
+            if (!emit_paths_rec(st, env, pred_ast, kv->val, np, rec_depth + 1u, emit, udata)) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-static bool emit_leaf_paths_rec(cjq_arena_t *a, cjq_val_t val, cjq_val_t prefix, cjq_emit_fn emit,
-                                void *udata) {
+static bool emit_leaf_paths_rec(eval_state_t *st, cjq_val_t val, cjq_val_t prefix,
+                                uint32_t rec_depth, cjq_emit_fn emit, void *udata) {
+    if (CJQ_UNLIKELY(rec_depth > CJQ_PATH_REC_MAX_DEPTH)) {
+        return raise_err(st, "maximum recursion depth exceeded");
+    }
+    cjq_arena_t *a = st->ctx->arena;
     if (val.kind == CJQ_ARR) {
         if (val.u.arr->len == 0 && prefix.u.arr->len > 0) {
             return true;
         }
         for (uint32_t i = 0; i < val.u.arr->len; ++i) {
             cjq_val_t np = path_append_seg(a, prefix, cjq_int((int64_t)i));
-            if (!emit_leaf_paths_rec(a, val.u.arr->items[i], np, emit, udata)) return false;
+            if (!emit_leaf_paths_rec(st, val.u.arr->items[i], np, rec_depth + 1u, emit, udata)) {
+                return false;
+            }
         }
         return true;
     }
@@ -4004,7 +4118,7 @@ static bool emit_leaf_paths_rec(cjq_arena_t *a, cjq_val_t val, cjq_val_t prefix,
         for (uint32_t i = 0; i < val.u.obj->len; ++i) {
             const cjq_kv_t *kv = &val.u.obj->pairs[i];
             cjq_val_t np = path_append_seg(a, prefix, cjq_str_copy(a, kv->key, kv->key_len));
-            if (!emit_leaf_paths_rec(a, kv->val, np, emit, udata)) return false;
+            if (!emit_leaf_paths_rec(st, kv->val, np, rec_depth + 1u, emit, udata)) return false;
         }
         return true;
     }
@@ -5509,7 +5623,9 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
             }
             uint32_t cap = (input.kind == CJQ_ARR) ? input.u.arr->len : input.u.obj->len;
             cjq_val_t out = cjq_arr_new(a, cap);
-            flatten_rec(a, input, 0.0, true, out);
+            if (!flatten_iter(a, input, 0.0, true, out)) {
+                return raise_err(st, "out of memory");
+            }
             return emit(out, udata);
         }
         if (name_eq(name, nlen, "transpose")) {
@@ -5553,11 +5669,7 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
             if (n == 0) {
                 return emit(cjq_arr_new(a, 0), udata);
             }
-            cjq_val_t *buf = (cjq_val_t *)malloc((size_t)n * sizeof(cjq_val_t));
-            if (buf == nullptr) return raise_err(st, "out of memory");
-            bool ok = emit_combinations_rec(a, input.u.arr, 0, buf, emit, udata);
-            free(buf);
-            return ok;
+            return emit_combinations_iter(a, input.u.arr, emit, udata);
         }
         if (name_eq(name, nlen, "to_entries")) {
             if (input.kind == CJQ_OBJ) {
@@ -5614,11 +5726,11 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
         }
         if (name_eq(name, nlen, "paths")) {
             cjq_val_t p0 = cjq_arr_new(a, 0);
-            return emit_paths_rec(st, env, nullptr, input, p0, emit, udata);
+            return emit_paths_rec(st, env, nullptr, input, p0, 0, emit, udata);
         }
         if (name_eq(name, nlen, "leaf_paths")) {
             cjq_val_t p0 = cjq_arr_new(a, 0);
-            return emit_leaf_paths_rec(a, input, p0, emit, udata);
+            return emit_leaf_paths_rec(st, input, p0, 0, emit, udata);
         }
         // --- Type filters ---
         if (name_eq(name, nlen, "arrays")) return input.kind == CJQ_ARR ? emit(input, udata) : true;
@@ -6213,8 +6325,11 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                     }
                 } else {
                     double lim = nv.u.num->d;
-                    for (double k = 0.0; k < lim; k += 1.0) {
+                    for (double k = 0.0; k < lim;) {
                         if (!emit(int_or_double_round(a, k), udata)) return false;
+                        double nxt = k + 1.0;
+                        if (nxt == k) break;
+                        k = nxt;
                     }
                 }
             }
@@ -6350,7 +6465,9 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                 }
                 bool unbounded = isinf(d);
                 cjq_val_t out = cjq_arr_new(a, cap);
-                flatten_rec(a, input, d, unbounded, out);
+                if (!flatten_iter(a, input, d, unbounded, out)) {
+                    return raise_err(st, "out of memory");
+                }
                 if (!emit(out, udata)) return false;
             }
             return true;
@@ -6371,13 +6488,19 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                     continue;
                 }
                 if (input.u.arr->len == 0) continue;
+                if (k > CJQ_MAX_COMBINATIONS_K) {
+                    return raise_err(st, "combinations count too large");
+                }
                 cjq_val_t outer = cjq_arr_new(a, (uint32_t)k);
-                for (int64_t j = 0; j < k; ++j) cjq_arr_push(a, outer, input);
-                cjq_val_t *buf = (cjq_val_t *)malloc((size_t)k * sizeof(cjq_val_t));
-                if (buf == nullptr) return raise_err(st, "out of memory");
-                bool ok = emit_combinations_rec(a, outer.u.arr, 0, buf, emit, udata);
-                free(buf);
-                if (!ok) return false;
+                if (outer.kind != CJQ_ARR) {
+                    return raise_err(st, "out of memory");
+                }
+                for (int64_t j = 0; j < k; ++j) {
+                    if (!cjq_arr_push(a, outer, input)) {
+                        return raise_err(st, "out of memory");
+                    }
+                }
+                if (!emit_combinations_iter(a, outer.u.arr, emit, udata)) return false;
             }
             return true;
         }
@@ -6421,7 +6544,7 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
         }
         if (name_eq(name, nlen, "paths")) {
             cjq_val_t p0 = cjq_arr_new(a, 0);
-            return emit_paths_rec(st, env, args[0], input, p0, emit, udata);
+            return emit_paths_rec(st, env, args[0], input, p0, 0, emit, udata);
         }
         if (name_eq(name, nlen, "getpath")) {
             cjq_val_t ps = cjq_null();
@@ -6988,8 +7111,11 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                     } else {
                         double lo = cjq_val_as_double(av);
                         double hi = cjq_val_as_double(bv);
-                        for (double k = lo; k < hi; k += 1.0) {
+                        for (double k = lo; k < hi;) {
                             if (!emit(int_or_double_round(a, k), udata)) return false;
+                            double nxt = k + 1.0;
+                            if (nxt == k) break;
+                            k = nxt;
                         }
                     }
                 }
@@ -7233,7 +7359,9 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                             if (step == 0.0 || isnan(step)) continue;
                             while ((step > 0.0 && cur < lim) || (step < 0.0 && cur > lim)) {
                                 if (!emit(int_or_double_round(a, cur), udata)) return false;
-                                cur += step;
+                                double nxt = cur + step;
+                                if (nxt == cur) break;
+                                cur = nxt;
                             }
                         }
                     }

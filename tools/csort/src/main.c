@@ -43,7 +43,7 @@ static void print_usage(FILE *fp) {
 }
 
 static bool parse_u64_arg(const char *s, size_t *out) {
-    if (s == nullptr || *s == '\0' || *s == '-' || *s == '+') return false;
+    if (s == nullptr || *s < '0' || *s > '9') return false;
     errno = 0;
     char *ep = nullptr;
     unsigned long long v = strtoull(s, &ep, 10);

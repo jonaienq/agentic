@@ -580,15 +580,21 @@ typedef struct {
 
 static bool tracked_set_init(tracked_set_t *set, ag_arena_t *arena, size_t expected) {
     size_t cap = 64;
-    size_t target = expected < 32 ? 64 : expected * 2;
+    size_t target = expected < 32 ? 64 : expected;
+    if (expected >= 32 && ckd_mul(&target, expected, (size_t)2u)) {
+        return false;
+    }
     while (cap < target) {
         if (cap > (SIZE_MAX >> 1)) {
             return false;
         }
         cap <<= 1;
     }
-    tracked_slot_t *slots =
-        (tracked_slot_t *)ag_arena_alloc_aligned(arena, cap * sizeof(tracked_slot_t), 16);
+    size_t bytes = 0;
+    if (ckd_mul(&bytes, cap, sizeof(tracked_slot_t))) {
+        return false;
+    }
+    tracked_slot_t *slots = (tracked_slot_t *)ag_arena_alloc_aligned(arena, bytes, 16);
     if (slots == nullptr) {
         return false;
     }
@@ -1083,6 +1089,7 @@ static inline int inf_read_bits(inf_bits_t *b, int n) {
 }
 
 static bool inf_build_huff(inf_huff_t *h, const uint8_t *lengths, int nsyms) {
+    if (nsyms < 0 || nsyms > 288) return false;
     memset(h->count, 0, sizeof(h->count));
     for (int i = 0; i < nsyms; ++i) {
         if (lengths[i] > 15u) return false;
@@ -1127,8 +1134,56 @@ static int inf_decode(inf_bits_t *b, const inf_huff_t *h) {
     return -1;
 }
 
+static bool decode_git_ofs_varint(const uint8_t *data, size_t end, size_t *pos_io, uint64_t *out) {
+    size_t pos = *pos_io;
+    if (pos >= end) {
+        return false;
+    }
+    uint8_t c = data[pos++];
+    uint64_t val = (uint64_t)(c & 0x7Fu);
+    while ((c & 0x80u) != 0) {
+        if (pos >= end || val > (UINT64_MAX >> 7) - 1ULL) {
+            return false;
+        }
+        c = data[pos++];
+        val = ((val + 1ULL) << 7) | (uint64_t)(c & 0x7Fu);
+    }
+    *pos_io = pos;
+    *out = val;
+    return true;
+}
+
+static bool decode_git_size_varint(const uint8_t *data, size_t end, size_t *pos_io, uint64_t *out) {
+    size_t pos = *pos_io;
+    uint64_t val = 0;
+    unsigned shift = 0;
+    for (;;) {
+        if (pos >= end) {
+            return false;
+        }
+        uint8_t c = data[pos++];
+        if (shift >= 64u) {
+            return false;
+        }
+        uint64_t chunk = (uint64_t)(c & 0x7Fu);
+        if (shift == 63u && chunk > 1ULL) {
+            return false;
+        }
+        val |= chunk << shift;
+        if ((c & 0x80u) == 0) {
+            *pos_io = pos;
+            *out = val;
+            return true;
+        }
+        shift += 7u;
+    }
+}
+
 static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data, size_t *out_len,
                          size_t max_out) {
+    constexpr size_t k_default_max_out = 32u * 1024u * 1024u;
+    const size_t limit = (max_out > 0) ? max_out : k_default_max_out;
+
     *out_data = nullptr;
     *out_len = 0;
     if (src_len < 6u) return false;
@@ -1143,7 +1198,7 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
     inf_bits_t b = {.in = src + hdr, .in_len = src_len - hdr, .in_pos = 0, .bitbuf = 0, .bitcnt = 0};
 
     size_t cap = 4096u;
-    if (max_out > 0 && cap > max_out) cap = max_out;
+    if (cap > limit) cap = limit;
     uint8_t *out = (uint8_t *)malloc(cap);
     if (out == nullptr) return false;
     size_t olen = 0;
@@ -1191,10 +1246,19 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
                 break;
             }
             size_t copy_n = len;
-            if (max_out > 0 && olen + copy_n > max_out) copy_n = max_out - olen;
+            if (copy_n > limit - olen) {
+                if (max_out > 0) {
+                    copy_n = limit - olen;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
             if (olen + copy_n > cap) {
                 size_t ncap = cap;
-                while (ncap < olen + copy_n) ncap *= 2u;
+                while (ncap < olen + copy_n) {
+                    ncap = (ncap > limit / 2u) ? limit : (ncap * 2u);
+                }
                 uint8_t *no = (uint8_t *)realloc(out, ncap);
                 if (no == nullptr) {
                     ok = false;
@@ -1316,8 +1380,16 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
                 break;
             }
             if (sym < 256) {
+                if (olen >= limit) {
+                    if (max_out > 0) {
+                        bfinal = 1;
+                        break;
+                    }
+                    ok = false;
+                    break;
+                }
                 if (olen >= cap) {
-                    size_t ncap = cap * 2u;
+                    size_t ncap = (cap > limit / 2u) ? limit : (cap * 2u);
                     uint8_t *no = (uint8_t *)realloc(out, ncap);
                     if (no == nullptr) {
                         ok = false;
@@ -1356,9 +1428,19 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
                     ok = false;
                     break;
                 }
+                if (mlen > limit - olen) {
+                    if (max_out > 0) {
+                        mlen = limit - olen;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
                 if (olen + mlen > cap) {
                     size_t ncap = cap;
-                    while (ncap < olen + mlen) ncap *= 2u;
+                    while (ncap < olen + mlen) {
+                        ncap = (ncap > limit / 2u) ? limit : (ncap * 2u);
+                    }
                     uint8_t *no = (uint8_t *)realloc(out, ncap);
                     if (no == nullptr) {
                         ok = false;
@@ -1426,24 +1508,16 @@ static bool apply_git_delta(const uint8_t *base, size_t base_len, const uint8_t 
                             size_t delta_len, uint8_t **out_buf, size_t *out_len) {
     size_t pos = 0;
     uint64_t expected_base = 0;
-    unsigned shift = 0;
-    while (pos < delta_len) {
-        uint8_t c = delta[pos++];
-        expected_base |= (uint64_t)(c & 0x7Fu) << shift;
-        shift += 7u;
-        if ((c & 0x80u) == 0) break;
+    if (!decode_git_size_varint(delta, delta_len, &pos, &expected_base)) {
+        return false;
     }
     if (expected_base != base_len) return false;
 
     uint64_t res_size = 0;
-    shift = 0;
-    while (pos < delta_len) {
-        uint8_t c = delta[pos++];
-        res_size |= (uint64_t)(c & 0x7Fu) << shift;
-        shift += 7u;
-        if ((c & 0x80u) == 0) break;
+    if (!decode_git_size_varint(delta, delta_len, &pos, &res_size)) {
+        return false;
     }
-    if (res_size > 64u * 1024u * 1024u) return false;
+    if (res_size > 32u * 1024u * 1024u) return false;
 
     uint8_t *res = (uint8_t *)malloc((size_t)res_size + 1u);
     if (res == nullptr) return false;
@@ -1454,28 +1528,55 @@ static bool apply_git_delta(const uint8_t *base, size_t base_len, const uint8_t 
         if ((cmd & 0x80u) != 0) {
             uint32_t cp_off = 0;
             uint32_t cp_sz = 0;
-            if ((cmd & 0x01u) != 0 && pos < delta_len) cp_off |= (uint32_t)delta[pos++];
-            if ((cmd & 0x02u) != 0 && pos < delta_len) cp_off |= (uint32_t)delta[pos++] << 8;
-            if ((cmd & 0x04u) != 0 && pos < delta_len) cp_off |= (uint32_t)delta[pos++] << 16;
-            if ((cmd & 0x08u) != 0 && pos < delta_len) cp_off |= (uint32_t)delta[pos++] << 24;
-            if ((cmd & 0x10u) != 0 && pos < delta_len) cp_sz |= (uint32_t)delta[pos++];
-            if ((cmd & 0x20u) != 0 && pos < delta_len) cp_sz |= (uint32_t)delta[pos++] << 8;
-            if ((cmd & 0x40u) != 0 && pos < delta_len) cp_sz |= (uint32_t)delta[pos++] << 16;
+            if ((cmd & 0x01u) != 0) {
+                if (pos >= delta_len) { free(res); return false; }
+                cp_off |= (uint32_t)delta[pos++];
+            }
+            if ((cmd & 0x02u) != 0) {
+                if (pos >= delta_len) { free(res); return false; }
+                cp_off |= (uint32_t)delta[pos++] << 8;
+            }
+            if ((cmd & 0x04u) != 0) {
+                if (pos >= delta_len) { free(res); return false; }
+                cp_off |= (uint32_t)delta[pos++] << 16;
+            }
+            if ((cmd & 0x08u) != 0) {
+                if (pos >= delta_len) { free(res); return false; }
+                cp_off |= (uint32_t)delta[pos++] << 24;
+            }
+            if ((cmd & 0x10u) != 0) {
+                if (pos >= delta_len) { free(res); return false; }
+                cp_sz |= (uint32_t)delta[pos++];
+            }
+            if ((cmd & 0x20u) != 0) {
+                if (pos >= delta_len) { free(res); return false; }
+                cp_sz |= (uint32_t)delta[pos++] << 8;
+            }
+            if ((cmd & 0x40u) != 0) {
+                if (pos >= delta_len) { free(res); return false; }
+                cp_sz |= (uint32_t)delta[pos++] << 16;
+            }
             if (cp_sz == 0) cp_sz = 0x10000u;
-            if ((uint64_t)cp_off + cp_sz > base_len || rpos + cp_sz > res_size) {
+            uint64_t cp_end = 0;
+            size_t r_end = 0;
+            if (ckd_add(&cp_end, (uint64_t)cp_off, (uint64_t)cp_sz) || cp_end > base_len ||
+                ckd_add(&r_end, rpos, (size_t)cp_sz) || r_end > res_size) {
                 free(res);
                 return false;
             }
             memcpy(res + rpos, base + cp_off, cp_sz);
-            rpos += cp_sz;
+            rpos = r_end;
         } else if (cmd > 0) {
-            if (pos + cmd > delta_len || rpos + cmd > res_size) {
+            size_t d_end = 0;
+            size_t r_end = 0;
+            if (ckd_add(&d_end, pos, (size_t)cmd) || d_end > delta_len ||
+                ckd_add(&r_end, rpos, (size_t)cmd) || r_end > res_size) {
                 free(res);
                 return false;
             }
             memcpy(res + rpos, delta + pos, cmd);
-            pos += cmd;
-            rpos += cmd;
+            pos = d_end;
+            rpos = r_end;
         } else {
             free(res);
             return false;
@@ -1510,15 +1611,9 @@ static bool read_pack_entry_at(int common_fd, const uint8_t *pack, size_t pack_l
     }
     if (obj_type == 6) {
         // OBJ_OFS_DELTA
-        if (pos >= pack_len) return false;
-        uint8_t c = pack[pos++];
-        uint64_t neg_ofs = (uint64_t)(c & 0x7Fu);
-        while ((c & 0x80u) != 0) {
-            if (pos >= pack_len) return false;
-            c = pack[pos++];
-            neg_ofs = ((neg_ofs + 1ULL) << 7) | (uint64_t)(c & 0x7Fu);
-        }
-        if (neg_ofs > off) return false;
+        uint64_t neg_ofs = 0;
+        if (!decode_git_ofs_varint(pack, pack_len, &pos, &neg_ofs)) return false;
+        if (neg_ofs == 0 || neg_ofs > off) return false;
         uint8_t *base = nullptr;
         size_t base_len = 0;
         int base_type = 0;
@@ -1597,13 +1692,17 @@ static bool read_packed_object(int common_fd, const uint8_t oid[20], uint8_t **o
             read_be32(idata + 4) == 2u) {
             uint32_t total = read_be32(idata + 8u + 255u * 4u);
             size_t oids_off = 8u + 1024u;
-            size_t crcs_off = oids_off + (size_t)total * 20u;
-            size_t offs_off = crcs_off + (size_t)total * 4u;
-            size_t large_off = offs_off + (size_t)total * 4u;
-            if (large_off <= isz) {
+            size_t oids_sz = 0, crcs_off = 0, crcs_sz = 0, offs_off = 0, offs_sz = 0, large_off = 0;
+            bool idx_bounds_ok = !ckd_mul(&oids_sz, (size_t)total, (size_t)20u) &&
+                                 !ckd_add(&crcs_off, oids_off, oids_sz) &&
+                                 !ckd_mul(&crcs_sz, (size_t)total, (size_t)4u) &&
+                                 !ckd_add(&offs_off, crcs_off, crcs_sz) &&
+                                 !ckd_mul(&offs_sz, (size_t)total, (size_t)4u) &&
+                                 !ckd_add(&large_off, offs_off, offs_sz) && large_off <= isz;
+            if (idx_bounds_ok) {
                 uint32_t lo = (oid[0] == 0) ? 0u : read_be32(idata + 8u + (size_t)(oid[0] - 1) * 4u);
                 uint32_t hi = read_be32(idata + 8u + (size_t)oid[0] * 4u);
-                if (hi <= total) {
+                if (lo <= hi && hi <= total) {
                     while (lo < hi) {
                         uint32_t mid = lo + ((hi - lo) >> 1);
                         int c = memcmp(idata + oids_off + (size_t)mid * 20u, oid, 20u);
@@ -1611,7 +1710,9 @@ static bool read_packed_object(int common_fd, const uint8_t oid[20], uint8_t **o
                             uint32_t o32 = read_be32(idata + offs_off + (size_t)mid * 4u);
                             if ((o32 & 0x80000000u) != 0) {
                                 uint32_t lidx = o32 & 0x7FFFFFFFu;
-                                if (large_off + (size_t)(lidx + 1u) * 8u <= isz) {
+                                size_t lbytes = 0, lend = 0;
+                                if (!ckd_mul(&lbytes, (size_t)lidx + 1u, (size_t)8u) &&
+                                    !ckd_add(&lend, large_off, lbytes) && lend <= isz) {
                                     pack_off = read_be64(idata + large_off + (size_t)lidx * 8u);
                                 }
                             } else {
@@ -1750,13 +1851,19 @@ typedef struct {
 
 static bool idx_stage_map_init(idx_stage_map_t *m, ag_arena_t *arena, size_t expected) {
     size_t cap = 64u;
-    size_t target = expected < 32u ? 64u : expected * 2u;
+    size_t target = expected < 32u ? 64u : expected;
+    if (expected >= 32u && ckd_mul(&target, expected, (size_t)2u)) {
+        return false;
+    }
     while (cap < target) {
         if (cap > (SIZE_MAX >> 1)) return false;
         cap <<= 1;
     }
-    idx_stage_slot_t *slots =
-        (idx_stage_slot_t *)ag_arena_alloc_aligned(arena, cap * sizeof(idx_stage_slot_t), 16);
+    size_t bytes = 0;
+    if (ckd_mul(&bytes, cap, sizeof(idx_stage_slot_t))) {
+        return false;
+    }
+    idx_stage_slot_t *slots = (idx_stage_slot_t *)ag_arena_alloc_aligned(arena, bytes, 16);
     if (slots == nullptr) return false;
     memset(slots, 0, cap * sizeof(idx_stage_slot_t));
     m->slots = slots;
@@ -1825,15 +1932,17 @@ static bool walk_head_tree_diff(int common_fd, const uint8_t tree_oid[20], const
     bool ok = true;
     while (pos < tlen) {
         uint32_t mode = 0;
+        size_t mode_digits = 0;
         while (pos < tlen && tbuf[pos] != ' ') {
             uint8_t d = tbuf[pos++];
-            if (d < '0' || d > '7') {
+            if (d < '0' || d > '7' || mode_digits >= 7u) {
                 ok = false;
                 break;
             }
             mode = (mode << 3) | (uint32_t)(d - '0');
+            mode_digits++;
         }
-        if (!ok || pos >= tlen || tbuf[pos] != ' ') {
+        if (!ok || mode_digits == 0 || pos >= tlen || tbuf[pos] != ' ') {
             ok = false;
             break;
         }
@@ -2085,7 +2194,9 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
 
     uint32_t version = read_be32(data + 4);
     uint32_t num_entries = read_be32(data + 8);
-    if (version < 2 || version > 4) {
+    size_t min_entry_sz = 40u + oid_len + 2u + 2u;
+    if (version < 2 || version > 4 ||
+        (size_t)num_entries > (data_end - 12u) / min_entry_sz) {
         if (mapped != nullptr) munmap(mapped, fsz);
         free(heap_buf);
         return false;
@@ -2140,22 +2251,9 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
         size_t entry_path_len = 0;
 
         if (version == 4) {
-            if (pos >= data_end) {
-                parse_ok = false;
-                break;
-            }
-            // Git bijective varint decoding (matches git/varint.c)
-            uint8_t c = data[pos++];
-            uint64_t strip_len = (uint64_t)(c & 0x7fu);
-            while ((c & 0x80u) != 0) {
-                if (pos >= data_end || strip_len > (UINT64_MAX >> 7) - 1) {
-                    parse_ok = false;
-                    break;
-                }
-                c = data[pos++];
-                strip_len = ((strip_len + 1u) << 7) | (uint64_t)(c & 0x7fu);
-            }
-            if (!parse_ok || strip_len > prev_len) {
+            uint64_t strip_len = 0;
+            if (!decode_git_ofs_varint(data, data_end, &pos, &strip_len) ||
+                strip_len > prev_len) {
                 parse_ok = false;
                 break;
             }
@@ -2166,14 +2264,15 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
             }
             size_t suffix_len = (size_t)(nul - (data + pos));
             size_t keep_len = prev_len - (size_t)strip_len;
-            if (keep_len + suffix_len >= sizeof(prev_path)) {
+            size_t new_len = 0;
+            if (ckd_add(&new_len, keep_len, suffix_len) || new_len >= sizeof(prev_path)) {
                 parse_ok = false;
                 break;
             }
             if (suffix_len > 0) {
                 memcpy(prev_path + keep_len, data + pos, suffix_len);
             }
-            prev_len = keep_len + suffix_len;
+            prev_len = new_len;
             prev_path[prev_len] = '\0';
             pos = (size_t)(nul - data) + 1;
 
@@ -2191,7 +2290,8 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
             size_t name_start = pos;
             if (name_len_field < 0x0fffu) {
                 entry_path_len = (size_t)name_len_field;
-                if (name_start + entry_path_len >= data_end) {
+                if (name_start + entry_path_len >= data_end ||
+                    data[name_start + entry_path_len] != '\0') {
                     parse_ok = false;
                     break;
                 }
@@ -2209,7 +2309,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
             // v2/v3 entries are padded with 1-8 NUL bytes to an 8-byte boundary.
             size_t raw_entry_len = (name_start - entry_start) + entry_path_len;
             size_t padded_len = (raw_entry_len + 8u) & ~(size_t)7u;
-            if (entry_start + padded_len > data_end) {
+            if (padded_len > data_end - entry_start) {
                 parse_ok = false;
                 break;
             }
@@ -2349,22 +2449,20 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
                         const char *ep = nullptr;
                         size_t eplen = 0;
                         if (version == 4) {
-                            if (p2 >= data_end) break;
-                            uint8_t c = data[p2++];
-                            uint64_t sl = (uint64_t)(c & 0x7fu);
-                            while ((c & 0x80u) != 0 && p2 < data_end) {
-                                c = data[p2++];
-                                sl = ((sl + 1u) << 7) | (uint64_t)(c & 0x7fu);
+                            uint64_t sl = 0;
+                            if (!decode_git_ofs_varint(data, data_end, &p2, &sl) ||
+                                sl > prev_len) {
+                                break;
                             }
-                            if (sl > prev_len) break;
                             const uint8_t *nul =
                                 (const uint8_t *)memchr(data + p2, '\0', data_end - p2);
                             if (nul == nullptr) break;
                             size_t sfx = (size_t)(nul - (data + p2));
                             size_t keep = prev_len - (size_t)sl;
-                            if (keep + sfx >= sizeof(prev_path)) break;
+                            size_t new_len = 0;
+                            if (ckd_add(&new_len, keep, sfx) || new_len >= sizeof(prev_path)) break;
                             if (sfx > 0) memcpy(prev_path + keep, data + p2, sfx);
-                            prev_len = keep + sfx;
+                            prev_len = new_len;
                             prev_path[prev_len] = '\0';
                             p2 = (size_t)(nul - data) + 1;
                             ep = ag_arena_strndup(scratch, prev_path, prev_len);
@@ -2374,6 +2472,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
                             size_t ns = p2;
                             if (nlf < 0x0fffu) {
                                 eplen = (size_t)nlf;
+                                if (ns + eplen >= data_end || data[ns + eplen] != '\0') break;
                             } else {
                                 const uint8_t *nul =
                                     (const uint8_t *)memchr(data + ns, '\0', data_end - ns);
@@ -2382,7 +2481,9 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
                             }
                             ep = (const char *)(data + ns);
                             size_t rl = (ns - es) + eplen;
-                            p2 = es + ((rl + 8u) & ~(size_t)7u);
+                            size_t pl = (rl + 8u) & ~(size_t)7u;
+                            if (pl > data_end - es) break;
+                            p2 = es + pl;
                         }
                         uint16_t estage = (eflags >> 12) & 0x3u;
                         if (estage == 0 && (eext & 0x2000u) == 0 && ep != nullptr) {

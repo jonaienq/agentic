@@ -709,6 +709,87 @@ static void test_parallel_large_file(void) {
     rmdir(tmpdir);
 }
 
+static void test_fuzz_regressions(void) {
+    // 1. Exact non-NUL-terminated heap buffers (regression for 1-byte OOB read in replace_posix)
+    {
+        csd_engine_t eng;
+        char err[256] = {};
+        csd_compile_opts_t opts = {.flags = CSD_FLAG_ICASE};
+        EXPECT(csd_engine_compile(&eng, "[a-z]+", 6, "X", 1, opts, err, sizeof(err)),
+               "reg_non_nul compile");
+        char *exact = (char *)malloc(4);
+        EXPECT(exact != nullptr, "reg_non_nul alloc");
+        if (exact != nullptr) {
+            memcpy(exact, "ab12", 4);
+            ag_buf_t out;
+            ag_buf_init(&out);
+            size_t cnt = 0;
+            EXPECT(csd_engine_replace(&eng, nullptr, exact, 4, &out, &cnt), "reg_non_nul replace");
+            EXPECT(cnt == 1 && out.len == 3 && memcmp(out.data, "X12", 3) == 0,
+                   "reg_non_nul output");
+            ag_buf_destroy(&out);
+            free(exact);
+        }
+        csd_engine_destroy(&eng);
+    }
+
+    // 2. csd_unified_diff unsigned overflow / infinite loop when context_lines == SIZE_MAX
+    {
+        const char old_b[] = "old\0nul\n";
+        const char new_b[] = "new\0nul";
+        ag_buf_t diff;
+        ag_buf_init(&diff);
+        EXPECT(csd_unified_diff("fuzz.txt", old_b, sizeof(old_b) - 1, new_b, sizeof(new_b) - 1,
+                                SIZE_MAX, false, &diff),
+               "reg_diff_size_max_ctx");
+        EXPECT(diff.len > 0, "reg_diff_size_max_ctx non-empty");
+        diff.len = 0;
+        EXPECT(csd_unified_diff("fuzz.txt", old_b, sizeof(old_b) - 1, new_b, sizeof(new_b) - 1,
+                                SIZE_MAX / 2, true, &diff),
+               "reg_diff_half_size_max_ctx");
+        EXPECT(diff.len > 0, "reg_diff_half_size_max_ctx non-empty");
+        ag_buf_destroy(&diff);
+    }
+
+    // 3. UTF-8 multi-byte optional quantifier prefilter soundness (e.g. `\xd9\x9a?` and `é?`)
+    {
+        csd_engine_t eng;
+        char err[256] = {};
+        const char pat1[] = "\xd9\x9a?";
+        EXPECT(csd_engine_compile(&eng, pat1, sizeof(pat1) - 1, "X", 1, (csd_compile_opts_t){},
+                                  err, sizeof(err)),
+               "reg_utf8_quant compile");
+        EXPECT(eng.prefilter == nullptr, "reg_utf8_quant must not extract bogus lead-byte prefilter");
+        ag_buf_t out;
+        ag_buf_init(&out);
+        size_t cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, "ab", 2, &out, &cnt), "reg_utf8_quant replace");
+        EXPECT(cnt == 3 && out.len == 5 && memcmp(out.data, "XaXbX", 5) == 0,
+               "reg_utf8_quant matches empty positions");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+    }
+
+    // 4. \K and \Q prefilter bailout soundness (PCRE2)
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+    {
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "abc\\K", 5, "X", 1, (csd_compile_opts_t){}, err,
+                                  sizeof(err)),
+               "reg_bs_K compile");
+        EXPECT(eng.prefilter == nullptr, "reg_bs_K bails prefilter");
+        ag_buf_t out;
+        ag_buf_init(&out);
+        size_t cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, "abcdef", 6, &out, &cnt), "reg_bs_K replace");
+        EXPECT(cnt == 1 && out.len == 7 && memcmp(out.data, "abcXdef", 7) == 0, "reg_bs_K output");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+    }
+#endif
+}
+
 int main(void) {
     test_simd_literal_and_autodetect();
     test_regex_captures_and_escapes();
@@ -720,6 +801,7 @@ int main(void) {
     test_regex_prefilter_analysis_and_correctness();
     test_streaming_chunk_boundaries();
     test_parallel_large_file();
+    test_fuzz_regressions();
 
     printf("csd_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

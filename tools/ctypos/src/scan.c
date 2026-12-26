@@ -1650,7 +1650,13 @@ static void worker_process_dir(ct_worker_t *w, const ct_task_t *task) {
     // naturally spread across distinct dirfd vnodes without APFS dirfd lock contention!
     if (w->pool->nthreads > 1 && reg_count > 32 &&
         atomic_load_explicit(&w->pool->queued_count, memory_order_relaxed) == 0) {
-        ct_file_batch_t *batch = (ct_file_batch_t *)calloc(1, sizeof(ct_file_batch_t));
+        void *batch_raw = nullptr;
+        ct_file_batch_t *batch = nullptr;
+        if (posix_memalign(&batch_raw, AG_CACHE_LINE, sizeof(ct_file_batch_t)) == 0 &&
+            batch_raw != nullptr) {
+            memset(batch_raw, 0, sizeof(ct_file_batch_t));
+            batch = (ct_file_batch_t *)batch_raw;
+        }
         if (batch != nullptr) {
             char *dp_copy = (char *)malloc(dir_path_len + 1);
             char *names_copy = (char *)malloc(w->dir_names.len + 1);

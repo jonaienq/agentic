@@ -7,6 +7,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// Safety bounds for VM loops and in-memory pattern/hold/output buffers
+constexpr uint64_t CSED_MAX_LOOP_ITERS = 100000ULL;
+constexpr size_t CSED_MAX_LOOP_BYTES = 64u * 1024u * 1024u;
+constexpr size_t CSED_MAX_SPACE_BYTES = 64u * 1024u * 1024u;
+
 // ============================================================================
 // Buffered Output Writer
 // ============================================================================
@@ -48,7 +53,9 @@ bool csed_writer_write(csed_writer_t *w, const char *data, size_t len) {
         return true;
     }
     if (w->mem_out != nullptr) {
-        if (!ag_buf_append(w->mem_out, data, len)) {
+        size_t need = 0;
+        if (ckd_add(&need, w->mem_out->len, len) || need > CSED_MAX_SPACE_BYTES ||
+            !ag_buf_append(w->mem_out, data, len)) {
             w->write_err = true;
             return false;
         }
@@ -87,7 +94,7 @@ bool csed_writer_write(csed_writer_t *w, const char *data, size_t len) {
 
 bool csed_writer_write_ch(csed_writer_t *w, char c) {
     if (w->mem_out != nullptr) {
-        if (!ag_buf_append_ch(w->mem_out, c)) {
+        if (w->mem_out->len >= CSED_MAX_SPACE_BYTES || !ag_buf_append_ch(w->mem_out, c)) {
             w->write_err = true;
             return false;
         }
@@ -863,6 +870,10 @@ static bool exec_subst(csed_vm_t *vm, const csed_subst_t *sub) {
                 vm_err(vm, "out of memory");
                 return false;
             }
+            if (vm->scratch.len > CSED_MAX_SPACE_BYTES) {
+                vm_err(vm, "pattern space limit exceeded");
+                return false;
+            }
             emitted = me;
             replaced = true;
             if (!sub->flag_global) {
@@ -922,6 +933,8 @@ static bool exec_subst(csed_vm_t *vm, const csed_subst_t *sub) {
 static bool exec_list(csed_vm_t *vm) {
     constexpr size_t WRAP_COL = 70;
     size_t col = 0;
+    char lbuf[4096];
+    size_t llen = 0;
 
     for (size_t i = 0; i < vm->pat.len; ++i) {
         unsigned char c = (unsigned char)vm->pat.data[i];
@@ -948,18 +961,30 @@ static bool exec_list(csed_vm_t *vm) {
             }
             break;
         }
-        if (col + elen >= WRAP_COL) {
-            if (!csed_writer_write(vm->writer, "\\\n", 2)) {
+        if (llen + 8 > sizeof(lbuf)) {
+            if (!csed_writer_write(vm->writer, lbuf, llen)) {
                 return false;
             }
+            llen = 0;
+        }
+        if (col + elen >= WRAP_COL) {
+            lbuf[llen++] = '\\';
+            lbuf[llen++] = '\n';
             col = 0;
         }
-        if (!csed_writer_write(vm->writer, esc, elen)) {
-            return false;
-        }
+        memcpy(lbuf + llen, esc, elen);
+        llen += elen;
         col += elen;
     }
-    if (!csed_writer_write(vm->writer, "$\n", 2)) {
+    if (llen + 2 > sizeof(lbuf)) {
+        if (!csed_writer_write(vm->writer, lbuf, llen)) {
+            return false;
+        }
+        llen = 0;
+    }
+    lbuf[llen++] = '$';
+    lbuf[llen++] = '\n';
+    if (!csed_writer_write(vm->writer, lbuf, llen)) {
         return false;
     }
     if (vm->opts->unbuffered) {
@@ -1031,6 +1056,8 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
     while (reader_read_line(reader, &vm.pat, &vm.has_delim, &vm.is_last, need_lookahead)) {
         vm.line_num++;
         vm.subst_made = false;
+        uint64_t loop_iters = 0;
+        size_t loop_bytes = 0;
 
     restart_cycle:;
         bool auto_print = !prog->quiet;
@@ -1096,6 +1123,12 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 }
                 vm.pat.len = rem;
                 vm.pat.data[rem] = '\0';
+                if (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                    ckd_add(&loop_bytes, loop_bytes, rem + 1u) ||
+                    loop_bytes > CSED_MAX_LOOP_BYTES) {
+                    vm_err(&vm, "branch loop limit exceeded");
+                    goto cleanup;
+                }
                 goto restart_cycle;
             }
 
@@ -1183,6 +1216,8 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 }
                 vm.line_num++;
                 vm.subst_made = false;
+                loop_iters = 0;
+                loop_bytes = 0;
                 break;
 
             case CSED_CMD_NEXT_APPEND: {
@@ -1194,6 +1229,12 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                     quit_now = true;
                     goto end_cycle;
                 }
+                size_t need = 0;
+                if (ckd_add(&need, vm.pat.len, vm.scratch.len) ||
+                    ckd_add(&need, need, (size_t)1) || need > CSED_MAX_SPACE_BYTES) {
+                    vm_err(&vm, "pattern space limit exceeded");
+                    goto cleanup;
+                }
                 if (!ag_buf_append_ch(&vm.pat, '\n') ||
                     (vm.scratch.len > 0 &&
                      !ag_buf_append(&vm.pat, vm.scratch.data, vm.scratch.len))) {
@@ -1204,6 +1245,8 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 vm.is_last = next_is_last;
                 vm.line_num++;
                 vm.subst_made = false;
+                loop_iters = 0;
+                loop_bytes = 0;
                 break;
             }
 
@@ -1216,13 +1259,20 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 }
                 break;
 
-            case CSED_CMD_HOLD_APPEND:
+            case CSED_CMD_HOLD_APPEND: {
+                size_t need = 0;
+                if (ckd_add(&need, vm.hold.len, vm.pat.len) ||
+                    ckd_add(&need, need, (size_t)1) || need > CSED_MAX_SPACE_BYTES) {
+                    vm_err(&vm, "hold space limit exceeded");
+                    goto cleanup;
+                }
                 if (!ag_buf_append_ch(&vm.hold, '\n') ||
                     (vm.pat.len > 0 && !ag_buf_append(&vm.hold, vm.pat.data, vm.pat.len))) {
                     vm_err(&vm, "out of memory");
                     goto cleanup;
                 }
                 break;
+            }
 
             case CSED_CMD_GET_COPY:
                 vm.pat.len = 0;
@@ -1233,13 +1283,20 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 }
                 break;
 
-            case CSED_CMD_GET_APPEND:
+            case CSED_CMD_GET_APPEND: {
+                size_t need = 0;
+                if (ckd_add(&need, vm.pat.len, vm.hold.len) ||
+                    ckd_add(&need, need, (size_t)1) || need > CSED_MAX_SPACE_BYTES) {
+                    vm_err(&vm, "pattern space limit exceeded");
+                    goto cleanup;
+                }
                 if (!ag_buf_append_ch(&vm.pat, '\n') ||
                     (vm.hold.len > 0 && !ag_buf_append(&vm.pat, vm.hold.data, vm.hold.len))) {
                     vm_err(&vm, "out of memory");
                     goto cleanup;
                 }
                 break;
+            }
 
             case CSED_CMD_EXCHANGE: {
                 ag_buf_t tmp = vm.pat;
@@ -1295,6 +1352,13 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                     goto end_cycle;
                 }
                 next_pc = cmd->jump_target;
+                if (next_pc <= pc &&
+                    (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                     ckd_add(&loop_bytes, loop_bytes, vm.pat.len + 1u) ||
+                     loop_bytes > CSED_MAX_LOOP_BYTES)) {
+                    vm_err(&vm, "branch loop limit exceeded");
+                    goto cleanup;
+                }
                 break;
 
             case CSED_CMD_TEST:
@@ -1304,6 +1368,13 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                         goto end_cycle;
                     }
                     next_pc = cmd->jump_target;
+                    if (next_pc <= pc &&
+                        (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                         ckd_add(&loop_bytes, loop_bytes, vm.pat.len + 1u) ||
+                         loop_bytes > CSED_MAX_LOOP_BYTES)) {
+                        vm_err(&vm, "branch loop limit exceeded");
+                        goto cleanup;
+                    }
                 }
                 break;
 
@@ -1313,6 +1384,13 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                         goto end_cycle;
                     }
                     next_pc = cmd->jump_target;
+                    if (next_pc <= pc &&
+                        (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                         ckd_add(&loop_bytes, loop_bytes, vm.pat.len + 1u) ||
+                         loop_bytes > CSED_MAX_LOOP_BYTES)) {
+                        vm_err(&vm, "branch loop limit exceeded");
+                        goto cleanup;
+                    }
                 } else {
                     vm.subst_made = false;
                 }

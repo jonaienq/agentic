@@ -536,6 +536,9 @@ static bool j_parse_i64(jparse_t *p, int64_t *out) {
     if (p->data[p->pos] == '-') {
         neg = true;
         p->pos++;
+        if (p->pos >= p->len || p->data[p->pos] < '0' || p->data[p->pos] > '9') {
+            return j_fail(p, "expected digit after '-'");
+        }
     }
     uint64_t mag = 0;
     if (!j_parse_u64(p, &mag)) {

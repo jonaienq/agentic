@@ -26,9 +26,12 @@ static bool ensure_buf(char **buf, size_t *cap, size_t need) {
     if (CFD_LIKELY(need <= *cap)) {
         return true;
     }
-    size_t ncap = *cap ? *cap * 2 : 4096;
+    size_t ncap = *cap ? *cap : 4096;
     while (ncap < need) {
-        ncap *= 2;
+        if (ckd_mul(&ncap, ncap, (size_t)2u)) {
+            ncap = need;
+            break;
+        }
     }
     char *nb = (char *)realloc(*buf, ncap);
     if (CFD_UNLIKELY(nb == nullptr)) {
@@ -566,10 +569,11 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
             continue;
         }
 
-        struct stat idx_st;
-        if (fstat(idx_fd, &idx_st) != 0 || idx_st.st_size < 12) {
+        struct stat idx_st = {0};
+        if (fstat(idx_fd, &idx_st) != 0 || !S_ISREG(idx_st.st_mode) || idx_st.st_size < 12) {
+            bool is_empty_reg = (S_ISREG(idx_st.st_mode) && idx_st.st_size == 0);
             close(idx_fd);
-            if (idx_st.st_size == 0) {
+            if (is_empty_reg) {
                 continue;
             }
             fprintf(stderr, "cfd: invalid git index '%s'\n", index_path);
@@ -669,7 +673,11 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
                     entry_path = (const char *)(data + pos);
                     entry_len = (size_t)((const unsigned char *)nul - (data + pos));
                 }
-                size_t total = ((pos - entry_start) + entry_len + 8) & ~(size_t)7;
+                size_t raw_len = (pos - entry_start) + entry_len;
+                size_t total = (raw_len + 8u) & ~(size_t)7u;
+                if (total < raw_len || total > idx_size - entry_start) {
+                    break;
+                }
                 pos = entry_start + total;
             } else {
                 uint64_t strip_len = 0;
@@ -685,11 +693,17 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
                 }
                 size_t suf_len = (size_t)((const unsigned char *)nul - (data + pos));
                 size_t keep_len = v4_len - (size_t)strip_len;
-                size_t new_len = keep_len + suf_len;
+                size_t new_len = 0;
+                if (ckd_add(&new_len, keep_len, suf_len) || new_len >= SIZE_MAX - 1u) {
+                    break;
+                }
                 if (new_len + 1 > v4_cap) {
-                    size_t ncap = v4_cap * 2;
+                    size_t ncap = v4_cap;
                     while (ncap < new_len + 1) {
-                        ncap *= 2;
+                        if (ckd_mul(&ncap, ncap, (size_t)2u)) {
+                            ncap = new_len + 1;
+                            break;
+                        }
                     }
                     char *nbuf = (char *)malloc(ncap);
                     if (nbuf == nullptr) {
@@ -713,6 +727,10 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
                 entry_path = v4_buf;
                 entry_len = v4_len;
                 pos += suf_len + 1;
+            }
+
+            if (entry_len == 0) {
+                continue;
             }
 
             // Deduplicate merge-conflict entries (stages 1/2/3 repeat the same path consecutively)

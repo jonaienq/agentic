@@ -225,6 +225,7 @@ typedef struct {
     bool exiting;
     bool had_error;
     int exit_code;
+    uint64_t steps_left;
 } cawk_vm_t;
 
 // ============================================================================
@@ -235,6 +236,9 @@ static CAWK_COLD void vm_error(cawk_vm_t *vm, const char *fmt, ...) {
     if (!vm->had_error) {
         vm->had_error = true;
         vm->exit_code = 2;
+    }
+    if (vm->cfg != nullptr && vm->cfg->quiet_errors) {
+        return;
     }
     fputs("cawk: ", stderr);
     va_list ap;
@@ -399,6 +403,32 @@ static void vm_before_builtin_store(cawk_vm_t *vm, uint16_t slot, uint32_t sp) {
             vm_rebuild_dollar0(vm, sp);
         }
     }
+}
+
+CAWK_INLINE int64_t vm_double_to_i64(double d) {
+    if (!isfinite(d)) {
+        return 0;
+    }
+    if (d >= 9223372036854774784.0) {
+        return INT64_MAX;
+    }
+    if (d <= -9223372036854775808.0) {
+        return INT64_MIN;
+    }
+    return (int64_t)d;
+}
+
+CAWK_INLINE uint64_t vm_double_to_u64(double d) {
+    if (!isfinite(d)) {
+        return 0;
+    }
+    if (d < 0.0) {
+        return (uint64_t)vm_double_to_i64(d);
+    }
+    if (d >= 18446744073709549568.0) {
+        return UINT64_MAX;
+    }
+    return (uint64_t)d;
 }
 
 static bool vm_check_field_idx(cawk_vm_t *vm, double d, int64_t *out_idx) {
@@ -587,11 +617,24 @@ static bool vm_fields_grow(cawk_vm_t *vm, uint32_t need) {
     if (need <= vm->fields_cap) {
         return true;
     }
-    uint32_t ncap = vm->fields_cap == 0 ? 64 : vm->fields_cap * 2;
-    while (ncap < need) {
-        ncap *= 2;
+    if (need > 10000000u) {
+        vm_error(vm, "too many fields (%u)", need);
+        return false;
     }
-    cawk_field_t *nf = (cawk_field_t *)realloc(vm->fields, (size_t)ncap * sizeof(cawk_field_t));
+    uint32_t ncap = vm->fields_cap == 0 ? 64u : vm->fields_cap;
+    while (ncap < need) {
+        if (ncap > UINT32_MAX / 2u) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2u;
+    }
+    size_t bytes = 0;
+    if (ckd_mul(&bytes, (size_t)ncap, sizeof(cawk_field_t))) {
+        vm_error(vm, "out of memory growing fields");
+        return false;
+    }
+    cawk_field_t *nf = (cawk_field_t *)realloc(vm->fields, bytes);
     if (nf == nullptr) {
         vm_error(vm, "out of memory growing fields");
         return false;
@@ -1042,8 +1085,8 @@ static void vm_store_field_val(cawk_vm_t *vm, int64_t idx, const cawk_val_t *val
 }
 
 static void vm_set_nf(cawk_vm_t *vm, int64_t new_nf, uint32_t sp) {
-    if (new_nf < 0) {
-        vm_error(vm, "NF set to negative value %lld", (long long)new_nf);
+    if (new_nf < 0 || new_nf > 10000000LL) {
+        vm_error(vm, "NF out of range %lld", (long long)new_nf);
         return;
     }
     vm_materialize_stack(vm, sp);
@@ -1630,11 +1673,15 @@ static void vm_format_printf(cawk_vm_t *vm, const char *fmt, size_t fmt_len,
             ++i;
             has_width = true;
             double wd = (arg_i < argc) ? cawk_val_to_num(&args[arg_i++]) : 0.0;
-            width = (int)wd;
-            if (width < 0) {
+            int64_t wi = vm_double_to_i64(wd);
+            if (wi < 0) {
                 flag_left = true;
-                width = -width;
+                wi = (wi < -1000000) ? 1000000 : -wi;
             }
+            if (wi > 1000000) {
+                wi = 1000000;
+            }
+            width = (int)wi;
         } else {
             while (i < fmt_len && fmt[i] >= '0' && fmt[i] <= '9') {
                 has_width = true;
@@ -1658,10 +1705,15 @@ static void vm_format_printf(cawk_vm_t *vm, const char *fmt, size_t fmt_len,
             if (i < fmt_len && fmt[i] == '*') {
                 ++i;
                 double pd = (arg_i < argc) ? cawk_val_to_num(&args[arg_i++]) : 0.0;
-                prec = (int)pd;
-                if (prec < 0) {
+                int64_t pi = vm_double_to_i64(pd);
+                if (pi < 0) {
                     has_prec = false;
                     prec = 0;
+                } else {
+                    if (pi > 1000000) {
+                        pi = 1000000;
+                    }
+                    prec = (int)pi;
                 }
             } else {
                 while (i < fmt_len && fmt[i] >= '0' && fmt[i] <= '9') {
@@ -1721,7 +1773,7 @@ static void vm_format_printf(cawk_vm_t *vm, const char *fmt, size_t fmt_len,
                     emit_char = false; // POSIX/onetrueawk: %c on "" emits 0 bytes (t.printf2)
                 }
             } else {
-                ch = (char)(unsigned char)(int64_t)cawk_val_to_num(&val);
+                ch = (char)(unsigned char)vm_double_to_i64(cawk_val_to_num(&val));
             }
             size_t clen = emit_char ? 1u : 0u;
             size_t pad = (has_width && (size_t)width > clen) ? ((size_t)width - clen) : 0;
@@ -1776,7 +1828,7 @@ static void vm_format_printf(cawk_vm_t *vm, const char *fmt, size_t fmt_len,
             cspec[cp++] = 'l';
             cspec[cp++] = 'd';
             cspec[cp] = '\0';
-            long long lv = (long long)d;
+            long long lv = (long long)vm_double_to_i64(d);
             written = snprintf(stack_num, sizeof(stack_num), cspec, lv);
             if (written > 0 && (size_t)written < sizeof(stack_num)) {
                 (void)cawk_buf_append(out, stack_num, (size_t)written);
@@ -1793,8 +1845,7 @@ static void vm_format_printf(cawk_vm_t *vm, const char *fmt, size_t fmt_len,
             cspec[cp++] = 'l';
             cspec[cp++] = spec;
             cspec[cp] = '\0';
-            unsigned long long uv =
-                (d < 0.0) ? (unsigned long long)(long long)d : (unsigned long long)d;
+            unsigned long long uv = (unsigned long long)vm_double_to_u64(d);
             written = snprintf(stack_num, sizeof(stack_num), cspec, uv);
             if (written > 0 && (size_t)written < sizeof(stack_num)) {
                 (void)cawk_buf_append(out, stack_num, (size_t)written);
@@ -2098,10 +2149,17 @@ static bool vm_open_next_main_input(cawk_vm_t *vm) {
         vm->cur_in = nullptr;
     }
 
-    int64_t argc = (int64_t)cawk_val_to_num(&vm->globals[CAWK_SLOT_ARGC]);
+    int64_t argc = vm_double_to_i64(cawk_val_to_num(&vm->globals[CAWK_SLOT_ARGC]));
+    if (argc > 1000000) {
+        argc = 1000000;
+    }
     const char *convfmt = vm->convfmt_buf.data != nullptr ? vm->convfmt_buf.data : "%.6g";
 
     while (vm->next_argv_idx < argc) {
+        if (CAWK_UNLIKELY(vm->steps_left > 0 && --vm->steps_left == 0)) {
+            vm_error(vm, "execution step limit exceeded");
+            return false;
+        }
         int64_t idx = vm->next_argv_idx++;
         char kbuf[32];
         int klen = snprintf(kbuf, sizeof(kbuf), "%lld", (long long)idx);
@@ -2490,7 +2548,7 @@ L_OP_STORE_GLOBAL: {
     uint16_t slot = ins.a;
     cawk_val_t val = stack[sp - 1];
     if (CAWK_UNLIKELY(slot == CAWK_SLOT_NF)) {
-        int64_t new_nf = (int64_t)cawk_val_to_num(&val);
+        int64_t new_nf = vm_double_to_i64(cawk_val_to_num(&val));
         vm_set_nf(vm, new_nf, sp);
         if (vm->had_error) {
             vm->sp = sp;
@@ -3020,7 +3078,7 @@ L_OP_INCDEC_GLOBAL: {
     double old_v = cawk_val_to_num(dst);
     double new_v = (ins.flags & CAWK_F_INC) ? (old_v + 1.0) : (old_v - 1.0);
     if (CAWK_UNLIKELY(slot == CAWK_SLOT_NF)) {
-        vm_set_nf(vm, (int64_t)new_v, sp);
+        vm_set_nf(vm, vm_double_to_i64(new_v), sp);
         if (vm->had_error) {
             vm->sp = sp;
             return VM_RUN_ERROR;
@@ -3128,7 +3186,7 @@ L_OP_COMPOUND_GLOBAL: {
         return VM_RUN_ERROR;
     }
     if (CAWK_UNLIKELY(slot == CAWK_SLOT_NF)) {
-        vm_set_nf(vm, (int64_t)res, sp);
+        vm_set_nf(vm, vm_double_to_i64(res), sp);
         if (vm->had_error) {
             vm->sp = sp;
             return VM_RUN_ERROR;
@@ -3338,6 +3396,11 @@ L_OP_ARR_ADD_FIELD: {
 // ============================================================================
 
 L_OP_JMP:
+    if (CAWK_UNLIKELY(vm->steps_left > 0 && --vm->steps_left == 0)) {
+        vm->sp = sp;
+        vm_error(vm, "execution step limit exceeded");
+        return VM_RUN_ERROR;
+    }
     ip = ins.b;
     DISPATCH();
 
@@ -3346,6 +3409,11 @@ L_OP_JMP_IF_FALSE: {
     bool t = cawk_val_truthy(&v);
     cawk_val_release(&v);
     if (!t) {
+        if (CAWK_UNLIKELY(vm->steps_left > 0 && --vm->steps_left == 0)) {
+            vm->sp = sp;
+            vm_error(vm, "execution step limit exceeded");
+            return VM_RUN_ERROR;
+        }
         ip = ins.b;
     }
     DISPATCH();
@@ -3356,6 +3424,11 @@ L_OP_JMP_IF_TRUE: {
     bool t = cawk_val_truthy(&v);
     cawk_val_release(&v);
     if (t) {
+        if (CAWK_UNLIKELY(vm->steps_left > 0 && --vm->steps_left == 0)) {
+            vm->sp = sp;
+            vm_error(vm, "execution step limit exceeded");
+            return VM_RUN_ERROR;
+        }
         ip = ins.b;
     }
     DISPATCH();
@@ -3437,6 +3510,11 @@ L_OP_FOR_IN_INIT: {
 }
 
 L_OP_FOR_IN_NEXT: {
+    if (CAWK_UNLIKELY(vm->steps_left > 0 && --vm->steps_left == 0)) {
+        vm->sp = sp;
+        vm_error(vm, "execution step limit exceeded");
+        return VM_RUN_ERROR;
+    }
     cawk_iter_t *it = &vm->iters[vm->iter_sp - 1];
     cawk_str_t *ks = nullptr;
     if (it->arr->len > 0) {
@@ -3469,7 +3547,7 @@ L_OP_FOR_IN_NEXT: {
     } else {
         uint16_t slot = ins.a;
         if (CAWK_UNLIKELY(slot == CAWK_SLOT_NF)) {
-            int64_t new_nf = (int64_t)cawk_val_to_num(&kv);
+            int64_t new_nf = vm_double_to_i64(cawk_val_to_num(&kv));
             cawk_val_release(&kv);
             vm_set_nf(vm, new_nf, sp);
         } else {
@@ -3513,7 +3591,7 @@ L_OP_NEXTFILE:
 L_OP_EXIT: {
     if (ins.flags & CAWK_F_HAS_VAL) {
         cawk_val_t v = stack[--sp];
-        vm->exit_code = (int)(int64_t)cawk_val_to_num(&v);
+        vm->exit_code = (int)vm_double_to_i64(cawk_val_to_num(&v));
         cawk_val_release(&v);
     }
     vm->sp = sp;
@@ -3524,6 +3602,11 @@ L_OP_EXIT: {
 }
 
 L_OP_CALL_USER: {
+    if (CAWK_UNLIKELY(vm->steps_left > 0 && --vm->steps_left == 0)) {
+        vm->sp = sp;
+        vm_error(vm, "execution step limit exceeded");
+        return VM_RUN_ERROR;
+    }
     uint16_t fn_id = ins.a;
     const cawk_func_bc_t *fn = &prog->funcs[fn_id];
     const cawk_call_site_t *cs = &prog->call_sites[ins.b];
@@ -3736,8 +3819,12 @@ L_OP_GETLINE: {
     cawk_val_t arr_key = cawk_val_uninit();
     if (tgt_kind == CAWK_TGT_FIELD) {
         cawk_val_t iv = stack[--sp];
-        fld_idx = (int64_t)cawk_val_to_num(&iv);
+        double df = cawk_val_to_num(&iv);
         cawk_val_release(&iv);
+        if (CAWK_UNLIKELY(!vm_check_field_idx(vm, df, &fld_idx))) {
+            vm->sp = sp;
+            return VM_RUN_ERROR;
+        }
     } else if (tgt_kind == CAWK_TGT_ARR_GLOBAL || tgt_kind == CAWK_TGT_ARR_LOCAL) {
         arr_key = vm_move_to_owned(stack[--sp]);
     }
@@ -3776,7 +3863,7 @@ L_OP_GETLINE: {
             if (tgt_kind == CAWK_TGT_GLOBAL) {
                 uint16_t slot = ins.a;
                 if (slot == CAWK_SLOT_NF) {
-                    int64_t new_nf = (int64_t)cawk_val_to_num(&rv);
+                    int64_t new_nf = vm_double_to_i64(cawk_val_to_num(&rv));
                     cawk_val_release(&rv);
                     vm_set_nf(vm, new_nf, sp);
                 } else {
@@ -3902,8 +3989,12 @@ L_OP_SUB_GSUB: {
     cawk_val_t arr_key = cawk_val_uninit();
     if (tgt_kind == CAWK_TGT_FIELD) {
         cawk_val_t iv = stack[--sp];
-        fld_idx = (int64_t)cawk_val_to_num(&iv);
+        double df = cawk_val_to_num(&iv);
         cawk_val_release(&iv);
+        if (CAWK_UNLIKELY(!vm_check_field_idx(vm, df, &fld_idx))) {
+            vm->sp = sp;
+            return VM_RUN_ERROR;
+        }
     } else if (tgt_kind == CAWK_TGT_ARR_GLOBAL || tgt_kind == CAWK_TGT_ARR_LOCAL) {
         arr_key = vm_move_to_owned(stack[--sp]);
     }
@@ -3983,7 +4074,7 @@ L_OP_SUB_GSUB: {
             } else if (tgt_kind == CAWK_TGT_GLOBAL) {
                 cawk_val_t nv = cawk_val_str_owned(res);
                 if (ins.a == CAWK_SLOT_NF) {
-                    int64_t new_nf = (int64_t)cawk_val_to_num(&nv);
+                    int64_t new_nf = vm_double_to_i64(cawk_val_to_num(&nv));
                     cawk_val_release(&nv);
                     vm_set_nf(vm, new_nf, sp);
                 } else {
@@ -4032,11 +4123,11 @@ L_OP_BUILTIN: {
         int64_t req_len = INT64_MAX;
         if (argc == 3) {
             cawk_val_t lv = stack[--sp];
-            req_len = (int64_t)cawk_val_to_num(&lv);
+            req_len = vm_double_to_i64(cawk_val_to_num(&lv));
             cawk_val_release(&lv);
         }
         cawk_val_t sv = stack[--sp];
-        int64_t start = (int64_t)cawk_val_to_num(&sv);
+        int64_t start = vm_double_to_i64(cawk_val_to_num(&sv));
         cawk_val_release(&sv);
         cawk_val_t str_v = stack[--sp];
         size_t slen = 0;
@@ -4225,7 +4316,7 @@ L_OP_BUILTIN: {
         } else {
             cawk_val_t v = stack[--sp];
             double d = cawk_val_to_num(&v);
-            next_seed = (d < 0.0) ? (uint64_t)(int64_t)d : (uint64_t)d;
+            next_seed = vm_double_to_u64(d);
             cawk_val_release(&v);
         }
         vm_rng_seed(vm, next_seed);
@@ -6813,7 +6904,7 @@ static bool vm_try_run_fused_fast(cawk_vm_t *vm) {
                 } else if (kind == CAWK_FAST_SUM_NF) {
                     ok = fast_run_file_st_sum_nf(vm, in, prog->fast_slot, prog->fast_neg, &recs);
                 } else if (kind == CAWK_FAST_PRED_AGG) {
-                    uint64_t start_nr = (uint64_t)cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]);
+                    uint64_t start_nr = vm_double_to_u64(cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]));
                     ok = fast_run_file_st_pred_agg(vm, in, prog, start_nr, &recs);
                 }
                 if (!ok) {
@@ -6987,6 +7078,7 @@ static bool vm_init(cawk_vm_t *vm, const cawk_prog_t *prog, const cawk_config_t 
     vm->prog = prog;
     vm->cfg = cfg;
     vm->next_argv_idx = 1;
+    vm->steps_left = cfg->step_limit;
 
     vm->globals = (cawk_val_t *)calloc(prog->global_count, sizeof(cawk_val_t));
     vm->global_arrays = (cawk_array_t *)calloc(prog->global_count, sizeof(cawk_array_t));
@@ -7157,11 +7249,12 @@ int cawk_vm_run(const cawk_prog_t *prog, const cawk_config_t *cfg) {
         return 2;
     }
 
-    cawk_vm_t *vm = (cawk_vm_t *)malloc(sizeof(cawk_vm_t));
-    if (vm == nullptr) {
+    void *vm_raw = nullptr;
+    if (posix_memalign(&vm_raw, CAWK_CACHE_LINE, sizeof(cawk_vm_t)) != 0 || vm_raw == nullptr) {
         fprintf(stderr, "cawk: out of memory\n");
         return 2;
     }
+    cawk_vm_t *vm = (cawk_vm_t *)vm_raw;
 
     if (!vm_init(vm, prog, cfg)) {
         int rc = vm->exit_code != 0 ? vm->exit_code : 2;
@@ -7193,6 +7286,10 @@ int cawk_vm_run(const cawk_prog_t *prog, const cawk_config_t *cfg) {
             const char *rptr = nullptr;
             size_t rlen = 0;
             while (!vm->exiting && !vm->had_error) {
+                if (CAWK_UNLIKELY(vm->steps_left > 0 && --vm->steps_left == 0)) {
+                    vm_error(vm, "execution step limit exceeded");
+                    break;
+                }
                 int got = vm_read_next_main_record(vm, &rptr, &rlen);
                 if (got <= 0) {
                     break;
