@@ -42,21 +42,22 @@ curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/AGENTS.md -o 
 
 ## Benchmarks (Highlights)
 
-15 native C23 binaries (**2.24 MiB combined**, zero non-system dependencies), measured with `hyperfine 2.0` on Apple M5 Pro (warm cache, stdout redirected to a real file, verified output parity). See [`tools/README.md`](tools/README.md#benchmarks) for the full 15-tool matrix, commands, and `crg` vs indexed/unindexed grep comparisons.
+15 native C23 binaries (**2.34 MiB combined**, 2-stage PGO + LTO, runtime `x86_64` SSE2/AVX2/AVX-512BW & ARM64 NEON dispatch, zero non-system dependencies), measured with `hyperfine 2.0` on Apple M5 Pro (warm cache, stdout redirected to a real file, verified output parity). See [`tools/README.md`](tools/README.md#benchmarks) for the full 15-tool matrix, commands, and `crg` vs indexed/unindexed grep comparisons.
 
 | Tool | Command / Workload | `agentic` (Wall · Peak RSS) | Alternative (Wall · Peak RSS) | Speedup / RAM |
 |---|---|---:|---:|---|
-| **`crg`** | `crg 'fn \|struct \|enum '` (7,572 files) | **71.4 ms · 9.4 MiB** | `bgrep 0.1.7`: 81.1 ms · 10.0 MiB · `rg 16.0.0`: 87.4 ms · 10.2 MiB | **1.14×** vs `bgrep`, **1.22×** vs `rg` |
+| **`crg`** | `crg 'fn \|struct \|enum '` (7,572 files) | **71.4 ms · 9.4 MiB** | `bgrep 0.1.7`: 81.1 ms · 10.0 MiB · `rg 16.0.0`: 87.4 ms · 10.2 MiB | **1.14×** vs `bgrep`, **1.22×** vs `rg` (**1.66×** on Linux w/ `io_uring`) |
+| **`crg`** | `crg --cache` (18.6k-file repo, 21.7 MiB index) | **16.0–26.9 ms · ~18 MiB** | `frg 0.3.0`: 344 MiB (45s build) · `xg 0.9.0`: 55 MiB (29–36 ms) | **9.2–9.8×** vs unindexed, **87×** faster index build vs `frg` |
 | **`crg`** | `crg -j1 'fn '` (45.6 MiB file) | **10.1 ms · 2.0 MiB** | `bgrep 0.1.7 -j1`: 10.5 ms · 3.6 MiB · `rg 16.0.0 -j1`: 11.6 ms · 5.1 MiB | **1.8×** less RAM vs `bgrep`, **2.5×** less vs `rg` |
-| **`crg`** | `crg -P '\b([a-z]{4,})\b.*\b\1\b'` (45.6 MiB) | **49.9 ms · 22.9 MiB** | `bgrep -P`: 225.9 ms · `rg -P`: 538.1 ms · `ugrep -P`: 583.8 ms | **4.5×** vs `bgrep`, **10.8×** vs `rg -P` |
+| **`crg`** | `crg -P '\b([a-z]{4,})\b.*\b\1\b'` (45.6 MiB) | **36.7 ms · 6.8 MiB** | `bgrep -P`: 225.9 ms · `rg -P`: 538.1 ms · `ugrep -P`: 583.8 ms | **6.1×** vs `bgrep`, **14.7×** vs `rg -P` (10× lower RSS) |
 | **`cfd`** | `cfd -t f .` (7,572 files) | **10.2 ms · 2.9 MiB** | `fd 10.5.2`: 15.7 ms · 12.1 MiB · `bgrep --files`: 12.9 ms · 6.0 MiB | **1.54×** faster & **4.2×** less RAM vs `fd` |
 | **`cjq`** | `cjq -r '.service'` (106 MiB NDJSON) | **8.0 ms · 8.8 MiB** | `bjq`: 71.9 ms · `jaq 3.2.0`: 994 ms · 94 MiB · `jq 1.8.2`: 1,119 ms | **124×** vs `jaq`, **139×** vs `jq`, **8.9×** vs `bjq` |
-| **`cjq`** | `cjq --stream -c 'select(length==2) \| .[1]'` (45.6 MiB) | **698 ms · 2.0 MiB** | `jq 1.8.2 --stream`: 6,836 ms · 2.9 MiB | **9.8×** faster & **1.4×** less RAM |
+| **`cjq`** | `cjq --stream -c 'select(length==2) \| .[1]'` (45.6 MiB) | **47–124 ms · 2.0 MiB** | `jq 1.8.2 --stream`: 6,836 ms · 2.9 MiB | **55–145×** faster & **1.4×** less RAM |
 | **`cawk`** | `cawk -F'\t' '{s+=$4} END{print s}'` (55 MiB TSV) | **4.4 ms · 2.6 MiB** | `bawk`: 31.3 ms · `mawk 1.3.4`: 89.2 ms | **7.1×** vs `bawk`, **20.3×** vs `mawk` |
 | **`cdu`** | `cdu --no-tui -d 2` (185k inodes) | **157.7 ms · 3.8 MiB** | `bdu`: 194.3 ms · 12.6 MiB · `dust 1.2.8`: 274.6 ms · 72.7 MiB | **1.74×** faster & **19.2×** less RAM vs `dust` |
 | **`cyq`** | `cyq '.metadata.name'` (4k-doc YAML) | **2.2 ms · 2.1 MiB** | Go `yq v4.54.1`: 63.2 ms · 21.8 MiB | **28.8×** faster & **10.4×** less RAM |
-| **`csd`** | `csd -F 'fn ' 'func '` (45.6 MiB stdout) | **20.8 ms · 2.0 MiB** | Rust `sd 1.0.0 -F`: 4,567 ms · 2.6 MiB | **219×** faster & **25%** less RAM |
-| **`csed`** | `csed 's/fn /func /g'` (45.6 MiB) | **10.6–24.7 ms · 2.0 MiB** | GNU `gsed 4.10`: 161–400 ms · 2.1 MiB | **15–16×** faster at identical RAM |
+| **`csd`** | `csd -F 'fn ' 'func '` (45.6 MiB stdout) | **5.1–9.7 ms · 2.7–5.1 MiB** | Rust `sd 1.0.0 -F`: 4,567 ms · 2.6 MiB | **470–895×** faster (4-worker SIMD `pread` ring) |
+| **`csed`** | `csed 's/fn /func /g'` (45.6 MiB) | **7.8–11.8 ms · 3.7–5.8 MiB** | GNU `gsed 4.10`: 161–400 ms · 2.1 MiB | **14–34×** faster (4-worker `pread` ring) |
 | **`csort`** | `csort -t$'\t' -k2,2 -k4,4nr` (55 MiB 1M lines) | **22.0 ms · 90 MiB** | GNU `gsort 9.12`: 416.0 ms · 178 MiB | **18.9×** faster & **2.0×** less RAM |
 | **`cuniq`** | `cuniq` (45.6 MiB) | **6.5 ms (`-N`) · 5.0 MiB** | GNU `guniq 9.12`: 155–431 ms · BSD `uniq`: 555 ms | **9–19×** faster vs GNU `uniq` |
 | **`cwc`** | `cwc -lwc` (200 MiB) | **5.7 ms · 7.8 MiB** | GNU `gwc 9.12`: 224.6 ms | **39.4×** faster (**53.8×** on `-w`) |
