@@ -102,11 +102,16 @@ case "$CC_VER" in
     *)               COMPILER_KIND="gcc" ;;
 esac
 
-# Locate llvm-profdata up front when using Clang
+# Locate llvm-profdata matching the selected Clang compiler first
 LLVM_PROFDATA_MODE=""
 LLVM_PROFDATA_BIN=""
 if [ "$COMPILER_KIND" = "clang" ]; then
-    if command -v xcrun >/dev/null 2>&1 && xcrun --find llvm-profdata >/dev/null 2>&1; then
+    CC_RESOLVED=$(command -v "$CC" 2>/dev/null || printf '%s' "$CC")
+    CC_DIR=$(dirname "$CC_RESOLVED")
+    if [ -x "${CC_DIR}/llvm-profdata" ]; then
+        LLVM_PROFDATA_MODE="bin"
+        LLVM_PROFDATA_BIN="${CC_DIR}/llvm-profdata"
+    elif command -v xcrun >/dev/null 2>&1 && xcrun --find llvm-profdata >/dev/null 2>&1; then
         LLVM_PROFDATA_MODE="xcrun"
     elif command -v llvm-profdata >/dev/null 2>&1; then
         LLVM_PROFDATA_MODE="bin"
