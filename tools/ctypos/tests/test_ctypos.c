@@ -6,9 +6,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -721,6 +727,146 @@ static void test_simd_primitives_and_boundary_chunks(void) {
     ct_config_destroy(&cfg);
 }
 
+static void test_round3_security_and_guard_pages(void) {
+    // 1. _typos.toml extend-ignore-re PCRE2 ReDoS bounded by match_limit/depth_limit
+    {
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        const char *toml = "[default]\nextend-ignore-re = [\"(a+)+$\"]\n";
+        char err[256] = {0};
+        ASSERT_TRUE(ct_config_parse_buf(&cfg, toml, strlen(toml), err, sizeof(err)));
+        ct_regex_scratch_t *sc = ct_regex_scratch_create(&cfg);
+        ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER};
+        ct_results_t res;
+        ct_results_init(&res);
+        const char *subj = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab teh\n";
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, sc, "redos.txt", 9, subj, strlen(subj), &res,
+                                   nullptr));
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                    (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        ASSERT_TRUE(ms < 500.0);
+        ASSERT_EQ_U64(res.len, 1);
+        ASSERT_STREQ(res.items[0].typo, "teh");
+        ct_results_destroy(&res);
+        ct_regex_scratch_destroy(sc);
+        ct_config_destroy(&cfg);
+    }
+
+    // 2. -w in-place write security: refuse symlink clobber & strip SUID/SGID/sticky bits
+    {
+        char tmpl[] = "/tmp/ctypos_r3_sec_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        ASSERT_TRUE(dir != nullptr);
+
+        char target[PATH_MAX], linkp[PATH_MAX], suidp[PATH_MAX];
+        snprintf(target, sizeof(target), "%s/target.txt", dir);
+        snprintf(linkp, sizeof(linkp), "%s/link.txt", dir);
+        snprintf(suidp, sizeof(suidp), "%s/suid.txt", dir);
+
+        ASSERT_TRUE(write_str_file(target, "teh original target\n"));
+        ASSERT_TRUE(symlink(target, linkp) == 0);
+
+        ASSERT_TRUE(write_str_file(suidp, "teh suid file\n"));
+        (void)chmod(suidp, 04644);
+
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        ct_opts_t opts = {.format = CT_FMT_LONG, .color = CT_COLOR_NEVER, .write_changes = true};
+
+        // 2a. Explicit symlink passed to -w must NOT be clobbered and must report write_error
+        {
+            ct_results_t res;
+            ct_results_init(&res);
+            const char *paths[] = {linkp};
+            ASSERT_TRUE(ct_scan_paths(&cfg, &opts, paths, 1, &res));
+            ASSERT_TRUE(res.write_error);
+            struct stat lst;
+            ASSERT_TRUE(lstat(linkp, &lst) == 0 && S_ISLNK(lst.st_mode));
+            ag_buf_t tb;
+            ag_buf_init(&tb);
+            ASSERT_TRUE(ag_read_file(target, &tb));
+            ASSERT_TRUE(tb.len == 20 && memcmp(tb.data, "teh original target\n", 20) == 0);
+            ag_buf_destroy(&tb);
+            ct_results_destroy(&res);
+        }
+
+        // 2b. Regular file with SUID/sticky bits must be fixed with 07000 bits stripped
+        {
+            ct_results_t res;
+            ct_results_init(&res);
+            const char *paths[] = {suidp};
+            ASSERT_TRUE(ct_scan_paths(&cfg, &opts, paths, 1, &res));
+            ASSERT_TRUE(!res.write_error);
+            struct stat st;
+            ASSERT_TRUE(lstat(suidp, &st) == 0 && S_ISREG(st.st_mode));
+            ASSERT_EQ_U64((uint64_t)(st.st_mode & 07000), 0);
+            ASSERT_EQ_U64((uint64_t)(st.st_mode & 0777), 0644);
+            ag_buf_t sb;
+            ag_buf_init(&sb);
+            ASSERT_TRUE(ag_read_file(suidp, &sb));
+            ASSERT_TRUE(sb.len == 14 && memcmp(sb.data, "the suid file\n", 14) == 0);
+            ag_buf_destroy(&sb);
+            ct_results_destroy(&res);
+        }
+
+        ct_config_destroy(&cfg);
+        unlink(linkp);
+        unlink(target);
+        unlink(suidp);
+        rmdir(dir);
+    }
+
+    // 3. Hardware PROT_NONE guard-page SIMD over-read & under-read test (len = 0..130)
+    {
+        long ps_raw = sysconf(_SC_PAGESIZE);
+        size_t ps = (ps_raw > 0) ? (size_t)ps_raw : 4096u;
+        uint8_t *mem = (uint8_t *)mmap(nullptr, 3u * ps, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_TRUE(mem != MAP_FAILED);
+        ASSERT_TRUE(mprotect(mem, ps, PROT_NONE) == 0);
+        ASSERT_TRUE(mprotect(mem + 2u * ps, ps, PROT_NONE) == 0);
+        uint8_t *hi_guard = mem + 2u * ps;
+        uint8_t *lo_edge = mem + ps;
+
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER, .write_changes = true};
+
+        for (size_t len = 0; len <= 130; ++len) {
+            for (int edge = 0; edge < 2; ++edge) {
+                char *buf = (edge == 0) ? (char *)(hi_guard - len) : (char *)lo_edge;
+                if (len > 0) memset(buf, 'a', len);
+                ASSERT_TRUE(!ct_is_binary(buf, len));
+                if (len > 0) {
+                    buf[len - 1] = '\0';
+                    ASSERT_TRUE(ct_is_binary(buf, len));
+                    buf[len - 1] = 'a';
+                }
+                if (len >= 3) {
+                    memset(buf, ' ', len);
+                    memcpy(buf + len - 3, "teh", 3);
+                }
+                ct_results_t res;
+                ct_results_init(&res);
+                ag_buf_t fixed;
+                ag_buf_init(&fixed);
+                ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "g.txt", 5, buf, len, &res,
+                                           &fixed));
+                if (len >= 3) {
+                    ASSERT_EQ_U64(res.len, 1);
+                }
+                ag_buf_destroy(&fixed);
+                ct_results_destroy(&res);
+            }
+        }
+        ct_config_destroy(&cfg);
+        munmap(mem, 3u * ps);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_builtin_dict_invariants);
     RUN_TEST(test_case_preservation);
@@ -731,6 +877,7 @@ int main(void) {
     RUN_TEST(test_filesystem_walk_gitignore_write_and_cli_exit_codes);
     RUN_TEST(test_fuzz_regressions);
     RUN_TEST(test_simd_primitives_and_boundary_chunks);
+    RUN_TEST(test_round3_security_and_guard_pages);
 
     printf("ctypos_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

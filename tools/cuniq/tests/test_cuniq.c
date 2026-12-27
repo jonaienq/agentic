@@ -5,9 +5,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1039,6 +1044,45 @@ static void test_chunked_streaming_boundaries(void) {
     }
 }
 
+static void test_guard_page_simd(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (ps > 0) ? (size_t)ps : 4096u;
+    unsigned char *m1 = (unsigned char *)mmap(nullptr, page_sz * 3u, PROT_READ | PROT_WRITE,
+                                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *m2 = (unsigned char *)mmap(nullptr, page_sz * 3u, PROT_READ | PROT_WRITE,
+                                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(m1 != MAP_FAILED && m2 != MAP_FAILED);
+    if (m1 != MAP_FAILED && m2 != MAP_FAILED) {
+        CHECK(mprotect(m1, page_sz, PROT_NONE) == 0);
+        CHECK(mprotect(m1 + page_sz * 2u, page_sz, PROT_NONE) == 0);
+        CHECK(mprotect(m2, page_sz, PROT_NONE) == 0);
+        CHECK(mprotect(m2 + page_sz * 2u, page_sz, PROT_NONE) == 0);
+        unsigned char *hi1 = m1 + page_sz * 2u;
+        unsigned char *hi2 = m2 + page_sz * 2u;
+
+        for (size_t len = 0u; len <= 260u; ++len) {
+            if (len > 130u && len < 255u) continue;
+            char *pa = (char *)(hi1 - len);
+            char *pb = (char *)(hi2 - len);
+            for (size_t i = 0; i < len; ++i) {
+                pa[i] = (char)('A' + (i % 26u));
+                pb[i] = (char)('a' + (i % 26u));
+            }
+            CHECK(cuniq_hash_bytes_icase(pa, len) == cuniq_hash_bytes_icase(pb, len));
+            (void)cuniq_hash_bytes(pa, len);
+            CHECK(cuniq_eq_icase(pa, pb, len));
+            CHECK(cuniq_bytes_eq(pa, pa, len));
+            CHECK(cuniq_find_delim(pa, pa + len, '\n') == nullptr);
+            if (len > 0u) {
+                pa[len - 1u] = '\n';
+                CHECK(cuniq_find_delim(pa, pa + len, '\n') == pa + len - 1u);
+            }
+        }
+    }
+    if (m1 != MAP_FAILED) munmap(m1, page_sz * 3u);
+    if (m2 != MAP_FAILED) munmap(m2, page_sz * 3u);
+}
+
 int main(void) {
     (void)signal(SIGPIPE, SIG_IGN);
     test_simd_icase_and_hash();
@@ -1052,6 +1096,7 @@ int main(void) {
     test_parallel_chunk_stitching();
     test_fuzz_edge_cases();
     test_chunked_streaming_boundaries();
+    test_guard_page_simd();
 
     printf("cuniq_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

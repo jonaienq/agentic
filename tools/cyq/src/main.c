@@ -16,28 +16,43 @@ typedef struct {
     bool is_mmap;
 } cyq_input_t;
 
-static bool cyq_input_load(const char *fpath, bool is_stdin, cyq_input_t *in) {
+static bool cyq_input_load(const char *fpath, bool is_stdin, bool nofollow, cyq_input_t *in,
+                           mode_t *out_mode) {
     memset(in, 0, sizeof(*in));
     ag_buf_init(&in->heap_buf);
+    if (out_mode != nullptr) {
+        *out_mode = 0644;
+    }
     if (!is_stdin) {
-        int fd = open(fpath, O_RDONLY | O_CLOEXEC);
+        int flags = O_RDONLY | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0);
+        int fd = open(fpath, flags);
         if (fd < 0) return false;
         struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4096) {
-            void *p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (fstat(fd, &st) != 0) {
+            int saved = errno;
             close(fd);
+            errno = saved;
+            return false;
+        }
+        if (nofollow && !S_ISREG(st.st_mode)) {
+            close(fd);
+            errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+            return false;
+        }
+        if (out_mode != nullptr) {
+            *out_mode = st.st_mode & (mode_t)0777;
+        }
+        if (S_ISREG(st.st_mode) && st.st_size >= 4096) {
+            void *p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (p != MAP_FAILED) {
+                close(fd);
                 (void)madvise(p, (size_t)st.st_size, MADV_SEQUENTIAL);
                 in->data = (const char *)p;
                 in->len = (size_t)st.st_size;
                 in->is_mmap = true;
                 return true;
             }
-            // Fall through to normal file read if mmap fails
-            if (!ag_read_file(fpath, &in->heap_buf)) return false;
-            in->data = in->heap_buf.data != nullptr ? in->heap_buf.data : "";
-            in->len = in->heap_buf.len;
-            return true;
+            // Fall through and read from the already-opened fd (no TOCTOU / symlink re-open)
         }
         bool ok = ag_read_all_fd(fd, &in->heap_buf);
         int saved = errno;
@@ -116,66 +131,91 @@ static bool parse_input_docs(ag_arena_t *arena, const char *data, size_t len, cy
     return cyq_parse_yaml(arena, data, len, docs, err);
 }
 
-static bool write_atomic_inplace(const char *path, const char *data, size_t len, cyq_err_t *err) {
+static bool write_atomic_inplace(const char *path, mode_t target_mode, const char *data,
+                                 size_t len, cyq_err_t *err) {
     struct stat st;
-    if (stat(path, &st) != 0) {
+    if (lstat(path, &st) != 0) {
         cyq_err_set(err, 0, 0, "cannot stat '%s': %s", path, strerror(errno));
         return false;
     }
-    mode_t mode = st.st_mode & 07777;
-
-    const char *slash = strrchr(path, '/');
-    ag_buf_t tmpl;
-    ag_buf_init(&tmpl);
-    bool ok = true;
-    if (slash != nullptr) {
-        ok = ag_buf_append(&tmpl, path, (size_t)(slash - path + 1));
+    if (S_ISLNK(st.st_mode)) {
+        cyq_err_set(err, 0, 0, "refusing to edit symlink '%s' in-place", path);
+        return false;
     }
-    if (ok) ok = ag_buf_append_str(&tmpl, ".cyq.tmp.XXXXXX");
-    if (!ok) {
-        ag_buf_destroy(&tmpl);
+    if (!S_ISREG(st.st_mode)) {
+        cyq_err_set(err, 0, 0, "cannot edit non-regular file '%s' in-place", path);
+        return false;
+    }
+    // Strip SUID, SGID, and sticky bits; preserve only rwxrwxrwx permission bits
+    mode_t mode = target_mode & (mode_t)0777;
+
+    static const char k_suffix[] = ".cyq.tmp.XXXXXX";
+    const char *slash = strrchr(path, '/');
+    size_t dir_len = (slash != nullptr) ? (size_t)(slash - path + 1) : 0;
+    size_t tmpl_size = 0;
+    if (ckd_add(&tmpl_size, dir_len, sizeof(k_suffix))) {
+        cyq_err_set(err, 0, 0, "temp path too long for '%s'", path);
+        return false;
+    }
+    char *tmpl = (char *)malloc(tmpl_size);
+    if (tmpl == nullptr) {
         cyq_err_set(err, 0, 0, "out of memory");
         return false;
     }
+    if (dir_len > 0) {
+        memcpy(tmpl, path, dir_len);
+    }
+    memcpy(tmpl + dir_len, k_suffix, sizeof(k_suffix));
 
-    int fd = mkstemp(tmpl.data);
+    int fd = mkstemp(tmpl);
     if (fd < 0) {
         cyq_err_set(err, 0, 0, "cannot create temp file for '%s': %s", path, strerror(errno));
-        ag_buf_destroy(&tmpl);
+        free(tmpl);
         return false;
     }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 
     if (!ag_write_all_fd(fd, data, len)) {
         int saved = errno;
         close(fd);
-        unlink(tmpl.data);
-        ag_buf_destroy(&tmpl);
+        unlink(tmpl);
+        free(tmpl);
         cyq_err_set(err, 0, 0, "write error for '%s': %s", path, strerror(saved));
         return false;
     }
+    // Deferred fchmod: keep temp file 0600 until all data is written
     if (fchmod(fd, mode) != 0) {
         int saved = errno;
         close(fd);
-        unlink(tmpl.data);
-        ag_buf_destroy(&tmpl);
+        unlink(tmpl);
+        free(tmpl);
         cyq_err_set(err, 0, 0, "chmod failed for '%s': %s", path, strerror(saved));
         return false;
     }
     if (close(fd) != 0) {
         int saved = errno;
-        unlink(tmpl.data);
-        ag_buf_destroy(&tmpl);
+        unlink(tmpl);
+        free(tmpl);
         cyq_err_set(err, 0, 0, "close failed for '%s': %s", path, strerror(saved));
         return false;
     }
-    if (rename(tmpl.data, path) != 0) {
+    struct stat st2;
+    if (lstat(path, &st2) != 0 || !S_ISREG(st2.st_mode)) {
+        int saved = (errno != 0) ? errno : EINVAL;
+        unlink(tmpl);
+        free(tmpl);
+        cyq_err_set(err, 0, 0, "refusing to replace non-regular file '%s': %s", path,
+                    strerror(saved));
+        return false;
+    }
+    if (rename(tmpl, path) != 0) {
         int saved = errno;
-        unlink(tmpl.data);
-        ag_buf_destroy(&tmpl);
+        unlink(tmpl);
+        free(tmpl);
         cyq_err_set(err, 0, 0, "rename failed for '%s': %s", path, strerror(saved));
         return false;
     }
-    ag_buf_destroy(&tmpl);
+    free(tmpl);
     return true;
 }
 
@@ -448,7 +488,7 @@ int main(int argc, char **argv) {
             const char *fpath = nfiles > 0 ? files[fi] : "-";
             bool is_stdin = strcmp(fpath, "-") == 0;
             cyq_input_t *inp = &slurp_inputs[fi];
-            if (!cyq_input_load(fpath, is_stdin, inp)) {
+            if (!cyq_input_load(fpath, is_stdin, false, inp, nullptr)) {
                 fprintf(stderr, "cyq: cannot read '%s': %s\n", is_stdin ? "<stdin>" : fpath,
                         strerror(errno));
                 for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
@@ -546,7 +586,8 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cyq_input_t inp;
-            if (!cyq_input_load(fpath, is_stdin, &inp)) {
+            mode_t orig_mode = 0644;
+            if (!cyq_input_load(fpath, is_stdin, inplace, &inp, &orig_mode)) {
                 fprintf(stderr, "cyq: cannot read '%s': %s\n", is_stdin ? "<stdin>" : fpath,
                         strerror(errno));
                 cyq_input_destroy(&inp);
@@ -677,8 +718,8 @@ int main(int argc, char **argv) {
                 ag_buf_t fbuf;
                 ag_buf_init(&fbuf);
                 if (!cyq_emit_docs(&results, &eo, &fbuf, &err) ||
-                    !write_atomic_inplace(fpath, fbuf.data != nullptr ? fbuf.data : "", fbuf.len,
-                                          &err)) {
+                    !write_atomic_inplace(fpath, orig_mode, fbuf.data != nullptr ? fbuf.data : "",
+                                          fbuf.len, &err)) {
                     print_err(fpath, &err);
                     ag_buf_destroy(&fbuf);
                     cyq_list_destroy(&results);

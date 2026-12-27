@@ -869,6 +869,158 @@ static void test_parallel_bulk_and_pruned_tree_diff(const char *root) {
     g_passed++;
 }
 
+static void test_round3_security_regressions(const char *root) {
+    // 1. .git FIFO trap must NOT hang (O_NONBLOCK + S_ISREG)
+    {
+        char wt[CWT_MAX_PATH], gitp[CWT_MAX_PATH];
+        snprintf(wt, sizeof(wt), "%s/r3_fifo_wt", root);
+        ASSERT_TRUE(mkdir(wt, 0755) == 0);
+        snprintf(gitp, sizeof(gitp), "%s/.git", wt);
+        ASSERT_TRUE(mkfifo(gitp, 0600) == 0);
+
+        char gd[CWT_MAX_PATH], cd[CWT_MAX_PATH];
+        bool linked = false;
+        ASSERT_TRUE(!cwt_git_resolve_dirs(wt, gd, sizeof(gd), cd, sizeof(cd), &linked));
+        unlink(gitp);
+    }
+
+    // 2. .git file gitdir: /etc and gitdir: ../../../outside and NUL/newline injection must be rejected
+    {
+        const char *bad_gitdirs[] = {
+            "gitdir: /etc\n",
+            "gitdir: ../../../outside_nonexistent\n",
+            "gitdir: /tmp\nextra_line\n",
+        };
+        for (size_t i = 0; i < sizeof(bad_gitdirs) / sizeof(bad_gitdirs[0]); ++i) {
+            char wt[CWT_MAX_PATH], gitp[CWT_MAX_PATH];
+            snprintf(wt, sizeof(wt), "%s/r3_bad_gd_%zu", root, i);
+            ASSERT_TRUE(mkdir(wt, 0755) == 0);
+            snprintf(gitp, sizeof(gitp), "%s/.git", wt);
+            ASSERT_TRUE(write_text_file(gitp, bad_gitdirs[i]));
+
+            char gd[CWT_MAX_PATH], cd[CWT_MAX_PATH];
+            bool linked = false;
+            ASSERT_TRUE(!cwt_git_resolve_dirs(wt, gd, sizeof(gd), cd, sizeof(cd), &linked));
+        }
+    }
+
+    // 3. commondir FIFO trap must NOT hang and must fall back cleanly
+    {
+        char wt[CWT_MAX_PATH], real_gd[CWT_MAX_PATH], path[CWT_MAX_PATH];
+        snprintf(wt, sizeof(wt), "%s/r3_comm_fifo_wt", root);
+        snprintf(real_gd, sizeof(real_gd), "%s/r3_comm_fifo_gd", root);
+        ASSERT_TRUE(mkdir(wt, 0755) == 0);
+        ASSERT_TRUE(mkdir(real_gd, 0755) == 0);
+        snprintf(path, sizeof(path), "%s/HEAD", real_gd);
+        ASSERT_TRUE(write_text_file(path, "ref: refs/heads/main\n"));
+        snprintf(path, sizeof(path), "%s/commondir", real_gd);
+        ASSERT_TRUE(mkfifo(path, 0600) == 0);
+
+        char content[CWT_MAX_PATH + 16];
+        snprintf(content, sizeof(content), "gitdir: %s\n", real_gd);
+        snprintf(path, sizeof(path), "%s/.git", wt);
+        ASSERT_TRUE(write_text_file(path, content));
+
+        char gd[CWT_MAX_PATH], cd[CWT_MAX_PATH];
+        bool linked = false;
+        ASSERT_TRUE(cwt_git_resolve_dirs(wt, gd, sizeof(gd), cd, sizeof(cd), &linked));
+        ASSERT_TRUE(linked);
+        ASSERT_STREQ(gd, cd); // FIFO commondir ignored; falls back to gitdir
+        snprintf(path, sizeof(path), "%s/commondir", real_gd);
+        unlink(path);
+    }
+
+    // 4. Circular REF_DELTA (A -> B -> A) and lying-header packfile zip-bomb must abort cleanly
+    {
+        char repo[CWT_MAX_PATH], gitdir[CWT_MAX_PATH], objdir[CWT_MAX_PATH], packdir[CWT_MAX_PATH];
+        char path[CWT_MAX_PATH];
+        snprintf(repo, sizeof(repo), "%s/r3_pack_bomb", root);
+        snprintf(gitdir, sizeof(gitdir), "%s/.git", repo);
+        snprintf(objdir, sizeof(objdir), "%s/objects", gitdir);
+        snprintf(packdir, sizeof(packdir), "%s/pack", objdir);
+        ASSERT_TRUE(mkdir(repo, 0755) == 0);
+        ASSERT_TRUE(mkdir(gitdir, 0755) == 0);
+        ASSERT_TRUE(mkdir(objdir, 0755) == 0);
+        ASSERT_TRUE(mkdir(packdir, 0755) == 0);
+
+        // HEAD points to oid A = 0x11*20
+        snprintf(path, sizeof(path), "%s/HEAD", gitdir);
+        ASSERT_TRUE(write_text_file(path, "1111111111111111111111111111111111111111\n"));
+
+        // Minimal 0-entry v2 index
+        uint8_t empty_idx[12 + 20] = {};
+        memcpy(empty_idx, "DIRC", 4);
+        empty_idx[7] = 2;
+        snprintf(path, sizeof(path), "%s/index", gitdir);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)empty_idx, sizeof(empty_idx)));
+        close(fd);
+
+        // Build pack with circular REF_DELTA:
+        //   off 12 (oid 0x11*20): OBJ_REF_DELTA -> base 0x22*20
+        //   off 40 (oid 0x22*20): OBJ_REF_DELTA -> base 0x11*20
+        uint8_t pack[128] = {};
+        memcpy(pack, "PACK", 4);
+        pack[7] = 2;
+        pack[11] = 2;
+        size_t p = 12;
+        pack[p++] = 0x71; // OBJ_REF_DELTA (7), size 1
+        memset(pack + p, 0x22, 20); p += 20;
+        pack[p++] = 0x78; pack[p++] = 0x01; pack[p++] = 0x01; pack[p++] = 0x01;
+        pack[p++] = 0x00; pack[p++] = 0xfe; pack[p++] = 0xff;
+        size_t off_b = p; // 40
+        pack[p++] = 0x71; // OBJ_REF_DELTA (7), size 1
+        memset(pack + p, 0x11, 20); p += 20;
+        pack[p++] = 0x78; pack[p++] = 0x01; pack[p++] = 0x01; pack[p++] = 0x01;
+        pack[p++] = 0x00; pack[p++] = 0xfe; pack[p++] = 0xff;
+
+        snprintf(path, sizeof(path), "%s/cycle.pack", packdir);
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)pack, p));
+        close(fd);
+
+        // .idx v2 mapping 0x11*20 -> 12, 0x22*20 -> off_b
+        uint8_t idxv2[8 + 1024 + 40 + 8 + 8 + 40] = {};
+        idxv2[0] = 0xFF; idxv2[1] = 't'; idxv2[2] = 'O'; idxv2[3] = 'c';
+        idxv2[7] = 2;
+        for (int b = 0x11; b < 0x22; ++b) idxv2[8 + b * 4 + 3] = 1;
+        for (int b = 0x22; b < 256; ++b) idxv2[8 + b * 4 + 3] = 2;
+        memset(idxv2 + 8 + 1024, 0x11, 20);
+        memset(idxv2 + 8 + 1024 + 20, 0x22, 20);
+        size_t offs = 8 + 1024 + 40 + 8;
+        idxv2[offs + 3] = 12;
+        idxv2[offs + 4 + 3] = (uint8_t)off_b;
+        snprintf(path, sizeof(path), "%s/cycle.idx", packdir);
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)idxv2, sizeof(idxv2)));
+        close(fd);
+
+        // Also write a config with core.filemode false -> true flip + NUL byte in remote
+        snprintf(path, sizeof(path), "%s/config", gitdir);
+        const char bad_cfg[] =
+            "[core]\n\tfilemode = false\n\tfilemode = true\n"
+            "[branch \"main\"]\n\tremote = ori\0gin\n\tmerge = refs/heads/main\n";
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, bad_cfg, sizeof(bad_cfg) - 1));
+        close(fd);
+
+        cwt_config_t cfg = default_cfg();
+        cfg.check_ahead_behind = true;
+        cwt_entry_t entry;
+        memset(&entry, 0, sizeof(entry));
+        ag_arena_t scratch;
+        ag_arena_init(&scratch, 65536);
+        ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+        ag_arena_destroy(&scratch);
+    }
+
+    g_passed++;
+}
+
 int main(void) {
     test_path_normalize();
 
@@ -883,6 +1035,7 @@ int main(void) {
     test_discovery_size_sort_and_format(root);
     test_fuzz_regressions(root);
     test_parallel_bulk_and_pruned_tree_diff(root);
+    test_round3_security_regressions(root);
 
     rm_rf(root);
 

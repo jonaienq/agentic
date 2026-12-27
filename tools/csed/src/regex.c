@@ -38,6 +38,10 @@ typedef int (*fn_pcre2_jit_match_t)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, 
                                     uint32_t, pcre2_match_data *, pcre2_match_context *);
 typedef PCRE2_SIZE *(*fn_pcre2_get_ovector_pointer_t)(pcre2_match_data *);
 typedef int (*fn_pcre2_get_error_message_t)(int, PCRE2_UCHAR *, PCRE2_SIZE);
+typedef pcre2_match_context *(*fn_pcre2_mctx_create_t)(pcre2_general_context *);
+typedef int (*fn_pcre2_set_match_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_pcre2_set_depth_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_pcre2_set_heap_limit_t)(pcre2_match_context *, uint32_t);
 
 typedef struct {
     bool available;
@@ -51,6 +55,11 @@ typedef struct {
     fn_pcre2_jit_match_t jit_match;
     fn_pcre2_get_ovector_pointer_t get_ovector_pointer;
     fn_pcre2_get_error_message_t get_error_message;
+    fn_pcre2_mctx_create_t mctx_create;
+    fn_pcre2_set_match_limit_t set_match_limit;
+    fn_pcre2_set_depth_limit_t set_depth_limit;
+    fn_pcre2_set_heap_limit_t set_heap_limit;
+    pcre2_match_context *mctx; // immutable once initialized; thread-safe read-only
 } csed_pcre2_api_t;
 
 static csed_pcre2_api_t g_p2 = {};
@@ -106,11 +115,31 @@ static void pcre2_load_once(void) {
 
     (void)load_sym(h, "pcre2_jit_compile_8", &g_p2.jit_compile, sizeof(g_p2.jit_compile));
     (void)load_sym(h, "pcre2_jit_match_8", &g_p2.jit_match, sizeof(g_p2.jit_match));
+    (void)load_sym(h, "pcre2_match_context_create_8", &g_p2.mctx_create, sizeof(g_p2.mctx_create));
+    (void)load_sym(h, "pcre2_set_match_limit_8", &g_p2.set_match_limit,
+                   sizeof(g_p2.set_match_limit));
+    (void)load_sym(h, "pcre2_set_depth_limit_8", &g_p2.set_depth_limit,
+                   sizeof(g_p2.set_depth_limit));
+    (void)load_sym(h, "pcre2_set_heap_limit_8", &g_p2.set_heap_limit, sizeof(g_p2.set_heap_limit));
 
     if (!ok) {
         dlclose(h);
         memset(&g_p2, 0, sizeof(g_p2));
         return;
+    }
+    if (g_p2.mctx_create != nullptr) {
+        g_p2.mctx = g_p2.mctx_create(nullptr);
+        if (g_p2.mctx != nullptr) {
+            if (g_p2.set_match_limit != nullptr) {
+                (void)g_p2.set_match_limit(g_p2.mctx, 250000u);
+            }
+            if (g_p2.set_depth_limit != nullptr) {
+                (void)g_p2.set_depth_limit(g_p2.mctx, 5000u);
+            }
+            if (g_p2.set_heap_limit != nullptr) {
+                (void)g_p2.set_heap_limit(g_p2.mctx, 16384u);
+            }
+        }
     }
     g_p2.handle = h;
     g_p2.available = true;
@@ -120,6 +149,8 @@ static bool pcre2_ensure_loaded(void) {
     (void)pthread_once(&g_p2_once, pcre2_load_once);
     return g_p2.available;
 }
+
+static pcre2_match_context *pcre2_get_mctx(void) { return g_p2.mctx; }
 
 #define P2_COMPILE g_p2.compile
 #define P2_CODE_FREE g_p2.code_free
@@ -133,9 +164,24 @@ static bool pcre2_ensure_loaded(void) {
 
 #else // Static PCRE2
 
+static pcre2_match_context *g_p2_static_mctx = nullptr;
+static pthread_once_t g_p2_static_once = PTHREAD_ONCE_INIT;
+
+static void init_pcre2_static_mctx(void) {
+    g_p2_static_mctx = pcre2_match_context_create_8(nullptr);
+    if (g_p2_static_mctx != nullptr) {
+        (void)pcre2_set_match_limit_8(g_p2_static_mctx, 250000u);
+        (void)pcre2_set_depth_limit_8(g_p2_static_mctx, 5000u);
+        (void)pcre2_set_heap_limit_8(g_p2_static_mctx, 16384u);
+    }
+}
+
 static bool pcre2_ensure_loaded(void) {
+    (void)pthread_once(&g_p2_static_once, init_pcre2_static_mctx);
     return true;
 }
+
+static pcre2_match_context *pcre2_get_mctx(void) { return g_p2_static_mctx; }
 
 #define P2_COMPILE pcre2_compile_8
 #define P2_CODE_FREE pcre2_code_free_8
@@ -1448,16 +1494,15 @@ bool csed_regex_match_ctx(const csed_regex_t *re, csed_re_ctx_t *ctx, const char
         const char *subj = subject != nullptr ? subject : k_empty;
         pcre2_match_data *md = (ctx != nullptr && ctx->p2_mdata != nullptr) ? ctx->p2_mdata
                                                                             : re->p2_mdata;
+        pcre2_match_context *mctx = pcre2_get_mctx();
         int rc = 0;
         if (re->p2_jit) {
-            rc = P2_JIT_MATCH(re->p2_code, (PCRE2_SPTR)subj, subject_len, eff_start, 0, md,
-                              nullptr);
+            rc = P2_JIT_MATCH(re->p2_code, (PCRE2_SPTR)subj, subject_len, eff_start, 0, md, mctx);
             if (AG_UNLIKELY(rc == PCRE2_ERROR_JIT_STACKLIMIT)) {
-                rc = P2_MATCH(re->p2_code, (PCRE2_SPTR)subj, subject_len, eff_start, 0, md,
-                              nullptr);
+                rc = P2_MATCH(re->p2_code, (PCRE2_SPTR)subj, subject_len, eff_start, 0, md, mctx);
             }
         } else {
-            rc = P2_MATCH(re->p2_code, (PCRE2_SPTR)subj, subject_len, eff_start, 0, md, nullptr);
+            rc = P2_MATCH(re->p2_code, (PCRE2_SPTR)subj, subject_len, eff_start, 0, md, mctx);
         }
         if (rc < 0) {
             return false;

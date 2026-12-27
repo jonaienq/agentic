@@ -710,12 +710,41 @@ def test_yaml_parallel_multidoc():
               f"rc={r_par.returncode} tail={r_par.stdout[-40:]!r}")
 
 
+def test_inplace_security():
+    """Verify cyq -i refuses symlinks/non-regular files and strips SUID/SGID/sticky bits."""
+    with tempfile.TemporaryDirectory(prefix="cyq_sec_") as tmpdir:
+        tmp = Path(tmpdir)
+        target = tmp / "target.yaml"
+        target.write_text("a: 1\n")
+        link = tmp / "link.yaml"
+        link.symlink_to(target)
+
+        # 1. Symlink must be refused; both symlink and target must remain untouched
+        r_sym = run_cmd([CYQ, "-i", ".a = 99", str(link)])
+        check("inplace_refuses_symlink", r_sym.returncode != 0 and link.is_symlink() and target.read_text() == "a: 1\n",
+              f"rc={r_sym.returncode} is_symlink={link.is_symlink()} content={target.read_text()!r}")
+
+        # 2. Directory must be refused
+        r_dir = run_cmd([CYQ, "-i", ".a = 99", str(tmp)])
+        check("inplace_refuses_dir", r_dir.returncode != 0, f"rc={r_dir.returncode}")
+
+        # 3. Special mode bits (sticky/setgid if permitted) must be stripped while preserving 0777 bits
+        reg = tmp / "perm.yaml"
+        reg.write_text("a: 1\n")
+        os.chmod(reg, 0o1640)
+        r_reg = run_cmd([CYQ, "-i", ".a = 2", str(reg)])
+        st_mode = reg.stat().st_mode & 0o7777
+        check("inplace_strips_special_bits", r_reg.returncode == 0 and st_mode == 0o0640 and "2" in reg.read_text(),
+              f"rc={r_reg.returncode} mode={oct(st_mode)} content={reg.read_text()!r}")
+
+
 if __name__ == "__main__":
     test_toml_valid()
     test_toml_invalid()
     test_yaml_spec()
     test_json_multidoc()
     test_yaml_parallel_multidoc()
+    test_inplace_security()
     test_yq_differential()
     print(f"cyq_parity_tests: {PASS} passed, {FAIL} failed, {SKIP} skipped")
     sys.exit(1 if FAIL > 0 else 0)

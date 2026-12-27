@@ -43,6 +43,11 @@ typedef int (*fn_pcre2_match_t)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE
                                 pcre2_match_data *, pcre2_match_context *);
 typedef pcre2_match_data *(*fn_pcre2_md_create_t)(uint32_t, pcre2_general_context *);
 typedef void (*fn_pcre2_md_free_t)(pcre2_match_data *);
+typedef pcre2_match_context *(*fn_pcre2_mctx_create_t)(pcre2_general_context *);
+typedef void (*fn_pcre2_mctx_free_t)(pcre2_match_context *);
+typedef int (*fn_pcre2_set_match_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_pcre2_set_depth_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_pcre2_set_heap_limit_t)(pcre2_match_context *, uint32_t);
 typedef PCRE2_SIZE *(*fn_pcre2_ovector_t)(pcre2_match_data *);
 typedef int (*fn_pcre2_errmsg_t)(int, PCRE2_UCHAR *, PCRE2_SIZE);
 
@@ -55,8 +60,14 @@ typedef struct {
     fn_pcre2_match_t match;
     fn_pcre2_md_create_t md_create;
     fn_pcre2_md_free_t md_free;
+    fn_pcre2_mctx_create_t mctx_create;
+    fn_pcre2_mctx_free_t mctx_free;
+    fn_pcre2_set_match_limit_t set_match_limit;
+    fn_pcre2_set_depth_limit_t set_depth_limit;
+    fn_pcre2_set_heap_limit_t set_heap_limit;
     fn_pcre2_ovector_t ovector;
     fn_pcre2_errmsg_t errmsg;
+    pcre2_match_context *mctx; // immutable once initialized; safe to share across threads
 } cawk_pcre2_api_t;
 
 static cawk_pcre2_api_t g_pcre2;
@@ -114,15 +125,39 @@ static void init_pcre2_dlopen(void) {
     ok = ok && load_sym(handle, "pcre2_get_error_message_8", &g_pcre2.errmsg,
                         sizeof(g_pcre2.errmsg));
 
-    // JIT symbols are optional (non-JIT builds of PCRE2 still work)
+    // JIT and match-context limit symbols are optional
     (void)load_sym(handle, "pcre2_jit_compile_8", &g_pcre2.jit_compile,
                    sizeof(g_pcre2.jit_compile));
     (void)load_sym(handle, "pcre2_jit_match_8", &g_pcre2.jit_match, sizeof(g_pcre2.jit_match));
+    (void)load_sym(handle, "pcre2_match_context_create_8", &g_pcre2.mctx_create,
+                   sizeof(g_pcre2.mctx_create));
+    (void)load_sym(handle, "pcre2_match_context_free_8", &g_pcre2.mctx_free,
+                   sizeof(g_pcre2.mctx_free));
+    (void)load_sym(handle, "pcre2_set_match_limit_8", &g_pcre2.set_match_limit,
+                   sizeof(g_pcre2.set_match_limit));
+    (void)load_sym(handle, "pcre2_set_depth_limit_8", &g_pcre2.set_depth_limit,
+                   sizeof(g_pcre2.set_depth_limit));
+    (void)load_sym(handle, "pcre2_set_heap_limit_8", &g_pcre2.set_heap_limit,
+                   sizeof(g_pcre2.set_heap_limit));
 
     if (!ok) {
         dlclose(handle);
         memset(&g_pcre2, 0, sizeof(g_pcre2));
         return;
+    }
+    if (g_pcre2.mctx_create != nullptr) {
+        g_pcre2.mctx = g_pcre2.mctx_create(nullptr);
+        if (g_pcre2.mctx != nullptr) {
+            if (g_pcre2.set_match_limit != nullptr) {
+                (void)g_pcre2.set_match_limit(g_pcre2.mctx, 250000u);
+            }
+            if (g_pcre2.set_depth_limit != nullptr) {
+                (void)g_pcre2.set_depth_limit(g_pcre2.mctx, 5000u);
+            }
+            if (g_pcre2.set_heap_limit != nullptr) {
+                (void)g_pcre2.set_heap_limit(g_pcre2.mctx, 16384u);
+            }
+        }
     }
     g_pcre2.available = true;
 }
@@ -131,6 +166,8 @@ static bool pcre2_ensure_loaded(void) {
     pthread_once(&g_pcre2_once, init_pcre2_dlopen);
     return g_pcre2.available;
 }
+
+static pcre2_match_context *pcre2_get_mctx(void) { return g_pcre2.mctx; }
 
 #define P2_COMPILE g_pcre2.compile
 #define P2_CODE_FREE g_pcre2.code_free
@@ -144,7 +181,24 @@ static bool pcre2_ensure_loaded(void) {
 
 #else // Static PCRE2 link
 
-static bool pcre2_ensure_loaded(void) { return true; }
+static pcre2_match_context *g_p2_static_mctx = nullptr;
+static pthread_once_t g_p2_static_once = PTHREAD_ONCE_INIT;
+
+static void init_pcre2_static_mctx(void) {
+    g_p2_static_mctx = pcre2_match_context_create(nullptr);
+    if (g_p2_static_mctx != nullptr) {
+        (void)pcre2_set_match_limit(g_p2_static_mctx, 250000u);
+        (void)pcre2_set_depth_limit(g_p2_static_mctx, 5000u);
+        (void)pcre2_set_heap_limit(g_p2_static_mctx, 16384u);
+    }
+}
+
+static bool pcre2_ensure_loaded(void) {
+    pthread_once(&g_p2_static_once, init_pcre2_static_mctx);
+    return true;
+}
+
+static pcre2_match_context *pcre2_get_mctx(void) { return g_p2_static_mctx; }
 
 #define P2_COMPILE pcre2_compile
 #define P2_CODE_FREE pcre2_code_free
@@ -992,11 +1046,15 @@ bool cawk_regex_find_opts(const cawk_regex_t *re, const char *str, size_t len, s
         }
 
         uint32_t mopts = notbol ? PCRE2_NOTBOL : 0;
+        pcre2_match_context *mctx = pcre2_get_mctx();
         int rc;
         if (CAWK_LIKELY(re->has_jit)) {
-            rc = P2_JIT_MATCH(re->p2_code, (PCRE2_SPTR)str, len, from, mopts, md, nullptr);
+            rc = P2_JIT_MATCH(re->p2_code, (PCRE2_SPTR)str, len, from, mopts, md, mctx);
+            if (CAWK_UNLIKELY(rc == PCRE2_ERROR_JIT_STACKLIMIT)) {
+                rc = P2_MATCH(re->p2_code, (PCRE2_SPTR)str, len, from, mopts, md, mctx);
+            }
         } else {
-            rc = P2_MATCH(re->p2_code, (PCRE2_SPTR)str, len, from, mopts, md, nullptr);
+            rc = P2_MATCH(re->p2_code, (PCRE2_SPTR)str, len, from, mopts, md, mctx);
         }
 
         bool matched = false;
@@ -1097,14 +1155,29 @@ bool cawk_regex_test(const cawk_regex_t *re, const char *str, size_t len) {
 // sub() / gsub() with Bulk-memcpy Fast Path & POSIX/Traditional Escaping
 // ============================================================================
 
-static void append_replacement(cawk_buf_t *dst, const char *repl, size_t repl_len,
+static bool sub_append(cawk_buf_t *dst, const char *s, size_t n, size_t max_out_bytes) {
+    if (n == 0) {
+        return true;
+    }
+    size_t need = 0;
+    if (ckd_add(&need, dst->len, n) || (max_out_bytes > 0 && need > max_out_bytes)) {
+        return false;
+    }
+    return cawk_buf_append(dst, s, n);
+}
+
+static bool sub_append_ch(cawk_buf_t *dst, char c, size_t max_out_bytes) {
+    if (max_out_bytes > 0 && dst->len >= max_out_bytes) {
+        return false;
+    }
+    return cawk_buf_append_ch(dst, c);
+}
+
+static bool append_replacement(cawk_buf_t *dst, const char *repl, size_t repl_len,
                                const char *match_ptr, size_t match_len, bool simple_repl,
-                               bool posix_mode) {
+                               bool posix_mode, size_t max_out_bytes) {
     if (CAWK_LIKELY(simple_repl)) {
-        if (repl_len > 0) {
-            (void)cawk_buf_append(dst, repl, repl_len);
-        }
-        return;
+        return sub_append(dst, repl, repl_len, max_out_bytes);
     }
 
     size_t i = 0;
@@ -1114,15 +1187,15 @@ static void append_replacement(cawk_buf_t *dst, const char *repl, size_t repl_le
         while (i < repl_len && repl[i] != '&' && repl[i] != '\\') {
             ++i;
         }
-        if (i > run_start) {
-            (void)cawk_buf_append(dst, repl + run_start, i - run_start);
+        if (i > run_start && !sub_append(dst, repl + run_start, i - run_start, max_out_bytes)) {
+            return false;
         }
         if (i >= repl_len) {
             break;
         }
         if (repl[i] == '&') {
-            if (match_len > 0) {
-                (void)cawk_buf_append(dst, match_ptr, match_len);
+            if (match_len > 0 && !sub_append(dst, match_ptr, match_len, max_out_bytes)) {
+                return false;
             }
             ++i;
         } else {
@@ -1135,30 +1208,43 @@ static void append_replacement(cawk_buf_t *dst, const char *repl, size_t repl_le
                 // POSIX/onetrueawk/gawk rule for backslashes immediately preceding '&':
                 // \& -> &, \\& -> \<match>, \\\& -> \&, \\\\& -> \\<match>, etc.
                 for (size_t k = 0; k < bs / 2; ++k) {
-                    (void)cawk_buf_append_ch(dst, '\\');
+                    if (!sub_append_ch(dst, '\\', max_out_bytes)) {
+                        return false;
+                    }
                 }
                 if ((bs & 1u) != 0) {
-                    (void)cawk_buf_append_ch(dst, '&');
+                    if (!sub_append_ch(dst, '&', max_out_bytes)) {
+                        return false;
+                    }
                     i += bs + 1;
                 } else {
                     i += bs; // leave '&' to expand to matched text next iteration
                 }
             } else if (posix_mode) {
                 for (size_t k = 0; k < (bs + 1) / 2; ++k) {
-                    (void)cawk_buf_append_ch(dst, '\\');
+                    if (!sub_append_ch(dst, '\\', max_out_bytes)) {
+                        return false;
+                    }
                 }
                 i += bs;
             } else {
                 // Backslashes not preceding '&' are emitted verbatim (T.gawk backgsub2)
-                (void)cawk_buf_append(dst, repl + i, bs);
+                if (!sub_append(dst, repl + i, bs, max_out_bytes)) {
+                    return false;
+                }
                 i += bs;
             }
         }
     }
+    return true;
 }
 
-uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len, const char *repl,
-                        size_t repl_len, bool global, bool posix_mode, cawk_buf_t *dst) {
+uint64_t cawk_regex_sub_checked(const cawk_regex_t *re, const char *src, size_t src_len,
+                                const char *repl, size_t repl_len, bool global, bool posix_mode,
+                                cawk_buf_t *dst, size_t max_out_bytes, bool *out_limit_hit) {
+    if (out_limit_hit != nullptr) {
+        *out_limit_hit = false;
+    }
     dst->len = 0;
     if (src == nullptr) {
         src = "";
@@ -1169,7 +1255,9 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
         repl_len = 0;
     }
     if (CAWK_UNLIKELY(re == nullptr)) {
-        (void)cawk_buf_append(dst, src, src_len);
+        if (!sub_append(dst, src, src_len, max_out_bytes) && out_limit_hit != nullptr) {
+            *out_limit_hit = true;
+        }
         return 0;
     }
 
@@ -1181,18 +1269,28 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
         const size_t nlen = re->lit.len;
         const char *hit = cawk_simd_find_lit(&re->lit, src, src_len);
         if (hit == nullptr) {
-            (void)cawk_buf_append(dst, src, src_len);
+            if (!sub_append(dst, src, src_len, max_out_bytes) && out_limit_hit != nullptr) {
+                *out_limit_hit = true;
+            }
             return 0;
         }
-        (void)cawk_buf_reserve(dst, src_len + (repl_len > nlen ? (repl_len - nlen) : 0));
+        size_t est = src_len + (repl_len > nlen ? (repl_len - nlen) : 0);
+        if (max_out_bytes == 0 || est <= max_out_bytes) {
+            (void)cawk_buf_reserve(dst, est);
+        }
         uint64_t count = 0;
         size_t pos = 0;
         do {
             size_t ms = (size_t)(hit - src);
-            if (ms > pos) {
-                (void)cawk_buf_append(dst, src + pos, ms - pos);
+            if (ms > pos && !sub_append(dst, src + pos, ms - pos, max_out_bytes)) {
+                if (out_limit_hit != nullptr) *out_limit_hit = true;
+                return 0;
             }
-            append_replacement(dst, repl, repl_len, src + ms, nlen, simple_repl, posix_mode);
+            if (!append_replacement(dst, repl, repl_len, src + ms, nlen, simple_repl, posix_mode,
+                                    max_out_bytes)) {
+                if (out_limit_hit != nullptr) *out_limit_hit = true;
+                return 0;
+            }
             count++;
             pos = ms + nlen;
             if (!global) {
@@ -1202,7 +1300,10 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
         } while (hit != nullptr);
 
         if (pos < src_len) {
-            (void)cawk_buf_append(dst, src + pos, src_len - pos);
+            if (!sub_append(dst, src + pos, src_len - pos, max_out_bytes)) {
+                if (out_limit_hit != nullptr) *out_limit_hit = true;
+                return 0;
+            }
         } else if (dst->data == nullptr) {
             (void)cawk_buf_append(dst, "", 0);
         }
@@ -1224,7 +1325,10 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
         // Standard AWK/POSIX gsub rule: skip an empty match immediately following a non-empty match
         if (prev_nonempty && ms == pos && me == pos) {
             if (pos < src_len) {
-                (void)cawk_buf_append_ch(dst, src[pos]);
+                if (!sub_append_ch(dst, src[pos], max_out_bytes)) {
+                    if (out_limit_hit != nullptr) *out_limit_hit = true;
+                    return 0;
+                }
                 pos++;
                 prev_nonempty = false;
                 continue;
@@ -1232,10 +1336,15 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
             break;
         }
 
-        if (ms > pos) {
-            (void)cawk_buf_append(dst, src + pos, ms - pos);
+        if (ms > pos && !sub_append(dst, src + pos, ms - pos, max_out_bytes)) {
+            if (out_limit_hit != nullptr) *out_limit_hit = true;
+            return 0;
         }
-        append_replacement(dst, repl, repl_len, src + ms, me - ms, simple_repl, posix_mode);
+        if (!append_replacement(dst, repl, repl_len, src + ms, me - ms, simple_repl, posix_mode,
+                                max_out_bytes)) {
+            if (out_limit_hit != nullptr) *out_limit_hit = true;
+            return 0;
+        }
         count++;
         pos = me;
 
@@ -1248,7 +1357,10 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
         } else {
             prev_nonempty = false;
             if (pos < src_len) {
-                (void)cawk_buf_append_ch(dst, src[pos]);
+                if (!sub_append_ch(dst, src[pos], max_out_bytes)) {
+                    if (out_limit_hit != nullptr) *out_limit_hit = true;
+                    return 0;
+                }
                 pos++;
             } else {
                 break;
@@ -1257,11 +1369,20 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
     }
 
     if (pos < src_len) {
-        (void)cawk_buf_append(dst, src + pos, src_len - pos);
+        if (!sub_append(dst, src + pos, src_len - pos, max_out_bytes)) {
+            if (out_limit_hit != nullptr) *out_limit_hit = true;
+            return 0;
+        }
     } else if (dst->data == nullptr) {
         (void)cawk_buf_append(dst, "", 0);
     }
     return count;
+}
+
+uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len, const char *repl,
+                        size_t repl_len, bool global, bool posix_mode, cawk_buf_t *dst) {
+    return cawk_regex_sub_checked(re, src, src_len, repl, repl_len, global, posix_mode, dst,
+                                  CAWK_MAX_STRING_BYTES, nullptr);
 }
 
 // ============================================================================

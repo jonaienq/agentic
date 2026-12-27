@@ -773,7 +773,11 @@ static bool apply_binop_values(eval_state_t *st, cjq_binop_t op, cjq_val_t lv, c
             return true;
         }
         if (lv.kind == CJQ_STR && rv.kind == CJQ_STR) {
-            size_t total = (size_t)lv.u.str->len + (size_t)rv.u.str->len;
+            size_t total = 0;
+            if (ckd_add(&total, (size_t)lv.u.str->len, (size_t)rv.u.str->len) ||
+                total > CJQ_MAX_STR_REPEAT) {
+                return raise_err(st, "String too long");
+            }
             char *dst = (char *)cjq_arena_alloc_aligned(a, total + 1, 1);
             if (dst == nullptr) {
                 return raise_err(st, "out of memory");
@@ -785,13 +789,24 @@ static bool apply_binop_values(eval_state_t *st, cjq_binop_t op, cjq_val_t lv, c
             return true;
         }
         if (lv.kind == CJQ_ARR && rv.kind == CJQ_ARR) {
-            uint32_t total = lv.u.arr->len + rv.u.arr->len;
+            size_t total_sz = (size_t)lv.u.arr->len + (size_t)rv.u.arr->len;
+            if (total_sz > (size_t)CJQ_MAX_ARRAY_EXPAND) {
+                return raise_err(st, "Array too large");
+            }
+            uint32_t total = (uint32_t)total_sz;
             cjq_val_t arr = cjq_arr_new(a, total > 4 ? total : 4);
+            if (arr.kind != CJQ_ARR) {
+                return raise_err(st, "out of memory");
+            }
             for (uint32_t i = 0; i < lv.u.arr->len; ++i) {
-                cjq_arr_push(a, arr, lv.u.arr->items[i]);
+                if (!cjq_arr_push(a, arr, lv.u.arr->items[i])) {
+                    return raise_err(st, "out of memory");
+                }
             }
             for (uint32_t i = 0; i < rv.u.arr->len; ++i) {
-                cjq_arr_push(a, arr, rv.u.arr->items[i]);
+                if (!cjq_arr_push(a, arr, rv.u.arr->items[i])) {
+                    return raise_err(st, "out of memory");
+                }
             }
             *out = arr;
             return true;
@@ -3367,11 +3382,22 @@ static bool builtin_regex_sub(eval_state_t *st, eval_env_t env, cjq_val_t input,
                             cjq_buf_init(&outs[out_len++]);
                         }
                     }
-                    if (mstart > prev_end) {
-                        cjq_buf_append(&outs[j], s + prev_end, mstart - prev_end);
+                    size_t add_pre = (mstart > prev_end) ? (mstart - prev_end) : 0;
+                    size_t new_len = 0;
+                    if (ckd_add(&new_len, outs[j].len, add_pre) ||
+                        ckd_add(&new_len, new_len, (size_t)rv.u.str->len) ||
+                        new_len > CJQ_MAX_STR_REPEAT) {
+                        ok = raise_err(st, "Replacement result too long");
+                        break;
                     }
-                    if (rv.u.str->len > 0) {
-                        cjq_buf_append(&outs[j], rv.u.str->ptr, rv.u.str->len);
+                    if (add_pre > 0 && !cjq_buf_append(&outs[j], s + prev_end, add_pre)) {
+                        ok = raise_err(st, "out of memory");
+                        break;
+                    }
+                    if (rv.u.str->len > 0 &&
+                        !cjq_buf_append(&outs[j], rv.u.str->ptr, rv.u.str->len)) {
+                        ok = raise_err(st, "out of memory");
+                        break;
                     }
                 }
                 if (!ok) break;
@@ -4547,19 +4573,44 @@ static bool cjq_parse_dt_arr(cjq_val_t v, cjq_dt_t *out_dt, double *out_epoch,
     }
     int64_t m = (int64_t)m_d;
     int64_t y_carry = (m >= 0) ? (m / 12LL) : ((m - 11LL) / 12LL);
-    y += y_carry;
+    if (ckd_add(&y, y, y_carry) || y < -250000000000LL || y > 250000000000LL) {
+        return false;
+    }
     int mon = (int)(m - y_carry * 12LL); // 0..11
 
-    int64_t total_sec = (int64_t)h_d * 3600LL + (int64_t)mi_d * 60LL + (int64_t)s_floor;
-    int64_t extra_days = (total_sec >= 0) ? (total_sec / 86400LL) : ((total_sec - 86399LL) / 86400LL);
+    int64_t h_sec = 0;
+    int64_t mi_sec = 0;
+    int64_t total_sec = 0;
+    if (ckd_mul(&h_sec, (int64_t)h_d, 3600LL) || ckd_mul(&mi_sec, (int64_t)mi_d, 60LL) ||
+        ckd_add(&total_sec, h_sec, mi_sec) || ckd_add(&total_sec, total_sec, (int64_t)s_floor)) {
+        return false;
+    }
+    int64_t extra_days =
+        (total_sec >= 0) ? (total_sec / 86400LL) : ((total_sec - 86399LL) / 86400LL);
     int64_t rem_sec = total_sec - extra_days * 86400LL;
 
-    int64_t days = cjq_days_from_civil(y, mon + 1, 1) + ((int64_t)d_d - 1LL) + extra_days;
-    int64_t epoch_sec = days * 86400LL + rem_sec;
+    int64_t days = cjq_days_from_civil(y, mon + 1, 1);
+    int64_t d_off = 0;
+    if (ckd_sub(&d_off, (int64_t)d_d, 1LL) || ckd_add(&days, days, d_off) ||
+        ckd_add(&days, days, extra_days)) {
+        return false;
+    }
+    int64_t epoch_sec = 0;
+    if (ckd_mul(&epoch_sec, days, 86400LL) || ckd_add(&epoch_sec, epoch_sec, rem_sec)) {
+        return false;
+    }
+    if (!cjq_epoch_in_range((double)epoch_sec)) {
+        return false;
+    }
 
+    int64_t norm_year = 0;
+    int cm = 1, cd = 1, cw = 0, cy = 0;
+    cjq_civil_from_days(days, &norm_year, &cm, &cd, &cw, &cy);
+    if (norm_year < (int64_t)INT_MIN + 1900LL || norm_year > (int64_t)INT_MAX) {
+        return false;
+    }
     if (out_dt != nullptr) {
-        int cm = 1, cd = 1, cw = 0, cy = 0;
-        cjq_civil_from_days(days, &out_dt->year, &cm, &cd, &cw, &cy);
+        out_dt->year = norm_year;
         out_dt->mon = cm - 1;
         out_dt->mday = cd;
         out_dt->hour = (int)(rem_sec / 3600LL);
@@ -4806,6 +4857,9 @@ static bool cjq_do_strftime(eval_state_t *st, eval_env_t env, cjq_val_t input,
         return raise_err(st, "%s requires parsed datetime inputs", fn_name);
     }
 
+    if (dt.year - 1900LL < (int64_t)INT_MIN || dt.year - 1900LL > (int64_t)INT_MAX) {
+        return raise_err(st, "%s requires parsed datetime inputs", fn_name);
+    }
     struct tm tm_val;
     memset(&tm_val, 0, sizeof(tm_val));
     tm_val.tm_year = (int)(dt.year - 1900LL);
@@ -5150,10 +5204,27 @@ static bool math2_rhs_cb(cjq_val_t bv, void *udata) {
     else if (name_eq(name, nlen, "remainder") || name_eq(name, nlen, "drem")) r = remainder(x, y);
     else if (name_eq(name, nlen, "nextafter") || name_eq(name, nlen, "nexttoward"))
         r = nextafter(x, y);
-    else if (name_eq(name, nlen, "ldexp")) r = ldexp(x, (int)y);
-    else if (name_eq(name, nlen, "scalbln")) r = scalbln(x, (long)y);
-    else if (name_eq(name, nlen, "jn")) r = jn((int)x, y);
-    else if (name_eq(name, nlen, "yn")) r = yn((int)x, y);
+    else if (name_eq(name, nlen, "ldexp")) {
+        if (isnan(y)) r = (double)NAN;
+        else if (y >= 10000.0) r = ldexp(x, 10000);
+        else if (y <= -10000.0) r = ldexp(x, -10000);
+        else r = ldexp(x, (int)y);
+    } else if (name_eq(name, nlen, "scalbln")) {
+        if (isnan(y)) r = (double)NAN;
+        else if (y >= 10000.0) r = scalbln(x, 10000L);
+        else if (y <= -10000.0) r = scalbln(x, -10000L);
+        else r = scalbln(x, (long)y);
+    } else if (name_eq(name, nlen, "jn")) {
+        if (isnan(x) || isnan(y)) r = (double)NAN;
+        else if (!isfinite(x)) r = isinf(y) ? (double)NAN : 0.0;
+        else if (fabs(x) > 100000.0) return raise_err(mc->st, "jn order out of range");
+        else r = jn((int)x, y);
+    } else if (name_eq(name, nlen, "yn")) {
+        if (isnan(x) || isnan(y)) r = (double)NAN;
+        else if (!isfinite(x)) r = (double)NAN;
+        else if (fabs(x) > 100000.0) return raise_err(mc->st, "yn order out of range");
+        else r = yn((int)x, y);
+    }
     return mc->emit(num_from_double(mc->st->ctx->arena, r), mc->udata);
 }
 
@@ -6866,7 +6937,16 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                     if (has_any) {
                         if (sep.kind == CJQ_STR) {
                             if (sep.u.str->len > 0) {
-                                cjq_buf_append(&dst, sep.u.str->ptr, sep.u.str->len);
+                                size_t nlen_j = 0;
+                                if (ckd_add(&nlen_j, dst.len, (size_t)sep.u.str->len) ||
+                                    nlen_j > CJQ_MAX_STR_REPEAT) {
+                                    cjq_buf_destroy(&dst);
+                                    return raise_err(st, "String too long");
+                                }
+                                if (!cjq_buf_append(&dst, sep.u.str->ptr, sep.u.str->len)) {
+                                    cjq_buf_destroy(&dst);
+                                    return raise_err(st, "out of memory");
+                                }
                             }
                         } else if (sep.kind != CJQ_NULL) {
                             cjq_val_t cur_s = cjq_str_copy(a, dst.data != nullptr ? dst.data : "",
@@ -6889,7 +6969,14 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                         fmt_type_val(el, t2, sizeof(t2));
                         return raise_err(st, "%s and %s cannot be added", t1, t2);
                     }
-                    val_to_text_buf(&dst, el);
+                    if (!val_to_text_buf(&dst, el)) {
+                        cjq_buf_destroy(&dst);
+                        return raise_err(st, "out of memory");
+                    }
+                    if (dst.len > CJQ_MAX_STR_REPEAT) {
+                        cjq_buf_destroy(&dst);
+                        return raise_err(st, "String too long");
+                    }
                 }
                 cjq_val_t sv = cjq_str_copy(a, dst.data != nullptr ? dst.data : "", dst.len);
                 cjq_buf_destroy(&dst);

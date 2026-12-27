@@ -230,8 +230,13 @@ static bool add_worktree_candidate(cwt_list_t *out, dev_ino_set_t *seen, const c
 }
 
 static bool read_gitdir_file_at(int dir_fd, const char *rel_path, char *out, size_t out_cap) {
-    int fd = openat(dir_fd, rel_path, O_RDONLY | O_CLOEXEC);
+    int fd = openat(dir_fd, rel_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
         return false;
     }
     size_t total = 0;
@@ -254,6 +259,11 @@ static bool read_gitdir_file_at(int dir_fd, const char *rel_path, char *out, siz
            (out[total - 1] == '\n' || out[total - 1] == '\r' || out[total - 1] == ' ' ||
             out[total - 1] == '\t')) {
         total--;
+    }
+    for (size_t i = 0; i < total; ++i) {
+        if (out[i] == '\0' || out[i] == '\n' || out[i] == '\r') {
+            return false;
+        }
     }
     out[total] = '\0';
     return total > 0;

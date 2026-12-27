@@ -2317,6 +2317,35 @@ def suite_trigram_cache(h: Harness) -> None:
             assert_true(not os.path.islink(cpath), "symlink at cache path must be atomically replaced")
 
         h.test(cat, "permissions_and_symlink_safety", t_cache_permissions_and_symlink_safety)
+
+        def t_cache_dir_edge_cases() -> None:
+            # 1. CRG_CACHE_DIR pointing to an existing regular file must fall back cleanly
+            file_cdir = os.path.join(cdir, "not_a_dir_file")
+            with open(file_cdir, "w", encoding="utf-8") as fp:
+                fp.write("KEEP_FILE")
+            r_file = h.run(["--cache", "EditedToken_XYZ", root], env={"CRG_CACHE_DIR": file_cdir})
+            assert_rc(r_file, 0, "CRG_CACHE_DIR=regular_file falls back cleanly")
+            assert_true(b"EditedToken_XYZ" in r_file.stdout, "fallback search finds match")
+            with open(file_cdir, "r", encoding="utf-8") as fp:
+                assert_eq(fp.read(), "KEEP_FILE", "regular file at CRG_CACHE_DIR untouched")
+
+            # 2. CRG_CACHE_DIR pointing to a symlink directory must refuse symlink and fall back
+            real_target = os.path.join(cdir, "real_sym_target")
+            os.makedirs(real_target, exist_ok=True)
+            sym_cdir = os.path.join(cdir, "sym_cache_dir")
+            os.symlink(real_target, sym_cdir)
+            r_sym = h.run(["--cache", "EditedToken_XYZ", root], env={"CRG_CACHE_DIR": sym_cdir})
+            assert_rc(r_sym, 0, "CRG_CACHE_DIR=symlink_dir falls back cleanly")
+            assert_true(b"EditedToken_XYZ" in r_sym.stdout, "symlink fallback search finds match")
+            assert_eq(os.listdir(real_target), [], "symlink target dir must receive no cache files")
+
+            # 3. CRG_CACHE_DIR longer than PATH_MAX must fall back cleanly without crash
+            long_cdir = os.path.join(cdir, "a" * 5000)
+            r_long = h.run(["--cache", "EditedToken_XYZ", root], env={"CRG_CACHE_DIR": long_cdir})
+            assert_rc(r_long, 0, "CRG_CACHE_DIR > PATH_MAX falls back cleanly")
+            assert_true(b"EditedToken_XYZ" in r_long.stdout, "long-path fallback search finds match")
+
+        h.test(cat, "cache_dir_edge_cases", t_cache_dir_edge_cases)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         shutil.rmtree(cdir, ignore_errors=True)

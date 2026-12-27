@@ -265,6 +265,14 @@ class ParityRunner:
         rc, out_h0, _ = run([self.cjsonl, "--head", "0", str(f)])
         self.check(rc == 0 and out_h0 == "", f"head 0: {out_h0!r}")
 
+        rc, out_t0, _ = run([self.cjsonl, "--tail", "0", str(f)])
+        self.check(rc == 0 and out_t0 == "", f"tail 0: {out_t0!r}")
+
+        full_text = f.read_text(encoding="utf-8")
+        for huge_tail in ("2147483647", "4294967295", "9223372036854775807", "18446744073709551615"):
+            rc, out_ht, err_ht = run([self.cjsonl, "--tail", huge_tail, str(f)])
+            self.check(rc == 0 and out_ht == full_text, f"tail {huge_tail}: rc={rc} err={err_ht!r}")
+
         rc, out_c, _ = run([self.cjsonl, "-c", "-w", "svc=api", str(f)])
         self.check(rc == 0 and out_c.strip() == "3", f"count: {out_c!r}")
         for oname, opath in self.oracles:

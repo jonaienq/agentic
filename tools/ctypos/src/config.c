@@ -28,9 +28,17 @@ typedef int (*fn_pcre2_jit_compile_t)(pcre2_code *, uint32_t);
 typedef void (*fn_pcre2_code_free_t)(pcre2_code *);
 typedef pcre2_match_data *(*fn_pcre2_match_data_create_t)(uint32_t, pcre2_general_context *);
 typedef void (*fn_pcre2_match_data_free_t)(pcre2_match_data *);
+typedef pcre2_match_context *(*fn_pcre2_match_context_create_t)(pcre2_general_context *);
+typedef void (*fn_pcre2_match_context_free_t)(pcre2_match_context *);
+typedef int (*fn_pcre2_set_match_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_pcre2_set_depth_limit_t)(pcre2_match_context *, uint32_t);
 typedef int (*fn_pcre2_match_t)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE2_SIZE, uint32_t,
                                 pcre2_match_data *, pcre2_match_context *);
 typedef PCRE2_SIZE *(*fn_pcre2_get_ovector_pointer_t)(pcre2_match_data *);
+
+// Bound PCRE2 backtracking & recursion depth to mitigate catastrophic ReDoS in _typos.toml.
+constexpr uint32_t CT_PCRE2_MATCH_LIMIT = 250000u;
+constexpr uint32_t CT_PCRE2_DEPTH_LIMIT = 2000u;
 
 typedef struct {
     bool loaded;
@@ -39,6 +47,10 @@ typedef struct {
     fn_pcre2_code_free_t code_free;
     fn_pcre2_match_data_create_t match_data_create;
     fn_pcre2_match_data_free_t match_data_free;
+    fn_pcre2_match_context_create_t match_context_create;
+    fn_pcre2_match_context_free_t match_context_free;
+    fn_pcre2_set_match_limit_t set_match_limit;
+    fn_pcre2_set_depth_limit_t set_depth_limit;
     fn_pcre2_match_t match;
     fn_pcre2_get_ovector_pointer_t get_ovector_pointer;
 } ct_pcre2_api_t;
@@ -65,6 +77,10 @@ static void ct_pcre2_load_once(void) {
     void *s_free = dlsym(h, "pcre2_code_free_8");
     void *s_md_create = dlsym(h, "pcre2_match_data_create_8");
     void *s_md_free = dlsym(h, "pcre2_match_data_free_8");
+    void *s_mc_create = dlsym(h, "pcre2_match_context_create_8");
+    void *s_mc_free = dlsym(h, "pcre2_match_context_free_8");
+    void *s_set_mlim = dlsym(h, "pcre2_set_match_limit_8");
+    void *s_set_dlim = dlsym(h, "pcre2_set_depth_limit_8");
     void *s_match = dlsym(h, "pcre2_match_8");
     void *s_ovec = dlsym(h, "pcre2_get_ovector_pointer_8");
     if (!s_compile || !s_free || !s_md_create || !s_md_free || !s_match || !s_ovec) {
@@ -77,6 +93,10 @@ static void ct_pcre2_load_once(void) {
     memcpy(&g_pcre2.code_free, &s_free, sizeof(s_free));
     memcpy(&g_pcre2.match_data_create, &s_md_create, sizeof(s_md_create));
     memcpy(&g_pcre2.match_data_free, &s_md_free, sizeof(s_md_free));
+    memcpy(&g_pcre2.match_context_create, &s_mc_create, sizeof(s_mc_create));
+    memcpy(&g_pcre2.match_context_free, &s_mc_free, sizeof(s_mc_free));
+    memcpy(&g_pcre2.set_match_limit, &s_set_mlim, sizeof(s_set_mlim));
+    memcpy(&g_pcre2.set_depth_limit, &s_set_dlim, sizeof(s_set_dlim));
     memcpy(&g_pcre2.match, &s_match, sizeof(s_match));
     memcpy(&g_pcre2.get_ovector_pointer, &s_ovec, sizeof(s_ovec));
     g_pcre2.loaded = true;
@@ -86,6 +106,10 @@ static void ct_pcre2_load_once(void) {
     g_pcre2.code_free = pcre2_code_free_8;
     g_pcre2.match_data_create = pcre2_match_data_create_8;
     g_pcre2.match_data_free = pcre2_match_data_free_8;
+    g_pcre2.match_context_create = pcre2_match_context_create_8;
+    g_pcre2.match_context_free = pcre2_match_context_free_8;
+    g_pcre2.set_match_limit = pcre2_set_match_limit_8;
+    g_pcre2.set_depth_limit = pcre2_set_depth_limit_8;
     g_pcre2.match = pcre2_match_8;
     g_pcre2.get_ovector_pointer = pcre2_get_ovector_pointer_8;
     g_pcre2.loaded = true;
@@ -110,6 +134,7 @@ struct ct_regex_s {
 struct ct_regex_scratch_s {
 #if defined(AGENTIC_HAVE_PCRE2)
     pcre2_match_data *md;
+    pcre2_match_context *mctx;
 #else
     int unused;
 #endif
@@ -210,6 +235,17 @@ ct_regex_scratch_t *ct_regex_scratch_create(const ct_config_t *cfg) {
 #if defined(AGENTIC_HAVE_PCRE2)
     if (cfg->pcre2_active && g_pcre2.loaded) {
         s->md = g_pcre2.match_data_create(16, nullptr);
+        if (g_pcre2.match_context_create != nullptr) {
+            s->mctx = g_pcre2.match_context_create(nullptr);
+            if (s->mctx != nullptr) {
+                if (g_pcre2.set_match_limit != nullptr) {
+                    (void)g_pcre2.set_match_limit(s->mctx, CT_PCRE2_MATCH_LIMIT);
+                }
+                if (g_pcre2.set_depth_limit != nullptr) {
+                    (void)g_pcre2.set_depth_limit(s->mctx, CT_PCRE2_DEPTH_LIMIT);
+                }
+            }
+        }
     }
 #endif
     return s;
@@ -223,6 +259,9 @@ void ct_regex_scratch_destroy(ct_regex_scratch_t *s) {
     if (s->md != nullptr && g_pcre2.loaded) {
         g_pcre2.match_data_free(s->md);
     }
+    if (s->mctx != nullptr && g_pcre2.loaded && g_pcre2.match_context_free != nullptr) {
+        g_pcre2.match_context_free(s->mctx);
+    }
 #endif
     free(s);
 }
@@ -234,7 +273,7 @@ bool ct_regex_matches_token(ct_regex_t *re, ct_regex_scratch_t *s,
     }
 #if defined(AGENTIC_HAVE_PCRE2)
     if (re->use_pcre2 && s != nullptr && s->md != nullptr) {
-        int rc = g_pcre2.match(re->pcre, (PCRE2_SPTR)tok, (PCRE2_SIZE)len, 0, 0, s->md, nullptr);
+        int rc = g_pcre2.match(re->pcre, (PCRE2_SPTR)tok, (PCRE2_SIZE)len, 0, 0, s->md, s->mctx);
         return rc >= 0;
     }
 #else
@@ -282,7 +321,7 @@ size_t ct_regex_find_spans(ct_regex_t *re, ct_regex_scratch_t *s,
         size_t off = 0;
         while (off < len) {
             int rc = g_pcre2.match(re->pcre, (PCRE2_SPTR)buf, (PCRE2_SIZE)len,
-                                   (PCRE2_SIZE)off, 0, s->md, nullptr);
+                                   (PCRE2_SIZE)off, 0, s->md, s->mctx);
             if (rc < 0) {
                 break;
             }

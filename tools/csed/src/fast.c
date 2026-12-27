@@ -390,6 +390,9 @@ static bool subst_single_line(const csed_subst_t *sub, csed_re_ctx_t *rctx, cons
             if (!csed_append_replacement(out_line, sub, line, &m)) {
                 return false;
             }
+            if (out_line->len > 64u * 1024u * 1024u) {
+                return false;
+            }
             emitted = me;
             *replaced_out = true;
             if (!sub->flag_global) {

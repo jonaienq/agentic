@@ -3177,6 +3177,10 @@ uint64_t cjsonl_scan_buf_count_flat_num(const cjsonl_cfg_t *cfg, const char *buf
 
 bool cjsonl_filter_flat_num_line_in_buf(const cjsonl_cfg_t *cfg, const char *line,
                                         const char *buf_end, const char **nl_out) {
+    if (AG_UNLIKELY(line >= buf_end)) {
+        *nl_out = nullptr;
+        return false;
+    }
     const cjsonl_pred_t *pr = &cfg->preds[0];
     const cjsonl_trie_edge_t *e = &cfg->plan.edges[cfg->plan.slot_edge[pr->slot_id]];
 
@@ -3232,6 +3236,10 @@ bool cjsonl_can_fast_flat_filter_proj(const cjsonl_cfg_t *cfg) {
 bool cjsonl_filter_flat_proj_line_in_buf(const cjsonl_cfg_t *cfg, const char *line,
                                          const char *buf_end, cjsonl_row_t *row,
                                          const char **nl_out) {
+    if (AG_UNLIKELY(line >= buf_end)) {
+        *nl_out = nullptr;
+        return false;
+    }
     const cjsonl_plan_t *plan = &cfg->plan;
     const cjsonl_pred_t *pr = &cfg->preds[0];
     const uint16_t pred_sid = pr->slot_id;

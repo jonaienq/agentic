@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static uint64_t g_checks = 0;
@@ -1753,6 +1754,116 @@ static void test_security_fuzz_regressions_v036(void) {
     }
 }
 
+static bool r3_dummy_obj_cb(const char *elem_s, const char *elem_e, void *udata) {
+    (void)elem_s;
+    (void)elem_e;
+    (*(size_t *)udata)++;
+    return true;
+}
+
+static void test_round3_security_and_guard_pages(void) {
+    char out[512] = {};
+
+    // 1. Arithmetic, math2 float-cast-overflow, datetime int64 overflow, and DoS bomb regressions
+    CHECK(run_eval_compact("(-9223372036854775808) / -1", "null", out, sizeof(out)));
+    CHECK(run_eval_compact("(-9223372036854775808) % -1", "null", out, sizeof(out)) &&
+          strcmp(out, "0\n") == 0);
+    CHECK(run_eval_compact("range(0; 10; 0)", "null", out, sizeof(out)) && strcmp(out, "") == 0);
+    CHECK(run_eval_compact(".[-2147483648]", "[1,2,3]", out, sizeof(out)) &&
+          strcmp(out, "null\n") == 0);
+    CHECK(run_eval_compact(".[999999999]", "[1,2,3]", out, sizeof(out)) &&
+          strcmp(out, "null\n") == 0);
+    CHECK(!run_eval_compact("setpath([999999999]; 1)", "[]", out, sizeof(out)));
+    CHECK(!run_eval_compact("\"a\" * 1000000000", "null", out, sizeof(out)));
+    CHECK(run_eval_compact("ldexp(1; 1e308)", "null", out, sizeof(out)));
+    CHECK(run_eval_compact("ldexp(1; -1e308)", "null", out, sizeof(out)) &&
+          strcmp(out, "0\n") == 0);
+    CHECK(run_eval_compact("ldexp(1; nan)", "null", out, sizeof(out)));
+    CHECK(run_eval_compact("scalbln(1; 1e308)", "null", out, sizeof(out)));
+    CHECK(!run_eval_compact("jn(1e308; 1)", "null", out, sizeof(out)));
+    CHECK(run_eval_compact("yn(nan; 1)", "null", out, sizeof(out)));
+    CHECK(!run_eval_compact("strftime(\"%Y-%m-%d\")", "[2000,1e15,1e15,1e15,1e15,1e15]", out,
+                            sizeof(out)));
+    CHECK(!run_eval_compact("strftime(\"%Y\")", "[2147483647,1e15,1]", out, sizeof(out)));
+    CHECK(!run_eval_compact("strftime(\"%Y\")", "1e20", out, sizeof(out)));
+    CHECK(run_eval_compact("strftime(\"%n\")", "0", out, sizeof(out)));
+
+    // 2. PROT_NONE hardware guard-page SIMD zero-over-read test
+    long ps = sysconf(_SC_PAGESIZE);
+    CHECK(ps > 0);
+    if (ps > 0) {
+        size_t page_size = (size_t)ps;
+        char *mem = (char *)mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        if (mem != MAP_FAILED) {
+            CHECK(mprotect(mem + page_size, page_size, PROT_NONE) == 0);
+            char *page2 = mem + page_size;
+            uint16_t *toks = (uint16_t *)malloc((4200 + 64) * sizeof(uint16_t));
+            CHECK(toks != nullptr);
+            cjq_arena_t pa;
+            cjq_arena_init(&pa, 65536);
+
+            const size_t ranges[][2] = {{0, 130}, {511, 520}, {4095, 4100}};
+            for (size_t ri = 0; ri < 3 && toks != nullptr; ++ri) {
+                for (size_t len = ranges[ri][0]; len <= ranges[ri][1]; ++len) {
+                    char *buf = page2 - len;
+                    const char *end = page2;
+                    for (int pat = 0; pat < 4; ++pat) {
+                        if (len > 0) {
+                            if (pat == 0) {
+                                memset(buf, 'a', len);
+                            } else if (pat == 1) {
+                                memset(buf, ' ', len);
+                            } else if (pat == 2) {
+                                buf[0] = '[';
+                                for (size_t k = 1; k + 1 < len; ++k) {
+                                    buf[k] = (k % 2 == 1) ? '1' : ',';
+                                }
+                                if (len >= 3 && buf[len - 2] == ',') buf[len - 2] = '1';
+                                if (len >= 2) buf[len - 1] = ']';
+                            } else {
+                                memset(buf, ' ', len);
+                                buf[0] = '[';
+                                if (len >= 12) {
+                                    memcpy(buf + 1, "{\"k\":\"v\"}", 9);
+                                    buf[len - 1] = ']';
+                                } else if (len >= 2) {
+                                    buf[len - 1] = ']';
+                                }
+                            }
+                        }
+                        CHECK(cjq_simd_skip_ws(buf, end) <= end);
+                        CHECK(cjq_simd_scan_str(buf, end) <= end);
+                        CHECK(cjq_simd_scan_str_esc(buf, end) <= end);
+                        (void)cjq_simd_skip_value(buf, end);
+                        if (len > 0 && buf[0] == '[') {
+                            int64_t cnt = 0;
+                            const char *aend = nullptr;
+                            (void)cjq_simd_count_array(buf, end, &cnt, &aend);
+                            cjq_arr_idx_req_t reqs[2] = {{.idx = 0}, {.idx = -1}};
+                            (void)cjq_simd_find_arr_indices(buf, end, reqs, 2, &aend);
+                            size_t hits = 0;
+                            (void)cjq_simd_filter_array_objs(buf, end, "\"k\"", 3, r3_dummy_obj_cb,
+                                                             &hits, &aend);
+                        }
+                        cjq_s1_state_t s1 = {.prev_delim = 1};
+                        (void)cjq_simd_index_chunk(buf, len, toks, &s1);
+                        cjq_arena_reset(&pa);
+                        const char *pos = buf;
+                        cjq_val_t v = cjq_null();
+                        char eb[64] = {};
+                        (void)cjq_json_parse_one(&pa, &pos, end, &v, eb, sizeof(eb));
+                    }
+                }
+            }
+            cjq_arena_destroy(&pa);
+            free(toks);
+            (void)munmap(mem, page_size * 2);
+        }
+    }
+}
+
 int main(void) {
     test_simd();
     test_arena();
@@ -1766,6 +1877,7 @@ int main(void) {
     test_fuzz_regressions();
     test_wave2_fusions_and_fast_paths();
     test_security_fuzz_regressions_v036();
+    test_round3_security_and_guard_pages();
 
     if (g_fails > 0) {
         fprintf(stderr, "cjq_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

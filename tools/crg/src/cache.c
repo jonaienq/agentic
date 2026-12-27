@@ -597,6 +597,23 @@ static uint32_t idx_lookup_trigram(const crg_idx_view_t *v, uint32_t tri) {
 // Cache Path Resolution & Directory Creation
 // -----------------------------------------------------------------------------
 
+static bool verify_cache_dir_safe(const char *dir, bool allow_missing) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(dir);
+    if (len == 0 || len >= sizeof(tmp)) {
+        return false;
+    }
+    memcpy(tmp, dir, len + 1u);
+    while (len > 1 && tmp[len - 1] == '/') {
+        tmp[--len] = '\0';
+    }
+    struct stat st;
+    if (lstat(tmp, &st) != 0) {
+        return allow_missing && (errno == ENOENT);
+    }
+    return S_ISDIR(st.st_mode) && st.st_uid == geteuid();
+}
+
 static bool mkdir_p(const char *dir) {
     char tmp[PATH_MAX];
     size_t len = strlen(dir);
@@ -617,6 +634,10 @@ static bool mkdir_p(const char *dir) {
         }
     }
     if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    struct stat st;
+    if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
         return false;
     }
     return true;
@@ -3123,7 +3144,8 @@ static bool build_and_write_index(const crg_config_t *cfg, int root_fd, uint64_t
                     ok = false;
                 }
                 if (ok) {
-                    if (rename(tmp_path, cache_file) != 0) {
+                    if (!verify_cache_dir_safe(cache_dir, false) ||
+                        rename(tmp_path, cache_file) != 0) {
                         (void)unlink(tmp_path);
                         ok = false;
                     }
@@ -4080,6 +4102,9 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
     char cache_file[PATH_MAX];
     if (!resolve_cache_file_path(root_hash, scope_flags, cache_dir, sizeof(cache_dir), cache_file,
                                  sizeof(cache_file))) {
+        return false;
+    }
+    if (!verify_cache_dir_safe(cache_dir, true)) {
         return false;
     }
 

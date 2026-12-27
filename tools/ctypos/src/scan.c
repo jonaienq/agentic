@@ -1630,33 +1630,89 @@ bool ct_scan_buffer(const ct_config_t *cfg, const ct_opts_t *opts,
 
 static _Atomic uint64_t g_tmp_seq = 0;
 
-static bool write_file_atomic(const char *path, const char *data, size_t len, mode_t mode) {
-    char tmp_path[PATH_MAX];
-    const char *slash = strrchr(path, '/');
-    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1, memory_order_relaxed);
-    unsigned long pid = (unsigned long)getpid();
-    int n = 0;
-    if (slash != nullptr) {
-        size_t dlen = (size_t)(slash - path);
-        n = snprintf(tmp_path, sizeof(tmp_path), "%.*s/.ctypos.tmp.%lu.%llu",
-                     (int)dlen, path, pid, (unsigned long long)seq);
-    } else {
-        n = snprintf(tmp_path, sizeof(tmp_path), ".ctypos.tmp.%lu.%llu",
-                     pid, (unsigned long long)seq);
+static uint64_t ct_tmp_nonce(void) {
+    uint64_t r = 0;
+#if defined(__APPLE__)
+    arc4random_buf(&r, sizeof(r));
+#else
+    int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (ufd >= 0) {
+        (void)read(ufd, &r, sizeof(r));
+        close(ufd);
     }
-    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
+#endif
+    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1, memory_order_relaxed);
+    return r ^ ((uint64_t)getpid() << 32) ^ (seq * 0x9e3779b97f4a7c15ULL);
+}
+
+static bool write_file_atomic(const char *path, const char *data, size_t len, mode_t mode) {
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    // Refuse to clobber symlinks, FIFOs, devices, or directories
+    struct stat target_st;
+    if (lstat(path, &target_st) != 0 || !S_ISREG(target_st.st_mode)) {
         return false;
     }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode & 07777);
+    const char *slash = strrchr(path, '/');
+    size_t dlen = (slash != nullptr) ? (size_t)(slash - path) : 0;
+    size_t prefix_len = (slash != nullptr) ? (dlen == 0 ? 1u : dlen + 1u) : 0;
+
+    // Strip SUID/SGID/sticky bits (07000) — only preserve standard rwxrwxrwx permissions
+    mode_t safe_mode = mode & (mode_t)0777;
+    unsigned long pid = (unsigned long)getpid();
+
+    char tmp_path[PATH_MAX];
+    int fd = -1;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        uint64_t nonce = ct_tmp_nonce();
+        char suffix[64];
+        int sn = snprintf(suffix, sizeof(suffix), ".ctypos.tmp.%lu.%016llx",
+                          pid, (unsigned long long)nonce);
+        if (sn <= 0 || (size_t)sn >= sizeof(suffix)) {
+            return false;
+        }
+        size_t total_len = 0;
+        if (ckd_add(&total_len, prefix_len, (size_t)sn) || total_len >= sizeof(tmp_path)) {
+            return false;
+        }
+        if (slash != nullptr) {
+            if (dlen == 0) {
+                tmp_path[0] = '/';
+            } else {
+                memcpy(tmp_path, path, dlen);
+                tmp_path[dlen] = '/';
+            }
+        }
+        memcpy(tmp_path + prefix_len, suffix, (size_t)sn + 1u);
+
+        // Create with restrictive 0600 + O_NOFOLLOW + O_CLOEXEC; apply safe_mode via deferred fchmod
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0 || errno != EEXIST) {
+            break;
+        }
+    }
     if (fd < 0) {
         return false;
     }
+
     bool ok = ag_write_all_fd(fd, data, len);
+    if (ok && fchmod(fd, safe_mode) != 0) {
+        ok = false;
+    }
     if (close(fd) != 0) {
         ok = false;
     }
     if (!ok) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+
+    // Re-check target right before rename to narrow TOCTOU window against symlink swaps
+    struct stat post_st;
+    if (lstat(path, &post_st) != 0 || !S_ISREG(post_st.st_mode) ||
+        post_st.st_dev != target_st.st_dev || post_st.st_ino != target_st.st_ino) {
         (void)unlink(tmp_path);
         return false;
     }
@@ -1998,11 +2054,8 @@ static void scan_in_memory_buf(ct_worker_t *w, const char *data, size_t len,
 
     if (w->pool->opts->write_changes && w->results.len > prev_findings) {
         struct stat st;
-        mode_t mode = 0644;
-        if (stat(full_path, &st) == 0) {
-            mode = st.st_mode;
-        }
-        if (!write_file_atomic(full_path, w->fixed_buf.data, w->fixed_buf.len, mode)) {
+        if (lstat(full_path, &st) != 0 || !S_ISREG(st.st_mode) ||
+            !write_file_atomic(full_path, w->fixed_buf.data, w->fixed_buf.len, st.st_mode)) {
             w->results.write_error = true;
         }
     }
@@ -2579,11 +2632,8 @@ static void scan_single_fd(ct_worker_t *w, int fd, int64_t known_size,
 
     if (w->pool->opts->write_changes && w->results.len > prev_findings) {
         struct stat st;
-        mode_t mode = 0644;
-        if (fstat(fd, &st) == 0) {
-            mode = st.st_mode;
-        }
-        if (!write_file_atomic(full_path, w->fixed_buf.data, w->fixed_buf.len, mode)) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            !write_file_atomic(full_path, w->fixed_buf.data, w->fixed_buf.len, st.st_mode)) {
             w->results.write_error = true;
         }
     }
@@ -3203,7 +3253,19 @@ bool ct_scan_paths(const ct_config_t *cfg, const ct_opts_t *opts,
         }
 
         struct stat st;
-        if (stat(p, &st) != 0) {
+        if (opts->write_changes) {
+            struct stat lst;
+            if (lstat(p, &lst) != 0) {
+                fprintf(stderr, "ctypos: cannot access '%s': %s\n", p, strerror(errno));
+                continue;
+            }
+            if (S_ISLNK(lst.st_mode)) {
+                fprintf(stderr, "ctypos: refusing to overwrite symlink '%s'\n", p);
+                main_worker.results.write_error = true;
+                continue;
+            }
+            st = lst;
+        } else if (stat(p, &st) != 0) {
             fprintf(stderr, "ctypos: cannot access '%s': %s\n", p, strerror(errno));
             continue;
         }
@@ -3213,10 +3275,21 @@ bool ct_scan_paths(const ct_config_t *cfg, const ct_opts_t *opts,
                 queued_dirs++;
             }
         } else if (S_ISREG(st.st_mode)) {
-            int fd = open(p, O_RDONLY | O_CLOEXEC);
+            int open_flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+            if (opts->write_changes) {
+                open_flags |= O_NOFOLLOW;
+            }
+            int fd = open(p, open_flags);
             if (fd >= 0) {
-                scan_single_fd(&main_worker, fd, (int64_t)st.st_size, p, plen);
+                struct stat fst;
+                if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                    scan_single_fd(&main_worker, fd, (int64_t)fst.st_size, p, plen);
+                } else if (opts->write_changes) {
+                    main_worker.results.write_error = true;
+                }
                 close(fd);
+            } else if (opts->write_changes) {
+                main_worker.results.write_error = true;
             }
         }
     }

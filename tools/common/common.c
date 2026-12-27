@@ -78,7 +78,11 @@ void *ag_arena_alloc(ag_arena_t *a, size_t size) {
 }
 
 char *ag_arena_strndup(ag_arena_t *a, const char *s, size_t len) {
-    char *dst = (char *)ag_arena_alloc_aligned(a, len + 1, 1);
+    size_t alloc_len = 0;
+    if (ckd_add(&alloc_len, len, (size_t)1u)) {
+        return nullptr;
+    }
+    char *dst = (char *)ag_arena_alloc_aligned(a, alloc_len, 1);
     if (AG_UNLIKELY(dst == nullptr)) {
         return nullptr;
     }

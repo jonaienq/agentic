@@ -4,8 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -638,6 +643,42 @@ static void test_fuzz_regressions(void) {
     cwc_fold_init(&fw); cwc_fold_merge(&fw, &whole, fl_c);
     CHECK(counts_equal(cwc_fold_finish(&f1), cwc_fold_finish(&fw), fl_c));
     CHECK(counts_equal(cwc_fold_finish(&f2), cwc_fold_finish(&fw), fl_c));
+
+    // 4. PROT_NONE hardware guard-page SIMD boundary sweep (lengths 0..130, 255..260)
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t page_sz = (ps > 0) ? (size_t)ps : 4096u;
+        uint8_t *mem = (uint8_t *)mmap(nullptr, page_sz * 3u, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        if (mem != MAP_FAILED) {
+            CHECK(mprotect(mem, page_sz, PROT_NONE) == 0);
+            CHECK(mprotect(mem + page_sz * 2u, page_sz, PROT_NONE) == 0);
+            uint8_t *guard_hi = mem + page_sz * 2u;
+
+            static const uint32_t k_flags[] = {
+                CWC_FLAG_LINES,
+                CWC_FLAG_WORDS,
+                CWC_FLAG_CHARS,
+                CWC_FLAG_MAX_LINE,
+                CWC_FLAG_LINES | CWC_FLAG_WORDS | CWC_FLAG_CHARS | CWC_FLAG_MAX_LINE | CWC_FLAG_BYTES,
+                CWC_FLAG_LINES | CWC_FLAG_WORDS | CWC_FLAG_CHARS | CWC_FLAG_MAX_LINE | CWC_FLAG_BYTES |
+                    CWC_FLAG_C_LOCALE,
+            };
+            static const uint8_t k_pat[] = {'a', ' ', '\t', 0xC3u, 0xA9u, '\n', 0xE4u, 0xB8u, 0xADu, 'z'};
+            for (size_t len = 0u; len <= 260u; ++len) {
+                if (len > 130u && len < 255u) continue;
+                uint8_t *p = guard_hi - len;
+                for (size_t i = 0; i < len; ++i) p[i] = k_pat[i % sizeof(k_pat)];
+                for (size_t fi = 0; fi < sizeof(k_flags) / sizeof(k_flags[0]); ++fi) {
+                    cwc_counts_t s = scan_single_simd(p, len, k_flags[fi]);
+                    cwc_counts_t r = scan_single_scalar(p, len, k_flags[fi]);
+                    CHECK(counts_equal(s, r, k_flags[fi]));
+                }
+            }
+            munmap(mem, page_sz * 3u);
+        }
+    }
 }
 
 int main(void) {

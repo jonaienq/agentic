@@ -7,7 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -695,6 +700,160 @@ static void test_fuzz_regressions(void) {
                 close(pfd[1]);
             }
             signal(SIGPIPE, prev_sig);
+            unlink(tmp_path);
+        }
+    }
+
+    // 8. PROT_NONE hardware guard-page SIMD boundary test (empty buffer + lengths 0..130, 255..260)
+    //    Also guards common.c SIMD helpers and ag_arena_strndup overflow protection.
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t page_sz = (ps > 0) ? (size_t)ps : 4096u;
+        unsigned char *mem = (unsigned char *)mmap(nullptr, page_sz * 3u, PROT_READ | PROT_WRITE,
+                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        if (mem != MAP_FAILED) {
+            CHECK(mprotect(mem, page_sz, PROT_NONE) == 0);
+            CHECK(mprotect(mem + page_sz * 2u, page_sz, PROT_NONE) == 0);
+            unsigned char *guard_hi = mem + page_sz * 2u;
+
+            cjsonl_cfg_t cfg_num, cfg_proj, cfg_stats, cfg_grp;
+            cjsonl_cfg_init(&cfg_num);
+            char perr[128];
+            CHECK(cjsonl_parse_pred(&cfg_num, "ms>=100", perr, sizeof(perr)));
+            cfg_num.mode = CJSONL_MODE_COUNT;
+
+            cjsonl_cfg_init(&cfg_proj);
+            CHECK(cjsonl_parse_pred(&cfg_proj, "ms>=100", perr, sizeof(perr)));
+            cfg_proj.field_names[0] = "svc";
+            cfg_proj.field_slots[0] = cjsonl_plan_add_path(&cfg_proj.plan, "svc", false);
+            cfg_proj.field_names[1] = "ms";
+            cfg_proj.field_slots[1] = cjsonl_plan_add_path(&cfg_proj.plan, "ms", false);
+            cfg_proj.field_count = 2u;
+
+            cjsonl_cfg_init(&cfg_stats);
+            cfg_stats.mode = CJSONL_MODE_STATS;
+            cfg_stats.stats_field = "ms";
+            cfg_stats.stats_slot = cjsonl_plan_add_path(&cfg_stats.plan, "ms", false);
+
+            cjsonl_cfg_init(&cfg_grp);
+            cfg_grp.mode = CJSONL_MODE_STATS;
+            cfg_grp.stats_field = "ms";
+            cfg_grp.stats_slot = cjsonl_plan_add_path(&cfg_grp.plan, "ms", false);
+            cfg_grp.group_field = "svc";
+            cfg_grp.group_slot = cjsonl_plan_add_path(&cfg_grp.plan, "svc", false);
+
+            char tmp[264];
+            for (size_t len = 0u; len <= 260u; ++len) {
+                if (len > 130u && len < 255u) continue;
+                memset(tmp, 'x', len);
+                const char *pfx = "{\"svc\":\"api\",\"p\":\"";
+                const char *sfx = "\",\"ms\":123}";
+                size_t pl = strlen(pfx), sl = strlen(sfx);
+                if (len >= pl + sl) {
+                    memcpy(tmp, pfx, pl);
+                    memcpy(tmp + len - sl, sfx, sl);
+                } else if (len >= 10u) {
+                    memcpy(tmp, "{\"ms\":123}", 10u);
+                } else if (len >= 2u) {
+                    tmp[0] = '{';
+                    tmp[len - 1u] = '\\';
+                }
+
+                char *p = (char *)(guard_hi - len);
+                if (len > 0u) memcpy(p, tmp, len);
+
+                // common.c SIMD checks flush against PROT_NONE
+                (void)ag_simd_memchr(p, '\n', len);
+                (void)ag_simd_find_lit(p, len, "ms\":123", 7u);
+                (void)ag_simd_count_nl(p, len);
+
+                // cjsonl SIMD & flat line-in-buf checks (including len == 0 regression!)
+                (void)cjsonl_find_byte(p, len, '\n');
+                cjsonl_row_t row;
+                cjsonl_extract_line(&cfg_proj.plan, p, len, &row);
+                (void)cjsonl_scan_buf_count_flat_num(&cfg_num, p, len);
+
+                const char *nl_out = nullptr;
+                bool m1 = cjsonl_filter_flat_num_line_in_buf(&cfg_num, p, p + len, &nl_out);
+                bool m2 = cjsonl_filter_flat_proj_line_in_buf(&cfg_proj, p, p + len, &row, &nl_out);
+                if (len == 0u) {
+                    CHECK(!m1 && !m2 && nl_out == nullptr);
+                }
+
+                cjsonl_dvec_t dv;
+                cjsonl_dvec_init(&dv);
+                uint64_t sc = 0;
+                double ssum = 0.0, smn = DBL_MAX, smx = -DBL_MAX;
+                CHECK(cjsonl_scan_buf_stats_flat(&cfg_stats, p, len, &dv, &sc, &ssum, &smn, &smx));
+                cjsonl_dvec_destroy(&dv);
+
+                cjsonl_ht_t ht;
+                cjsonl_ht_init(&ht, true);
+                uint64_t gc = 0;
+                CHECK(cjsonl_scan_buf_groupby_stats_flat(&cfg_grp, p, len, &ht, &gc));
+                cjsonl_ht_destroy(&ht);
+            }
+
+            cjsonl_cfg_destroy(&cfg_num);
+            cjsonl_cfg_destroy(&cfg_proj);
+            cjsonl_cfg_destroy(&cfg_stats);
+            cjsonl_cfg_destroy(&cfg_grp);
+            munmap(mem, page_sz * 3u);
+        }
+
+        // ag_arena_strndup SIZE_MAX overflow check
+        ag_arena_t arena;
+        ag_arena_init(&arena, 4096u);
+        CHECK(ag_arena_strndup(&arena, "", SIZE_MAX) == nullptr);
+        ag_arena_destroy(&arena);
+    }
+
+    // 9. Extreme --tail values (lazy ring buffer: zero calloc-overflow, zero eager huge alloc)
+    {
+        char tmp_path[] = "/tmp/cjsonl_tail_extreme_XXXXXX";
+        int fd = mkstemp(tmp_path);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            const char *data = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n";
+            CHECK(ag_write_all_fd(fd, data, strlen(data)));
+            close(fd);
+
+            static const uint64_t k_tails[] = {
+                0ULL, 1ULL, 2ULL, 2147483647ULL, 4294967295ULL, 9223372036854775807ULL, UINT64_MAX,
+            };
+            for (size_t ti = 0; ti < sizeof(k_tails) / sizeof(k_tails[0]); ++ti) {
+                char out_path[] = "/tmp/cjsonl_tail_out_XXXXXX";
+                int ofd = mkstemp(out_path);
+                CHECK(ofd >= 0);
+                if (ofd >= 0) {
+                    cjsonl_cfg_t cfg;
+                    cjsonl_cfg_init(&cfg);
+                    cfg.mode = CJSONL_MODE_SLICE;
+                    cfg.has_tail = true;
+                    cfg.tail_n = k_tails[ti];
+                    const char *paths[1] = {tmp_path};
+                    CHECK(cjsonl_run(&cfg, paths, 1, ofd) == 0);
+                    cjsonl_cfg_destroy(&cfg);
+                    close(ofd);
+
+                    ag_buf_t got;
+                    ag_buf_init(&got);
+                    CHECK(ag_read_file(out_path, &got));
+                    if (k_tails[ti] == 0ULL) {
+                        CHECK(got.len == 0u);
+                    } else if (k_tails[ti] == 1ULL) {
+                        CHECK(got.len == 9u && memcmp(got.data, "{\"id\":3}\n", 9u) == 0);
+                    } else if (k_tails[ti] == 2ULL) {
+                        CHECK(got.len == 18u &&
+                              memcmp(got.data, "{\"id\":2}\n{\"id\":3}\n", 18u) == 0);
+                    } else {
+                        CHECK(got.len == strlen(data) && memcmp(got.data, data, got.len) == 0);
+                    }
+                    ag_buf_destroy(&got);
+                    unlink(out_path);
+                }
+            }
             unlink(tmp_path);
         }
     }

@@ -257,24 +257,24 @@ bool cjsonl_format_projected_line(const cjsonl_cfg_t *cfg, const cjsonl_row_t *r
 }
 
 // ---------------------------------------------------------------------------
-// O(N) Circular Ring Buffer for --tail N
+// O(min(matches, N)) Lazily-Growing Circular Ring Buffer for --tail N
 // ---------------------------------------------------------------------------
 
 typedef struct {
     ag_buf_t *slots;
-    size_t cap;
+    size_t max_n;  // Requested --tail N cap (may be up to SIZE_MAX)
+    size_t cap;    // Currently allocated slot count (0 <= cap <= max_n)
     size_t start;
     size_t count;
 } tail_ring_t;
 
-static bool tail_ring_init(tail_ring_t *r, size_t n) {
+static bool tail_ring_init(tail_ring_t *r, uint64_t n) {
     r->slots = nullptr;
-    r->cap = n;
+    r->max_n = (n > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)n;
+    r->cap = 0;
     r->start = 0;
     r->count = 0;
-    if (n == 0) return true;
-    r->slots = (ag_buf_t *)calloc(n, sizeof(ag_buf_t));
-    return r->slots != nullptr;
+    return true;
 }
 
 static void tail_ring_destroy(tail_ring_t *r) {
@@ -285,17 +285,39 @@ static void tail_ring_destroy(tail_ring_t *r) {
         free(r->slots);
         r->slots = nullptr;
     }
+    r->max_n = 0;
     r->cap = 0;
     r->start = 0;
     r->count = 0;
 }
 
 static bool tail_ring_push(tail_ring_t *r, const char *data, size_t len) {
-    if (r->cap == 0) return true;
+    if (r->max_n == 0) return true;
     size_t idx;
-    if (r->count < r->cap) {
-        idx = (r->start + r->count) % r->cap;
-        r->count++;
+    if (r->count < r->max_n) {
+        if (r->count == r->cap) {
+            size_t new_cap = 16u;
+            if (r->cap > 0u) {
+                if (ckd_mul(&new_cap, r->cap, 2u)) {
+                    new_cap = r->max_n;
+                }
+            }
+            if (new_cap > r->max_n) {
+                new_cap = r->max_n;
+            }
+            size_t bytes = 0;
+            if (ckd_mul(&bytes, new_cap, sizeof(ag_buf_t))) {
+                return false;
+            }
+            ag_buf_t *ns = (ag_buf_t *)realloc(r->slots, bytes);
+            if (ns == nullptr) {
+                return false;
+            }
+            memset(ns + r->cap, 0, (new_cap - r->cap) * sizeof(ag_buf_t));
+            r->slots = ns;
+            r->cap = new_cap;
+        }
+        idx = r->count++;
     } else {
         idx = r->start;
         r->start = (r->start + 1u) % r->cap;
@@ -306,6 +328,7 @@ static bool tail_ring_push(tail_ring_t *r, const char *data, size_t len) {
 }
 
 static bool tail_ring_flush(const tail_ring_t *r, int out_fd) {
+    if (r->count == 0u) return true;
     ag_buf_t batch;
     ag_buf_init(&batch);
     bool ok = true;
@@ -631,7 +654,7 @@ static bool slice_sink_init(slice_sink_t *s, const cjsonl_cfg_t *cfg, int out_fd
     if (!cfg->has_tail) {
         if (!slice_out_init(&s->writer, out_fd)) return false;
     } else {
-        if (!tail_ring_init(&s->ring, (size_t)cfg->tail_n)) return false;
+        if (!tail_ring_init(&s->ring, cfg->tail_n)) return false;
     }
     return true;
 }

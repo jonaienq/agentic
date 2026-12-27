@@ -4,8 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -928,6 +933,51 @@ static void test_inplace_partition_compound_and_slabs(void) {
     ag_buf_destroy(&uo4);
 }
 
+static void test_guard_page_simd(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (ps > 0) ? (size_t)ps : 4096u;
+    unsigned char *mem = (unsigned char *)mmap(nullptr, page_sz * 3u, PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mem != MAP_FAILED);
+    if (mem == MAP_FAILED) return;
+    CHECK(mprotect(mem, page_sz, PROT_NONE) == 0);
+    CHECK(mprotect(mem + page_sz * 2u, page_sz, PROT_NONE) == 0);
+    unsigned char *guard_hi = mem + page_sz * 2u;
+
+    csort_cfg_t cfg;
+    csort_cfg_init(&cfg);
+    cfg.has_sep = true;
+    cfg.sep = ',';
+    cfg.threads = 1u;
+    char kerr[128] = {};
+    CHECK(csort_parse_keydef("2,2", &cfg.keys[0], kerr, sizeof(kerr)));
+    cfg.key_count = 1u;
+    csort_plan_t plan;
+    csort_plan_init(&plan, &cfg);
+
+    static const char k_pat[] = "alpha,42,tail\n";
+    for (size_t len = 0u; len <= 260u; ++len) {
+        if (len > 130u && len < 255u) continue;
+        char *p = (char *)(guard_hi - len);
+        size_t exp_nl = 0;
+        for (size_t i = 0; i < len; ++i) {
+            p[i] = k_pat[i % (sizeof(k_pat) - 1u)];
+            if (p[i] == '\n') exp_nl++;
+        }
+        CHECK(csort_simd_count_delim(p, len, '\n') == exp_nl);
+        const char *kp = nullptr;
+        size_t kl = 0;
+        csort_extract_key(&cfg, &cfg.keys[0], p, len, &kp, &kl);
+        (void)csort_pack_key0(&plan, p, len);
+        csort_rec32_t *recs = nullptr;
+        size_t count = 0;
+        CHECK(csort_index_and_sort32(&plan, p, len, &recs, &count));
+        free(recs);
+    }
+
+    munmap(mem, page_sz * 3u);
+}
+
 int main(void) {
     test_parse_keydef_and_size();
     test_simd_count_delim();
@@ -938,6 +988,7 @@ int main(void) {
     test_parallel_radix_stress_and_rec64();
     test_fuzz_regressions();
     test_inplace_partition_compound_and_slabs();
+    test_guard_page_simd();
 
     printf("csort_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

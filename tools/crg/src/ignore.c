@@ -101,6 +101,12 @@ static bool glob_match_nobrace(const char *pat, size_t plen, const char *str, si
     size_t dstar_si = 0;
     bool dstar_dir_prefix = false;
 
+    // Lazily track last ']' in `pat` so runs of unclosed '[' (e.g. `*[[[[...z`)
+    // degrade to O(1) literal checks instead of O(slen * plen^2) cubic rescanning.
+    bool rbracket_checked = false;
+    size_t last_rbracket = 0;
+    bool has_rbracket = false;
+
     while (si < slen) {
         if (pi < plen) {
             unsigned char pc = (unsigned char)pat[pi];
@@ -139,11 +145,28 @@ static bool glob_match_nobrace(const char *pat, size_t plen, const char *str, si
                 }
             } else if (pc == '[') {
                 if (!slash_boundary || str[si] != '/') {
-                    size_t next_pi = pi;
-                    if (match_char_class(pat, plen, &next_pi, (unsigned char)str[si], ci)) {
-                        pi = next_pi;
-                        si++;
-                        continue;
+                    if (!rbracket_checked) {
+                        const char *rb = crg_simd_memrchr(pat, ']', plen);
+                        if (rb != nullptr) {
+                            has_rbracket = true;
+                            last_rbracket = (size_t)(rb - pat);
+                        }
+                        rbracket_checked = true;
+                    }
+                    if (!has_rbracket || pi + 1u >= last_rbracket) {
+                        // Cannot form a closed `[...]` class from `pi`; literal '[' in O(1)
+                        if (str[si] == '[') {
+                            pi++;
+                            si++;
+                            continue;
+                        }
+                    } else {
+                        size_t next_pi = pi;
+                        if (match_char_class(pat, plen, &next_pi, (unsigned char)str[si], ci)) {
+                            pi = next_pi;
+                            si++;
+                            continue;
+                        }
                     }
                 }
             } else {
@@ -203,7 +226,11 @@ static bool glob_match_nobrace(const char *pat, size_t plen, const char *str, si
     return pi == plen;
 }
 
-static size_t skip_glob_class(const char *pat, size_t plen, size_t pos) {
+static size_t skip_glob_class(const char *pat, size_t plen, size_t pos, bool has_rbracket,
+                              size_t last_rbracket) {
+    if (!has_rbracket || pos + 1u >= last_rbracket) {
+        return pos + 1;
+    }
     size_t j = pos + 1;
     if (j < plen && (pat[j] == '!' || pat[j] == '^')) {
         j++;
@@ -229,12 +256,16 @@ static bool glob_match_brace(const char *pat, size_t plen, const char *str, size
         return glob_match_nobrace(pat, plen, str, slen, ci, slash_boundary);
     }
 
+    const char *rb = crg_simd_memrchr(pat, ']', plen);
+    bool has_rbracket = (rb != nullptr);
+    size_t last_rbracket = has_rbracket ? (size_t)(rb - pat) : 0;
+
     size_t open_pos = plen;
     for (size_t i = 0; i < plen;) {
         if (pat[i] == '\\') {
             i += (i + 1 < plen) ? 2u : 1u;
         } else if (pat[i] == '[') {
-            i = skip_glob_class(pat, plen, i);
+            i = skip_glob_class(pat, plen, i, has_rbracket, last_rbracket);
         } else if (pat[i] == '{') {
             open_pos = i;
             break;
@@ -252,7 +283,7 @@ static bool glob_match_brace(const char *pat, size_t plen, const char *str, size
         if (pat[i] == '\\') {
             i += (i + 1 < plen) ? 2u : 1u;
         } else if (pat[i] == '[') {
-            i = skip_glob_class(pat, plen, i);
+            i = skip_glob_class(pat, plen, i, has_rbracket, last_rbracket);
         } else if (pat[i] == '{') {
             nest++;
             i++;
@@ -285,7 +316,7 @@ static bool glob_match_brace(const char *pat, size_t plen, const char *str, size
                 continue;
             }
             if (pat[i] == '[') {
-                i = skip_glob_class(pat, close_pos, i);
+                i = skip_glob_class(pat, close_pos, i, has_rbracket, last_rbracket);
                 continue;
             }
             if (pat[i] == '{') {

@@ -1,8 +1,11 @@
 #include "cyq.h"
+#include "cyq_simd.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -1158,6 +1161,125 @@ static void test_wave3_security_fuzz_regressions(void) {
     ag_arena_destroy(&a);
 }
 
+static void test_round3_security_dos_and_guard_pages(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 8192);
+    cyq_err_t err = {};
+
+    // 1. YAML Billion Laughs (flow & block), cyclic anchors, merge bombs, & multi-doc budget bypass
+    {
+        const char *bl_flow =
+            "a: &a [\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\"]\n"
+            "b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n"
+            "c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n"
+            "d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n"
+            "e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n"
+            "f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]\n"
+            "g: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]\n";
+        cyq_val_list_t docs;
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, bl_flow, strlen(bl_flow), &docs, &err));
+        cyq_list_destroy(&docs);
+
+        const char *cyclic1 = "&a [*a]\n";
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, cyclic1, strlen(cyclic1), &docs, &err));
+        cyq_list_destroy(&docs);
+
+        const char *cyclic2 = "&a {<<: *a}\n";
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, cyclic2, strlen(cyclic2), &docs, &err));
+        cyq_list_destroy(&docs);
+
+        const char *empty_anchor = "a: \n---\nb: *\n";
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, empty_anchor, strlen(empty_anchor), &docs, &err));
+        cyq_list_destroy(&docs);
+
+        // Chained multi-doc alias bomb must respect cumulative alias budget in cyq_parse_yaml
+        ag_buf_t md;
+        ag_buf_init(&md);
+        for (int i = 0; i < 10; ++i) {
+            ASSERT_TRUE(ag_buf_append_str(
+                &md,
+                "---\n"
+                "a: &a [1,1,1,1,1,1,1,1,1,1]\n"
+                "b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\n"
+                "c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\n"
+                "d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\n"
+                "e: [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\n"));
+        }
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, md.data, md.len, &docs, &err));
+        cyq_list_destroy(&docs);
+        ag_buf_destroy(&md);
+    }
+
+    // 2. Map comparator strict weak ordering (antisymmetry & irreflexivity) + slice/concat bounds
+    {
+        cyq_val_t *m1 = cyq_parse_json(&a, "{\"b\":1,\"a\":2}", 13, &err);
+        cyq_val_t *m2 = cyq_parse_json(&a, "{\"a\":2,\"c\":3}", 13, &err);
+        cyq_val_t *m3 = cyq_parse_json(&a, "{\"c\":3,\"b\":1}", 13, &err);
+        ASSERT_TRUE(m1 != nullptr && m2 != nullptr && m3 != nullptr);
+        ASSERT_TRUE(cyq_val_compare(m1, m1) == 0);
+        ASSERT_TRUE(cyq_val_compare(m1, m2) == -cyq_val_compare(m2, m1));
+        ASSERT_TRUE(cyq_val_compare(m2, m3) == -cyq_val_compare(m3, m2));
+        ASSERT_TRUE(cyq_val_compare(m1, m3) == -cyq_val_compare(m3, m1));
+
+        // EX_SLICE with start > len must not do OOB pointer arithmetic
+        cyq_val_t *sdoc = cyq_parse_json(&a, "\"abc\"", 5, &err);
+        ASSERT_VAL_STREQ(eval_one(&a, sdoc, ".[10:3]"), "");
+
+        // String concatenation cap prevents exponential OOM bombs
+        cyq_val_t *bdoc = cyq_parse_json(&a, "\"aaaaaaaaaaaaaaaa\"", 18, &err);
+        cyq_expr_t *bex = cyq_query_compile(
+            &a,
+            ".+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.|.+.",
+            83, &err);
+        ASSERT_TRUE(bex != nullptr);
+        cyq_val_list_t bout;
+        cyq_list_init(&bout);
+        ASSERT_TRUE(!cyq_query_eval(&a, bex, bdoc, &bout, &err));
+        cyq_list_destroy(&bout);
+    }
+
+    // 3. PROT_NONE hardware guard-page SIMD zero-over-read test on cyq_simd.h
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        ASSERT_TRUE(ps > 0);
+        size_t page_size = (size_t)ps;
+        char *mem = (char *)mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+        ASSERT_TRUE(mem != MAP_FAILED);
+        ASSERT_TRUE(mprotect(mem + page_size, page_size, PROT_NONE) == 0);
+        char *page2 = mem + page_size;
+
+        for (size_t len = 0; len <= 130; ++len) {
+            char *buf = page2 - len;
+            if (len > 0) memset(buf, 'a', len);
+            ASSERT_TRUE(cyq_simd_skip_spaces(buf, len) == 0);
+            ASSERT_TRUE(cyq_simd_find_json_escape(buf, len) == len);
+            ASSERT_TRUE(cyq_simd_find_yaml_dq_stop(buf, len) == len);
+            ASSERT_TRUE(cyq_simd_find_yaml_sq_stop(buf, len) == len);
+            ASSERT_TRUE(cyq_simd_find_yaml_plain_stop(buf, len) == len);
+            ASSERT_TRUE(cyq_simd_find_yaml_key_stop(buf, len) == len);
+            ASSERT_TRUE(cyq_simd_find_yaml_emit_special(buf, len, false) == len);
+            ASSERT_TRUE(cyq_simd_find_yaml_emit_special(buf, len, true) == len);
+            ASSERT_TRUE(cyq_simd_find_toml_lit_stop(buf, len) == len);
+            ASSERT_TRUE(cyq_simd_scan_toml_bare_key(buf, len) == len);
+            ASSERT_TRUE(cyq_simd_find_toml_val_delim(buf, len) == len);
+            if (len > 0) {
+                memset(buf, ' ', len);
+                ASSERT_TRUE(cyq_simd_skip_spaces(buf, len) == len);
+                (void)cyq_hash32(buf, len);
+            }
+        }
+        (void)munmap(mem, page_size * 2);
+    }
+
+    ag_arena_destroy(&a);
+}
+
 int main(void) {
     RUN_TEST(test_json_basic);
     RUN_TEST(test_json_multidoc);
@@ -1174,6 +1296,7 @@ int main(void) {
     RUN_TEST(test_yaml_parallel_fast_path);
     RUN_TEST(test_wave2_dom_regressions);
     RUN_TEST(test_wave3_security_fuzz_regressions);
+    RUN_TEST(test_round3_security_dos_and_guard_pages);
 
     printf("\nRan %d tests, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

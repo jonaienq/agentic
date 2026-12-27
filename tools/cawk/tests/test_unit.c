@@ -521,8 +521,16 @@ static void test_fuzz_regressions(void) {
             "BEGIN { x = substr(\"abc\", -1e30, 1e30); y = substr(\"abc\", 1e30, -1e30) }",
             "BEGIN { srand(1e30); srand(-1e30); srand(0/0) }",
             "BEGIN { NF = 1e30 }",
+            "BEGIN { NF = 1e308 * 10 }",
+            "BEGIN { NF = -1 }",
+            "BEGIN { $999999999 = \"x\" }",
             "BEGIN { ARGC = 1e30 }",
             "BEGIN { exit (0/0) }",
+            "BEGIN { s=\"aaaaaaaaaa\"; for(i=0;i<25;i++) gsub(\"\", \"AAAAAAAAAA\", s) }",
+            "BEGIN { s=\"aaaaaaaaaa\"; for(i=0;i<28;i++) s = s s }",
+            "BEGIN { f=\"%1000000s\"; for(i=0;i<7;i++) f=f f; x = sprintf(f, \"a\") }",
+            "function f(n){return f(n+1)} BEGIN{f(0)}",
+            "BEGIN { x = (\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!\" ~ /(a+)+$/) }",
         };
         for (size_t i = 0; i < sizeof(safe_progs) / sizeof(safe_progs[0]); ++i) {
             cawk_arena_t a;
@@ -542,6 +550,40 @@ static void test_fuzz_regressions(void) {
                 };
                 int rc = cawk_vm_run(prog, &cfg);
                 CHECK(rc == 0 || rc == 2, "run fuzz regression AWK program safely");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+        }
+
+        // Verify expansion bombs & NF=Inf/NaN explicitly return error rc == 2 (not silent 0)
+        static const char *const must_error_progs[] = {
+            "BEGIN { NF = 1e308 * 10 }",
+            "BEGIN { NF = -1 }",
+            "BEGIN { $999999999 = \"x\" }",
+            "BEGIN { s=\"aaaaaaaaaa\"; for(i=0;i<25;i++) gsub(\"\", \"AAAAAAAAAA\", s) }",
+            "BEGIN { s=\"aaaaaaaaaa\"; for(i=0;i<28;i++) s = s s }",
+            "BEGIN { f=\"%1000000s\"; for(i=0;i<7;i++) f=f f; x = sprintf(f, \"a\") }",
+            "function f(n){return f(n+1)} BEGIN{f(0)}",
+        };
+        for (size_t i = 0; i < sizeof(must_error_progs) / sizeof(must_error_progs[0]); ++i) {
+            cawk_arena_t a;
+            cawk_arena_init(&a, 16384);
+            cawk_ast_prog_t ast = {};
+            char err[256];
+            CHECK(cawk_parse(&a, must_error_progs[i], strlen(must_error_progs[i]), &ast, err,
+                             sizeof(err)),
+                  "parse must-error regression AWK program");
+            cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr, "compile must-error regression AWK program");
+            if (prog != nullptr) {
+                cawk_config_t cfg = {
+                    .safe_mode = true,
+                    .argv0 = "cawk",
+                    .step_limit = 4096,
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 2, "must-error AWK bomb/overflow cleanly exits 2");
                 cawk_prog_destroy(prog);
             }
             cawk_arena_destroy(&a);

@@ -580,6 +580,17 @@ static int cmp_int_double(int64_t i, double d) {
     return 0;
 }
 
+static int cmp_kv_ptr_by_key(const void *pa, const void *pb) {
+    const cyq_kv_t *a = *(const cyq_kv_t *const *)pa;
+    const cyq_kv_t *b = *(const cyq_kv_t *const *)pb;
+    size_t ml = a->key_len < b->key_len ? a->key_len : b->key_len;
+    if (ml > 0) {
+        int c = memcmp(a->key, b->key, ml);
+        if (c != 0) return c < 0 ? -1 : 1;
+    }
+    return a->key_len < b->key_len ? -1 : (a->key_len > b->key_len ? 1 : 0);
+}
+
 static int val_cmp_rec(const cyq_val_t *a, const cyq_val_t *b, int depth) {
     if (a == b) return 0;
     if (a == nullptr) return b == nullptr ? 0 : -1;
@@ -626,25 +637,50 @@ static int val_cmp_rec(const cyq_val_t *a, const cyq_val_t *b, int depth) {
     case 5: {
         size_t la = a->map_len;
         size_t lb = b->map_len;
+        if (la == 0 && lb == 0) return 0;
         if (la != lb) {
             return la < lb ? -1 : 1;
         }
-        // Compare keys in sorted order, then values (matches jq semantics)
-        size_t min_len = la;
-        for (size_t i = 0; i < min_len; ++i) {
-            const cyq_kv_t *ea = &a->u.map.entries[i];
-            const cyq_val_t *vb = cyq_map_get(b, ea->key, ea->key_len);
-            if (vb == nullptr) {
-                const cyq_kv_t *eb = &b->u.map.entries[i];
-                size_t kl = ea->key_len < eb->key_len ? ea->key_len : eb->key_len;
-                int kc = kl > 0 ? memcmp(ea->key, eb->key, kl) : 0;
-                if (kc != 0) return kc < 0 ? -1 : 1;
-                return ea->key_len < eb->key_len ? -1 : 1;
+        // Strict weak ordering matching jq: compare sorted keys, then values in sorted key order
+        const cyq_kv_t *stack_a[32];
+        const cyq_kv_t *stack_b[32];
+        const cyq_kv_t **ka = stack_a;
+        const cyq_kv_t **kb = stack_b;
+        if (la > 32) {
+            ka = (const cyq_kv_t **)malloc(la * sizeof(const cyq_kv_t *));
+            kb = (const cyq_kv_t **)malloc(lb * sizeof(const cyq_kv_t *));
+            if (ka == nullptr || kb == nullptr) {
+                free(ka == stack_a ? nullptr : ka);
+                free(kb == stack_b ? nullptr : kb);
+                return 0;
             }
-            int vc = val_cmp_rec(ea->val, vb, depth + 1);
-            if (vc != 0) return vc;
         }
-        return 0;
+        for (size_t i = 0; i < la; ++i) ka[i] = &a->u.map.entries[i];
+        for (size_t i = 0; i < lb; ++i) kb[i] = &b->u.map.entries[i];
+        if (la > 1) {
+            qsort(ka, la, sizeof(const cyq_kv_t *), cmp_kv_ptr_by_key);
+            qsort(kb, lb, sizeof(const cyq_kv_t *), cmp_kv_ptr_by_key);
+        }
+        int res = 0;
+        for (size_t i = 0; i < la; ++i) {
+            int kc = cmp_kv_ptr_by_key(&ka[i], &kb[i]);
+            if (kc != 0) {
+                res = kc;
+                break;
+            }
+        }
+        if (res == 0) {
+            for (size_t i = 0; i < la; ++i) {
+                int vc = val_cmp_rec(ka[i]->val, kb[i]->val, depth + 1);
+                if (vc != 0) {
+                    res = vc;
+                    break;
+                }
+            }
+        }
+        if (ka != stack_a) free(ka);
+        if (kb != stack_b) free(kb);
+        return res;
     }
     }
     return 0;

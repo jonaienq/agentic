@@ -1189,6 +1189,30 @@ static void test_fuzz_regressions(void) {
             free(exact);
         }
     }
+
+    // 7. Quadratic empty-regex subst inside D-restart + hold-exchange loop (`s/()//gi;x;G;p;D`)
+    {
+        csed_prog_t prog;
+        csed_run_opts_t opts = {.extended = true, .null_data = true};
+        const char *script = "s/()//gi;x;G;p;D";
+        const char input[] = "fo\xff\xff\xf7\xff\xff\xff\xff\xff\xba\n";
+        check_true("reg_subst_D_quadratic_parse",
+                   csed_parse_program(&prog, script, strlen(script), opts, err, sizeof(err)));
+        ag_buf_t out;
+        ag_buf_init(&out);
+        int code = 0;
+        bool ok = csed_exec_buffer(&prog, &opts, input, sizeof(input) - 1, &out, &code, err,
+                                   sizeof(err));
+        check_true("reg_subst_D_quadratic_bounded", !ok && strstr(err, "loop") != nullptr);
+        ag_buf_destroy(&out);
+        csed_prog_destroy(&prog);
+    }
+
+    // 8. Catastrophic PCRE2 backtracking `(a+)+$` must terminate quickly via match_limit
+    {
+        const char *in = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!\n";
+        run_case_ere("reg_pcre2_backtrack_limit", "s/(a+)+$/X/", in, in);
+    }
 }
 
 int main(void) {

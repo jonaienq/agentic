@@ -787,7 +787,67 @@ static void test_fuzz_regressions(void) {
         ag_buf_destroy(&out);
         csd_engine_destroy(&eng);
     }
+
+    // 5. Catastrophic PCRE2 backtracking `(a+)+$` terminates quickly via bounded match_context
+    {
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "(a+)+$", 6, "X", 1, (csd_compile_opts_t){}, err,
+                                  sizeof(err)),
+               "reg_pcre2_backtrack compile");
+        const char *in = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!";
+        ag_buf_t out;
+        ag_buf_init(&out);
+        size_t cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, in, strlen(in), &out, &cnt),
+               "reg_pcre2_backtrack replace");
+        EXPECT(cnt == 0, "reg_pcre2_backtrack no match");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+    }
 #endif
+
+    // 6. Massive $0 expansion bomb cleanly rejected without OOM; empty-needle + empty-input
+    // initializes out->data cleanly
+    {
+        csd_engine_t eng;
+        char err[256] = {};
+        char big_repl[4097];
+        for (size_t i = 0; i < 4096; i += 2) {
+            big_repl[i] = '$';
+            big_repl[i + 1] = '0';
+        }
+        big_repl[4096] = '\0';
+        char *big_in = (char *)malloc(65536);
+        EXPECT(big_in != nullptr, "reg_repl_bomb alloc");
+        if (big_in != nullptr) {
+            memset(big_in, 'a', 65536);
+            EXPECT(csd_engine_compile(&eng, ".+", 2, big_repl, 4096, (csd_compile_opts_t){}, err,
+                                      sizeof(err)),
+                   "reg_repl_bomb compile");
+            ag_buf_t out;
+            ag_buf_init(&out);
+            size_t cnt = 0;
+            EXPECT(!csd_engine_replace(&eng, nullptr, big_in, 65536, &out, &cnt),
+                   "reg_repl_bomb bounded at 64MiB cap");
+            ag_buf_destroy(&out);
+            csd_engine_destroy(&eng);
+            free(big_in);
+        }
+
+        // Empty fixed-string pattern + empty repl + empty input must still populate out.data
+        EXPECT(csd_engine_compile(&eng, "", 0, "", 0, (csd_compile_opts_t){.fixed_strings = true},
+                                  err, sizeof(err)),
+               "reg_empty_lit compile");
+        ag_buf_t out;
+        ag_buf_init(&out);
+        size_t cnt = 0;
+        EXPECT(csd_engine_replace(&eng, nullptr, "", 0, &out, &cnt), "reg_empty_lit replace");
+        EXPECT(cnt == 1 && out.data != nullptr && out.len == 0,
+               "reg_empty_lit non-null out.data");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+    }
 }
 
 static void test_large_file_streaming_and_edge_cases(void) {

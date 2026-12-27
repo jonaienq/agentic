@@ -177,6 +177,10 @@ typedef PCRE2_SIZE *(*fn_pcre2_get_ovector_pointer_t)(pcre2_match_data *);
 typedef int (*fn_pcre2_pattern_info_t)(const pcre2_code *, uint32_t, void *);
 typedef int (*fn_pcre2_substring_number_from_name_t)(const pcre2_code *, PCRE2_SPTR);
 typedef int (*fn_pcre2_get_error_message_t)(int, PCRE2_UCHAR *, PCRE2_SIZE);
+typedef pcre2_match_context *(*fn_pcre2_mctx_create_t)(pcre2_general_context *);
+typedef int (*fn_pcre2_set_match_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_pcre2_set_depth_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_pcre2_set_heap_limit_t)(pcre2_match_context *, uint32_t);
 
 typedef struct {
     bool available;
@@ -192,6 +196,11 @@ typedef struct {
     fn_pcre2_pattern_info_t pattern_info;
     fn_pcre2_substring_number_from_name_t substring_number_from_name;
     fn_pcre2_get_error_message_t get_error_message;
+    fn_pcre2_mctx_create_t mctx_create;
+    fn_pcre2_set_match_limit_t set_match_limit;
+    fn_pcre2_set_depth_limit_t set_depth_limit;
+    fn_pcre2_set_heap_limit_t set_heap_limit;
+    pcre2_match_context *mctx; // immutable once initialized; thread-safe read-only
 } pcre2_api_t;
 
 static pcre2_api_t g_pcre2 = {};
@@ -248,14 +257,36 @@ static void pcre2_load_once(void) {
     ok &= load_sym(h, "pcre2_get_error_message_8", &g_pcre2.get_error_message,
                    sizeof(g_pcre2.get_error_message));
 
-    // JIT functions are optional
+    // JIT and match-context limit functions are optional
     (void)load_sym(h, "pcre2_jit_compile_8", &g_pcre2.jit_compile, sizeof(g_pcre2.jit_compile));
     (void)load_sym(h, "pcre2_jit_match_8", &g_pcre2.jit_match, sizeof(g_pcre2.jit_match));
+    (void)load_sym(h, "pcre2_match_context_create_8", &g_pcre2.mctx_create,
+                   sizeof(g_pcre2.mctx_create));
+    (void)load_sym(h, "pcre2_set_match_limit_8", &g_pcre2.set_match_limit,
+                   sizeof(g_pcre2.set_match_limit));
+    (void)load_sym(h, "pcre2_set_depth_limit_8", &g_pcre2.set_depth_limit,
+                   sizeof(g_pcre2.set_depth_limit));
+    (void)load_sym(h, "pcre2_set_heap_limit_8", &g_pcre2.set_heap_limit,
+                   sizeof(g_pcre2.set_heap_limit));
 
     if (!ok) {
         dlclose(h);
         memset(&g_pcre2, 0, sizeof(g_pcre2));
         return;
+    }
+    if (g_pcre2.mctx_create != nullptr) {
+        g_pcre2.mctx = g_pcre2.mctx_create(nullptr);
+        if (g_pcre2.mctx != nullptr) {
+            if (g_pcre2.set_match_limit != nullptr) {
+                (void)g_pcre2.set_match_limit(g_pcre2.mctx, 250000u);
+            }
+            if (g_pcre2.set_depth_limit != nullptr) {
+                (void)g_pcre2.set_depth_limit(g_pcre2.mctx, 5000u);
+            }
+            if (g_pcre2.set_heap_limit != nullptr) {
+                (void)g_pcre2.set_heap_limit(g_pcre2.mctx, 16384u);
+            }
+        }
     }
     g_pcre2.handle = h;
     g_pcre2.available = true;
@@ -265,6 +296,8 @@ static bool pcre2_ensure_loaded(void) {
     (void)pthread_once(&g_pcre2_once, pcre2_load_once);
     return g_pcre2.available;
 }
+
+static pcre2_match_context *pcre2_get_mctx(void) { return g_pcre2.mctx; }
 
 #define P2_COMPILE g_pcre2.compile
 #define P2_CODE_FREE g_pcre2.code_free
@@ -280,9 +313,24 @@ static bool pcre2_ensure_loaded(void) {
 
 #else // Static PCRE2
 
+static pcre2_match_context *g_p2_static_mctx = nullptr;
+static pthread_once_t g_p2_static_once = PTHREAD_ONCE_INIT;
+
+static void init_pcre2_static_mctx(void) {
+    g_p2_static_mctx = pcre2_match_context_create_8(nullptr);
+    if (g_p2_static_mctx != nullptr) {
+        (void)pcre2_set_match_limit_8(g_p2_static_mctx, 250000u);
+        (void)pcre2_set_depth_limit_8(g_p2_static_mctx, 5000u);
+        (void)pcre2_set_heap_limit_8(g_p2_static_mctx, 16384u);
+    }
+}
+
 static bool pcre2_ensure_loaded(void) {
+    (void)pthread_once(&g_p2_static_once, init_pcre2_static_mctx);
     return true;
 }
+
+static pcre2_match_context *pcre2_get_mctx(void) { return g_p2_static_mctx; }
 
 #define P2_COMPILE pcre2_compile_8
 #define P2_CODE_FREE pcre2_code_free_8
@@ -2455,6 +2503,15 @@ AG_INLINE size_t find_prev_nl(const char *data, size_t floor_off, size_t pos) {
 }
 #endif
 
+AG_INLINE size_t csd_max_output_bytes(size_t input_len) {
+    constexpr size_t BASE_CAP = 64u * 1024u * 1024u;
+    size_t scaled = 0;
+    if (ckd_mul(&scaled, input_len, 4u)) {
+        return SIZE_MAX;
+    }
+    return scaled > BASE_CAP ? scaled : BASE_CAP;
+}
+
 static bool replace_literal(const csd_engine_t *eng, const char *input, size_t input_len,
                             size_t max_r, ag_buf_t *out, size_t *out_replacements) {
     const char *needle = eng->lit_find;
@@ -2467,17 +2524,28 @@ static bool replace_literal(const csd_engine_t *eng, const char *input, size_t i
     // Edge case: empty literal needle (insert replacement at each position)
     if (AG_UNLIKELY(nlen == 0)) {
         out->len = 0;
+        const size_t max_out = csd_max_output_bytes(input_len);
         size_t count = 0;
         for (size_t i = 0; i <= input_len; ++i) {
             if (max_r == 0 || count < max_r) {
-                if (rlen > 0 && !ag_buf_append(out, repl, rlen)) {
+                size_t next_len = 0;
+                if (rlen > 0 && (ckd_add(&next_len, out->len, rlen) || next_len > max_out ||
+                                 !ag_buf_append(out, repl, rlen))) {
                     return false;
                 }
                 count++;
             }
-            if (i < input_len && !ag_buf_append_ch(out, input[i])) {
+            if (i < input_len) {
+                if (out->len >= max_out || !ag_buf_append_ch(out, input[i])) {
+                    return false;
+                }
+            }
+        }
+        if (out->data == nullptr) {
+            if (!csd_buf_reserve_tight(out, 1u)) {
                 return false;
             }
+            out->data[0] = '\0';
         }
         *out_replacements = count;
         return true;
@@ -2521,13 +2589,16 @@ static bool replace_literal(const csd_engine_t *eng, const char *input, size_t i
 
     size_t copy_from = 0;
     size_t count = 0;
+    const size_t max_out = csd_max_output_bytes(input_len);
     if (!ci && !word) {
         while (hit != nullptr) {
             size_t moff = (size_t)(hit - input);
             if (!csd_buf_append_raw(out, input + copy_from, moff - copy_from)) {
                 return false;
             }
-            if (!csd_buf_append_raw(out, repl, rlen)) {
+            size_t next_len = 0;
+            if (rlen > 0 && (ckd_add(&next_len, out->len, rlen) || next_len > max_out ||
+                             !csd_buf_append_raw(out, repl, rlen))) {
                 return false;
             }
             count++;
@@ -2545,7 +2616,9 @@ static bool replace_literal(const csd_engine_t *eng, const char *input, size_t i
             if (!csd_buf_append_raw(out, input + copy_from, moff - copy_from)) {
                 return false;
             }
-            if (!csd_buf_append_raw(out, repl, rlen)) {
+            size_t next_len = 0;
+            if (rlen > 0 && (ckd_add(&next_len, out->len, rlen) || next_len > max_out ||
+                             !csd_buf_append_raw(out, repl, rlen))) {
                 return false;
             }
             count++;
@@ -2634,15 +2707,24 @@ static size_t count_literal_matches(const csd_engine_t *eng, const char *input, 
 
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
 AG_INLINE bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
-                                 const PCRE2_SIZE *ovector, int rc, ag_buf_t *out) {
+                                 const PCRE2_SIZE *ovector, int rc, ag_buf_t *out,
+                                 size_t max_out) {
     if (eng->repl_is_plain) {
-        return eng->repl_lit_len == 0u ||
-               csd_buf_append_raw(out, eng->repl_lit_buf, eng->repl_lit_len);
+        size_t next_len = 0;
+        if (eng->repl_lit_len == 0u) {
+            return true;
+        }
+        if (ckd_add(&next_len, out->len, eng->repl_lit_len) || next_len > max_out) {
+            return false;
+        }
+        return csd_buf_append_raw(out, eng->repl_lit_buf, eng->repl_lit_len);
     }
     for (size_t i = 0; i < eng->repl_seg_count; ++i) {
         const csd_repl_seg_t *seg = &eng->repl_segs[i];
         if (seg->kind == CSD_SEG_LIT) {
-            if (!csd_buf_append_raw(out, eng->repl_lit_buf + seg->off, seg->len)) {
+            size_t next_len = 0;
+            if (ckd_add(&next_len, out->len, seg->len) || next_len > max_out ||
+                !csd_buf_append_raw(out, eng->repl_lit_buf + seg->off, seg->len)) {
                 return false;
             }
         } else {
@@ -2650,7 +2732,10 @@ AG_INLINE bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
                 PCRE2_SIZE s = ovector[2u * seg->grp];
                 PCRE2_SIZE e = ovector[2u * seg->grp + 1u];
                 if (s != PCRE2_UNSET && e != PCRE2_UNSET && e >= s) {
-                    if (e > s && !csd_buf_append_raw(out, input + s, e - s)) {
+                    size_t glen = e - s;
+                    size_t next_len = 0;
+                    if (glen > 0 && (ckd_add(&next_len, out->len, glen) || next_len > max_out ||
+                                     !csd_buf_append_raw(out, input + s, glen))) {
                         return false;
                     }
                 }
@@ -2662,19 +2747,21 @@ AG_INLINE bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
 
 AG_INLINE int exec_pcre2(const csd_engine_t *eng, const pcre2_code *code, PCRE2_SPTR subj,
                          size_t subj_len, size_t pos, uint32_t match_opts, pcre2_match_data *md) {
+    pcre2_match_context *mctx = pcre2_get_mctx();
     if (eng->pcre2_jit) {
-        int rc = P2_JIT_MATCH(code, subj, subj_len, pos, match_opts, md, nullptr);
+        int rc = P2_JIT_MATCH(code, subj, subj_len, pos, match_opts, md, mctx);
         if (AG_UNLIKELY(rc == PCRE2_ERROR_JIT_STACKLIMIT)) {
-            rc = P2_MATCH(code, subj, subj_len, pos, match_opts, md, nullptr);
+            rc = P2_MATCH(code, subj, subj_len, pos, match_opts, md, mctx);
         }
         return rc;
     }
-    return P2_MATCH(code, subj, subj_len, pos, match_opts, md, nullptr);
+    return P2_MATCH(code, subj, subj_len, pos, match_opts, md, mctx);
 }
 
 static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *input,
                           size_t input_len, size_t max_r, ag_buf_t *out, size_t *out_replacements) {
     const pcre2_code *code = (const pcre2_code *)eng->re_pcre2;
+    const size_t max_out = csd_max_output_bytes(input_len);
     pcre2_match_data *md = nullptr;
     bool owned_md = false;
     if (wctx != nullptr && wctx->re_match_data != nullptr) {
@@ -2748,7 +2835,7 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
                 ok = false;
                 break;
             }
-            if (!append_pcre2_repl(eng, input, ov, rc, out)) {
+            if (!append_pcre2_repl(eng, input, ov, rc, out, max_out)) {
                 ok = false;
                 break;
             }
@@ -2806,7 +2893,7 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
                     ok = false;
                     break;
                 }
-                if (!append_pcre2_repl(eng, input + line_start, ov, rc, out)) {
+                if (!append_pcre2_repl(eng, input + line_start, ov, rc, out, max_out)) {
                     ok = false;
                     break;
                 }
@@ -2876,7 +2963,7 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
             ok = false;
             break;
         }
-        if (!append_pcre2_repl(eng, input, ov, rc, out)) {
+        if (!append_pcre2_repl(eng, input, ov, rc, out, max_out)) {
             ok = false;
             break;
         }
@@ -2938,21 +3025,33 @@ finalize:
 #endif // AGENTIC_HAVE_PCRE2
 
 static bool append_posix_repl(const csd_engine_t *eng, const char *base, const regmatch_t *pmatch,
-                              size_t nmatch, ag_buf_t *out) {
+                              size_t nmatch, ag_buf_t *out, size_t max_out) {
     if (eng->repl_is_plain) {
-        return eng->repl_lit_len == 0 || ag_buf_append(out, eng->repl_lit_buf, eng->repl_lit_len);
+        size_t next_len = 0;
+        if (eng->repl_lit_len == 0) {
+            return true;
+        }
+        if (ckd_add(&next_len, out->len, eng->repl_lit_len) || next_len > max_out) {
+            return false;
+        }
+        return ag_buf_append(out, eng->repl_lit_buf, eng->repl_lit_len);
     }
     for (size_t i = 0; i < eng->repl_seg_count; ++i) {
         const csd_repl_seg_t *seg = &eng->repl_segs[i];
         if (seg->kind == CSD_SEG_LIT) {
-            if (!ag_buf_append(out, eng->repl_lit_buf + seg->off, seg->len)) {
+            size_t next_len = 0;
+            if (ckd_add(&next_len, out->len, seg->len) || next_len > max_out ||
+                !ag_buf_append(out, eng->repl_lit_buf + seg->off, seg->len)) {
                 return false;
             }
         } else if (seg->grp < nmatch) {
             regoff_t s = pmatch[seg->grp].rm_so;
             regoff_t e = pmatch[seg->grp].rm_eo;
             if (s >= 0 && e >= s) {
-                if (e > s && !ag_buf_append(out, base + s, (size_t)(e - s))) {
+                size_t glen = (size_t)(e - s);
+                size_t next_len = 0;
+                if (glen > 0 && (ckd_add(&next_len, out->len, glen) || next_len > max_out ||
+                                 !ag_buf_append(out, base + s, glen))) {
                     return false;
                 }
             }
@@ -3060,7 +3159,7 @@ static bool replace_posix(const csd_engine_t *eng, const char *input, size_t inp
                 break;
             }
         }
-        if (!append_posix_repl(eng, repl_base, pmatch, nmatch, out)) {
+        if (!append_posix_repl(eng, repl_base, pmatch, nmatch, out, csd_max_output_bytes(input_len))) {
             ok = false;
             break;
         }

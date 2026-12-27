@@ -39,6 +39,8 @@ typedef struct {
     void (*match_data_free)(pcre2_match_data *);
     pcre2_match_context *(*match_context_create)(pcre2_general_context *);
     void (*match_context_free)(pcre2_match_context *);
+    int (*set_match_limit)(pcre2_match_context *, uint32_t);
+    int (*set_depth_limit)(pcre2_match_context *, uint32_t);
     pcre2_jit_stack *(*jit_stack_create)(size_t, size_t, pcre2_general_context *);
     void (*jit_stack_free)(pcre2_jit_stack *);
     void (*jit_stack_assign)(pcre2_match_context *, pcre2_jit_callback, void *);
@@ -81,6 +83,8 @@ static bool pcre2_load_from_handle(void *handle, crg_pcre2_api_t *api) {
     CRG_LOAD_PCRE2(match_data_free, "pcre2_match_data_free_8");
     CRG_LOAD_PCRE2(match_context_create, "pcre2_match_context_create_8");
     CRG_LOAD_PCRE2(match_context_free, "pcre2_match_context_free_8");
+    CRG_LOAD_PCRE2(set_match_limit, "pcre2_set_match_limit_8");
+    CRG_LOAD_PCRE2(set_depth_limit, "pcre2_set_depth_limit_8");
     CRG_LOAD_PCRE2(jit_stack_create, "pcre2_jit_stack_create_8");
     CRG_LOAD_PCRE2(jit_stack_free, "pcre2_jit_stack_free_8");
     CRG_LOAD_PCRE2(jit_stack_assign, "pcre2_jit_stack_assign_8");
@@ -145,6 +149,8 @@ static bool crg_pcre2_ensure_loaded(void) {
 #define pcre2_fn_match_data_free g_pcre2.match_data_free
 #define pcre2_fn_match_context_create g_pcre2.match_context_create
 #define pcre2_fn_match_context_free g_pcre2.match_context_free
+#define pcre2_fn_set_match_limit g_pcre2.set_match_limit
+#define pcre2_fn_set_depth_limit g_pcre2.set_depth_limit
 #define pcre2_fn_jit_stack_create g_pcre2.jit_stack_create
 #define pcre2_fn_jit_stack_free g_pcre2.jit_stack_free
 #define pcre2_fn_jit_stack_assign g_pcre2.jit_stack_assign
@@ -172,6 +178,8 @@ static bool crg_pcre2_ensure_loaded(void) {
 #define pcre2_fn_match_data_free pcre2_match_data_free
 #define pcre2_fn_match_context_create pcre2_match_context_create
 #define pcre2_fn_match_context_free pcre2_match_context_free
+#define pcre2_fn_set_match_limit pcre2_set_match_limit
+#define pcre2_fn_set_depth_limit pcre2_set_depth_limit
 #define pcre2_fn_jit_stack_create pcre2_jit_stack_create
 #define pcre2_fn_jit_stack_free pcre2_jit_stack_free
 #define pcre2_fn_jit_stack_assign pcre2_jit_stack_assign
@@ -3781,6 +3789,19 @@ bool crg_pattern_get_index_literals(const crg_pattern_t *p, const char *const **
     return true;
 }
 
+#if defined(CRG_HAVE_PCRE2)
+// Bound PCRE2 backtracking work & recursion depth to mitigate catastrophic ReDoS (e.g. `(a+)+$`).
+constexpr uint32_t CRG_PCRE2_MATCH_LIMIT = 250000u;
+constexpr uint32_t CRG_PCRE2_DEPTH_LIMIT = 2000u;
+
+static void crg_pcre2_init_mctx(pcre2_match_context *mctx) {
+    if (mctx != nullptr) {
+        (void)pcre2_fn_set_match_limit(mctx, CRG_PCRE2_MATCH_LIMIT);
+        (void)pcre2_fn_set_depth_limit(mctx, CRG_PCRE2_DEPTH_LIMIT);
+    }
+}
+#endif
+
 crg_pat_scratch_t *crg_pat_scratch_new(const crg_pattern_t *p) {
     crg_pat_scratch_t *s = (crg_pat_scratch_t *)calloc(1, sizeof(crg_pat_scratch_t));
     if (s == nullptr) {
@@ -3797,6 +3818,7 @@ crg_pat_scratch_t *crg_pat_scratch_new(const crg_pattern_t *p) {
             return nullptr;
         }
         s->mctx = pcre2_fn_match_context_create(nullptr);
+        crg_pcre2_init_mctx(s->mctx);
         if (p->jit_ok) {
             s->jit_stack = pcre2_fn_jit_stack_create(32 * 1024, 512 * 1024, nullptr);
             if (s->mctx != nullptr && s->jit_stack != nullptr) {
@@ -4088,6 +4110,7 @@ static bool regex_exec_once(const crg_pattern_t *p, crg_pat_scratch_t *scratch,
             }
             if (sc->match_data != nullptr) {
                 sc->mctx = pcre2_fn_match_context_create(nullptr);
+                crg_pcre2_init_mctx(sc->mctx);
                 if (p->jit_ok) {
                     sc->jit_stack = pcre2_fn_jit_stack_create(32 * 1024, 512 * 1024, nullptr);
                     if (sc->mctx != nullptr && sc->jit_stack != nullptr) {
@@ -4572,6 +4595,9 @@ static bool resolve_capture_group(const crg_pattern_t *p, const char *name, size
 
 #if defined(CRG_HAVE_PCRE2)
     if (p != nullptr && p->re != nullptr) {
+        if (memchr(name, '\0', name_len) != nullptr) {
+            return false;
+        }
         char stack_name[128];
         char *nbuf = stack_name;
         if (name_len >= sizeof(stack_name)) {
@@ -4800,6 +4826,9 @@ bool crg_pattern_replace_match_ex(const crg_pattern_t *p, crg_pat_scratch_t *scr
                                   const char *line, size_t line_len, crg_match_span_t match_span,
                                   const char *replacement, size_t repl_len, bool crlf,
                                   char **dst_buf, size_t *dst_len, size_t *dst_cap) {
+    if (match_span.start > match_span.end || match_span.end > line_len) {
+        return false;
+    }
     size_t gstarts[CRG_MAX_CAPTURES];
     size_t gends[CRG_MAX_CAPTURES];
     size_t ngroups = 0;

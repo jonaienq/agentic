@@ -32,6 +32,12 @@ uint64_t cawk_regex_sub(const cawk_regex_t *re, const char *src, size_t src_len,
                         const char *repl, size_t repl_len, bool global, bool posix_mode,
                         cawk_buf_t *dst);
 
+// Same as cawk_regex_sub, enforcing an upper bound on `dst->len` (0 = unlimited).
+// Sets `*out_limit_hit = true` if output expansion exceeds `max_out_bytes` or OOM occurs.
+uint64_t cawk_regex_sub_checked(const cawk_regex_t *re, const char *src, size_t src_len,
+                                const char *repl, size_t repl_len, bool global, bool posix_mode,
+                                cawk_buf_t *dst, size_t max_out_bytes, bool *out_limit_hit);
+
 // Per-VM LRU regex cache for dynamic regex strings (e.g., $0 ~ pat, split(s, a, sep), sub(re, ...))
 typedef struct cawk_regex_cache cawk_regex_cache_t;
 cawk_regex_cache_t *cawk_regex_cache_new(void);

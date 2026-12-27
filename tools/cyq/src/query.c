@@ -1138,7 +1138,10 @@ static cyq_val_t *eval_add_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
     }
     if (is_str_like(a) && is_str_like(b)) {
         size_t total = 0;
-        if (ckd_add(&total, a->u.s.len, b->u.s.len)) return nullptr;
+        if (ckd_add(&total, a->u.s.len, b->u.s.len) || total > (16u << 20)) {
+            cyq_err_set(ev->err, 0, 0, "query: string concatenation too large");
+            return nullptr;
+        }
         char *buf = (char *)ag_arena_alloc_aligned(ev->arena, total + 1, 1);
         if (buf == nullptr) return nullptr;
         if (a->u.s.len > 0) memcpy(buf, a->u.s.ptr, a->u.s.len);
@@ -1147,6 +1150,11 @@ static cyq_val_t *eval_add_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
         return cyq_val_str_owned(ev->arena, buf, total);
     }
     if (a->type == CYQ_ARRAY && b->type == CYQ_ARRAY) {
+        size_t total = 0;
+        if (ckd_add(&total, (size_t)a->u.arr.len, (size_t)b->u.arr.len) || total > 1000000u) {
+            cyq_err_set(ev->err, 0, 0, "query: array concatenation too large");
+            return nullptr;
+        }
         cyq_val_t *res = cyq_val_array(ev->arena);
         if (res == nullptr) return nullptr;
         for (size_t i = 0; i < a->u.arr.len; ++i) {
@@ -1218,7 +1226,12 @@ static cyq_val_t *eval_sub_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
     return nullptr;
 }
 
-static cyq_val_t *eval_mul_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_t *b) {
+static cyq_val_t *eval_mul_vals_rec(q_eval_t *ev, const cyq_val_t *a, const cyq_val_t *b,
+                                    int depth) {
+    if (depth > CYQ_MAX_DEPTH) {
+        cyq_err_set(ev->err, 0, 0, "query: object merge too deep");
+        return nullptr;
+    }
     if (a->type == CYQ_INT && b->type == CYQ_INT) {
         int64_t prod = 0;
         if (!ckd_mul(&prod, a->u.i, b->u.i)) {
@@ -1255,7 +1268,7 @@ static cyq_val_t *eval_mul_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
             cyq_val_t *merged = nullptr;
             if (existing != nullptr && existing->type == CYQ_MAP && kv->val != nullptr &&
                 kv->val->type == CYQ_MAP) {
-                merged = eval_mul_vals(ev, existing, kv->val);
+                merged = eval_mul_vals_rec(ev, existing, kv->val, depth + 1);
             } else {
                 merged = cyq_val_clone(ev->arena, kv->val);
             }
@@ -1268,6 +1281,10 @@ static cyq_val_t *eval_mul_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
     cyq_err_set(ev->err, 0, 0, "query: cannot multiply %s and %s", cyq_type_name(a->type),
                 cyq_type_name(b->type));
     return nullptr;
+}
+
+static cyq_val_t *eval_mul_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_t *b) {
+    return eval_mul_vals_rec(ev, a, b, 0);
 }
 
 static cyq_val_t *eval_div_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_t *b) {
@@ -1449,6 +1466,10 @@ static bool mutate_at_steps(q_eval_t *ev, cyq_val_t *root, cyq_val_t **slot, con
                             size_t nsteps, size_t idx, bool is_del, ex_op_t op,
                             const cyq_expr_t *rhs, bool *deleted, int depth) {
     *deleted = false;
+    if (depth > CYQ_MAX_DEPTH) {
+        cyq_err_set(ev->err, 0, 0, "query: maximum mutation depth exceeded");
+        return false;
+    }
     if (idx == nsteps) {
         if (is_del) {
             *deleted = true;
@@ -1592,8 +1613,8 @@ static bool mutate_at_steps(q_eval_t *ev, cyq_val_t *root, cyq_val_t **slot, con
         if ((*slot)->type == CYQ_ARRAY) {
             // Iterate backwards if deleting so indices remain valid, or rebuild
             cyq_val_t *arr = *slot;
-            size_t write_i = 0;
-            for (size_t i = 0; i < arr->u.arr.len; ++i) {
+            uint32_t write_i = 0;
+            for (uint32_t i = 0; i < arr->u.arr.len; ++i) {
                 cyq_val_t *child = arr->u.arr.items[i];
                 bool child_del = false;
                 if (!mutate_at_steps(ev, root, &child, steps, nsteps, idx + 1, is_del, op, rhs,
@@ -1663,7 +1684,7 @@ static int qsort_pair_cmp(const void *a, const void *b) {
     const sort_pair_t *pb = (const sort_pair_t *)b;
     int c = cyq_val_compare(pa->key, pb->key);
     if (c != 0) return c;
-    return pa->orig_idx < pb->orig_idx ? -1 : 1;
+    return pa->orig_idx < pb->orig_idx ? -1 : (pa->orig_idx > pb->orig_idx ? 1 : 0);
 }
 
 static size_t utf8_codepoint_len(const char *s, size_t nbytes) {
@@ -2364,6 +2385,8 @@ static bool eval_expr(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_val_
             if (s < 0) s += len;
             if (en < 0) en += len;
             if (s < 0) s = 0;
+            if (s > len) s = len;
+            if (en < 0) en = 0;
             if (en > len) en = len;
             if (en < s) en = s;
 

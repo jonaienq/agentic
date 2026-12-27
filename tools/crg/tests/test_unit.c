@@ -10,6 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static uint64_t g_checks = 0;
 static uint64_t g_fails = 0;
@@ -951,6 +958,159 @@ static void test_trigram_cache_primitives(void) {
     }
 }
 
+static void test_round3_security_and_guard_pages(void) {
+    // 1. PCRE2 catastrophic backtracking ReDoS bounded by match_limit/depth_limit
+    {
+        const char *pats[] = {"(a+)+$"};
+        crg_pattern_opts_t opts = {
+            .patterns = pats,
+            .pattern_count = 1,
+            .case_mode = CRG_CASE_SENSITIVE,
+            .force_pcre2 = true,
+        };
+        char err[256] = {0};
+        crg_pattern_t *p = crg_pattern_compile(&opts, err, sizeof(err));
+        CHECK(p != nullptr);
+        if (p != nullptr) {
+            crg_pat_scratch_t *sc = crg_pat_scratch_new(p);
+            CHECK(sc != nullptr);
+            const char *subj = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"; // 37 a's + b
+            crg_match_span_t span = {0, 0};
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            bool m = crg_pattern_find_in_line(p, sc, subj, strlen(subj), 0, &span);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                        (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+            CHECK(!m);
+            CHECK(ms < 500.0);
+            crg_pat_scratch_free(sc);
+            crg_pattern_destroy(p);
+        }
+    }
+
+    // 2. Replacement expansion edge cases ($0, $99, ${name}, $$, embedded NUL, invalid span)
+    {
+        const char *pats[] = {"(?<word>[a-z]+)_([0-9]+)"};
+        crg_pattern_opts_t opts = {
+            .patterns = pats,
+            .pattern_count = 1,
+            .case_mode = CRG_CASE_SENSITIVE,
+            .force_pcre2 = true,
+        };
+        char err[256] = {0};
+        crg_pattern_t *p = crg_pattern_compile(&opts, err, sizeof(err));
+        CHECK(p != nullptr);
+        if (p != nullptr) {
+            crg_pat_scratch_t *sc = crg_pat_scratch_new(p);
+            const char *line = "foo_42";
+            char *out = nullptr;
+            size_t olen = 0, ocap = 0;
+            const char repl[] = "$$:$0:$&:$1:$2:$99:${word}:${word\0bad}:${}";
+            CHECK(crg_pattern_replace_line(p, sc, line, strlen(line), repl, sizeof(repl) - 1,
+                                           &out, &olen, &ocap));
+            CHECK(out != nullptr);
+            if (out != nullptr) {
+                CHECK(olen == strlen("$:foo_42:foo_42:foo:42::foo::${}") &&
+                      memcmp(out, "$:foo_42:foo_42:foo:42::foo::${}", olen) == 0);
+            }
+            // Out-of-bounds match_span must return false cleanly
+            crg_match_span_t bad_span = {.start = 10, .end = 20};
+            CHECK(!crg_pattern_replace_match(p, sc, line, strlen(line), bad_span, "$0", 2,
+                                             &out, &olen, &ocap));
+            free(out);
+            crg_pat_scratch_free(sc);
+            crg_pattern_destroy(p);
+        }
+    }
+
+    // 3. Glob ReDoS regression: stars + unclosed '[' cubic-DoS pattern must finish rapidly
+    {
+        size_t n = 2000;
+        char *pat = (char *)malloc(n + 3);
+        char *str = (char *)malloc(n + 2);
+        CHECK(pat != nullptr && str != nullptr);
+        if (pat != nullptr && str != nullptr) {
+            pat[0] = '*';
+            memset(pat + 1, '[', n);
+            pat[n + 1] = 'z';
+            pat[n + 2] = '\0';
+            memset(str, '[', n);
+            str[n] = 'y';
+            str[n + 1] = '\0';
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            bool m = crg_glob_match(pat, n + 2, str, n + 1, false);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                        (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+            CHECK(!m);
+            CHECK(ms < 250.0);
+
+            // Long star run + unclosed [a-z
+            memset(pat, '*', n);
+            pat[n] = 'a';
+            pat[n + 1] = '\0';
+            memset(str, 'b', n);
+            str[n] = '\0';
+            CHECK(!crg_glob_match(pat, n + 1, str, n, false));
+            CHECK(!crg_glob_match("[a-z", 4, "a", 1, false));
+            CHECK(crg_glob_match("[a-z", 4, "[a-z", 4, false));
+        }
+        free(pat);
+        free(str);
+    }
+
+    // 4. Hardware PROT_NONE guard-page SIMD over-read & under-read test (len = 0..130)
+    {
+        long ps_raw = sysconf(_SC_PAGESIZE);
+        size_t ps = (ps_raw > 0) ? (size_t)ps_raw : 4096u;
+        uint8_t *mem = (uint8_t *)mmap(nullptr, 3u * ps, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        if (mem != MAP_FAILED) {
+            CHECK(mprotect(mem, ps, PROT_NONE) == 0);
+            CHECK(mprotect(mem + 2u * ps, ps, PROT_NONE) == 0);
+            uint8_t *hi_guard = mem + 2u * ps;
+            uint8_t *lo_edge = mem + ps;
+
+            const char *tpats[] = {"alpha", "bravo", "charlie", "delta", "echo1",
+                                   "foxtrot", "golf1", "hotel", "india", "juliet"};
+            size_t tlens[10];
+            for (int i = 0; i < 10; ++i) tlens[i] = strlen(tpats[i]);
+            crg_teddy_t teddy;
+            CHECK(crg_teddy_init(&teddy, tpats, tlens, 10, false));
+
+            crg_lit_finder_t lf;
+            crg_lit_finder_init(&lf, "needle16bytes!!", 15, false);
+            uint8_t set_bytes[6] = {'\n', '\r', 'x', 'y', 'z', '!'};
+
+            for (size_t len = 0; len <= 130; ++len) {
+                for (int edge = 0; edge < 2; ++edge) {
+                    char *buf = (edge == 0) ? (char *)(hi_guard - len) : (char *)lo_edge;
+                    if (len > 0) memset(buf, 'm', len);
+                    CHECK(crg_simd_memchr(buf, 'z', len) == nullptr);
+                    CHECK(crg_simd_memrchr(buf, 'z', len) == nullptr);
+                    CHECK(crg_simd_memchr2(buf, 'z', 'q', len) == nullptr);
+                    CHECK(crg_simd_memchr_set(buf, set_bytes, 6, len) == nullptr);
+                    CHECK(crg_simd_find_lit(&lf, buf, len) == nullptr);
+                    size_t ts = 0, te = 0;
+                    CHECK(!crg_teddy_find(&teddy, buf, len, &ts, &te));
+                    if (len > 0) {
+                        buf[len - 1] = 'z';
+                        CHECK(crg_simd_memchr(buf, 'z', len) == buf + len - 1);
+                        CHECK(crg_simd_memrchr(buf, 'z', len) == buf + len - 1);
+                        CHECK(crg_simd_memchr2(buf, 'q', 'z', len) == buf + len - 1);
+                        CHECK(crg_simd_memchr_set(buf, set_bytes, 6, len) == buf + len - 1);
+                        buf[len - 1] = 'm';
+                    }
+                }
+            }
+            munmap(mem, 3u * ps);
+        }
+    }
+}
+
 int main(void) {
     test_simd_memchr_and_nl();
     test_simd_lit_finder();
@@ -961,6 +1121,7 @@ int main(void) {
     test_glob();
     test_fuzz_regressions();
     test_trigram_cache_primitives();
+    test_round3_security_and_guard_pages();
 
     if (g_fails > 0) {
         fprintf(stderr, "crg_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

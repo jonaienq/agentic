@@ -9,7 +9,8 @@
 
 // Safety bounds for VM loops and in-memory pattern/hold/output buffers
 constexpr uint64_t CSED_MAX_LOOP_ITERS = 100000ULL;
-constexpr size_t CSED_MAX_LOOP_BYTES = 64u * 1024u * 1024u;
+constexpr uint64_t CSED_MAX_LOOP_WORK = 200000ULL;
+constexpr size_t CSED_MAX_LOOP_BYTES = 8u * 1024u * 1024u;
 constexpr size_t CSED_MAX_SPACE_BYTES = 64u * 1024u * 1024u;
 
 // ============================================================================
@@ -547,6 +548,8 @@ typedef struct {
     uint64_t *range_end;
 
     uint64_t line_num;
+    uint64_t loop_iters;
+    uint64_t loop_work;
     bool has_delim;
     bool is_last;
     bool subst_made;
@@ -858,6 +861,10 @@ static bool exec_subst(csed_vm_t *vm, const csed_subst_t *sub) {
     bool prev_nonempty = false;
 
     while (pos <= subj_len) {
+        if (vm->loop_iters > 0 && ++vm->loop_work > CSED_MAX_LOOP_WORK) {
+            vm_err(vm, "branch loop limit exceeded");
+            return false;
+        }
         csed_match_t m;
         if (!csed_regex_match(re, subj, subj_len, pos, &m)) {
             break;
@@ -1077,7 +1084,8 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
     while (reader_read_line(reader, &vm.pat, &vm.has_delim, &vm.is_last, need_lookahead)) {
         vm.line_num++;
         vm.subst_made = false;
-        uint64_t loop_iters = 0;
+        vm.loop_iters = 0;
+        vm.loop_work = 0;
         size_t loop_bytes = 0;
 
     restart_cycle:;
@@ -1144,7 +1152,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 }
                 vm.pat.len = rem;
                 vm.pat.data[rem] = '\0';
-                if (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                if (++vm.loop_iters > CSED_MAX_LOOP_ITERS ||
                     ckd_add(&loop_bytes, loop_bytes, rem + 1u) ||
                     loop_bytes > CSED_MAX_LOOP_BYTES) {
                     vm_err(&vm, "branch loop limit exceeded");
@@ -1237,7 +1245,8 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 }
                 vm.line_num++;
                 vm.subst_made = false;
-                loop_iters = 0;
+                vm.loop_iters = 0;
+                vm.loop_work = 0;
                 loop_bytes = 0;
                 break;
 
@@ -1266,7 +1275,8 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 vm.is_last = next_is_last;
                 vm.line_num++;
                 vm.subst_made = false;
-                loop_iters = 0;
+                vm.loop_iters = 0;
+                vm.loop_work = 0;
                 loop_bytes = 0;
                 break;
             }
@@ -1377,7 +1387,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 }
                 next_pc = cmd->jump_target;
                 if (next_pc <= pc &&
-                    (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                    (++vm.loop_iters > CSED_MAX_LOOP_ITERS ||
                      ckd_add(&loop_bytes, loop_bytes, vm.pat.len + 1u) ||
                      loop_bytes > CSED_MAX_LOOP_BYTES)) {
                     vm_err(&vm, "branch loop limit exceeded");
@@ -1393,7 +1403,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                     }
                     next_pc = cmd->jump_target;
                     if (next_pc <= pc &&
-                        (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                        (++vm.loop_iters > CSED_MAX_LOOP_ITERS ||
                          ckd_add(&loop_bytes, loop_bytes, vm.pat.len + 1u) ||
                          loop_bytes > CSED_MAX_LOOP_BYTES)) {
                         vm_err(&vm, "branch loop limit exceeded");
@@ -1409,7 +1419,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                     }
                     next_pc = cmd->jump_target;
                     if (next_pc <= pc &&
-                        (++loop_iters > CSED_MAX_LOOP_ITERS ||
+                        (++vm.loop_iters > CSED_MAX_LOOP_ITERS ||
                          ckd_add(&loop_bytes, loop_bytes, vm.pat.len + 1u) ||
                          loop_bytes > CSED_MAX_LOOP_BYTES)) {
                         vm_err(&vm, "branch loop limit exceeded");

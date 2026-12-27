@@ -46,6 +46,10 @@
 #define CAWK_VERSION "0.1.2"
 #endif
 
+// Safety bounds against exponential string/printf/field expansion DoS bombs
+constexpr size_t CAWK_MAX_STRING_BYTES = 64u * 1024u * 1024u;
+constexpr uint32_t CAWK_MAX_FIELDS = 1000000u;
+
 CAWK_INLINE uint64_t cawk_hash_bytes(const char *data, size_t len) {
     uint64_t h = 0xcbf29ce484222325ULL;
     const unsigned char *p = (const unsigned char *)data;

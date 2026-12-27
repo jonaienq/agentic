@@ -353,7 +353,7 @@ static void test_exclusive_and_nonblock(void) {
     int pfd[2];
     CHECK(pipe(pfd) == 0);
 
-    // Spawn holder holding exclusive lock for up to 5s via cflock CLI
+    // Spawn holder holding exclusive lock (terminated via SIGTERM below)
     pid_t holder = fork();
     CHECK(holder >= 0);
     if (holder == 0) {
@@ -361,7 +361,7 @@ static void test_exclusive_and_nonblock(void) {
         dup2(pfd[1], STDOUT_FILENO);
         close(pfd[1]);
         char *argv[] = {(char *)CFLOCK_BIN_PATH, "--label", "excl-holder", lockpath, "-c",
-                        "printf R; exec sleep 5", nullptr};
+                        "printf R; exec sleep 30", nullptr};
         execv(argv[0], argv);
         _exit(127);
     }
@@ -620,7 +620,7 @@ static void test_no_meta_preserves_file_data(void) {
         dup2(pfd[1], STDOUT_FILENO);
         close(pfd[1]);
         char *argv[] = {(char *)CFLOCK_BIN_PATH, "--no-meta", datapath, "-c",
-                        "printf R; exec sleep 2", nullptr};
+                        "printf R; exec sleep 30", nullptr};
         execv(argv[0], argv);
         _exit(127);
     }
@@ -701,7 +701,7 @@ static void test_shell_cmd_and_fd_unlock_and_dir_and_close(void) {
             close(pfd[0]);
             dup2(pfd[1], STDOUT_FILENO);
             close(pfd[1]);
-            char *argv[] = {(char *)CFLOCK_BIN_PATH, dirlock, "-c", "printf R; exec sleep 2",
+            char *argv[] = {(char *)CFLOCK_BIN_PATH, dirlock, "-c", "printf R; exec sleep 30",
                             nullptr};
             execv(argv[0], argv);
             _exit(127);

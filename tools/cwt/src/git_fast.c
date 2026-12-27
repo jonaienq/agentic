@@ -214,15 +214,17 @@ bool cwt_path_join_normalize(const char *base, const char *rel, char *dst, size_
 
 static bool read_small_file_at(int dir_fd, const char *rel_path, char *buf, size_t cap,
                                size_t *len_out, int64_t *mtime_out) {
-    int fd = openat(dir_fd, rel_path, O_RDONLY | O_CLOEXEC);
+    int fd = openat(dir_fd, rel_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
     if (mtime_out != nullptr) {
-        struct stat st;
-        if (fstat(fd, &st) == 0) {
-            *mtime_out = stat_mtime_sec(&st);
-        }
+        *mtime_out = stat_mtime_sec(&st);
     }
     size_t total = 0;
     while (total + 1 < cap) {
@@ -247,6 +249,35 @@ static bool read_small_file_at(int dir_fd, const char *rel_path, char *buf, size
     return true;
 }
 
+static bool has_regular_file_at(int dir_fd, const char *rel_path) {
+    int fd = openat(dir_fd, rel_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    bool ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    close(fd);
+    return ok;
+}
+
+static bool has_dir_at(int dir_fd, const char *rel_path) {
+    int fd = openat(dir_fd, rel_path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    close(fd);
+    return true;
+}
+
+static bool has_ctl_or_nul(const char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '\0' || s[i] == '\n' || s[i] == '\r') {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool resolve_dirs_keep_fds(const char *wt_path, char *git_dir_out, size_t git_dir_cap,
                                   char *common_dir_out, size_t common_dir_cap, bool *is_linked_out,
                                   int *wt_fd_out, int *git_fd_out) {
@@ -260,7 +291,7 @@ static bool resolve_dirs_keep_fds(const char *wt_path, char *git_dir_out, size_t
         return false;
     }
 
-    int dotgit_fd = openat(wt_fd, ".git", O_RDONLY | O_CLOEXEC);
+    int dotgit_fd = openat(wt_fd, ".git", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (dotgit_fd < 0) {
         close(wt_fd);
         return false;
@@ -330,10 +361,12 @@ static bool resolve_dirs_keep_fds(const char *wt_path, char *git_dir_out, size_t
         return false;
     }
     const char *raw_dir = buf + 7;
-    while (*raw_dir == ' ' || *raw_dir == '\t') {
+    size_t raw_rem = blen - 7;
+    while (raw_rem > 0 && (*raw_dir == ' ' || *raw_dir == '\t')) {
         raw_dir++;
+        raw_rem--;
     }
-    if (*raw_dir == '\0') {
+    if (raw_rem == 0 || has_ctl_or_nul(raw_dir, raw_rem)) {
         close(wt_fd);
         return false;
     }
@@ -347,8 +380,16 @@ static bool resolve_dirs_keep_fds(const char *wt_path, char *git_dir_out, size_t
         *is_linked_out = true;
     }
 
-    int gfd = open(git_dir_out, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int gfd = open(git_dir_out, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
     if (gfd < 0) {
+        close(wt_fd);
+        return false;
+    }
+
+    // Validate redirected gitdir actually looks like a Git directory (prevents `gitdir: /etc`
+    // or arbitrary non-Git directory traversal traps).
+    if (!has_regular_file_at(gfd, "HEAD")) {
+        close(gfd);
         close(wt_fd);
         return false;
     }
@@ -358,8 +399,15 @@ static bool resolve_dirs_keep_fds(const char *wt_path, char *git_dir_out, size_t
     bool common_ok = false;
     if (read_small_file_at(gfd, "commondir", cbuf, sizeof(cbuf), &clen, nullptr)) {
         clen = trim_trailing_ws(cbuf, clen);
-        if (clen > 0) {
-            common_ok = cwt_path_join_normalize(git_dir_out, cbuf, common_dir_out, common_dir_cap);
+        if (clen > 0 && !has_ctl_or_nul(cbuf, clen) &&
+            cwt_path_join_normalize(git_dir_out, cbuf, common_dir_out, common_dir_cap)) {
+            int cfd = open(common_dir_out, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
+            if (cfd >= 0) {
+                if (has_dir_at(cfd, "objects") || has_regular_file_at(cfd, "HEAD")) {
+                    common_ok = true;
+                }
+                close(cfd);
+            }
         }
     }
     if (!common_ok) {
@@ -730,7 +778,7 @@ static void ensure_packed_refs_loaded(cwt_common_entry_t *ce) {
     }
     pthread_mutex_lock(&ce->packed_refs_mu);
     if (!atomic_load_explicit(&ce->packed_refs_loaded, memory_order_relaxed)) {
-        int fd = openat(ce->common_fd, "packed-refs", O_RDONLY | O_CLOEXEC);
+        int fd = openat(ce->common_fd, "packed-refs", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
             struct stat st;
             if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -816,7 +864,7 @@ static bool resolve_packed_ref(int common_fd, cwt_common_entry_t *ce, const char
         return found;
     }
 
-    int fd = openat(common_fd, "packed-refs", O_RDONLY | O_CLOEXEC);
+    int fd = openat(common_fd, "packed-refs", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
@@ -1284,7 +1332,7 @@ static void parse_gitignore_buffer(const char *buf, size_t total, const char *ba
 
 static void load_gitignore_file(int dir_fd, const char *filename, const char *base_prefix,
                                 size_t base_len, ag_arena_t *arena, ignore_list_t *list) {
-    int fd = openat(dir_fd, filename, O_RDONLY | O_CLOEXEC);
+    int fd = openat(dir_fd, filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return;
     }
@@ -1328,7 +1376,7 @@ static void load_exclude_cached(int common_fd, cwt_common_entry_t *ce, ag_arena_
     if (!atomic_load_explicit(&ce->exclude_loaded, memory_order_acquire)) {
         pthread_mutex_lock(&ce->exclude_mu);
         if (!atomic_load_explicit(&ce->exclude_loaded, memory_order_relaxed)) {
-            int fd = openat(ce->common_fd, "info/exclude", O_RDONLY | O_CLOEXEC);
+            int fd = openat(ce->common_fd, "info/exclude", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (fd >= 0) {
                 struct stat st;
                 if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
@@ -2855,10 +2903,16 @@ static bool decode_git_size_varint(const uint8_t *data, size_t end, size_t *pos_
     }
 }
 
-static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data, size_t *out_len,
-                         size_t max_out) {
-    constexpr size_t k_default_max_out = 32u * 1024u * 1024u;
-    const size_t limit = (max_out > 0) ? max_out : k_default_max_out;
+constexpr size_t CWT_MAX_GIT_OBJ_SIZE = 16u * 1024u * 1024u;
+constexpr size_t CWT_ZLIB_BOMB_THRESHOLD = 256u * 1024u;
+constexpr size_t CWT_ZLIB_MAX_RATIO = 128u;
+constexpr int CWT_MAX_DELTA_DEPTH = 16;
+
+static bool zlib_inflate_ex(const uint8_t *src, size_t src_len, uint8_t **out_data, size_t *out_len,
+                            size_t max_out, bool allow_truncate) {
+    const size_t limit = (max_out > 0 && max_out <= CWT_MAX_GIT_OBJ_SIZE)
+                             ? max_out
+                             : CWT_MAX_GIT_OBJ_SIZE;
 
     *out_data = nullptr;
     *out_len = 0;
@@ -2874,7 +2928,7 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
     inf_bits_t b = {.in = src + hdr, .in_len = src_len - hdr, .in_pos = 0, .bitbuf = 0, .bitcnt = 0};
 
     size_t cap = 4096u;
-    if (cap > limit) cap = limit;
+    if (cap > limit) cap = limit > 0 ? limit : 1u;
     uint8_t *out = (uint8_t *)malloc(cap);
     if (out == nullptr) return false;
     size_t olen = 0;
@@ -2923,7 +2977,7 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
             }
             size_t copy_n = len;
             if (copy_n > limit - olen) {
-                if (max_out > 0) {
+                if (allow_truncate) {
                     copy_n = limit - olen;
                 } else {
                     ok = false;
@@ -2946,7 +3000,7 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
             memcpy(out + olen, b.in + b.in_pos, copy_n);
             olen += copy_n;
             b.in_pos += len;
-            if (max_out > 0 && olen >= max_out) break;
+            if (allow_truncate && olen >= limit) break;
             continue;
         }
 
@@ -3057,7 +3111,7 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
             }
             if (sym < 256) {
                 if (olen >= limit) {
-                    if (max_out > 0) {
+                    if (allow_truncate) {
                         bfinal = 1;
                         break;
                     }
@@ -3075,7 +3129,7 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
                     cap = ncap;
                 }
                 out[olen++] = (uint8_t)sym;
-                if (max_out > 0 && olen >= max_out) {
+                if (allow_truncate && olen >= limit) {
                     bfinal = 1;
                     break;
                 }
@@ -3105,16 +3159,23 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
                     break;
                 }
                 if (mlen > limit - olen) {
-                    if (max_out > 0) {
+                    if (allow_truncate) {
                         mlen = limit - olen;
                     } else {
                         ok = false;
                         break;
                     }
                 }
-                if (olen + mlen > cap) {
+                // Early zip-bomb guard: reject extreme DEFLATE expansion (>128:1 above 256 KiB)
+                size_t next_olen = olen + mlen;
+                if (next_olen > CWT_ZLIB_BOMB_THRESHOLD &&
+                    next_olen > (b.in_pos + 1u) * CWT_ZLIB_MAX_RATIO) {
+                    ok = false;
+                    break;
+                }
+                if (next_olen > cap) {
                     size_t ncap = cap;
-                    while (ncap < olen + mlen) {
+                    while (ncap < next_olen) {
                         ncap = (ncap > limit / 2u) ? limit : (ncap * 2u);
                     }
                     uint8_t *no = (uint8_t *)realloc(out, ncap);
@@ -3129,7 +3190,7 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
                     out[olen] = out[olen - dist];
                     olen++;
                 }
-                if (max_out > 0 && olen >= max_out) {
+                if (allow_truncate && olen >= limit) {
                     bfinal = 1;
                     break;
                 }
@@ -3145,6 +3206,11 @@ static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data,
     *out_data = out;
     *out_len = olen;
     return true;
+}
+
+static bool zlib_inflate(const uint8_t *src, size_t src_len, uint8_t **out_data, size_t *out_len,
+                         size_t max_out) {
+    return zlib_inflate_ex(src, src_len, out_data, out_len, max_out, max_out > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -3177,9 +3243,30 @@ static void oid20_to_hex(const uint8_t oid[20], char hex[41]) {
     hex[40] = '\0';
 }
 
+typedef struct {
+    uint8_t oids[CWT_MAX_DELTA_DEPTH + 1][20];
+    int count;
+} cwt_delta_stack_t;
+
+static bool delta_stack_contains(const cwt_delta_stack_t *st, const uint8_t oid[20]) {
+    if (st == nullptr) return false;
+    for (int i = 0; i < st->count; ++i) {
+        if (memcmp(st->oids[i], oid, 20u) == 0) return true;
+    }
+    return false;
+}
+
+static bool read_git_object_rec(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
+                                uint8_t **payload_out, size_t *payload_len_out, int *type_out,
+                                size_t max_out, int depth, cwt_delta_stack_t *stack);
+
 static bool read_git_object(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
                             uint8_t **payload_out, size_t *payload_len_out, int *type_out,
-                            size_t max_out, int depth);
+                            size_t max_out, int depth) {
+    cwt_delta_stack_t stack = {.count = 0};
+    return read_git_object_rec(common_fd, ce, oid, payload_out, payload_len_out, type_out, max_out,
+                               depth, &stack);
+}
 
 static bool apply_git_delta(const uint8_t *base, size_t base_len, const uint8_t *delta,
                             size_t delta_len, uint8_t **out_buf, size_t *out_len) {
@@ -3194,7 +3281,7 @@ static bool apply_git_delta(const uint8_t *base, size_t base_len, const uint8_t 
     if (!decode_git_size_varint(delta, delta_len, &pos, &res_size)) {
         return false;
     }
-    if (res_size > 32u * 1024u * 1024u) return false;
+    if (res_size > CWT_MAX_GIT_OBJ_SIZE) return false;
 
     uint8_t *res = (uint8_t *)malloc((size_t)res_size + 1u);
     if (res == nullptr) return false;
@@ -3270,37 +3357,72 @@ static bool apply_git_delta(const uint8_t *base, size_t base_len, const uint8_t 
     return true;
 }
 
-static bool read_pack_entry_at(int common_fd, cwt_common_entry_t *ce, const uint8_t *pack,
-                               size_t pack_len, uint64_t off, uint8_t **out_buf, size_t *out_len,
-                               int *type_out, size_t max_out, int depth) {
-    if (depth > 16 || off >= pack_len) return false;
+static bool read_pack_entry_at_rec(int common_fd, cwt_common_entry_t *ce, const uint8_t *pack,
+                                   size_t pack_len, uint64_t off, uint8_t **out_buf,
+                                   size_t *out_len, int *type_out, size_t max_out, int depth,
+                                   cwt_delta_stack_t *stack) {
+    if (depth > CWT_MAX_DELTA_DEPTH || pack_len <= 12u || off < 12u || off >= pack_len) {
+        return false;
+    }
+    if (memcmp(pack, "PACK", 4u) != 0) {
+        return false;
+    }
+    uint32_t pver = read_be32(pack + 4u);
+    if (pver != 2u && pver != 3u) {
+        return false;
+    }
+
     size_t pos = (size_t)off;
     uint8_t b = pack[pos++];
     int obj_type = (b >> 4) & 7;
+    uint64_t obj_size = (uint64_t)(b & 0x0Fu);
+    unsigned shift = 4u;
     while ((b & 0x80u) != 0) {
-        if (pos >= pack_len) return false;
+        if (pos >= pack_len || shift >= 64u) return false;
         b = pack[pos++];
+        uint64_t chunk = (uint64_t)(b & 0x7Fu);
+        if (shift >= 60u && chunk > (UINT64_MAX >> shift)) return false;
+        obj_size |= chunk << shift;
+        shift += 7u;
+    }
+    if (obj_size > CWT_MAX_GIT_OBJ_SIZE) {
+        return false;
     }
 
     if (obj_type >= 1 && obj_type <= 4) {
         if (type_out != nullptr) *type_out = obj_type;
-        return zlib_inflate(pack + pos, pack_len - pos, out_buf, out_len, max_out);
+        if (max_out > 0 && max_out < (size_t)obj_size) {
+            return zlib_inflate_ex(pack + pos, pack_len - pos, out_buf, out_len, max_out, true);
+        }
+        size_t exact_lim = (obj_size > 0) ? (size_t)obj_size : 1u;
+        if (!zlib_inflate_ex(pack + pos, pack_len - pos, out_buf, out_len, exact_lim, false)) {
+            return false;
+        }
+        if (*out_len != (size_t)obj_size) {
+            free(*out_buf);
+            *out_buf = nullptr;
+            *out_len = 0;
+            return false;
+        }
+        return true;
     }
     if (obj_type == 6) {
         // OBJ_OFS_DELTA
         uint64_t neg_ofs = 0;
         if (!decode_git_ofs_varint(pack, pack_len, &pos, &neg_ofs)) return false;
-        if (neg_ofs == 0 || neg_ofs > off) return false;
+        if (neg_ofs == 0 || neg_ofs > off - 12u) return false;
         uint8_t *base = nullptr;
         size_t base_len = 0;
         int base_type = 0;
-        if (!read_pack_entry_at(common_fd, ce, pack, pack_len, off - neg_ofs, &base, &base_len,
-                                &base_type, 0, depth + 1)) {
+        if (!read_pack_entry_at_rec(common_fd, ce, pack, pack_len, off - neg_ofs, &base, &base_len,
+                                    &base_type, 0, depth + 1, stack)) {
             return false;
         }
         uint8_t *delta = nullptr;
         size_t delta_len = 0;
-        bool ok = zlib_inflate(pack + pos, pack_len - pos, &delta, &delta_len, 0);
+        size_t dlim = (obj_size > 0) ? (size_t)obj_size : 1u;
+        bool ok = zlib_inflate_ex(pack + pos, pack_len - pos, &delta, &delta_len, dlim, false) &&
+                  delta_len == (size_t)obj_size;
         if (ok) {
             ok = apply_git_delta(base, base_len, delta, delta_len, out_buf, out_len);
             if (ok && type_out != nullptr) *type_out = base_type;
@@ -3315,15 +3437,21 @@ static bool read_pack_entry_at(int common_fd, cwt_common_entry_t *ce, const uint
         uint8_t base_oid[20];
         memcpy(base_oid, pack + pos, 20u);
         pos += 20u;
+        if (delta_stack_contains(stack, base_oid)) {
+            return false;
+        }
         uint8_t *base = nullptr;
         size_t base_len = 0;
         int base_type = 0;
-        if (!read_git_object(common_fd, ce, base_oid, &base, &base_len, &base_type, 0, depth + 1)) {
+        if (!read_git_object_rec(common_fd, ce, base_oid, &base, &base_len, &base_type, 0,
+                                 depth + 1, stack)) {
             return false;
         }
         uint8_t *delta = nullptr;
         size_t delta_len = 0;
-        bool ok = zlib_inflate(pack + pos, pack_len - pos, &delta, &delta_len, 0);
+        size_t dlim = (obj_size > 0) ? (size_t)obj_size : 1u;
+        bool ok = zlib_inflate_ex(pack + pos, pack_len - pos, &delta, &delta_len, dlim, false) &&
+                  delta_len == (size_t)obj_size;
         if (ok) {
             ok = apply_git_delta(base, base_len, delta, delta_len, out_buf, out_len);
             if (ok && type_out != nullptr) *type_out = base_type;
@@ -3398,7 +3526,7 @@ static void ensure_packs_loaded(cwt_common_entry_t *ce) {
                             memcmp(de->d_name + nlen - 4u, ".idx", 4u) != 0) {
                             continue;
                         }
-                        int ifd = openat(pdir_fd, de->d_name, O_RDONLY | O_CLOEXEC);
+                        int ifd = openat(pdir_fd, de->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
                         if (ifd < 0) continue;
                         struct stat ist;
                         if (fstat(ifd, &ist) != 0 || !S_ISREG(ist.st_mode) || ist.st_size < 1032) {
@@ -3442,7 +3570,8 @@ static void ensure_packs_loaded(cwt_common_entry_t *ce) {
 
 static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
                                uint8_t **out_buf, size_t *out_len, int *type_out, size_t max_out,
-                               int depth) {
+                               int depth, cwt_delta_stack_t *stack) {
+    if (depth > CWT_MAX_DELTA_DEPTH) return false;
     if (ce != nullptr) {
         ensure_packs_loaded(ce);
         for (size_t pi = 0; pi < ce->pack_count; ++pi) {
@@ -3453,7 +3582,7 @@ static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint
             if (!atomic_load_explicit(&pk->pack_checked, memory_order_acquire)) {
                 pthread_mutex_lock(&ce->pack_mu);
                 if (!atomic_load_explicit(&pk->pack_checked, memory_order_relaxed)) {
-                    int pfd = openat(ce->pack_dir_fd, pk->pack_name, O_RDONLY | O_CLOEXEC);
+                    int pfd = openat(ce->pack_dir_fd, pk->pack_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
                     if (pfd >= 0) {
                         struct stat pst;
                         if (fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 12) {
@@ -3471,8 +3600,8 @@ static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint
                 pthread_mutex_unlock(&ce->pack_mu);
             }
             if (pk->pack_data != nullptr) {
-                return read_pack_entry_at(common_fd, ce, pk->pack_data, pk->pack_len, pack_off,
-                                          out_buf, out_len, type_out, max_out, depth);
+                return read_pack_entry_at_rec(common_fd, ce, pk->pack_data, pk->pack_len, pack_off,
+                                              out_buf, out_len, type_out, max_out, depth, stack);
             }
         }
         return false;
@@ -3492,7 +3621,7 @@ static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint
         size_t nlen = strlen(de->d_name);
         if (nlen < 5u || memcmp(de->d_name + nlen - 4u, ".idx", 4u) != 0) continue;
 
-        int ifd = openat(dirfd(dp), de->d_name, O_RDONLY | O_CLOEXEC);
+        int ifd = openat(dirfd(dp), de->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (ifd < 0) continue;
         struct stat ist;
         if (fstat(ifd, &ist) != 0 || !S_ISREG(ist.st_mode) || ist.st_size < 1032) {
@@ -3511,16 +3640,16 @@ static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint
             char pack_name[CWT_MAX_NAME];
             memcpy(pack_name, de->d_name, nlen - 4u);
             memcpy(pack_name + nlen - 4u, ".pack", 6u);
-            int pfd = openat(dirfd(dp), pack_name, O_RDONLY | O_CLOEXEC);
+            int pfd = openat(dirfd(dp), pack_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (pfd >= 0) {
                 struct stat pst;
                 if (fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 12) {
                     size_t psz = (size_t)pst.st_size;
                     void *pmap = mmap(nullptr, psz, PROT_READ, MAP_PRIVATE, pfd, 0);
                     if (pmap != MAP_FAILED) {
-                        found = read_pack_entry_at(common_fd, nullptr, (const uint8_t *)pmap, psz,
-                                                   pack_off, out_buf, out_len, type_out, max_out,
-                                                   depth);
+                        found = read_pack_entry_at_rec(common_fd, nullptr, (const uint8_t *)pmap,
+                                                       psz, pack_off, out_buf, out_len, type_out,
+                                                       max_out, depth, stack);
                         munmap(pmap, psz);
                     }
                 }
@@ -3533,9 +3662,18 @@ static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint
     return found;
 }
 
-static bool read_git_object(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
-                            uint8_t **payload_out, size_t *payload_len_out, int *type_out,
-                            size_t max_out, int depth) {
+static bool read_git_object_rec(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
+                                uint8_t **payload_out, size_t *payload_len_out, int *type_out,
+                                size_t max_out, int depth, cwt_delta_stack_t *stack) {
+    if (depth > CWT_MAX_DELTA_DEPTH || common_fd < 0) return false;
+    if (stack != nullptr) {
+        if (delta_stack_contains(stack, oid) || stack->count > CWT_MAX_DELTA_DEPTH) {
+            return false;
+        }
+        memcpy(stack->oids[stack->count++], oid, 20u);
+    }
+
+    bool ok_res = false;
     // Fast path: if packfiles are already loaded for this common_dir, search in-memory .idx first
     // (0 syscalls, content-addressed SHA-1 guarantees identical payload to any loose copy).
     bool tried_pack_first = false;
@@ -3543,69 +3681,78 @@ static bool read_git_object(int common_fd, cwt_common_entry_t *ce, const uint8_t
         ce->pack_count > 0) {
         tried_pack_first = true;
         if (read_packed_object(common_fd, ce, oid, payload_out, payload_len_out, type_out, max_out,
-                               depth)) {
-            return true;
+                               depth, stack)) {
+            ok_res = true;
+            goto done;
         }
     }
 
-    char hex[41];
-    oid20_to_hex(oid, hex);
-    char rel[64];
-    snprintf(rel, sizeof(rel), "objects/%.2s/%s", hex, hex + 2);
+    {
+        char hex[41];
+        oid20_to_hex(oid, hex);
+        char rel[64];
+        snprintf(rel, sizeof(rel), "objects/%.2s/%s", hex, hex + 2);
 
-    int fd = openat(common_fd, rel, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-            st.st_size <= 32 * 1024 * 1024) {
-            size_t fsz = (size_t)st.st_size;
-            uint8_t *raw = (uint8_t *)malloc(fsz);
-            if (raw != nullptr) {
-                size_t total = 0;
-                while (total < fsz) {
-                    ssize_t n = read(fd, raw + total, fsz - total);
-                    if (n < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if (n == 0) break;
-                    total += (size_t)n;
-                }
-                close(fd);
-                uint8_t *infl = nullptr;
-                size_t ilen = 0;
-                bool ok = (total == fsz) &&
-                          zlib_inflate(raw, fsz, &infl, &ilen, max_out > 0 ? max_out + 64u : 0);
-                free(raw);
-                if (ok) {
-                    const uint8_t *nul = (const uint8_t *)memchr(infl, '\0', ilen);
-                    if (nul != nullptr) {
-                        if (type_out != nullptr) {
-                            if (ilen >= 6 && memcmp(infl, "commit", 6) == 0) *type_out = 1;
-                            else if (ilen >= 4 && memcmp(infl, "tree", 4) == 0) *type_out = 2;
-                            else if (ilen >= 4 && memcmp(infl, "blob", 4) == 0) *type_out = 3;
-                            else *type_out = 0;
+        int fd = openat(common_fd, rel, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                st.st_size <= (off_t)CWT_MAX_GIT_OBJ_SIZE) {
+                size_t fsz = (size_t)st.st_size;
+                uint8_t *raw = (uint8_t *)malloc(fsz);
+                if (raw != nullptr) {
+                    size_t total = 0;
+                    while (total < fsz) {
+                        ssize_t n = read(fd, raw + total, fsz - total);
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            break;
                         }
-                        size_t hdr_len = (size_t)(nul - infl) + 1u;
-                        size_t plen = ilen - hdr_len;
-                        memmove(infl, infl + hdr_len, plen);
-                        *payload_out = infl;
-                        *payload_len_out = plen;
-                        return true;
+                        if (n == 0) break;
+                        total += (size_t)n;
                     }
-                    free(infl);
+                    close(fd);
+                    uint8_t *infl = nullptr;
+                    size_t ilen = 0;
+                    bool ok = (total == fsz) &&
+                              zlib_inflate(raw, fsz, &infl, &ilen, max_out > 0 ? max_out + 64u : 0);
+                    free(raw);
+                    if (ok) {
+                        const uint8_t *nul = (const uint8_t *)memchr(infl, '\0', ilen);
+                        if (nul != nullptr) {
+                            if (type_out != nullptr) {
+                                if (ilen >= 6 && memcmp(infl, "commit", 6) == 0) *type_out = 1;
+                                else if (ilen >= 4 && memcmp(infl, "tree", 4) == 0) *type_out = 2;
+                                else if (ilen >= 4 && memcmp(infl, "blob", 4) == 0) *type_out = 3;
+                                else *type_out = 0;
+                            }
+                            size_t hdr_len = (size_t)(nul - infl) + 1u;
+                            size_t plen = ilen - hdr_len;
+                            memmove(infl, infl + hdr_len, plen);
+                            *payload_out = infl;
+                            *payload_len_out = plen;
+                            ok_res = true;
+                            goto done;
+                        }
+                        free(infl);
+                    }
+                    goto done;
                 }
-                return false;
             }
+            close(fd);
         }
-        close(fd);
     }
 
-    if (tried_pack_first) {
-        return false;
+    if (!tried_pack_first) {
+        ok_res = read_packed_object(common_fd, ce, oid, payload_out, payload_len_out, type_out,
+                                    max_out, depth, stack);
     }
-    return read_packed_object(common_fd, ce, oid, payload_out, payload_len_out, type_out, max_out,
-                              depth);
+
+done:
+    if (stack != nullptr && stack->count > 0) {
+        stack->count--;
+    }
+    return ok_res;
 }
 
 static bool read_head_tree_oid(int common_fd, cwt_common_entry_t *ce, const char *head_sha_hex,
@@ -3946,11 +4093,59 @@ static head_blob_slot_t *head_blob_map_find(head_blob_map_t *m, const char *path
     }
 }
 
+constexpr size_t CWT_TREE_SEEN_SLOTS = 4096u;
+constexpr size_t CWT_TREE_MAX_DUP_VISITS = 64u;
+constexpr size_t CWT_TREE_MAX_READS = 65536u;
+
+typedef struct {
+    size_t tree_budget;
+    size_t blob_budget;
+    size_t dup_tree_visits;
+    uint64_t seen_oids[CWT_TREE_SEEN_SLOTS];
+} head_tree_walk_ctx_t;
+
+static void head_tree_walk_ctx_init(head_tree_walk_ctx_t *wctx, size_t num_entries) {
+    memset(wctx, 0, sizeof(*wctx));
+    wctx->tree_budget = CWT_TREE_MAX_READS;
+    wctx->blob_budget = num_entries * 4u;
+    if (wctx->blob_budget < 250000u) {
+        wctx->blob_budget = 250000u;
+    }
+}
+
+static bool head_tree_walk_record_tree(head_tree_walk_ctx_t *wctx, const uint8_t tree_oid[20]) {
+    if (wctx->tree_budget == 0) {
+        return false;
+    }
+    wctx->tree_budget--;
+    uint64_t h = ag_hash_bytes((const char *)tree_oid, 20u);
+    if (h == 0) h = 1u;
+    size_t mask = CWT_TREE_SEEN_SLOTS - 1u;
+    size_t pos = (size_t)h & mask;
+    for (size_t probe = 0; probe < 16u; ++probe) {
+        size_t idx = (pos + probe) & mask;
+        if (wctx->seen_oids[idx] == h) {
+            wctx->dup_tree_visits++;
+            return wctx->dup_tree_visits <= CWT_TREE_MAX_DUP_VISITS;
+        }
+        if (wctx->seen_oids[idx] == 0) {
+            wctx->seen_oids[idx] = h;
+            return true;
+        }
+    }
+    // Table probe saturated: overwrite slot to keep bounded O(1) memory
+    wctx->seen_oids[pos] = h;
+    return true;
+}
+
 static bool collect_head_blobs_pruned(int common_fd, cwt_common_entry_t *ce,
                                       const uint8_t tree_oid[20], const char *prefix,
                                       size_t prefix_len, cache_tree_map_t *ctm,
-                                      head_blob_map_t *hmap, ag_arena_t *arena, int depth) {
-    if (depth > 64) return false;
+                                      head_blob_map_t *hmap, ag_arena_t *arena, int depth,
+                                      head_tree_walk_ctx_t *wctx) {
+    if (depth > 64 || wctx == nullptr || !head_tree_walk_record_tree(wctx, tree_oid)) {
+        return false;
+    }
     uint8_t *tbuf = nullptr;
     size_t tlen = 0;
     int obj_type = 0;
@@ -3966,6 +4161,11 @@ static bool collect_head_blobs_pruned(int common_fd, cwt_common_entry_t *ce,
     size_t pos = 0;
     bool ok = true;
     while (pos < tlen) {
+        if (wctx->blob_budget == 0) {
+            ok = false;
+            break;
+        }
+        wctx->blob_budget--;
         uint32_t mode = 0;
         size_t mode_digits = 0;
         while (pos < tlen && tbuf[pos] != ' ') {
@@ -4021,7 +4221,7 @@ static bool collect_head_blobs_pruned(int common_fd, cwt_common_entry_t *ce,
                 continue;
             }
             if (!collect_head_blobs_pruned(common_fd, ce, eoid, child_path, clen, ctm, hmap, arena,
-                                           depth + 1)) {
+                                           depth + 1, wctx)) {
                 ok = false;
                 break;
             }
@@ -4101,13 +4301,15 @@ static void read_repo_config_hints(int common_fd, cwt_common_entry_t *ce, const 
                 if (in_core && klen == 8u && memcmp(p, "filemode", 8u) == 0) {
                     if (vlen == 5u && memcmp(vs, "false", 5u) == 0) {
                         *filemode_out = false;
+                    } else if (vlen == 4u && memcmp(vs, "true", 4u) == 0) {
+                        *filemode_out = true;
                     }
                 } else if (in_branch && klen == 6u && memcmp(p, "remote", 6u) == 0 &&
-                           vlen < sizeof(remote_name)) {
+                           vlen < sizeof(remote_name) && memchr(vs, '\0', vlen) == nullptr) {
                     memcpy(remote_name, vs, vlen);
                     remote_name[vlen] = '\0';
                 } else if (in_branch && klen == 5u && memcmp(p, "merge", 5u) == 0 &&
-                           vlen < sizeof(merge_ref)) {
+                           vlen < sizeof(merge_ref) && memchr(vs, '\0', vlen) == nullptr) {
                     memcpy(merge_ref, vs, vlen);
                     merge_ref[vlen] = '\0';
                 }
@@ -4438,7 +4640,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                            const cwt_config_t *cfg, size_t oid_len, bool check_filemode,
                            cwt_entry_t *out, int64_t *max_mtime, ag_arena_t *scratch,
                            int intra_threads) {
-    int idx_fd = openat(git_fd, "index", O_RDONLY | O_CLOEXEC);
+    int idx_fd = openat(git_fd, "index", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (idx_fd < 0) {
         // Fresh unborn repo has no index yet; still check untracked if requested.
         if (cfg->check_untracked) {
@@ -4801,7 +5003,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                 free(dmap);
 
                 // Pass 2: Execute directory bulk stats across intra_threads workers
-                if (par_dir_count > 0) {
+                if (parse_ok && par_dir_count > 0) {
                     int nworkers = intra_threads;
                     if ((size_t)nworkers > par_dir_count) nworkers = (int)par_dir_count;
                     if (nworkers > 8) nworkers = 8;
@@ -5206,8 +5408,15 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                 }
 
                 head_blob_map_t hmap = {nullptr, 0, 0};
-                if (collect_head_blobs_pruned(common_fd, ce, head_tree_oid, "", 0, &ctm, &hmap,
-                                              scratch, 0)) {
+                head_tree_walk_ctx_t *wctx = (head_tree_walk_ctx_t *)ag_arena_alloc_aligned(
+                    scratch, sizeof(head_tree_walk_ctx_t), alignof(head_tree_walk_ctx_t));
+                bool head_blobs_ok = false;
+                if (wctx != nullptr) {
+                    head_tree_walk_ctx_init(wctx, (size_t)num_entries);
+                    head_blobs_ok = collect_head_blobs_pruned(common_fd, ce, head_tree_oid, "", 0,
+                                                              &ctm, &hmap, scratch, 0, wctx);
+                }
+                if (head_blobs_ok) {
                     uint64_t staged = 0;
                     const char *skip_pfx = nullptr;
                     size_t skip_len = 0;

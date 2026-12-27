@@ -1251,7 +1251,9 @@ static cyq_val_t *yp_parse_flow_node(yaml_p_t *p, int depth) {
     yp_skip_flow_ws(p);
     if (p->pos >= p->len) {
         cyq_val_t *v = cyq_val_null(p->arena);
-        if (!yp_anchor_set(p, props.anchor, props.anchor_len, v)) return nullptr;
+        if (props.anchor != nullptr && !yp_anchor_set(p, props.anchor, props.anchor_len, v)) {
+            return nullptr;
+        }
         return v;
     }
 
@@ -1525,7 +1527,9 @@ static cyq_val_t *yp_parse_inline_or_nested(yaml_p_t *p, int parent_indent, bool
         yp_skip_blank_and_comments(p);
         if (p->pos >= p->len || yp_at_doc_start(p) || yp_at_doc_end(p)) {
             cyq_val_t *nv = cyq_val_null(p->arena);
-            if (!yp_anchor_set(p, props.anchor, props.anchor_len, nv)) return nullptr;
+            if (props.anchor != nullptr && !yp_anchor_set(p, props.anchor, props.anchor_len, nv)) {
+                return nullptr;
+            }
             return nv;
         }
         int next_indent = yp_col(p);
@@ -2012,11 +2016,12 @@ static bool yp_parse_docs_internal(ag_arena_t *a, const char *src, size_t len, i
             continue;
         }
 
-        // Anchors are per-document in YAML 1.2
+        // Anchors are per-document in YAML 1.2.
+        // Only reset alias_budget when streaming (arena is reset per doc); otherwise enforce
+        // a cumulative budget across all documents so chained "---" bombs cannot OOM.
         p.anchor_len = 0;
-        p.alias_budget = CYQ_YAML_ALIAS_BUDGET;
-
         if (cb != nullptr) {
+            p.alias_budget = CYQ_YAML_ALIAS_BUDGET;
             cyq_arena_reset(a);
         }
 
