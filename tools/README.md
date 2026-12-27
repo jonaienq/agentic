@@ -1,23 +1,23 @@
 # agentic tools
 
-A unified, zero-runtime-dependency **C23** CLI toolkit built to be the fastest and lowest-memory implementation of every tool in its class — **15 native binaries** in **2.34 MiB combined** (2-stage PGO + LTO stripped on macOS arm64, zero non-system dylibs; static `musl` GCC PGO with runtime `x86_64` SSE2/AVX2/AVX-512BW dispatch on Linux), fuzz-hardened with **32.6M+ `libFuzzer` + ASan + UBSan executions** and verified by **31 CTest unit, integration & upstream conformance parity suites**.
+A unified, zero-runtime-dependency **C23** CLI toolkit built to be the fastest and lowest-memory implementation of every tool in its class — **15 native binaries** in **2.61 MiB combined** (2-stage PGO + LTO stripped on macOS arm64, zero non-system dylibs; static `musl` GCC PGO with runtime `x86_64` SSE2/AVX2/AVX-512BW dispatch across 11 SIMD tools on Linux), fuzz-hardened with **32.6M+ `libFuzzer` + ASan + UBSan executions** and verified by **31 CTest unit, integration & upstream conformance parity suites**.
 
 | Tool | Drop-in / Purpose | Stripped Size (macOS arm64 PGO) | Headline Benchmark (Apple M5 Pro, Clang 2-stage PGO + `-flto=full`) |
 |---|---|---:|---|
-| **`cfd`** | File finder (`fd` / `bfd` / `find`) | **168 KiB** | **10.2 ms** (2.9 MiB) on 7.6k-file repo (**1.54×** faster & **4.2×** less RAM than `fd 10.5.2`); **144.5 ms** (3.1 MiB) on 185k-inode Cellar (**1.25×** vs `fd`, **1.32×** vs `bfd`) |
-| **`crg`** | Regex search (`rg` / `bgrep` / `ugrep` / `grep`) | **280 KiB** | Sweeps `rg 16.0.0` (up to **14.7×** on `-P backref` at **6.8 MiB** RSS) & `bgrep 0.1.7` (up to **6.1×**); **10.1 ms / 2.0 MiB** `-j1`; opt-in `--cache` **16–27 ms** (**9.5×** faster, 0.52s build); Linux `io_uring` **1.66×** faster |
-| **`cjq`** | JSON processor (`jq` / `bjq` / `jaq`) | **425 KiB** | **8.0 ms** on 106 MiB NDJSON (**116–124×** vs `jaq 3.2.0`, **139×** vs `jq 1.8.2`, **8.9×** vs `bjq`); `--stream` **47–124 ms** (**55–145×** faster than `jq --stream`) at **2.0 MiB** RSS |
-| **`cawk`** | AWK bytecode VM (`awk` / `mawk` / `bawk`) | **472 KiB** | **4.4–6.8 ms** (2.6 MiB) on 55 MiB TSV — **14.0–20.3×** faster than `mawk 1.3.4`, **5.3–7.1×** vs `bawk` |
+| **`cfd`** | File finder (`fd` / `bfd` / `find`) | **168 KiB** | **10.2 ms** (2.9 MiB) on 7.6k-file repo (**1.54×** faster & **4.2×** less RAM than `fd 10.5.2`); worker job-slab boosts 198k-inode Cellar up to **1.35×** |
+| **`crg`** | Regex search (`rg` / `bgrep` / `ugrep` / `grep`) | **296 KiB** | Sweeps `rg 16.0.0` (up to **14.7×** on `-P backref` at **6.8 MiB** RSS) & `bgrep 0.1.7` (up to **6.1×**); opt-in `--cache` **16–24 ms** (**1.43×** faster warm check, 0.52s build); Linux `io_uring` **1.66×** faster |
+| **`cjq`** | JSON processor (`jq` / `bjq` / `jaq`) | **474 KiB** | **8.0 ms** on 106 MiB NDJSON (**124×** vs `jaq`, **139×** vs `jq`, **8.9×** vs `bjq`); **8.4 GB/s** Stage-1 SIMD + Zero-DOM fusions (**7.05–11.9 ms / 33 MiB** on 31 MiB JSON, **4.75–6.75×** faster); `--stream` **55–145×** vs `jq` |
+| **`cawk`** | AWK bytecode VM (`awk` / `mawk` / `bawk`) | **489 KiB** | **4.4–7.0 ms** (2.6–2.8 MiB) on 55–60 MiB TSV — **14–20×** vs `mawk`, **5.3–7.1×** vs `bawk`; parallel bounded-ring `/pat/`, `!/pat/` & `/pat/ {s+=$4}` (**1.63–2.07×**) |
 | **`cdu`** | Disk usage (`du` / `dust` / `bdu` / `ncdu`) | **165 KiB** | **157.7 ms** (3.8 MiB) on 185k-inode Cellar — **1.23×** faster & **3.3×** less RAM than `bdu`, **1.74×** & **19.2×** less RAM than `dust 1.2.8`, **4.0×** vs GNU `du` |
-| **`cyq`** | YAML 1.2 + TOML 1.0 + JSON/JSONL query/edit | **180 KiB** | **2.2 ms** (2.1 MiB) on 4k-doc k8s YAML — **28.8×** faster & **10.4×** less RAM than Go `yq v4.54.1`; **4.3×** faster on `Cargo.toml` |
+| **`cyq`** | YAML 1.2 + TOML 1.0 + JSON/JSONL query/edit | **245 KiB** | **2.2 ms** (4k-doc) / **7.0 ms** (60k-doc parallel) YAML (**28.8×** vs Go `yq`); 24B zero-copy DOM + >3 GiB/s emitter **1.71–2.15×** faster & **34–47%** less RAM on 11–12 MiB YAML/TOML |
 | **`cflock`** | Portable macOS/Linux `flock(2)` + metadata | **51 KiB** | 1.2 MiB RSS, zero-alloc `--no-meta`/shared fast path, fractional `--timeout`, `--status --json`, instant `SIGKILL` release |
 | **`csd`** | Streaming & parallel search-and-replace (`sd`) | **101 KiB** | **5.1–9.7 ms / 2.7–5.1 MiB** on 45.6 MiB stdout (**470–895×** faster than Rust `sd 1.0.0`); 4-worker lock-free SIMD `pread()` ring + lazy atomic in-place |
-| **`cjsonl`** | Zero-DOM JSONL slicer & exact `p50`–`p999` | **84 KiB** | **10.7–11.0 ms** (5.3–5.8 MiB) on 106 MiB NDJSON — **85–89×** faster than `jaq 3.2.0`, **3.3×** vs `rg`; SwissTable SIMD `--group-by` |
-| **`ctypos`** | `_typos.toml` parallel typo checker (`typos`) | **149 KiB** | **16.4 ms** (2.1 MiB) on 2,000 C files — **2.65×** faster & **9.9×** less RAM than Rust `typos-cli 1.53.0` (**12.3×** on single 6 MiB file) |
-| **`cwt`** | Zero-subprocess git worktree & disk scanner | **84 KiB** | **10.2 ms** (2.3 MiB) across 9 worktrees (**14.1×** faster than `git 2.56.0`), **~94×** across 45 worktrees; full index v2/v3/v4, packfile & racy-git parity |
-| **`csed`** | Streaming & parallel `sed` with SIMD fast paths | **116 KiB** | **7.8–11.8 ms / 3.7–5.8 MiB** on 45.6 MiB (`s/fn /func /g` & `-E`) — **14–45×** faster than GNU `sed 4.10` via 4-worker lock-free `pread()` ring |
-| **`csort`** | Parallel MSD radix + introsort `sort` | **100 KiB** | **17.1–22.0 ms** (74–90 MiB) on 1M-line 55 MiB TSV — **5.5–18.9×** faster & **2×** less RAM than multi-threaded GNU `sort 9.12`, **24–36×** vs BSD `sort` |
-| **`cuniq`** | Lock-free `pread` SIMD `uniq` + `-U` & `--top N` | **67 KiB** | **6.5 ms / 5.0 MiB** (`-N`) on 45.6 MiB — **9–19×** faster than GNU `uniq 9.12`, **11.5–23.5×** vs BSD `uniq`; `-U` **9.1×** faster than `mawk` |
+| **`cjsonl`** | Zero-DOM JSONL slicer & exact `p50`–`p999` | **149 KiB** | **6.6 ms** (`-c -w`, **16 GB/s**!) & **11.5 ms** (`--stats` Block-Hoare multi-introselect) on 106 MiB NDJSON; overlapping `pread()` ring cuts slice RSS **19–25×** (`107 → 4.1–5.5 MiB`) |
+| **`ctypos`** | `_typos.toml` parallel typo checker (`typos`) | **149 KiB** | **14.6 ms** (2.1 MiB) on 2,000 C files (**2.9×** faster & **9.9×** less RAM than Rust `typos-cli 1.53.0`); single-pass 64B SIMD bitmask (**1.14 GiB/s**); Linux `io_uring` **1.28×** on 21k files |
+| **`cwt`** | Zero-subprocess git worktree & disk scanner | **100 KiB** | **5.8 ms** (`1.8 ms` in-process) on 3,000-file worktree (**2.95×**), **8.6 ms** across 9 worktrees, **14.5 ms** across 45 worktrees (**2.22×** & **−32% RSS**); APFS `getattrlistbulk` + shared `packed-refs`/packfile cache |
+| **`csed`** | Streaming & parallel `sed` with SIMD fast paths | **132 KiB** | **7.8–11.8 ms / 3.7–5.8 MiB** on 45.6 MiB (`s/fn /func /g` & `-E`) — **14–45×** faster than GNU `sed 4.10` via 4-worker lock-free `pread()` ring |
+| **`csort`** | Parallel in-place MSD radix + introsort `sort` | **117 KiB** | **20.5 ms** (74.6 MiB) on 1M-line 55 MiB TSV — **20.3×** faster & **2.4×** less RAM than multi-threaded GNU `sort 9.12`; IPS4o in-place block radix + 1 MiB pipelined slabs |
+| **`cuniq`** | Lock-free `pread` SIMD `uniq` + `-U` & `--top N` | **84 KiB** | **6.5 ms** (`-N`) / **12.8 ms** (45.6 MiB to disk, **4.0 MiB** RSS — faster than `/bin/cat`!) — **33.6×** vs GNU `uniq 9.12`, **43×** vs BSD `uniq` |
 | **`cwc`** | Parallel L2-pread SIMD `wc` | **51 KiB** | **3.9–5.7 ms** (5.8–7.8 MiB) on 45.6–200 MiB — **9.3–53.8×** faster than GNU `wc 9.12` (**51 GB/s** on `-l`, **53.8×** on `-w`, **51.6×** on `-m`) |
 
 ---
@@ -53,20 +53,21 @@ All timings were collected with **`hyperfine 2.0`** (which also reports peak RSS
 | **`crg`** | `crg -j1 'fn ' <45.6 MiB file>` | **10.1 ms · 2.0 MiB** | `bgrep 0.1.7 -j1`: 10.5 ms · 3.6 MiB · `rg 16.0.0 -j1`: 11.6 ms · 5.1 MiB | **1.15×** faster & **2.5×** less RAM vs `rg`, **1.8×** less RAM vs `bgrep` |
 | **`crg`** | `crg -c 'alignedAlloc\|allocSentinel\|dupeZ\|remap' <115 MiB file>` | **5.7 ms · 4.8 MiB** | `bgrep 0.1.7`: 11.5 ms · 6.0 MiB · `rg 16.0.0`: 27.4 ms · 5.1 MiB · `ugrep 7.8.5`: 42.5 ms · 3.6 MiB · `ZiGrep 0.7.0`: 67.6 ms · 117.9 MiB | **2.0×** vs `bgrep`, **4.8×** vs `rg`, **7.4×** vs `ugrep`, **11.8×** vs `ZiGrep` |
 | **`cjq`** | `cjq -r '.service' <106 MiB NDJSON>` | **8.0 ms · 8.8 MiB** | `bjq`: 71.9 ms · `jaq 3.2.0`: 994 ms · 94 MiB · `jq 1.8.2`: 1,119 ms | **116–124×** vs `jaq`, **139×** vs `jq`, **8.9×** vs `bjq` |
+| **`cjq`** | `cjq '[.items[] \| select(.ms>40) \| .service] \| length'` <31 MiB JSON> | **11.9 ms · 33.0 MiB** | `cjq 0.3.5`: 56.3 ms · 158.7 MiB · `jq 1.8.2`: >900 ms | **4.75×** faster & **4.8×** less RAM (8.4 GB/s Stage-1 SIMD + Zero-DOM) |
 | **`cjq`** | `cjq --stream -c 'select(length==2) \| .[1]' <45.6 MiB JSONL>` | **47–124 ms · 2.0 MiB** | `jq 1.8.2 --stream`: 6,836 ms · 2.9 MiB | **55–145×** faster & **1.4×** less RAM (O(depth) zero-alloc streaming) |
-| **`cawk`** | `cawk -F'\t' '{s+=$4} END{print s}' <55 MiB TSV>` | **4.4 ms · 2.6 MiB** | `bawk`: 31.3 ms · `mawk 1.3.4`: 89.2 ms | **7.1×** vs `bawk`, **20.3×** vs `mawk` |
+| **`cawk`** | `cawk -F'\t' '{s+=$4} END{print s}' <55 MiB TSV>` | **4.4 ms · 2.6 MiB** | `bawk`: 31.3 ms · `mawk 1.3.4`: 89.2 ms | **7.1×** vs `bawk`, **20.3×** vs `mawk` (**2.07×** on `/pat/ {s+=$4}`) |
 | **`cdu`** | `cdu --no-tui -d 2 /opt/homebrew/Cellar` (185k inodes) | **157.7 ms · 3.8 MiB** | `bdu`: 194.3 ms · 12.6 MiB · `dust 1.2.8`: 274.6 ms · 72.7 MiB · `gdu 9.12`: 624.8 ms | **1.23×** vs `bdu`, **1.74×** & **19.2×** less RAM vs `dust`, **4.0×** vs `gdu` |
-| **`cyq`** | `cyq '.metadata.name' <4k-doc k8s YAML>` | **2.2 ms · 2.1 MiB** | Go `yq v4.54.1`: 63.2 ms · 21.8 MiB | **28.8×** faster & **10.4×** less RAM |
-| **`cyq`** | `cyq -p toml -r '.package.name' Cargo.toml` | **4.9 ms · 1.5 MiB** | Go `yq v4.54.1`: 20.9 ms · 21.5 MiB | **4.3×** faster & **14.3×** less RAM |
+| **`cyq`** | `cyq '.metadata.name' <4k / 60k-doc k8s YAML>` | **2.2 ms / 7.0 ms** | Go `yq v4.54.1`: 63.2 ms · 21.8 MiB (4k-doc) | **28.8×** faster & **10.4×** less RAM (**2.20×** parallel 60k-doc) |
+| **`cyq`** | `cyq -o json '.' <11.4 MiB YAML / 12 MiB TOML>` | **34.4 ms / 22.3 ms** | `cyq 0.3.5`: 63.6 ms / 48.0 ms (74–85 MiB) | **1.85–2.15×** faster & **34–47%** less RAM (24B zero-copy DOM) |
 | **`cflock`** | `cflock --no-meta /tmp/lock -- true` | **~1 ms · 1.2 MiB** | portable macOS/Linux `flock(2)` (no macOS built-in `flock`) | zero-alloc fast path, fractional `--timeout`, `--status --json` |
 | **`csd`** | `csd -F 'fn ' 'func ' <45.6 MiB file>` (stdout) | **5.1–9.7 ms · 2.7–5.1 MiB** | Rust `sd 1.0.0 -F`: 4,567 ms · 2.6 MiB | **470–895×** faster (whole-chunk SIMD + 4-worker `pread` ring) |
 | **`csd`** | `csd 'fn ([a-z_]+)' 'func $1' <45.6 MiB file>` (stdout) | **8.4–11.2 ms · 3.1–5.5 MiB** | Rust `sd 1.0.0`: >2,500 ms | **2.4×** faster vs single-threaded streaming (`v0.3.4`) |
-| **`cjsonl`** | `cjsonl -c -w 'status>=500' <106 MiB NDJSON>` | **10.7 ms · 5.3 MiB** | `rg -c`: 35.7 ms · `jaq 3.2.0`: 905.6 ms · 158 MiB | **3.3×** vs `rg`, **85×** faster & **30×** less RAM vs `jaq` |
-| **`ctypos`** | `ctypos <2,000 C files>` | **16.4 ms · 2.1 MiB** | Rust `typos-cli 1.53.0`: 43.4 ms · 20.7 MiB | **2.65×** faster & **9.9×** less RAM |
-| **`cwt`** | `cwt --json` (9 linked worktrees, 300 packed refs) | **10.2 ms · 2.3 MiB** | `git 2.56.0 status --porcelain` loop: 143.5 ms · 8.7 MiB | **14.1×** faster (**~94×** across 45 worktrees) |
+| **`cjsonl`** | `cjsonl -c -w 'status>=500'` / `--stats ms` <106 MiB NDJSON> | **6.6 ms / 11.5 ms** | `rg -c`: 35.7 ms · `jaq 3.2.0`: 905.6 ms · 158 MiB | **16 GB/s** (`-c`), **2.49×** `--stats`, **19–25×** less RSS on slices (`4.1–5.5 MiB`) |
+| **`ctypos`** | `ctypos <2,000 C files>` | **14.6 ms · 2.1 MiB** | Rust `typos-cli 1.53.0`: 43.4 ms · 20.7 MiB | **2.9×** faster & **9.9×** less RAM (**1.28×** on Linux w/ `io_uring`) |
+| **`cwt`** | `cwt -u --json` (3,000f repo / 45 linked worktrees) | **5.8 ms / 14.5 ms · 2.9 MiB** | `git 2.56.0 status --porcelain` loop: 143–1,000+ ms | **2.22–2.95×** faster & **−32% RSS** vs `v0.3.5` (APFS bulk + shared cache) |
 | **`csed`** | `csed 's/fn /func /g' <45.6 MiB file>` | **7.8–11.8 ms · 3.7–5.8 MiB** | GNU `gsed 4.10`: 161–400 ms · 2.1 MiB · BSD `sed`: 363–765 ms | **14–34×** vs GNU `sed`, **31–65×** vs BSD `sed` (4-worker `pread` ring) |
-| **`csort`** | `csort -t$'\t' -k2,2 -k4,4nr <55 MiB 1M-line TSV>` | **22.0 ms · 74–90 MiB** | GNU `gsort 9.12`: 416.0 ms · 178 MiB · BSD `sort`: >700 ms | **18.9×** faster & **2.0–2.4×** less RAM vs GNU `sort` |
-| **`cuniq`** | `cuniq <45.6 MiB file>` | **6.5 ms (`-N`) / 48.1 ms (disk) · 5.0 MiB** | GNU `guniq 9.12`: 431.3 ms · 2.1 MiB · BSD `uniq`: 554.9 ms · 2.2 MiB | **9.0–18.7×** vs GNU `uniq`, **11.5–23.5×** vs BSD `uniq` |
+| **`csort`** | `csort -t$'\t' -k2,2 -k4,4nr <55 MiB 1M-line TSV>` | **20.5 ms · 74.6 MiB** | GNU `gsort 9.12`: 416.0 ms · 178 MiB · BSD `sort`: >700 ms | **20.3×** faster & **2.4×** less RAM (IPS4o in-place parallel radix) |
+| **`cuniq`** | `cuniq <45.6 MiB file>` (to disk) | **6.5 ms (`-N`) / 12.8 ms (disk) · 4.0 MiB** | GNU `guniq 9.12`: 431.3 ms · BSD `uniq`: 554.9 ms · `/bin/cat`: 15.0 ms | **33.6×** vs GNU `uniq`, faster than `/bin/cat`, **−38% RSS** |
 | **`cwc`** | `cwc -lwc <200 MiB file>` | **5.7 ms · 7.8 MiB** | GNU `gwc 9.12`: 224.6 ms · BSD `wc`: >250 ms | **39.4×** faster (**53.8×** on `-w`, **51.6×** on `-m`) |
 
 ---
@@ -117,9 +118,9 @@ Every streaming tool in `agentic` processes arbitrarily large regular files in b
 | **`cawk`** | `cawk '/fn /{c++} END{print c}' big.txt` | **2.62 MiB** |
 | **`csd`** | `csd -F 'fn ' 'func ' big.txt` (4-worker `pread` ring) | **2.7–5.1 MiB** |
 | **`csed`** | `csed 's/fn /func /g' big.txt` (4-worker `pread` ring) | **3.7–5.8 MiB** |
-| **`cuniq`** | `cuniq big.txt` | **5.00 MiB** |
+| **`cuniq`** | `cuniq big.txt` (4-worker `pread` ring + ZC spans) | **4.03 MiB** |
+| **`cjsonl`** | `cjsonl -w 'status>=500' big.jsonl` (8-slot `pread` ring) | **4.06–5.55 MiB** |
 | **`cwc`** | `cwc -lwc big.txt` | **5.83 MiB** |
-| **`cjsonl`** | `cjsonl -c -w 'ms>=40' big.jsonl` | **5.84 MiB** |
 | **`crg -P` (MT)** | `crg -P '\b([a-z]{4,})\b.*\b\1\b' big.txt` (16-slot ordered ring) | **6.81 MiB** |
 
 ---
@@ -130,7 +131,7 @@ All 15 tools underwent a **32.6M+ execution** coverage-guided `libFuzzer` + ASan
 
 - **`cfd`**: `fd` & `find` parity tests + 54,780+ C unit checks
 - **`crg`**: `ripgrep` flag/regex/ignore/streaming/`--cache`/`io_uring` parity tests (107 integration + 497 C unit checks)
-- **`cjq`**: `jq.test` + `onig.test` + `base64.test` + `--stream` fast-path/chunked parity suite (2,613 C unit + 64 `--stream` parity checks)
+- **`cjq`**: `jq.test` + `onig.test` + `base64.test` + Stage-1 SIMD & `--stream` parity suite (3,707 C unit + 2,270 conformance + 64 `--stream` parity checks)
 - **`cawk`**: `onetrueawk` `t+p+tt` & `T.*` conformance suite (2,484+ checks)
 - **`cdu`**: `bdu` / GNU `du` / `ncdu` differential & PTY TUI suite
 - **`cyq`**: `toml-test` (TOML 1.0) + `yaml-test-suite` (YAML 1.2) + live `yq` differential checks (121 parity assertions)
@@ -140,8 +141,8 @@ All 15 tools underwent a **32.6M+ execution** coverage-guided `libFuzzer` + ASan
 - **`ctypos`**: `crate-ci/typos` conformance + live `typos` differential checks (97 parity checks)
 - **`cwt`**: live `git status --porcelain` & `git worktree list` parity across index v2/v3/v4, packfiles, staged & racy-git states (201 checks)
 - **`csed`**: GNU `sed` + POSIX `sed` conformance + parallel ring & live `gsed` differential checks (260 parity + 688 C unit checks)
-- **`csort`**: GNU coreutils `sort` conformance + live `LC_ALL=C gsort` differential checks (314 parity + 75,068 C unit checks)
-- **`cuniq`**: GNU coreutils `uniq` conformance + live `LC_ALL=C guniq` differential checks (271 parity + 1,018 C unit checks)
+- **`csort`**: GNU coreutils `sort` conformance + live `LC_ALL=C gsort` differential checks (330 parity + 240,112 C unit checks)
+- **`cuniq`**: GNU coreutils `uniq` conformance + live `LC_ALL=C guniq` differential checks (306 parity + 1,077 C unit checks)
 - **`cwc`**: GNU coreutils `wc` conformance + live `gwc` differential checks incl. UTF-8/invalid UTF-8/`C` locale (158 parity + 78 C unit checks)
 
 ---
