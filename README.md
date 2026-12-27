@@ -42,7 +42,7 @@ For the `/design-ui` workflow, see [`workflows/README.md`](workflows/README.md#i
 | Tool | What it does | Benchmark (`agentic` vs alternative) |
 |---|---|---|
 | **`cfd`** | Finds files and directories in parallel while respecting `.gitignore`, `.jj`, and custom filters. | **10.2 ms · 2.9 MiB** vs `fd 10.5.2` 15.7 ms · 12.1 MiB (**1.54×** faster, **4.2×** less RAM) |
-| **`crg`** | Searches files with SIMD regex/literal matching, optional trigram cache, and built-in gzip/zstd decompression. | **71.4 ms · 9.4 MiB** vs `rg 16.0.0` 87.4 ms (**1.22×**; **14.7×** on `-P`; **16–24 ms** with `--cache`; **1.66×** on Linux `io_uring`) |
+| **`crg`** | Searches files with SIMD regex/literal matching, optional trigram cache, and built-in gzip/zstd decompression. | **53.7 ms · 5.7 MiB** (`'fn '`, 7.6k files) vs `rg 16.0.0` 73.6 ms · 9.9 MiB (**1.37×**, **1.7×** less RAM) & `bgrep 0.1.9` 75.4 ms · 14.4 MiB (**1.40×**, **2.5×** less RAM); **14.7×** on `-P`; **16–24 ms** w/ `--cache`; **1.66×** Linux `io_uring` |
 | **`cjq`** | Queries and transforms JSON, JSONL, and JSONC with SIMD parsing, streaming mode, and atomic in-place edits. | **8.0 ms · 8.8 MiB** on 106 MiB NDJSON vs `jaq 3.2.0` 994 ms (**124×**) & `jq 1.8.2` 1,119 ms (**139×**); `--stream` **55–145×** vs `jq` |
 | **`cawk`** | Runs AWK programs on a C23 bytecode VM with native RFC-4180 `--csv` and time builtins. | **4.4 ms · 2.6 MiB** on 55 MiB TSV vs `bawk` 31.3 ms (**7.1×**) & `mawk 1.3.4` 89.2 ms (**20.3×**) |
 | **`cdu`** | Measures disk usage in parallel with APFS/Linux clone dedup, an interactive TUI, and ncdu JSON export. | **157.7 ms · 3.8 MiB** on 185k inodes vs `bdu` 194.3 ms (**1.23×**) & `dust 1.2.8` 274.6 ms · 72.7 MiB (**1.74×**, **19.2×** less RAM) |

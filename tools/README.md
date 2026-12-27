@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | 
 | Tool | What it does | Size | Benchmark (`agentic` vs alternative) |
 |---|---|---:|---|
 | **`cfd`** | Finds files and directories in parallel while respecting `.gitignore`, `.jj`, sorting, and ctime filters. | 168 KiB | **10.2 ms · 2.9 MiB** (7.6k files) vs `fd 10.5.2` 15.7 ms · 12.1 MiB (**1.54×**, **4.2×** less RAM) |
-| **`crg`** | Searches files with SIMD regex/literal engines, `--and`, `--cache` trigrams, and built-in gzip/zstd search. | 296 KiB | **71.4 ms · 9.4 MiB** vs `rg 16.0.0` 87.4 ms (**1.22×**; **14.7×** on `-P`; **16–24 ms** w/ `--cache`; **1.66×** Linux `io_uring`) |
+| **`crg`** | Searches files with SIMD regex/literal engines, `--and`, `--cache` trigrams, and built-in gzip/zstd search. | 296 KiB | **53.7 ms · 5.7 MiB** (`'fn '`) vs `rg 16.0.0` 73.6 ms (**1.37×**, **1.7×** less RAM) & `bgrep 0.1.9` 75.4 ms (**1.40×**, **2.5×** less RAM); **14.7×** on `-P`; **16–24 ms** w/ `--cache`; **1.66×** Linux `io_uring` |
 | **`cjq`** | Queries and transforms JSON, JSONL, and JSONC with 8.4 GB/s Stage-1 SIMD, `--stream`, and atomic `-i`. | 458 KiB | **8.0 ms · 8.8 MiB** (106 MiB NDJSON) vs `jaq` 994 ms (**124×**) & `jq` 1,119 ms (**139×**); `--stream` **55–145×** vs `jq` |
 | **`cawk`** | Executes AWK programs on a C23 bytecode VM with native RFC-4180 `--csv` and `systime`/`mktime`/`strftime`. | 489 KiB | **4.4 ms · 2.6 MiB** (55 MiB TSV) vs `bawk` 31.3 ms (**7.1×**) & `mawk 1.3.4` 89.2 ms (**20.3×**) |
 | **`cdu`** | Measures disk usage in parallel with APFS/Linux `--shared-blocks` clone dedup, TUI trash, and ncdu export. | 166 KiB | **157.7 ms · 3.8 MiB** (185k inodes) vs `bdu` 194.3 ms (**1.23×**) & `dust 1.2.8` 274.6 ms · 72.7 MiB (**1.74×**, **19.2×** less RAM) |
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | 
 |---|---|---:|---:|---|
 | **`cfd`** | `cfd -t f . <repo>` (7,572 files) | **10.2 ms · 2.9 MiB** | `fd 10.5.2`: 15.7 ms · 12.1 MiB · `bgrep --files`: 12.9 ms · 6.0 MiB | **1.54×** faster & **4.2×** less RAM vs `fd` |
 | **`cfd`** | `cfd . /opt/homebrew/Cellar` (185k inodes) | **144.5 ms · 3.1 MiB** | `fd 10.5.2`: 181.3 ms · 19.9 MiB · `bfd`: 190.0 ms · 9.2 MiB | **1.25×** faster & **6.4×** less RAM vs `fd` |
-| **`crg`** | `crg 'fn \|struct \|enum ' <repo>` (7,572 files) | **71.4 ms · 9.4 MiB** | `bgrep 0.1.7`: 81.1 ms · 10.0 MiB · `rg 16.0.0`: 87.4 ms · 10.2 MiB · `git grep`: 391.3 ms · 69.8 MiB | **1.14×** vs `bgrep`, **1.22×** vs `rg`, **5.1×** vs `git grep` |
+| **`crg`** | `crg 'fn ' <repo>` (7,620 files) | **53.7 ms · 5.7 MiB** | `rg 16.0.0`: 73.6 ms · 9.9 MiB · `bgrep 0.1.9`: 75.4 ms · 14.4 MiB | **1.37×** vs `rg` (**1.7×** less RAM), **1.40×** vs `bgrep` (**2.5×** less RAM) |
 | **`crg`** | `crg -j1 'fn ' <45.6 MiB file>` | **10.1 ms · 2.0 MiB** | `bgrep 0.1.7 -j1`: 10.5 ms · 3.6 MiB · `rg 16.0.0 -j1`: 11.6 ms · 5.1 MiB | **1.15×** faster & **2.5×** less RAM vs `rg` |
 | **`crg`** | `crg -c 'alignedAlloc\|allocSentinel\|dupeZ\|remap' <115 MiB file>` | **5.7 ms · 4.8 MiB** | `bgrep 0.1.7`: 11.5 ms · `rg 16.0.0`: 27.4 ms · `ugrep 7.8.5`: 42.5 ms · `ZiGrep 0.7.0`: 67.6 ms | **2.0×** vs `bgrep`, **4.8×** vs `rg`, **7.4×** vs `ugrep` |
 | **`cjq`** | `cjq -r '.service' <106 MiB NDJSON>` | **8.0 ms · 8.8 MiB** | `bjq`: 71.9 ms · `jaq 3.2.0`: 994 ms · 94 MiB · `jq 1.8.2`: 1,119 ms | **124×** vs `jaq`, **139×** vs `jq`, **8.9×** vs `bjq` |
@@ -71,18 +71,18 @@ curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | 
 <details>
 <summary>Deep dive: <code>crg</code> vs <code>rg</code>, <code>bgrep</code>, <code>ugrep</code>, <code>git grep</code> &amp; indexed searchers</summary>
 
-#### Unindexed drop-in searchers (`anomalyco/blood`, 7,572 files + 45.6 MiB single file)
+#### Unindexed drop-in searchers (`anomalyco/blood`, 7,620 files + 45.6 MiB single file)
 
-| Workload | Exact Pattern / Flags | **`crg`** (0.29 MB) | `bgrep 0.1.7` (2.73 MB) | `rg 16.0.0` (6.59 MB) | Other Rivals |
+| Workload | Exact Pattern / Flags | **`crg`** (0.30 MB) | `bgrep 0.1.9` (4.00 MB) | `rg 16.0.0` (4.57 MB) | Other Rivals |
 |---|---|---:|---:|---:|---:|
-| Literal (repo) | `'fn '` | **75.9 ms · 9.3 MiB** | 82.1 ms · 9.7 MiB | 83.6 ms · 10.0 MiB | `ugrep 7.8.5`: 149.6 ms · `bsd grep`: 1,200 ms |
-| File list (repo) | `-l fn` | **70.5 ms · 8.0 MiB** | 73.9 ms · 8.1 MiB | 89.9 ms · 8.2 MiB | — |
-| Match counts (repo) | `-c fn` | **70.2 ms · 9.3 MiB** | 75.2 ms · 9.2 MiB | 89.5 ms · 8.3 MiB | — |
-| 3-way alternation (repo) | `'fn \|struct \|enum '` | **71.4 ms · 9.4 MiB** | 81.1 ms · 10.0 MiB | 87.4 ms · 10.2 MiB | `git grep -E`: 391.3 ms · 69.8 MiB |
-| Path list (repo) | `--files` | **11.3 ms · 3.5 MiB** *(cfd: **10.2 ms · 2.9 MiB**)* | 12.9 ms · 6.0 MiB | 14.9 ms · 7.0 MiB | `fd 10.5.2`: 15.7 ms · 12.1 MiB |
-| Lookbehind (repo) | `-P '(?<=pub )fn '` | **72.3 ms · 9.5 MiB** | 73.4 ms · 9.5 MiB | 76.5 ms · 9.2 MiB | — |
-| Lookahead (repo) | `-P 'fn (?=[a-z_]+\()'` | **70.5 ms · 9.7 MiB** | 73.9 ms · 10.1 MiB | 89.7 ms · 10.2 MiB | — |
-| Backreference (repo) | `-P '\b([a-z]{4,})\b.*\b\1\b'` | **202.3 ms · 14.9 MiB** | 377.5 ms · 13.0 MiB | 268.1 ms · 13.4 MiB | — |
+| Literal (repo) | `'fn '` | **53.7 ms · 5.7 MiB** | 75.4 ms · 14.4 MiB | 73.6 ms · 9.9 MiB | `ugrep 7.8.5`: 149.6 ms · `bsd grep`: 1,200 ms |
+| File list (repo) | `-l fn` | **57.1 ms · 7.4 MiB** | 77.1 ms · 10.5 MiB | 126.6 ms · 8.2 MiB | — |
+| Match counts (repo) | `-c fn` | **59.5 ms · 7.5 MiB** | 77.5 ms · 13.5 MiB | 125.5 ms · 8.2 MiB | — |
+| 3-way alternation (repo) | `'fn \|struct \|enum '` | **60.7 ms · 6.2 MiB** | 80.6 ms · 14.9 MiB | 81.8 ms · 9.9 MiB | `git grep -E`: 391.3 ms · 69.8 MiB |
+| Path list (repo) | `--files` | **12.0 ms · 3.3 MiB** *(cfd: **10.2 ms · 2.9 MiB**)* | 15.1 ms · 7.1 MiB | 16.9 ms · 7.2 MiB | `fd 10.5.2`: 15.7 ms · 12.1 MiB |
+| Lookbehind (repo) | `-P '(?<=pub )fn '` | **60.0 ms** | 79.8 ms | 80.0 ms | — |
+| Lookahead (repo) | `-P 'fn (?=[a-z_]+\()'` | **59.0 ms** | 79.7 ms | 80.1 ms | — |
+| Backreference (repo) | `-P '\b([a-z]{4,})\b.*\b\1\b'` | **202–303 ms** | 378–476 ms | 268–378 ms | — |
 | Lookahead (45.6 MiB) | `-P 'fn (?=[a-z_]+\()'` | **5.0–7.0 ms · 10.7 MiB** | 11.3–12.1 ms · 6.3 MiB | 42.9 ms · 5.4 MiB | `ugrep -P`: 20.0 ms · 3.9 MiB |
 | Backreference (45.6 MiB) | `-P '\b([a-z]{4,})\b.*\b\1\b'` | **36.7 ms · 6.8 MiB** | 223.9–225.9 ms · 7.0 MiB | 538.1 ms · 5.5 MiB | `ugrep -P`: 583.8 ms · 4.0 MiB |
 | Single-thread `-j1` (45.6 MiB) | `-j1 'fn '` | **10.1 ms · 2.0 MiB** | 10.5 ms · 3.6 MiB | 11.6 ms · 5.1 MiB | — |
