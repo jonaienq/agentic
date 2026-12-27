@@ -144,11 +144,20 @@ static inline void cjq_arena_destroy(cjq_arena_t *a) {
     }
     cjq_arena_block_t *b = a->head;
     size_t aligned_used = 0;
+    bool fits = false;
     if (b != nullptr) {
-        aligned_used = (b->used + (align - 1)) & ~(align - 1);
+        if (!ckd_add(&aligned_used, b->used, align - 1)) {
+            aligned_used &= ~(align - 1);
+            if (aligned_used <= b->cap && size <= b->cap - aligned_used) {
+                fits = true;
+            }
+        }
     }
-    if (b == nullptr || aligned_used + size > b->cap) {
-        size_t need = size + align;
+    if (!fits) {
+        size_t need = 0;
+        if (CJQ_UNLIKELY(ckd_add(&need, size, align))) {
+            return nullptr;
+        }
         size_t cap = a->default_block_size;
         if (b != nullptr) {
             constexpr size_t CJQ_ARENA_MAX_GROW = 4ULL * 1024ULL * 1024ULL;
@@ -158,9 +167,17 @@ static inline void cjq_arena_destroy(cjq_arena_t *a) {
             }
         }
         if (need > cap) {
-            cap = (need + CJQ_PAGE_SIZE - 1) & ~(size_t)(CJQ_PAGE_SIZE - 1);
+            size_t rounded = 0;
+            if (CJQ_UNLIKELY(ckd_add(&rounded, need, CJQ_PAGE_SIZE - 1))) {
+                return nullptr;
+            }
+            cap = rounded & ~(size_t)(CJQ_PAGE_SIZE - 1);
         }
-        cjq_arena_block_t *nb = (cjq_arena_block_t *)malloc(sizeof(cjq_arena_block_t) + cap);
+        size_t alloc_bytes = 0;
+        if (CJQ_UNLIKELY(ckd_add(&alloc_bytes, sizeof(cjq_arena_block_t), cap))) {
+            return nullptr;
+        }
+        cjq_arena_block_t *nb = (cjq_arena_block_t *)malloc(alloc_bytes);
         if (CJQ_UNLIKELY(nb == nullptr)) {
             return nullptr;
         }

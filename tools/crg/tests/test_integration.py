@@ -20,6 +20,7 @@ import difflib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2144,6 +2145,24 @@ def suite_huge_ring_flush(h: Harness) -> None:
                 assert_eq(rp.stdout, r1.stdout, f"bom+longline parity {flags}")
 
         h.test(cat, "bom_and_long_crossing_line_parity", t_bom_and_long_crossing_line)
+
+        def t_epipe_early_close_no_hang() -> None:
+            proc = subprocess.Popen(
+                [h.crg, "-j", "8", "-n", "-P", r"\b([a-z]{4,})\b.*\b\1\b", huge_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=root,
+            )
+            assert proc.stdout is not None
+            _ = proc.stdout.read(64)
+            proc.stdout.close()
+            try:
+                proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise AssertionError("crg hung on EPIPE early close in 16-slot ring flush")
+
+        h.test(cat, "epipe_early_close_no_hang", t_epipe_early_close_no_hang)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -2270,6 +2289,34 @@ def suite_trigram_cache(h: Harness) -> None:
                 shutil.rmtree(cdir2, ignore_errors=True)
 
         h.test(cat, "corrupt_recovery_and_env_flags", t_corrupt_cache_and_env_precedence)
+
+        def t_cache_permissions_and_symlink_safety() -> None:
+            sec_cdir = os.path.join(cdir, "sec_sub")
+            senv = {"CRG_CACHE_DIR": sec_cdir}
+            r0 = h.run(["--cache", "EditedToken_XYZ", root], env=senv)
+            assert_rc(r0, 0, "cold build into fresh sec_sub")
+            dmode = stat.S_IMODE(os.stat(sec_cdir).st_mode)
+            assert_eq(dmode, 0o700, f"cache dir must be 0700, got {oct(dmode)}")
+            idx_files = [f for f in os.listdir(sec_cdir) if f.endswith(".crgidx")]
+            assert_eq(len(idx_files), 1, "one index file created")
+            cpath = os.path.join(sec_cdir, idx_files[0])
+            fmode = stat.S_IMODE(os.stat(cpath).st_mode)
+            assert_eq(fmode, 0o600, f"cache file must be 0600, got {oct(fmode)}")
+
+            # Replace cache file with a symlink to a decoy file; crg must refuse to follow it
+            decoy = os.path.join(cdir, "decoy_target.txt")
+            with open(decoy, "w", encoding="utf-8") as fp:
+                fp.write("KEEP_UNMODIFIED")
+            os.unlink(cpath)
+            os.symlink(decoy, cpath)
+
+            r1 = h.run(["--cache", "EditedToken_XYZ", root], env=senv)
+            assert_rc(r1, 0, "rebuild cleanly over symlink at cache path")
+            with open(decoy, "r", encoding="utf-8") as fp:
+                assert_eq(fp.read(), "KEEP_UNMODIFIED", "symlink target must not be modified")
+            assert_true(not os.path.islink(cpath), "symlink at cache path must be atomically replaced")
+
+        h.test(cat, "permissions_and_symlink_safety", t_cache_permissions_and_symlink_safety)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         shutil.rmtree(cdir, ignore_errors=True)

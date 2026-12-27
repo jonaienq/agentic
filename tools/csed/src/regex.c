@@ -1071,6 +1071,10 @@ static void extract_pcre2_prefilter(const char *p2pat, size_t len, bool icase, p
         if (c == '^') pf->has_bol_anchor = true;
         else if (c == '$') pf->has_eol_anchor = true;
         else if (c == '(') {
+            if (i + 1 < len && p2pat[i + 1] == '*') {
+                // PCRE2 control / backtrack verbs (*ANYCRLF), (*UTF), (*ACCEPT), etc.
+                return;
+            }
             if (i + 2 < len && p2pat[i + 1] == '?') {
                 char q = p2pat[i + 2];
                 bool is_look = (q == '=' || q == '!') ||

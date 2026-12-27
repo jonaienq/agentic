@@ -97,8 +97,12 @@ static inline void yp_skip_inline_ws(yaml_p_t *p) {
 static inline void yp_consume_eol(yaml_p_t *p) {
     if (p->pos < p->len && p->src[p->pos] == '\r') {
         p->pos++;
-    }
-    if (p->pos < p->len && p->src[p->pos] == '\n') {
+        if (p->pos < p->len && p->src[p->pos] == '\n') {
+            p->pos++;
+        }
+        p->line++;
+        p->line_start = p->pos;
+    } else if (p->pos < p->len && p->src[p->pos] == '\n') {
         p->pos++;
         p->line++;
         p->line_start = p->pos;
@@ -106,8 +110,17 @@ static inline void yp_consume_eol(yaml_p_t *p) {
 }
 
 static void yp_skip_to_next_line(yaml_p_t *p) {
-    const char *nl = ag_simd_memchr(p->src + p->pos, '\n', p->len - p->pos);
-    if (nl != nullptr) {
+    const char *base = p->src + p->pos;
+    size_t rem = p->len - p->pos;
+    const char *nl = ag_simd_memchr(base, '\n', rem);
+    size_t span = (nl != nullptr) ? (size_t)(nl - base) : rem;
+    const char *cr = (span > 0) ? (const char *)memchr(base, '\r', span) : nullptr;
+    if (AG_UNLIKELY(cr != nullptr)) {
+        size_t cr_pos = (size_t)(cr - p->src);
+        p->pos = (cr_pos + 1 < p->len && p->src[cr_pos + 1] == '\n') ? (cr_pos + 2) : (cr_pos + 1);
+        p->line++;
+        p->line_start = p->pos;
+    } else if (nl != nullptr) {
         p->pos = (size_t)(nl - p->src) + 1;
         p->line++;
         p->line_start = p->pos;
@@ -119,11 +132,15 @@ static void yp_skip_to_next_line(yaml_p_t *p) {
 static void yp_skip_comment_to_eol(yaml_p_t *p) {
     yp_skip_inline_ws(p);
     if (p->pos < p->len && p->src[p->pos] == '#') {
-        const char *nl = ag_simd_memchr(p->src + p->pos, '\n', p->len - p->pos);
-        if (nl != nullptr) {
-            size_t nl_pos = (size_t)(nl - p->src);
-            if (nl_pos > p->pos && p->src[nl_pos - 1] == '\r') nl_pos--;
-            p->pos = nl_pos;
+        const char *base = p->src + p->pos;
+        size_t rem = p->len - p->pos;
+        const char *nl = ag_simd_memchr(base, '\n', rem);
+        size_t span = (nl != nullptr) ? (size_t)(nl - base) : rem;
+        const char *cr = (span > 0) ? (const char *)memchr(base, '\r', span) : nullptr;
+        if (AG_UNLIKELY(cr != nullptr)) {
+            p->pos = (size_t)(cr - p->src);
+        } else if (nl != nullptr) {
+            p->pos = (size_t)(nl - p->src);
         } else {
             p->pos = p->len;
         }
@@ -262,6 +279,12 @@ static bool yp_parse_dquoted(yaml_p_t *p, const char **out_ptr, size_t *out_len)
                 if (e == '\r' && p->pos < p->len && p->src[p->pos] == '\n') p->pos++;
                 p->line++;
                 p->line_start = p->pos;
+                if (yp_at_doc_start(p) || yp_at_doc_end(p)) {
+                    ag_buf_destroy(&buf);
+                    cyq_err_set(p->err, p->line, 1,
+                                "yaml: unexpected document marker in double-quoted string");
+                    return false;
+                }
                 yp_skip_inline_ws(p);
                 continue;
             }
@@ -367,6 +390,12 @@ static bool yp_parse_dquoted(yaml_p_t *p, const char **out_ptr, size_t *out_len)
             while (p->pos < p->len) {
                 if (p->src[p->pos] == '\r' || p->src[p->pos] == '\n') {
                     yp_consume_eol(p);
+                    if (yp_at_doc_start(p) || yp_at_doc_end(p)) {
+                        ag_buf_destroy(&buf);
+                        cyq_err_set(p->err, p->line, 1,
+                                    "yaml: unexpected document marker in double-quoted string");
+                        return false;
+                    }
                     nl_count++;
                     yp_skip_inline_ws(p);
                 } else {
@@ -440,6 +469,12 @@ static bool yp_parse_squoted(yaml_p_t *p, const char **out_ptr, size_t *out_len)
             while (p->pos < p->len) {
                 if (p->src[p->pos] == '\r' || p->src[p->pos] == '\n') {
                     yp_consume_eol(p);
+                    if (yp_at_doc_start(p) || yp_at_doc_end(p)) {
+                        ag_buf_destroy(&buf);
+                        cyq_err_set(p->err, p->line, 1,
+                                    "yaml: unexpected document marker in single-quoted string");
+                        return false;
+                    }
                     nl_count++;
                     yp_skip_inline_ws(p);
                 } else {
@@ -597,7 +632,7 @@ void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
             while (i < len && s[i] >= '0' && s[i] <= '9') {
                 uint64_t d = (uint64_t)(s[i] - '0');
                 if (!mant_overflow) {
-                    if (mant <= (9007199254740991ULL - d) / 10ULL) {
+                    if (mant <= (9007199254740991ULL - d) / 10ULL && exp10 > -10000) {
                         mant = mant * 10ULL + d;
                         exp10--;
                     } else {
@@ -622,6 +657,8 @@ void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
             while (i < len && s[i] >= '0' && s[i] <= '9') {
                 if (explicit_exp < 10000) {
                     explicit_exp = explicit_exp * 10 + (s[i] - '0');
+                } else {
+                    mant_overflow = true;
                 }
                 exp_digits++;
                 i++;
@@ -638,13 +675,19 @@ void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
                     return;
                 }
             }
-            char tmp[128];
-            if (len < sizeof(tmp)) {
+            char stack_tmp[128];
+            char *tmp = stack_tmp;
+            if (len >= sizeof(stack_tmp)) {
+                tmp = (char *)malloc(len + 1);
+            }
+            if (tmp != nullptr) {
                 memcpy(tmp, s, len);
                 tmp[len] = '\0';
                 char *endp = nullptr;
                 double dv = strtod(tmp, &endp);
-                if (endp == tmp + len) {
+                bool ok_f = (endp == tmp + len);
+                if (tmp != stack_tmp) free(tmp);
+                if (ok_f) {
                     out->type = CYQ_FLOAT;
                     out->u.f = dv;
                     return;
@@ -751,8 +794,16 @@ static bool yp_parse_props(yaml_p_t *p, yaml_props_t *props) {
             size_t start = p->pos;
             if (p->pos + 1 < p->len && p->src[p->pos + 1] == '<') {
                 p->pos += 2;
-                while (p->pos < p->len && p->src[p->pos] != '>') p->pos++;
-                if (p->pos < p->len) p->pos++;
+                while (p->pos < p->len && p->src[p->pos] != '>' &&
+                       p->src[p->pos] != '\n' && p->src[p->pos] != '\r') {
+                    p->pos++;
+                }
+                if (p->pos >= p->len || p->src[p->pos] != '>') {
+                    cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1,
+                                "yaml: unterminated verbatim tag");
+                    return false;
+                }
+                p->pos++;
             } else {
                 while (p->pos < p->len && !is_ws_or_eol(p, p->pos) &&
                        !is_flow_indicator(p->src[p->pos])) {
@@ -1010,8 +1061,14 @@ static void yp_skip_flow_ws(yaml_p_t *p) {
             p->pos++;
         } else if (c == '\r' || c == '\n') {
             yp_consume_eol(p);
+            if (yp_at_doc_start(p) || yp_at_doc_end(p)) {
+                break;
+            }
         } else if (c == '#') {
             yp_skip_to_next_line(p);
+            if (yp_at_doc_start(p) || yp_at_doc_end(p)) {
+                break;
+            }
         } else {
             break;
         }
@@ -1346,7 +1403,8 @@ static cyq_val_t *yp_parse_plain_block_scalar(yaml_p_t *p, int min_cont_indent, 
         size_t sp = cyq_simd_skip_spaces(p->src + p->pos, p->len - p->pos);
         if (p->pos + sp < p->len) {
             char nc = p->src[p->pos + sp];
-            if (nc != '\n' && nc != '\r' && nc != '\t' && nc != '#' && (int)sp < min_cont_indent) {
+            if (nc != '\n' && nc != '\r' && nc != '\t' && nc != '#' &&
+                min_cont_indent > 0 && sp < (size_t)min_cont_indent) {
                 if (sp > 0) {
                     p->pos += sp;
                 }
@@ -1714,7 +1772,7 @@ static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth, siz
                             if (p->pos + sp < p->len) {
                                 char nc = p->src[p->pos + sp];
                                 if (nc != '\n' && nc != '\r' && nc != '\t' && nc != '#' &&
-                                    (int)sp <= map_indent) {
+                                    map_indent >= 0 && sp <= (size_t)map_indent) {
                                     if (sp > 0) p->pos += sp;
                                     single_line = true;
                                 }
@@ -1737,12 +1795,13 @@ static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth, siz
                     }
                 } else if (after == '\n') {
                     // Ultra-fast path for nested block map/seq (`key:\n  subkey: ...`)
+                    size_t save_ls = p->line_start;
                     p->pos++;
                     p->line++;
                     p->line_start = p->pos;
                     if (p->pos < p->len) {
                         size_t sp = cyq_simd_skip_spaces(p->src + p->pos, p->len - p->pos);
-                        if (p->pos + sp < p->len) {
+                        if (p->pos + sp < p->len && sp <= (size_t)INT_MAX) {
                             char nc = p->src[p->pos + sp];
                             if (nc != '\n' && nc != '\r' && nc != '\t' && nc != '#' &&
                                 nc != '&' && nc != '!') {
@@ -1774,7 +1833,7 @@ static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth, siz
                     }
                     p->pos--;
                     p->line--;
-                    p->line_start = p->pos;
+                    p->line_start = save_ls;
                 }
             }
         } else {
@@ -1983,6 +2042,17 @@ static bool yp_parse_docs_internal(ag_arena_t *a, const char *src, size_t len, i
                 }
                 di++;
                 if (target_doc >= 0 && di > target_doc) break;
+                yp_skip_blank_and_comments(&p);
+                if (p.pos < p.len) {
+                    if (yp_at_doc_end(&p)) {
+                        yp_skip_to_next_line(&p);
+                    } else if (!yp_at_doc_start(&p)) {
+                        cyq_err_set(err, p.line, (size_t)yp_col(&p) + 1,
+                                    "yaml: unexpected content after document");
+                        ok = false;
+                        break;
+                    }
+                }
                 continue;
             }
             yp_skip_comment_to_eol(&p);
@@ -2054,8 +2124,15 @@ static bool yp_parse_docs_internal(ag_arena_t *a, const char *src, size_t len, i
         if (target_doc >= 0 && di > target_doc) break;
 
         yp_skip_blank_and_comments(&p);
-        if (p.pos < p.len && yp_at_doc_end(&p)) {
-            yp_skip_to_next_line(&p);
+        if (p.pos < p.len) {
+            if (yp_at_doc_end(&p)) {
+                yp_skip_to_next_line(&p);
+            } else if (!yp_at_doc_start(&p)) {
+                cyq_err_set(err, p.line, (size_t)yp_col(&p) + 1,
+                            "yaml: unexpected content after document");
+                ok = false;
+                break;
+            }
         }
     }
 

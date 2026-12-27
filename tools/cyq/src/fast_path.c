@@ -99,7 +99,7 @@ AG_INLINE bool fp_at_marker_col0(const char *p, const char *end, const char m[3]
 #if defined(CYQ_X86_DISPATCH)
 static const char *fp_find_nl_sse2(const char *p, const char *end) {
     const __m128i v_nl = _mm_set1_epi8('\n');
-    while (p + 16 <= end) {
+    while ((size_t)(end - p) >= 16u) {
         uint32_t m = (uint32_t)_mm_movemask_epi8(
             _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p), v_nl));
         if (m != 0) {
@@ -116,24 +116,25 @@ static const char *fp_skip_indented_col0_sse2(const char *p, const char *end) {
     const __m128i v_sp = _mm_set1_epi8(' ');
     const __m128i v_cr = _mm_set1_epi8('\r');
     const __m128i v_hash = _mm_set1_epi8('#');
-    while (p + 17 <= end) {
+    while ((size_t)(end - p) >= 17u) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)p);
         __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
-        __m128i is_nl = _mm_cmpeq_epi8(v0, v_nl);
+        __m128i is_eol = _mm_or_si128(_mm_cmpeq_epi8(v0, v_nl), _mm_cmpeq_epi8(v0, v_cr));
         __m128i skip = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v1, v_sp),
                                                  _mm_cmpeq_epi8(v1, v_nl)),
                                     _mm_or_si128(_mm_cmpeq_epi8(v1, v_cr),
                                                  _mm_cmpeq_epi8(v1, v_hash)));
-        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_andnot_si128(skip, is_nl));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_andnot_si128(skip, is_eol));
         if (AG_UNLIKELY(mask != 0)) {
             return p + (unsigned)__builtin_ctz(mask) + 1;
         }
         p += 16;
     }
     while (p < end) {
-        const char *nl = fp_find_nl_sse2(p, end);
-        if (nl >= end) return end;
-        p = nl + 1;
+        while (p < end && *p != '\n' && *p != '\r') p++;
+        if (p >= end) return end;
+        if (*p == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+        else p++;
         if (p >= end) return end;
         char c = *p;
         if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
@@ -145,18 +146,19 @@ static const char *fp_skip_indented_col0_sse2(const char *p, const char *end) {
 
 static const char *fp_find_next_doc_marker_sse2(const char *p, const char *end) {
     const __m128i v_nl = _mm_set1_epi8('\n');
+    const __m128i v_cr = _mm_set1_epi8('\r');
     const __m128i v_dash = _mm_set1_epi8('-');
     const __m128i v_dot = _mm_set1_epi8('.');
-    while (p + 17 <= end) {
+    while ((size_t)(end - p) >= 17u) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)p);
         __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
-        __m128i is_nl = _mm_cmpeq_epi8(v0, v_nl);
+        __m128i is_eol = _mm_or_si128(_mm_cmpeq_epi8(v0, v_nl), _mm_cmpeq_epi8(v0, v_cr));
         __m128i is_mk = _mm_or_si128(_mm_cmpeq_epi8(v1, v_dash), _mm_cmpeq_epi8(v1, v_dot));
-        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_and_si128(is_nl, is_mk));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_and_si128(is_eol, is_mk));
         while (AG_UNLIKELY(mask != 0)) {
             unsigned idx = (unsigned)__builtin_ctz(mask);
             const char *cand = p + idx + 1;
-            if (cand + 3 <= end) {
+            if ((size_t)(end - cand) >= 3u) {
                 char c = *cand;
                 if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
                     (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
@@ -168,10 +170,11 @@ static const char *fp_find_next_doc_marker_sse2(const char *p, const char *end) 
         p += 16;
     }
     while (p < end) {
-        const char *nl = fp_find_nl_sse2(p, end);
-        if (nl >= end) return end;
-        p = nl + 1;
-        if (p + 3 <= end) {
+        while (p < end && *p != '\n' && *p != '\r') p++;
+        if (p >= end) return end;
+        if (*p == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+        else p++;
+        if ((size_t)(end - p) >= 3u) {
             char c = *p;
             if ((c == '-' && fp_at_marker_col0(p, end, "---")) ||
                 (c == '.' && fp_at_marker_col0(p, end, "..."))) {
@@ -186,7 +189,7 @@ static const char *fp_find_next_doc_marker_sse2(const char *p, const char *end) 
 #if defined(CYQ_X86_DISPATCH) || defined(CYQ_X86_STATIC_AVX2)
 CYQ_TARGET_AVX2 static const char *fp_find_nl_avx2(const char *p, const char *end) {
     const __m256i v_nl = _mm256_set1_epi8('\n');
-    while (p + 32 <= end) {
+    while ((size_t)(end - p) >= 32u) {
         uint32_t m = (uint32_t)_mm256_movemask_epi8(
             _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)p), v_nl));
         if (m != 0) {
@@ -203,24 +206,25 @@ CYQ_TARGET_AVX2 static const char *fp_skip_indented_col0_avx2(const char *p, con
     const __m256i v_sp = _mm256_set1_epi8(' ');
     const __m256i v_cr = _mm256_set1_epi8('\r');
     const __m256i v_hash = _mm256_set1_epi8('#');
-    while (p + 33 <= end) {
+    while ((size_t)(end - p) >= 33u) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
         __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + 1));
-        __m256i is_nl = _mm256_cmpeq_epi8(v0, v_nl);
+        __m256i is_eol = _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_nl), _mm256_cmpeq_epi8(v0, v_cr));
         __m256i skip = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v1, v_sp),
                                                        _mm256_cmpeq_epi8(v1, v_nl)),
                                        _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_cr),
                                                        _mm256_cmpeq_epi8(v1, v_hash)));
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_andnot_si256(skip, is_nl));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_andnot_si256(skip, is_eol));
         if (AG_UNLIKELY(mask != 0)) {
             return p + (unsigned)__builtin_ctz(mask) + 1;
         }
         p += 32;
     }
     while (p < end) {
-        while (p < end && *p != '\n') p++;
+        while (p < end && *p != '\n' && *p != '\r') p++;
         if (p >= end) return end;
-        p++;
+        if (*p == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+        else p++;
         if (p >= end) return end;
         char c = *p;
         if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
@@ -232,19 +236,20 @@ CYQ_TARGET_AVX2 static const char *fp_skip_indented_col0_avx2(const char *p, con
 
 CYQ_TARGET_AVX2 static const char *fp_find_next_doc_marker_avx2(const char *p, const char *end) {
     const __m256i v_nl = _mm256_set1_epi8('\n');
+    const __m256i v_cr = _mm256_set1_epi8('\r');
     const __m256i v_dash = _mm256_set1_epi8('-');
     const __m256i v_dot = _mm256_set1_epi8('.');
-    while (p + 33 <= end) {
+    while ((size_t)(end - p) >= 33u) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
         __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + 1));
-        __m256i is_nl = _mm256_cmpeq_epi8(v0, v_nl);
+        __m256i is_eol = _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_nl), _mm256_cmpeq_epi8(v0, v_cr));
         __m256i is_mk = _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_dash),
                                         _mm256_cmpeq_epi8(v1, v_dot));
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(is_nl, is_mk));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(is_eol, is_mk));
         while (AG_UNLIKELY(mask != 0)) {
             unsigned idx = (unsigned)__builtin_ctz(mask);
             const char *cand = p + idx + 1;
-            if (cand + 3 <= end) {
+            if ((size_t)(end - cand) >= 3u) {
                 char c = *cand;
                 if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
                     (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
@@ -256,10 +261,11 @@ CYQ_TARGET_AVX2 static const char *fp_find_next_doc_marker_avx2(const char *p, c
         p += 32;
     }
     while (p < end) {
-        while (p < end && *p != '\n') p++;
+        while (p < end && *p != '\n' && *p != '\r') p++;
         if (p >= end) return end;
-        p++;
-        if (p + 3 <= end) {
+        if (*p == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+        else p++;
+        if ((size_t)(end - p) >= 3u) {
             char c = *p;
             if ((c == '-' && fp_at_marker_col0(p, end, "---")) ||
                 (c == '.' && fp_at_marker_col0(p, end, "..."))) {
@@ -274,7 +280,7 @@ CYQ_TARGET_AVX2 static const char *fp_find_next_doc_marker_avx2(const char *p, c
 #if defined(CYQ_X86_DISPATCH) || defined(CYQ_X86_STATIC_AVX512)
 CYQ_TARGET_AVX512 static const char *fp_find_nl_avx512(const char *p, const char *end) {
     const __m512i v_nl = _mm512_set1_epi8('\n');
-    while (p + 64 <= end) {
+    while ((size_t)(end - p) >= 64u) {
         uint64_t m = (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)p), v_nl);
         if (m != 0ULL) {
             return p + (unsigned)__builtin_ctzll(m);
@@ -290,16 +296,17 @@ CYQ_TARGET_AVX512 static const char *fp_skip_indented_col0_avx512(const char *p,
     const __m512i v_sp = _mm512_set1_epi8(' ');
     const __m512i v_cr = _mm512_set1_epi8('\r');
     const __m512i v_hash = _mm512_set1_epi8('#');
-    while (p + 65 <= end) {
+    while ((size_t)(end - p) >= 65u) {
         __m512i v0 = _mm512_loadu_si512((const void *)p);
         __m512i v1 = _mm512_loadu_si512((const void *)(p + 1));
-        uint64_t is_nl = (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_nl);
-        if (is_nl != 0ULL) {
+        uint64_t is_eol = (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_nl) |
+                          (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_cr);
+        if (is_eol != 0ULL) {
             uint64_t skip = (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_sp) |
                             (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_nl) |
                             (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_cr) |
                             (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_hash);
-            uint64_t hit = is_nl & ~skip;
+            uint64_t hit = is_eol & ~skip;
             if (AG_UNLIKELY(hit != 0ULL)) {
                 return p + (unsigned)__builtin_ctzll(hit) + 1;
             }
@@ -307,9 +314,10 @@ CYQ_TARGET_AVX512 static const char *fp_skip_indented_col0_avx512(const char *p,
         p += 64;
     }
     while (p < end) {
-        while (p < end && *p != '\n') p++;
+        while (p < end && *p != '\n' && *p != '\r') p++;
         if (p >= end) return end;
-        p++;
+        if (*p == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+        else p++;
         if (p >= end) return end;
         char c = *p;
         if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
@@ -322,20 +330,22 @@ CYQ_TARGET_AVX512 static const char *fp_skip_indented_col0_avx512(const char *p,
 CYQ_TARGET_AVX512 static const char *fp_find_next_doc_marker_avx512(const char *p,
                                                                     const char *end) {
     const __m512i v_nl = _mm512_set1_epi8('\n');
+    const __m512i v_cr = _mm512_set1_epi8('\r');
     const __m512i v_dash = _mm512_set1_epi8('-');
     const __m512i v_dot = _mm512_set1_epi8('.');
-    while (p + 65 <= end) {
+    while ((size_t)(end - p) >= 65u) {
         __m512i v0 = _mm512_loadu_si512((const void *)p);
         __m512i v1 = _mm512_loadu_si512((const void *)(p + 1));
-        uint64_t is_nl = (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_nl);
-        if (is_nl != 0ULL) {
+        uint64_t is_eol = (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_nl) |
+                          (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_cr);
+        if (is_eol != 0ULL) {
             uint64_t is_mk = (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_dash) |
                              (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_dot);
-            uint64_t mask = is_nl & is_mk;
+            uint64_t mask = is_eol & is_mk;
             while (AG_UNLIKELY(mask != 0ULL)) {
                 unsigned idx = (unsigned)__builtin_ctzll(mask);
                 const char *cand = p + idx + 1;
-                if (cand + 3 <= end) {
+                if ((size_t)(end - cand) >= 3u) {
                     char c = *cand;
                     if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
                         (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
@@ -348,10 +358,11 @@ CYQ_TARGET_AVX512 static const char *fp_find_next_doc_marker_avx512(const char *
         p += 64;
     }
     while (p < end) {
-        while (p < end && *p != '\n') p++;
+        while (p < end && *p != '\n' && *p != '\r') p++;
         if (p >= end) return end;
-        p++;
-        if (p + 3 <= end) {
+        if (*p == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+        else p++;
+        if ((size_t)(end - p) >= 3u) {
             char c = *p;
             if ((c == '-' && fp_at_marker_col0(p, end, "---")) ||
                 (c == '.' && fp_at_marker_col0(p, end, "..."))) {
@@ -391,16 +402,115 @@ AG_INLINE const char *fp_find_nl(const char *p, const char *end) {
 #endif
 }
 
+AG_INLINE const char *fp_next_line_start(const char *p, const char *end) {
+    const char *nl = fp_find_nl(p, end);
+    const char *cr = (nl > p) ? (const char *)memchr(p, '\r', (size_t)(nl - p)) : nullptr;
+    if (AG_UNLIKELY(cr != nullptr)) {
+        if (cr + 1 < end && cr[1] == '\n') return cr + 2;
+        return cr + 1;
+    }
+    return nl < end ? nl + 1 : end;
+}
+
+// Verify that a skipped indented block [start, end) contains no multiline quoted string or
+// multiline flow collection that could swallow a subsequent line at <= skip_indent.
+static bool fp_skipped_lines_safe(const char *start, const char *end) {
+    bool in_dq = false;
+    bool in_sq = false;
+    int flow_depth = 0;
+    const char *p = start;
+    bool line_start = true;
+    while (p < end) {
+        char c = *p;
+        if (in_dq) {
+            if (c == '\\') {
+                p++;
+                if (p >= end || *p == '\n' || *p == '\r') return false;
+                p++;
+                continue;
+            }
+            if (c == '"') {
+                in_dq = false;
+                p++;
+                continue;
+            }
+            if (c == '\n' || c == '\r') return false;
+            p++;
+            continue;
+        }
+        if (in_sq) {
+            if (c == '\'') {
+                if (p + 1 < end && p[1] == '\'') {
+                    p += 2;
+                    continue;
+                }
+                in_sq = false;
+                p++;
+                continue;
+            }
+            if (c == '\n' || c == '\r') return false;
+            p++;
+            continue;
+        }
+        if (c == '\n' || c == '\r') {
+            if (flow_depth != 0) return false;
+            if (c == '\r' && p + 1 < end && p[1] == '\n') p += 2;
+            else p++;
+            line_start = true;
+            continue;
+        }
+        if (c == '#' && (line_start || p[-1] == ' ' || p[-1] == '\t')) {
+            if (flow_depth != 0) return false;
+            p = fp_next_line_start(p, end);
+            line_start = true;
+            continue;
+        }
+        if (c == '"') {
+            if (flow_depth > 0 || line_start) {
+                in_dq = true;
+            } else {
+                unsigned char prev = (unsigned char)p[-1];
+                bool alnum = (prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') ||
+                             (prev >= '0' && prev <= '9');
+                if (!alnum) in_dq = true;
+            }
+            line_start = false;
+            p++;
+            continue;
+        }
+        if (c == '\'') {
+            if (flow_depth > 0 || line_start) {
+                in_sq = true;
+            } else {
+                unsigned char prev = (unsigned char)p[-1];
+                bool alnum = (prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') ||
+                             (prev >= '0' && prev <= '9');
+                if (!alnum) in_sq = true;
+            }
+            line_start = false;
+            p++;
+            continue;
+        }
+        if (c == '[' || c == '{') {
+            flow_depth++;
+        } else if (c == ']' || c == '}') {
+            if (flow_depth <= 0) return false;
+            flow_depth--;
+        }
+        line_start = false;
+        p++;
+    }
+    return !in_dq && !in_sq && flow_depth == 0;
+}
+
 // Fast-skip from current position (at or inside a skipped line) to the start of
 // the next column-0 line whose first byte is NOT ' ', '\n', '\r', or '#'.
 // Uses branchless NEON / AVX-512BW / AVX2 / SSE2 next-byte filtering so indented
 // blocks skip at full SIMD memory bandwidth without per-newline branches.
 static const char *fp_skip_indented_col0(const char *p, const char *end) {
     if (p >= end) return end;
-    // First advance to the end of the current line if not already right after '\n'
-    p = fp_find_nl(p, end);
-    if (p >= end) return end;
-    p++; // move past '\n'
+    // First advance to the start of the next line (handles LF, CRLF, and bare CR)
+    p = fp_next_line_start(p, end);
     if (p >= end) return end;
     {
         char c = *p;
@@ -414,13 +524,13 @@ static const char *fp_skip_indented_col0(const char *p, const char *end) {
     const uint8x16_t v_sp = vdupq_n_u8((uint8_t)' ');
     const uint8x16_t v_cr = vdupq_n_u8((uint8_t)'\r');
     const uint8x16_t v_hash = vdupq_n_u8((uint8_t)'#');
-    while (p + 33 <= end) {
+    while ((size_t)(end - p) >= 33u) {
         uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
         uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
         uint8x16_t b0 = vld1q_u8((const uint8_t *)(p + 16));
         uint8x16_t b1 = vld1q_u8((const uint8_t *)(p + 17));
-        uint8x16_t nl_a = vceqq_u8(a0, v_nl);
-        uint8x16_t nl_b = vceqq_u8(b0, v_nl);
+        uint8x16_t nl_a = vorrq_u8(vceqq_u8(a0, v_nl), vceqq_u8(a0, v_cr));
+        uint8x16_t nl_b = vorrq_u8(vceqq_u8(b0, v_nl), vceqq_u8(b0, v_cr));
         uint8x16_t skip_a = vorrq_u8(vorrq_u8(vceqq_u8(a1, v_sp), vceqq_u8(a1, v_nl)),
                                      vorrq_u8(vceqq_u8(a1, v_cr), vceqq_u8(a1, v_hash)));
         uint8x16_t skip_b = vorrq_u8(vorrq_u8(vceqq_u8(b1, v_sp), vceqq_u8(b1, v_nl)),
@@ -439,10 +549,10 @@ static const char *fp_skip_indented_col0(const char *p, const char *end) {
         }
         p += 32;
     }
-    while (p + 17 <= end) {
+    while ((size_t)(end - p) >= 17u) {
         uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
         uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
-        uint8x16_t nl_a = vceqq_u8(a0, v_nl);
+        uint8x16_t nl_a = vorrq_u8(vceqq_u8(a0, v_nl), vceqq_u8(a0, v_cr));
         uint8x16_t skip_a = vorrq_u8(vorrq_u8(vceqq_u8(a1, v_sp), vceqq_u8(a1, v_nl)),
                                      vorrq_u8(vceqq_u8(a1, v_cr), vceqq_u8(a1, v_hash)));
         uint8x16_t hit_a = vbicq_u8(nl_a, skip_a);
@@ -471,9 +581,7 @@ static const char *fp_skip_indented_col0(const char *p, const char *end) {
 #endif
 
     while (p < end) {
-        p = fp_find_nl(p, end);
-        if (p >= end) return end;
-        p++;
+        p = fp_next_line_start(p, end);
         if (p >= end) return end;
         char c = *p;
         if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
@@ -494,24 +602,25 @@ static const char *fp_find_next_doc_marker(const char *p, const char *end) {
 
 #if defined(__aarch64__)
     const uint8x16_t v_nl = vdupq_n_u8((uint8_t)'\n');
+    const uint8x16_t v_cr = vdupq_n_u8((uint8_t)'\r');
     const uint8x16_t v_dash = vdupq_n_u8((uint8_t)'-');
     const uint8x16_t v_dot = vdupq_n_u8((uint8_t)'.');
-    while (p + 33 <= end) {
+    while ((size_t)(end - p) >= 33u) {
         uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
         uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
         uint8x16_t b0 = vld1q_u8((const uint8_t *)(p + 16));
         uint8x16_t b1 = vld1q_u8((const uint8_t *)(p + 17));
-        uint8x16_t hit_a = vandq_u8(vceqq_u8(a0, v_nl),
-                                    vorrq_u8(vceqq_u8(a1, v_dash), vceqq_u8(a1, v_dot)));
-        uint8x16_t hit_b = vandq_u8(vceqq_u8(b0, v_nl),
-                                    vorrq_u8(vceqq_u8(b1, v_dash), vceqq_u8(b1, v_dot)));
+        uint8x16_t eol_a = vorrq_u8(vceqq_u8(a0, v_nl), vceqq_u8(a0, v_cr));
+        uint8x16_t eol_b = vorrq_u8(vceqq_u8(b0, v_nl), vceqq_u8(b0, v_cr));
+        uint8x16_t hit_a = vandq_u8(eol_a, vorrq_u8(vceqq_u8(a1, v_dash), vceqq_u8(a1, v_dot)));
+        uint8x16_t hit_b = vandq_u8(eol_b, vorrq_u8(vceqq_u8(b1, v_dash), vceqq_u8(b1, v_dot)));
         if (AG_UNLIKELY(vmaxvq_u8(vorrq_u8(hit_a, hit_b)) != 0)) {
             uint8x8_t na = vshrn_n_u16(vreinterpretq_u16_u8(hit_a), 4);
             uint64_t ma = vget_lane_u64(vreinterpret_u64_u8(na), 0) & 0x8888888888888888ULL;
             while (ma != 0) {
                 unsigned idx = (unsigned)__builtin_ctzll(ma) >> 2;
                 const char *cand = p + idx + 1;
-                if (cand + 3 <= end) {
+                if ((size_t)(end - cand) >= 3u) {
                     char c = *cand;
                     if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
                         (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
@@ -525,7 +634,7 @@ static const char *fp_find_next_doc_marker(const char *p, const char *end) {
             while (mb != 0) {
                 unsigned idx = (unsigned)__builtin_ctzll(mb) >> 2;
                 const char *cand = p + 16 + idx + 1;
-                if (cand + 3 <= end) {
+                if ((size_t)(end - cand) >= 3u) {
                     char c = *cand;
                     if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
                         (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
@@ -537,17 +646,17 @@ static const char *fp_find_next_doc_marker(const char *p, const char *end) {
         }
         p += 32;
     }
-    while (p + 17 <= end) {
+    while ((size_t)(end - p) >= 17u) {
         uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
         uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
-        uint8x16_t hit_a = vandq_u8(vceqq_u8(a0, v_nl),
-                                    vorrq_u8(vceqq_u8(a1, v_dash), vceqq_u8(a1, v_dot)));
+        uint8x16_t eol_a = vorrq_u8(vceqq_u8(a0, v_nl), vceqq_u8(a0, v_cr));
+        uint8x16_t hit_a = vandq_u8(eol_a, vorrq_u8(vceqq_u8(a1, v_dash), vceqq_u8(a1, v_dot)));
         uint8x8_t na = vshrn_n_u16(vreinterpretq_u16_u8(hit_a), 4);
         uint64_t ma = vget_lane_u64(vreinterpret_u64_u8(na), 0) & 0x8888888888888888ULL;
         while (AG_UNLIKELY(ma != 0)) {
             unsigned idx = (unsigned)__builtin_ctzll(ma) >> 2;
             const char *cand = p + idx + 1;
-            if (cand + 3 <= end) {
+            if ((size_t)(end - cand) >= 3u) {
                 char c = *cand;
                 if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
                     (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
@@ -576,10 +685,8 @@ static const char *fp_find_next_doc_marker(const char *p, const char *end) {
 #endif
 
     while (p < end) {
-        p = fp_find_nl(p, end);
-        if (p >= end) return end;
-        p++;
-        if (p + 3 <= end) {
+        p = fp_next_line_start(p, end);
+        if ((size_t)(end - p) >= 3u) {
             char c = *p;
             if ((c == '-' && fp_at_marker_col0(p, end, "---")) ||
                 (c == '.' && fp_at_marker_col0(p, end, "..."))) {
@@ -608,9 +715,16 @@ static const char *fp_skip_blank_comment_lines(const char *p, const char *end) {
         const char *q = p;
         while (q < end && (*q == ' ' || *q == '\t')) q++;
         if (q >= end) return end;
-        if (*q == '\r' || *q == '\n' || *q == '#') {
-            p = fp_find_nl(q, end);
-            if (p < end) p++;
+        if (*q == '\r') {
+            p = (q + 1 < end && q[1] == '\n') ? (q + 2) : (q + 1);
+            continue;
+        }
+        if (*q == '\n') {
+            p = q + 1;
+            continue;
+        }
+        if (*q == '#') {
+            p = fp_next_line_start(q, end);
             continue;
         }
         return p;
@@ -628,14 +742,12 @@ static bool fp_next_yaml_doc(const char **cursor, const char *end, fp_yaml_doc_t
         }
         // Skip %YAML / %TAG directives at col 0
         if (*p == '%') {
-            p = fp_find_nl(p, end);
-            if (p < end) p++;
+            p = fp_next_line_start(p, end);
             continue;
         }
         // Skip stray "..." markers
         if (*p == '.' && fp_at_marker_col0(p, end, "...")) {
-            p = fp_find_nl(p, end);
-            if (p < end) p++;
+            p = fp_next_line_start(p, end);
             continue;
         }
         break;
@@ -653,13 +765,11 @@ static bool fp_next_yaml_doc(const char **cursor, const char *end, fp_yaml_doc_t
         if (q < end && *q != '#' && *q != '\r' && *q != '\n') {
             inline_start = true;
             // Advance to end of this line then find next marker
-            const char *nl = fp_find_nl(q, end);
-            const char *next_line = nl < end ? nl + 1 : end;
+            const char *next_line = fp_next_line_start(q, end);
             const char *doc_end = fp_find_next_doc_marker(next_line, end);
             const char *after = doc_end;
             if (doc_end < end && *doc_end == '.' && fp_at_marker_col0(doc_end, end, "...")) {
-                after = fp_find_nl(doc_end, end);
-                if (after < end) after++;
+                after = fp_next_line_start(doc_end, end);
             }
             doc->raw_start = raw_start;
             doc->raw_end = doc_end;
@@ -670,8 +780,7 @@ static bool fp_next_yaml_doc(const char **cursor, const char *end, fp_yaml_doc_t
             *cursor = after;
             return true;
         }
-        const char *nl = fp_find_nl(q, end);
-        body_start = nl < end ? nl + 1 : end;
+        body_start = fp_next_line_start(q, end);
     }
 
     const char *scan_start = fp_skip_blank_comment_lines(body_start, end);
@@ -694,8 +803,7 @@ static bool fp_next_yaml_doc(const char **cursor, const char *end, fp_yaml_doc_t
         (*scan_start == '.' && fp_at_marker_col0(scan_start, end, "..."))) {
         const char *after = scan_start;
         if (*scan_start == '.') {
-            after = fp_find_nl(scan_start, end);
-            if (after < end) after++;
+            after = fp_next_line_start(scan_start, end);
         }
         if (explicit_start) {
             doc->raw_start = raw_start;
@@ -714,8 +822,7 @@ static bool fp_next_yaml_doc(const char **cursor, const char *end, fp_yaml_doc_t
     const char *doc_end = fp_find_next_doc_marker(scan_start, end);
     const char *after = doc_end;
     if (doc_end < end && *doc_end == '.' && fp_at_marker_col0(doc_end, end, "...")) {
-        after = fp_find_nl(doc_end, end);
-        if (after < end) after++;
+        after = fp_next_line_start(doc_end, end);
     }
 
     doc->raw_start = raw_start;
@@ -807,7 +914,7 @@ static int fp_peek_next_indent_doc(const char *p, const char *end, bool *starts_
         ind++;
         p++;
     }
-    if (p < end && *p == '\t') return -2; // tab indent -> bail
+    if (p < end && (*p == '\t' || *p == '\r')) return -2; // tab indent or bare CR -> bail
     if (p < end && *p == '-' && fp_is_ws_eol(p + 1, end)) {
         *starts_seq = true;
     }
@@ -842,7 +949,11 @@ static fp_doc_res_t fp_yaml_extract_doc_single_pass(const char *body_start, cons
     while (p < end) {
         // Fast SIMD skip when skipping children of a non-matching col-0 key
         if (skip_indent == 0 && root_indent == 0) {
+            const char *ind_start = fp_next_line_start(p, end);
             p = fp_skip_indented_col0(p, end);
+            if (ind_start < p && !fp_skipped_lines_safe(ind_start, p)) {
+                return FP_DOC_FALLBACK;
+            }
             if (p >= end) break;
             skip_indent = -1;
             // Check document boundary right at col 0!
@@ -868,9 +979,15 @@ static fp_doc_res_t fp_yaml_extract_doc_single_pass(const char *body_start, cons
         }
         if (p >= end) break;
         char c = *p;
-        if (c == '\r' || c == '\n' || c == '#') {
-            p = fp_find_nl(p, end);
-            if (p < end) p++;
+        if (c == '\r') {
+            if (p + 1 < end && p[1] == '\n') {
+                p += 2;
+                continue;
+            }
+            return FP_DOC_FALLBACK;
+        }
+        if (c == '\n' || c == '#') {
+            p = fp_next_line_start(p, end);
             continue;
         }
         if (c == '\t') {
@@ -879,8 +996,11 @@ static fp_doc_res_t fp_yaml_extract_doc_single_pass(const char *body_start, cons
 
         if (skip_indent >= 0) {
             if (ind > skip_indent) {
-                p = fp_find_nl(p, end);
-                if (p < end) p++;
+                const char *ls = p;
+                p = fp_next_line_start(p, end);
+                if (!fp_skipped_lines_safe(ls, p)) {
+                    return FP_DOC_FALLBACK;
+                }
                 continue;
             }
             skip_indent = -1;
@@ -912,7 +1032,13 @@ static fp_doc_res_t fp_yaml_extract_doc_single_pass(const char *body_start, cons
         const char *line_end = fp_find_nl(p, end);
         const char *next_line = line_end < end ? line_end + 1 : end;
         const char *vis_end = line_end;
-        if (vis_end > p && vis_end[-1] == '\r') vis_end--;
+        if (vis_end > p && vis_end[-1] == '\r') {
+            if (line_end >= end) return FP_DOC_FALLBACK;
+            vis_end--;
+        }
+        if (memchr(p, '\r', (size_t)(vis_end - p)) != nullptr) {
+            return FP_DOC_FALLBACK;
+        }
 
         // Locate mapping colon ':' followed by ws/EOL
         const char *colon = nullptr;
@@ -933,13 +1059,54 @@ static fp_doc_res_t fp_yaml_extract_doc_single_pass(const char *body_start, cons
         while (kend > p && (kend[-1] == ' ' || kend[-1] == '\t')) kend--;
         size_t klen = (size_t)(kend - p);
 
-        // Merge key '<<:' at active mapping level -> bail to DOM
-        if (klen == 2 && p[0] == '<' && p[1] == '<') {
+        // Empty key ':' or merge key '<<:' at active mapping level -> bail to DOM
+        if (klen == 0 || (klen == 2 && p[0] == '<' && p[1] == '<')) {
             return FP_DOC_FALLBACK;
         }
 
         const cyq_path_seg_t *want = &segs[depth];
         if (klen != want->len || (klen > 0 && memcmp(p, want->ptr, klen) != 0)) {
+            // Verify non-matching key's inline value cannot span col-0 via multiline quotes/flow
+            // or contain anchors/tags/syntax errors that diverge from full DOM parsing.
+            const char *svp = colon + 1;
+            while (svp < vis_end && (*svp == ' ' || *svp == '\t')) svp++;
+            if (svp < vis_end && *svp != '#') {
+                char svc = *svp;
+                if (svc == '&' || svc == '*' || svc == '!' || svc == '[' || svc == '{') {
+                    return FP_DOC_FALLBACK;
+                }
+                if (svc == '"') {
+                    const char *q = svp + 1;
+                    while (q < vis_end && *q != '"' && *q != '\\') q++;
+                    if (q >= vis_end || *q != '"') return FP_DOC_FALLBACK;
+                    q++;
+                    while (q < vis_end && (*q == ' ' || *q == '\t')) q++;
+                    if (q < vis_end && *q != '#') return FP_DOC_FALLBACK;
+                } else if (svc == '\'') {
+                    const char *q = svp + 1;
+                    while (q < vis_end && *q != '\'') q++;
+                    if (q >= vis_end || (q + 1 < vis_end && q[1] == '\'')) return FP_DOC_FALLBACK;
+                    q++;
+                    while (q < vis_end && (*q == ' ' || *q == '\t')) q++;
+                    if (q < vis_end && *q != '#') return FP_DOC_FALLBACK;
+                } else if (svc == '|' || svc == '>') {
+                    const char *q = svp + 1;
+                    int chomp = 0, eind = 0;
+                    for (int k = 0; k < 2 && q < vis_end; ++k) {
+                        if ((*q == '-' || *q == '+') && chomp == 0) {
+                            chomp = 1;
+                            q++;
+                        } else if (*q >= '1' && *q <= '9' && eind == 0) {
+                            eind = 1;
+                            q++;
+                        } else {
+                            break;
+                        }
+                    }
+                    while (q < vis_end && (*q == ' ' || *q == '\t')) q++;
+                    if (q < vis_end && *q != '#') return FP_DOC_FALLBACK;
+                }
+            }
             skip_indent = ind;
             if (skip_indent == 0 && root_indent == 0) {
                 p = colon;
@@ -957,6 +1124,9 @@ static fp_doc_res_t fp_yaml_extract_doc_single_pass(const char *body_start, cons
             if (vp < vis_end && *vp != '#') {
                 return FP_DOC_FALLBACK;
             }
+            // A duplicate parent key replaces the earlier mapping in YAML, so clear any prior match.
+            memset(out_val, 0, sizeof(*out_val));
+            out_val->type = CYQ_NULL;
             parent_indent[depth] = ind;
             depth++;
             map_indent[depth] = -1;
@@ -1212,13 +1382,11 @@ static void *fp_yaml_worker_main(void *arg) {
                     w->status = CYQ_FP_FALLBACK;
                     return nullptr;
                 }
-                p = fp_find_nl(p, end);
-                if (p < end) p++;
+                p = fp_next_line_start(p, end);
                 continue;
             }
             if (*p == '.' && fp_at_marker_col0(p, end, "...")) {
-                p = fp_find_nl(p, end);
-                if (p < end) p++;
+                p = fp_next_line_start(p, end);
                 continue;
             }
             break;
@@ -1238,8 +1406,7 @@ static void *fp_yaml_worker_main(void *arg) {
                 w->status = CYQ_FP_FALLBACK;
                 return nullptr;
             }
-            const char *nl = fp_find_nl(q, end);
-            body_start = nl < end ? nl + 1 : end;
+            body_start = fp_next_line_start(q, end);
         }
 
         const char *scan_start = fp_skip_blank_comment_lines(body_start, end);
@@ -1263,8 +1430,7 @@ static void *fp_yaml_worker_main(void *arg) {
             }
             p = scan_start;
             if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
-                p = fp_find_nl(p, end);
-                if (p < end) p++;
+                p = fp_next_line_start(p, end);
             }
             continue;
         }
@@ -1292,8 +1458,7 @@ static void *fp_yaml_worker_main(void *arg) {
 
         p = doc_end;
         if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
-            p = fp_find_nl(p, end);
-            if (p < end) p++;
+            p = fp_next_line_start(p, end);
         }
         di++;
     }
@@ -1326,8 +1491,7 @@ static cyq_fp_status_t fp_yaml_parallel(const char *p_start, const char *end,
             cand = raw_splits[t - 1u];
         }
         // Advance to start of next line (column 0)
-        const char *nl = fp_find_nl(cand, end);
-        cand = nl < end ? nl + 1 : end;
+        cand = fp_next_line_start(cand, end);
         // Find next column-0 "---" document start marker
         while (cand < end) {
             cand = fp_find_next_doc_marker(cand, end);
@@ -1336,8 +1500,7 @@ static cyq_fp_status_t fp_yaml_parallel(const char *p_start, const char *end,
                 break;
             }
             // Hit "...", advance past it and keep searching for "---"
-            const char *mnl = fp_find_nl(cand, end);
-            cand = mnl < end ? mnl + 1 : end;
+            cand = fp_next_line_start(cand, end);
         }
         raw_splits[t] = cand;
     }
@@ -1537,13 +1700,11 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
             p = fp_skip_blank_comment_lines(p, end);
             if (p >= end) break;
             if (*p == '%') {
-                p = fp_find_nl(p, end);
-                if (p < end) p++;
+                p = fp_next_line_start(p, end);
                 continue;
             }
             if (*p == '.' && fp_at_marker_col0(p, end, "...")) {
-                p = fp_find_nl(p, end);
-                if (p < end) p++;
+                p = fp_next_line_start(p, end);
                 continue;
             }
             break;
@@ -1568,8 +1729,7 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
             while (q < end && (*q == ' ' || *q == '\t')) q++;
             if (q < end && *q != '#' && *q != '\r' && *q != '\n') {
                 // Inline document start (e.g. "--- foo" or "--- {a: 1}") -> DOM fallback
-                const char *nl = fp_find_nl(q, end);
-                const char *next_l = nl < end ? nl + 1 : end;
+                const char *next_l = fp_next_line_start(q, end);
                 const char *doc_end = fp_find_next_doc_marker(next_l, end);
                 if (!fp_eval_doc_dom_fallback(&scratch, raw_start, doc_end, expr, eo,
                                               &emitted_any_doc, out, any_emitted, last_truthy,
@@ -1579,15 +1739,13 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
                 }
                 p = doc_end;
                 if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
-                    p = fp_find_nl(p, end);
-                    if (p < end) p++;
+                    p = fp_next_line_start(p, end);
                 }
                 di++;
                 if (doc_idx >= 0 && di > doc_idx) break;
                 continue;
             }
-            const char *nl = fp_find_nl(q, end);
-            body_start = nl < end ? nl + 1 : end;
+            body_start = fp_next_line_start(q, end);
         }
 
         const char *scan_start = fp_skip_blank_comment_lines(body_start, end);
@@ -1607,8 +1765,7 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
             }
             p = scan_start;
             if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
-                p = fp_find_nl(p, end);
-                if (p < end) p++;
+                p = fp_next_line_start(p, end);
             }
             if (doc_idx >= 0 && di > doc_idx) break;
             continue;
@@ -1636,8 +1793,7 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
 
         p = doc_end;
         if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
-            p = fp_find_nl(p, end);
-            if (p < end) p++;
+            p = fp_next_line_start(p, end);
         }
         di++;
         if (doc_idx >= 0 && di > doc_idx) {
@@ -1793,7 +1949,7 @@ AG_INLINE bool fp_toml_bare(char c) {
 static bool fp_toml_parse_bare_path(const char *p, const char *end, cyq_path_seg_t *out,
                                     size_t max_n, size_t *out_n) {
     size_t n = 0;
-    while (p < end) {
+    for (;;) {
         while (p < end && (*p == ' ' || *p == '\t')) p++;
         if (p >= end || !fp_toml_bare(*p) || n >= max_n) return false;
         const char *s = p;
@@ -1827,6 +1983,13 @@ cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_s
         p += 3;
     }
 
+    // Track seen table & per-table key hashes to guarantee duplicate-table / duplicate-key
+    // validation parity with cyq_parse_toml without heap allocations (bail if capacity exceeded).
+    uint64_t seen_tables[64];
+    size_t n_seen_tables = 0;
+    uint64_t seen_keys[128];
+    size_t n_seen_keys = 0;
+
     cyq_path_seg_t cur_tbl[16];
     size_t cur_tbl_n = 0;
     bool cur_tbl_matches_prefix = (nsegs == 1);
@@ -1838,12 +2001,16 @@ cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_s
         const char *line_end = fp_find_nl(p, end);
         const char *next_line = line_end < end ? line_end + 1 : end;
         const char *vis_end = line_end;
-        if (vis_end > p && vis_end[-1] == '\r') vis_end--;
+        if (vis_end > p && vis_end[-1] == '\r') {
+            if (line_end >= end) return CYQ_FP_FALLBACK; // bare CR at EOF
+            vis_end--;
+        }
+        // Reject bare CR anywhere inside line
+        if (memchr(p, '\r', (size_t)(vis_end - p)) != nullptr) return CYQ_FP_FALLBACK;
 
         const char *q = p;
         while (q < vis_end && (*q == ' ' || *q == '\t')) q++;
         if (q >= vis_end || *q == '#') {
-            // Validate no control chars in comment
             for (const char *c = q; c < vis_end; ++c) {
                 unsigned char uc = (unsigned char)*c;
                 if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
@@ -1861,11 +2028,30 @@ cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_s
             if (rb == nullptr) return CYQ_FP_FALLBACK;
             const char *after = rb + 1;
             while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
-            if (after < vis_end && *after != '#') return CYQ_FP_FALLBACK;
+            if (after < vis_end) {
+                if (*after != '#') return CYQ_FP_FALLBACK;
+                for (const char *c = after; c < vis_end; ++c) {
+                    unsigned char uc = (unsigned char)*c;
+                    if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
+                }
+            }
 
             if (!fp_toml_parse_bare_path(q + 1, rb, cur_tbl, 16, &cur_tbl_n)) {
                 return CYQ_FP_FALLBACK;
             }
+            // Reject duplicate table headers or table collisions (bail to DOM for exact check)
+            if (n_seen_tables >= 64u) return CYQ_FP_FALLBACK;
+            uint64_t th = 0xcbf29ce484222325ULL;
+            for (size_t i = 0; i < cur_tbl_n; ++i) {
+                th ^= ag_hash_bytes(cur_tbl[i].ptr, cur_tbl[i].len);
+                th *= 0x100000001b3ULL;
+            }
+            for (size_t i = 0; i < n_seen_tables; ++i) {
+                if (seen_tables[i] == th) return CYQ_FP_FALLBACK;
+            }
+            seen_tables[n_seen_tables++] = th;
+            n_seen_keys = 0;
+
             // Check if cur_tbl is an exact prefix of segs[0..nsegs-1]
             cur_tbl_matches_prefix = false;
             if (cur_tbl_n < nsegs) {
@@ -1878,10 +2064,10 @@ cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_s
                     }
                 }
                 cur_tbl_matches_prefix = eq;
-            } else if (cur_tbl_n == nsegs) {
-                // Target itself is a table -> DOM needed to emit table
+            } else {
+                // cur_tbl_n >= nsegs: if segs is a prefix of cur_tbl, target is a table (or invalid redef)
                 bool eq = true;
-                for (size_t i = 0; i < cur_tbl_n; ++i) {
+                for (size_t i = 0; i < nsegs; ++i) {
                     if (cur_tbl[i].len != segs[i].len ||
                         memcmp(cur_tbl[i].ptr, segs[i].ptr, cur_tbl[i].len) != 0) {
                         eq = false;
@@ -1903,92 +2089,122 @@ cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_s
         if (!fp_toml_parse_bare_path(q, eq, ksegs, 16, &kn)) {
             return CYQ_FP_FALLBACK;
         }
+        // Dotted keys can conflict with tables/subkeys -> let full DOM validate
+        if (kn > 1u) return CYQ_FP_FALLBACK;
+
+        // Track duplicate keys in the current table (and bail if too many)
+        if (n_seen_keys >= 128u) return CYQ_FP_FALLBACK;
+        uint64_t kh = ag_hash_bytes(ksegs[0].ptr, ksegs[0].len);
+        for (size_t i = 0; i < n_seen_keys; ++i) {
+            if (seen_keys[i] == kh) return CYQ_FP_FALLBACK;
+        }
+        seen_keys[n_seen_keys++] = kh;
+        // Also bail if root-level key could collide with a later [table]
+        if (cur_tbl_n == 0u) {
+            if (n_seen_tables >= 64u) return CYQ_FP_FALLBACK;
+            uint64_t rth = (0xcbf29ce484222325ULL ^ kh) * 0x100000001b3ULL;
+            for (size_t i = 0; i < n_seen_tables; ++i) {
+                if (seen_tables[i] == rth) return CYQ_FP_FALLBACK;
+            }
+            seen_tables[n_seen_tables++] = rth;
+        }
 
         const char *vp = eq + 1;
         while (vp < vis_end && (*vp == ' ' || *vp == '\t')) vp++;
         if (vp >= vis_end) return CYQ_FP_FALLBACK;
 
-        // Handle single-line inline tables / arrays on non-matching tables without bailing
-        if (*vp == '{' || *vp == '[' ||
-            (vp + 3 <= vis_end && ((vp[0] == '"' && vp[1] == '"' && vp[2] == '"') ||
-                                   (vp[0] == '\'' && vp[1] == '\'' && vp[2] == '\'')))) {
-            if (cur_tbl_matches_prefix) {
-                return CYQ_FP_FALLBACK;
+        // Parse & validate simple scalar value on EVERY line so invalid TOML always falls back!
+        cyq_val_t line_val = {.type = CYQ_NULL};
+        if (*vp == '"') {
+            if (vp + 3 <= vis_end && vp[1] == '"' && vp[2] == '"') return CYQ_FP_FALLBACK;
+            const char *s = vp + 1;
+            const char *r = s;
+            while (r < vis_end && *r != '"' && *r != '\\') {
+                unsigned char uc = (unsigned char)*r;
+                if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
+                r++;
             }
-            if (*vp == '[' && memchr(vp, ']', (size_t)(vis_end - vp)) != nullptr) {
-                p = next_line;
-                continue;
+            if (r >= vis_end || *r != '"') return CYQ_FP_FALLBACK;
+            const char *after = r + 1;
+            while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
+            if (after < vis_end) {
+                if (*after != '#') return CYQ_FP_FALLBACK;
+                for (const char *c = after; c < vis_end; ++c) {
+                    unsigned char uc = (unsigned char)*c;
+                    if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
+                }
             }
-            if (*vp == '{' && memchr(vp, '}', (size_t)(vis_end - vp)) != nullptr) {
-                p = next_line;
-                continue;
+            line_val.type = CYQ_STR;
+            line_val.u.s.ptr = s;
+            line_val.u.s.len = (size_t)(r - s);
+        } else if (*vp == '\'') {
+            if (vp + 3 <= vis_end && vp[1] == '\'' && vp[2] == '\'') return CYQ_FP_FALLBACK;
+            const char *s = vp + 1;
+            const char *r = s;
+            while (r < vis_end && *r != '\'') {
+                unsigned char uc = (unsigned char)*r;
+                if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
+                r++;
             }
-            return CYQ_FP_FALLBACK;
+            if (r >= vis_end) return CYQ_FP_FALLBACK;
+            const char *after = r + 1;
+            while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
+            if (after < vis_end) {
+                if (*after != '#') return CYQ_FP_FALLBACK;
+                for (const char *c = after; c < vis_end; ++c) {
+                    unsigned char uc = (unsigned char)*c;
+                    if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
+                }
+            }
+            line_val.type = CYQ_STR;
+            line_val.u.s.ptr = s;
+            line_val.u.s.len = (size_t)(r - s);
+        } else {
+            const char *r = vp;
+            while (r < vis_end && *r != ' ' && *r != '\t' && *r != '#') r++;
+            const char *after = r;
+            while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
+            if (after < vis_end) {
+                if (*after != '#') return CYQ_FP_FALLBACK;
+                for (const char *c = after; c < vis_end; ++c) {
+                    unsigned char uc = (unsigned char)*c;
+                    if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
+                }
+            }
+            size_t slen = (size_t)(r - vp);
+            if (slen == 4 && memcmp(vp, "true", 4) == 0) {
+                line_val.type = CYQ_BOOL;
+                line_val.u.b = true;
+            } else if (slen == 5 && memcmp(vp, "false", 5) == 0) {
+                line_val.type = CYQ_BOOL;
+                line_val.u.b = false;
+            } else {
+                // Simple decimal integer validation (no leading zeros)
+                if (slen == 0 || slen > 18) return CYQ_FP_FALLBACK;
+                size_t k = 0;
+                bool neg = false;
+                if (vp[0] == '-' || vp[0] == '+') {
+                    neg = (vp[0] == '-');
+                    k = 1;
+                }
+                if (k >= slen || vp[k] < '0' || vp[k] > '9') return CYQ_FP_FALLBACK;
+                if (vp[k] == '0' && k + 1 < slen) return CYQ_FP_FALLBACK;
+                int64_t iv = 0;
+                for (; k < slen; ++k) {
+                    if (vp[k] < '0' || vp[k] > '9') return CYQ_FP_FALLBACK;
+                    iv = iv * 10 + (int64_t)(vp[k] - '0');
+                }
+                line_val.type = CYQ_INT;
+                line_val.u.i = neg ? -iv : iv;
+            }
         }
 
         if (cur_tbl_matches_prefix && cur_tbl_n + kn == nsegs) {
-            bool match = true;
-            for (size_t i = 0; i < kn; ++i) {
-                if (ksegs[i].len != segs[cur_tbl_n + i].len ||
-                    memcmp(ksegs[i].ptr, segs[cur_tbl_n + i].ptr, ksegs[i].len) != 0) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                if (found) return CYQ_FP_FALLBACK; // duplicate key -> let DOM error
-                if (*vp == '"') {
-                    const char *s = vp + 1;
-                    const char *r = s;
-                    while (r < vis_end && *r != '"' && *r != '\\') {
-                        unsigned char uc = (unsigned char)*r;
-                        if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
-                        r++;
-                    }
-                    if (r >= vis_end || *r != '"') return CYQ_FP_FALLBACK;
-                    const char *after = r + 1;
-                    while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
-                    if (after < vis_end && *after != '#') return CYQ_FP_FALLBACK;
-                    found_val.type = CYQ_STR;
-                    found_val.u.s.ptr = s;
-                    found_val.u.s.len = (size_t)(r - s);
-                    found = true;
-                } else if (*vp == '\'') {
-                    const char *s = vp + 1;
-                    const char *r = s;
-                    while (r < vis_end && *r != '\'') {
-                        unsigned char uc = (unsigned char)*r;
-                        if ((uc < 0x20 && uc != '\t') || uc == 0x7F) return CYQ_FP_FALLBACK;
-                        r++;
-                    }
-                    if (r >= vis_end) return CYQ_FP_FALLBACK;
-                    const char *after = r + 1;
-                    while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
-                    if (after < vis_end && *after != '#') return CYQ_FP_FALLBACK;
-                    found_val.type = CYQ_STR;
-                    found_val.u.s.ptr = s;
-                    found_val.u.s.len = (size_t)(r - s);
-                    found = true;
-                } else {
-                    // Boolean or simple decimal int
-                    const char *r = vp;
-                    while (r < vis_end && *r != ' ' && *r != '\t' && *r != '#') r++;
-                    const char *after = r;
-                    while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
-                    if (after < vis_end && *after != '#') return CYQ_FP_FALLBACK;
-                    size_t slen = (size_t)(r - vp);
-                    if (slen == 4 && memcmp(vp, "true", 4) == 0) {
-                        found_val.type = CYQ_BOOL;
-                        found_val.u.b = true;
-                        found = true;
-                    } else if (slen == 5 && memcmp(vp, "false", 5) == 0) {
-                        found_val.type = CYQ_BOOL;
-                        found_val.u.b = false;
-                        found = true;
-                    } else {
-                        return CYQ_FP_FALLBACK;
-                    }
-                }
+            if (ksegs[0].len == segs[cur_tbl_n].len &&
+                memcmp(ksegs[0].ptr, segs[cur_tbl_n].ptr, ksegs[0].len) == 0) {
+                if (found) return CYQ_FP_FALLBACK;
+                found_val = line_val;
+                found = true;
             }
         }
         p = next_line;

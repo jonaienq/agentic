@@ -8739,6 +8739,9 @@ static bool fast_iter_sink_val(fast_iter_pipe_ctx_t *fc, cjq_val_t v, uint32_t s
         if (CJQ_UNLIKELY(!fc->collect_inited)) {
             uint32_t init_cap = src_len < 16u ? 16u : (src_len > 1024u ? 1024u : src_len);
             fc->collect_arr = cjq_arr_new(a, init_cap);
+            if (CJQ_UNLIKELY(fc->collect_arr.kind != CJQ_ARR)) {
+                return raise_err(fc->st, "out of memory");
+            }
             fc->collect_inited = true;
         }
         cjq_arr_t *ar = fc->collect_arr.u.arr;
@@ -8841,6 +8844,27 @@ CJQ_INLINE bool eval_simple_cmp_fast(eval_state_t *st, cjq_binop_t op, cjq_val_t
     return true;
 }
 
+static bool fast_expr_may_wrap_val(const cjq_ast_t *ast) {
+    if (ast == nullptr) {
+        return false;
+    }
+    if (ast->kind == CJQ_AST_BINOP) {
+        cjq_binop_t op = ast->u.binop.op;
+        if (op == CJQ_OP_ADD || op == CJQ_OP_MUL) {
+            return true;
+        }
+        return fast_expr_may_wrap_val(ast->u.binop.lhs) ||
+               fast_expr_may_wrap_val(ast->u.binop.rhs);
+    }
+    if (ast->kind == CJQ_AST_FIELD) {
+        return fast_expr_may_wrap_val(ast->u.field.base);
+    }
+    if (ast->kind == CJQ_AST_INDEX) {
+        return fast_expr_may_wrap_val(ast->u.index.base);
+    }
+    return false;
+}
+
 static bool fast_iter_exec_container(cjq_val_t container, void *udata) {
     fast_iter_pipe_ctx_t *fc = (fast_iter_pipe_ctx_t *)udata;
     cjq_arena_t *a = fc->st->ctx->arena;
@@ -8899,6 +8923,9 @@ static bool fast_iter_exec_container(cjq_val_t container, void *udata) {
                             local_cnt++;
                         } else if (proj_key) {
                             cjq_val_t kv_str = cjq_str_view(a, pairs[i].key, pairs[i].key_len);
+                            if (CJQ_UNLIKELY(kv_str.kind != CJQ_STR)) {
+                                return raise_err(fc->st, "out of memory");
+                            }
                             kv_str.u.str->hash = pairs[i].key_hash;
                             if (CJQ_UNLIKELY(!fast_iter_sink_val(fc, kv_str, n))) return false;
                         }
@@ -8906,6 +8933,23 @@ static bool fast_iter_exec_container(cjq_val_t container, void *udata) {
                     fc->stages[0].hints[0] = hint;
                     fc->count += local_cnt;
                     return true;
+                }
+            }
+
+            typedef struct {
+                cjq_obj_t obj;
+                cjq_kv_t pairs[2];
+                cjq_str_t kstr;
+            } entry_block_t;
+
+            bool may_wrap = false;
+            if (fc->sink != FAST_SINK_COUNT) {
+                for (uint32_t si = 0; si < fc->stage_count; ++si) {
+                    if (fc->stages[si].kind == FAST_STAGE_EXPR &&
+                        fast_expr_may_wrap_val(fc->stages[si].ast)) {
+                        may_wrap = true;
+                        break;
+                    }
                 }
             }
 
@@ -8924,27 +8968,49 @@ static bool fast_iter_exec_container(cjq_val_t container, void *udata) {
             cjq_val_t entry_val = {.kind = CJQ_OBJ, .u.obj = &tmp_obj};
 
             for (uint32_t i = 0; i < n; ++i) {
-                tmp_kstr.ptr = pairs[i].key != nullptr ? pairs[i].key : "";
-                tmp_kstr.len = pairs[i].key_len;
-                tmp_kstr.hash = pairs[i].key_hash;
-                tmp_pairs[1].val = pairs[i].val;
+                cjq_val_t cur_entry = entry_val;
+                if (CJQ_UNLIKELY(may_wrap)) {
+                    entry_block_t *eb = (entry_block_t *)cjq_arena_alloc_aligned(
+                        a, sizeof(entry_block_t), alignof(entry_block_t));
+                    if (CJQ_UNLIKELY(eb == nullptr)) {
+                        return raise_err(fc->st, "out of memory");
+                    }
+                    eb->kstr.ptr = pairs[i].key != nullptr ? pairs[i].key : "";
+                    eb->kstr.len = pairs[i].key_len;
+                    eb->kstr.hash = pairs[i].key_hash;
+                    eb->pairs[0] = (cjq_kv_t){
+                        .key = "key",
+                        .key_len = 3,
+                        .key_hash = 0,
+                        .val = {.kind = CJQ_STR, .u.str = &eb->kstr},
+                    };
+                    eb->pairs[1] = (cjq_kv_t){
+                        .key = "value",
+                        .key_len = 5,
+                        .key_hash = 0,
+                        .val = pairs[i].val,
+                    };
+                    eb->obj = (cjq_obj_t){
+                        .pairs = eb->pairs, .len = 2, .cap = 2, .index = nullptr, .index_mask = 0};
+                    cur_entry = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj};
+                } else {
+                    tmp_kstr.ptr = pairs[i].key != nullptr ? pairs[i].key : "";
+                    tmp_kstr.len = pairs[i].key_len;
+                    tmp_kstr.hash = pairs[i].key_hash;
+                    tmp_pairs[1].val = pairs[i].val;
+                }
 
                 bool passed = false;
                 cjq_val_t res = cjq_null();
-                if (CJQ_UNLIKELY(!fast_iter_run_stages(fc, entry_val, &passed, &res))) {
+                if (CJQ_UNLIKELY(!fast_iter_run_stages(fc, cur_entry, &passed, &res))) {
                     return false;
                 }
                 if (!passed) {
                     continue;
                 }
-                if (fc->sink != FAST_SINK_COUNT) {
+                if (fc->sink != FAST_SINK_COUNT && !may_wrap) {
                     // Materialize stack-local virtual entry or key string only if escaping!
                     if (CJQ_UNLIKELY(res.kind == CJQ_OBJ && res.u.obj == &tmp_obj)) {
-                        typedef struct {
-                            cjq_obj_t obj;
-                            cjq_kv_t pairs[2];
-                            cjq_str_t kstr;
-                        } entry_block_t;
                         entry_block_t *eb = (entry_block_t *)cjq_arena_alloc_aligned(
                             a, sizeof(entry_block_t), alignof(entry_block_t));
                         if (CJQ_UNLIKELY(eb == nullptr)) {
@@ -8963,6 +9029,9 @@ static bool fast_iter_exec_container(cjq_val_t container, void *udata) {
                         res = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj};
                     } else if (res.kind == CJQ_STR && res.u.str == &tmp_kstr) {
                         res = cjq_str_view(a, tmp_kstr.ptr, tmp_kstr.len);
+                        if (CJQ_UNLIKELY(res.kind != CJQ_STR)) {
+                            return raise_err(fc->st, "out of memory");
+                        }
                         res.u.str->hash = tmp_kstr.hash;
                     }
                 }

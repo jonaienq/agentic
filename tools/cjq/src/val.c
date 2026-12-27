@@ -246,6 +246,9 @@ cjq_val_t cjq_num_raw(cjq_arena_t *a, double d, const char *raw, uint32_t raw_le
 }
 
 cjq_val_t cjq_str_view(cjq_arena_t *a, const char *s, size_t len) {
+    if (CJQ_UNLIKELY(len > UINT32_MAX)) {
+        return cjq_null();
+    }
     cjq_str_t *st = (cjq_str_t *)cjq_arena_alloc_aligned(a, sizeof(cjq_str_t), alignof(cjq_str_t));
     if (CJQ_UNLIKELY(st == nullptr)) {
         return cjq_null();
@@ -257,6 +260,9 @@ cjq_val_t cjq_str_view(cjq_arena_t *a, const char *s, size_t len) {
 }
 
 cjq_val_t cjq_str_copy(cjq_arena_t *a, const char *s, size_t len) {
+    if (CJQ_UNLIKELY(len > UINT32_MAX)) {
+        return cjq_null();
+    }
     cjq_str_t *st = (cjq_str_t *)cjq_arena_alloc_aligned(a, sizeof(cjq_str_t), alignof(cjq_str_t));
     if (CJQ_UNLIKELY(st == nullptr)) {
         return cjq_null();
@@ -405,7 +411,7 @@ static inline int32_t cjq_obj_find_indexed(const cjq_obj_t *o, const char *key, 
 }
 
 bool cjq_obj_set(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t klen, cjq_val_t val) {
-    if (CJQ_UNLIKELY(obj.kind != CJQ_OBJ || obj.u.obj == nullptr)) {
+    if (CJQ_UNLIKELY(obj.kind != CJQ_OBJ || obj.u.obj == nullptr || klen > UINT32_MAX)) {
         return false;
     }
     cjq_obj_t *o = obj.u.obj;
@@ -455,6 +461,9 @@ bool cjq_obj_set(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t klen, cj
 
     if (o->index == nullptr) {
         if (o->len >= 16u) {
+            if (CJQ_UNLIKELY(o->len > (UINT32_MAX / 4u))) {
+                return false;
+            }
             uint32_t sz = 32u;
             while (sz < o->len * 2u) {
                 sz *= 2u;
@@ -465,7 +474,7 @@ bool cjq_obj_set(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t klen, cj
         }
     } else {
         uint32_t table_size = o->index_mask + 1u;
-        if (o->len * 2u > table_size) {
+        if (o->len > (table_size / 2u)) {
             uint32_t new_sz = table_size * 2u;
             if (CJQ_UNLIKELY(new_sz <= table_size || !cjq_obj_rebuild_index(a, o, new_sz))) {
                 return false;

@@ -628,6 +628,37 @@ def suite_fast_paths_parallel_soundness(binary, tmp):
         assert o1 == expected, f"{name}: len got={len(o1)} exp={len(expected)}"
         count += 1
 
+    # Regression: parallel scaled100 map merge overflow (>4.5e15 across workers) must fall back
+    # to exact ST double instead of silently dropping worker contributions.
+    ovf_tsv = work / "scaled_merge_overflow.tsv"
+    with open(ovf_tsv, "wb") as fp:
+        for _ in range(16000):
+            fp.write(b"bigkey\t4000000000.01\n")
+            fp.write(b"padkey\t0.01\n" * 45)
+    ovf_prog = '{ a[$1] += $2 } END { printf "bigkey=%.0f\\n", a["bigkey"] }'
+    rc_p, o_p, e_p = run_cmd(binary, ["-F", "\t", ovf_prog, str(ovf_tsv)])
+    assert rc_p == 0, f"scaled_merge_overflow par failed: rc={rc_p} err={e_p!r}"
+    # Expected ~64000000000160 (definitely not truncated to ~32e12!)
+    val_p = int(o_p.strip().split("=")[1])
+    assert abs(val_p - 64000000000160) < 1000, f"scaled_merge_overflow silent data loss: got {o_p!r}"
+    count += 1
+
+    # Regression: redirected regular-file stdin with non-zero seek offset must not rewind/pread(0)
+    seek_file = work / "stdin_seek.txt"
+    with open(seek_file, "wb") as fp:
+        fp.write(b"HEADER_ERROR_LINE\n")
+        fp.write(b"ok_row 1234567890\n" * 260000)
+        fp.write(b"TAIL_ERROR_LINE\n")
+    with open(seek_file, "rb") as sf:
+        p_seek = subprocess.run(
+            ["/bin/sh", "-c", f'read first; "{binary}" /ERROR/'],
+            stdin=sf, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        )
+    assert p_seek.returncode == 0 and p_seek.stdout == b"TAIL_ERROR_LINE\n", (
+        f"stdin seek offset regression: rc={p_seek.returncode} out={p_seek.stdout!r}"
+    )
+    count += 1
+
     return count
 
 

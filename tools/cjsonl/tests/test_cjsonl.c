@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <float.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -588,6 +589,114 @@ static void test_fuzz_regressions(void) {
         char ubuf[16];
         size_t n = cjsonl_unescape_json_str("\\uD83D\\u", 8, ubuf, sizeof(ubuf));
         CHECK(n <= sizeof(ubuf));
+    }
+
+    // 4. 20+ digit integer in flat numeric predicate fast path must not overflow signed int64_t
+    {
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        char errb[128];
+        CHECK(cjsonl_parse_pred(&cfg, "ms>=40", errb, sizeof(errb)));
+        const char *nd = "{\"ms\":99999999999999999999}\n{\"ms\":10}\n";
+        CHECK(cjsonl_can_fast_flat_count_num(&cfg));
+        CHECK(cjsonl_scan_buf_count_flat_num(&cfg, nd, strlen(nd)) == 1u);
+
+        const char *nl = nullptr;
+        CHECK(cjsonl_filter_flat_num_line_in_buf(&cfg, nd, nd + strlen(nd), &nl));
+        CHECK(nl != nullptr && *nl == '\n');
+
+        cfg.field_names[0] = "ms";
+        cfg.field_slots[0] = cfg.preds[0].slot_id;
+        cfg.field_count = 1;
+        cjsonl_row_t row;
+        CHECK(cjsonl_can_fast_flat_filter_proj(&cfg));
+        CHECK(cjsonl_filter_flat_proj_line_in_buf(&cfg, nd, nd + strlen(nd), &row, &nl));
+        CHECK(row.vals[0].kind == CJSONL_VAL_NUMBER);
+        cjsonl_cfg_destroy(&cfg);
+    }
+
+    // 5. Leading-dot non-JSON number (.5) rejected consistently by flat fast path and scan_object
+    {
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        cfg.mode = CJSONL_MODE_STATS;
+        cfg.stats_field = "ms";
+        cfg.stats_slot = cjsonl_plan_add_path(&cfg.plan, "ms", false);
+        const char *line = "{\"ms\":.5}\n";
+        double dv = 0.0;
+        CHECK(!cjsonl_extract_single_number(&cfg, cfg.stats_slot, line, strlen(line) - 1, &dv));
+        cjsonl_dvec_t samples;
+        cjsonl_dvec_init(&samples);
+        uint64_t cnt = 0;
+        double sum = 0.0, mn = DBL_MAX, mx = -DBL_MAX;
+        CHECK(cjsonl_scan_buf_stats_flat(&cfg, line, strlen(line), &samples, &cnt, &sum, &mn, &mx));
+        CHECK(cnt == 0u && samples.len == 0u);
+        cjsonl_dvec_destroy(&samples);
+        cjsonl_cfg_destroy(&cfg);
+    }
+
+    // 6. Block-Hoare multi_introselect on NaN/Inf/subnormals/all-equal + SwissTable & fmt bounds
+    {
+        double tricky[300];
+        static const double k_vals[6] = {0.0, -0.0, INFINITY, -INFINITY, NAN, DBL_MIN / 2.0};
+        for (size_t i = 0; i < 300u; ++i) tricky[i] = k_vals[i % 6u];
+        cjsonl_stats_t st;
+        cjsonl_compute_stats(tricky, 300u, &st);
+        CHECK(st.count == 300u);
+
+        for (size_t i = 0; i < 300u; ++i) tricky[i] = 42.5;
+        cjsonl_compute_stats(tricky, 300u, &st);
+        CHECK(st.p50 == 42.5 && st.p99 == 42.5 && st.p999 == 42.5);
+
+        char tiny[3];
+        CHECK(cjsonl_fmt_double(tiny, 0u, 123.456) == 0u);
+        CHECK(cjsonl_fmt_double(tiny, sizeof(tiny), 123456789.123456) < sizeof(tiny));
+
+        cjsonl_ht_t ht;
+        cjsonl_ht_init(&ht, false);
+        CHECK(!cjsonl_ht_reserve(&ht, SIZE_MAX / 4u));
+        cjsonl_ht_destroy(&ht);
+    }
+
+    // 7. Parallel ring EPIPE handling must survive pthread_join/free/close(fd) errno clobbering
+    {
+        char tmp_path[] = "/tmp/cjsonl_epipe_test_XXXXXX";
+        int fd = mkstemp(tmp_path);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            const char *row = "{\"svc\":\"api\",\"ms\":12}\n";
+            size_t rlen = strlen(row);
+            char chunk[4096];
+            size_t clen = 0;
+            while (clen + rlen <= sizeof(chunk)) {
+                memcpy(chunk + clen, row, rlen);
+                clen += rlen;
+            }
+            size_t written = 0;
+            while (written < 4u * 1024u * 1024u) {
+                ssize_t w = write(fd, chunk, clen);
+                if (w <= 0) break;
+                written += (size_t)w;
+            }
+            close(fd);
+
+            void (*prev_sig)(int) = signal(SIGPIPE, SIG_IGN);
+            int pfd[2];
+            CHECK(pipe(pfd) == 0);
+            if (pfd[0] >= 0) {
+                close(pfd[0]);
+                cjsonl_cfg_t cfg;
+                cjsonl_cfg_init(&cfg);
+                cfg.mode = CJSONL_MODE_SLICE;
+                cfg.threads = 4;
+                const char *paths[1] = {tmp_path};
+                CHECK(cjsonl_run(&cfg, paths, 1, pfd[1]) == 0);
+                cjsonl_cfg_destroy(&cfg);
+                close(pfd[1]);
+            }
+            signal(SIGPIPE, prev_sig);
+            unlink(tmp_path);
+        }
     }
 }
 

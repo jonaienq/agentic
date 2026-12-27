@@ -888,9 +888,33 @@ static bool is_shared_common_ref(const char *ref_name) {
            strncmp(ref_name, "refs/tags/", 10) == 0;
 }
 
+static bool is_safe_rel_path(const char *s, size_t len) {
+    if (s == nullptr || len == 0 || s[0] == '/' || s[len - 1u] == '/') {
+        return false;
+    }
+    size_t comp_start = 0;
+    for (size_t i = 0; i <= len; ++i) {
+        if (i < len && s[i] == '\0') {
+            return false;
+        }
+        if (i == len || s[i] == '/') {
+            size_t clen = i - comp_start;
+            if (clen == 0) {
+                return false;
+            }
+            if ((clen == 1u && s[comp_start] == '.') ||
+                (clen == 2u && s[comp_start] == '.' && s[comp_start + 1u] == '.')) {
+                return false;
+            }
+            comp_start = i + 1u;
+        }
+    }
+    return true;
+}
+
 static bool resolve_ref(int git_fd, int common_fd, cwt_common_entry_t *ce, const char *ref_name,
                         char *sha_out, size_t sha_cap, int64_t *mtime_out, int depth) {
-    if (depth > 8 || ref_name == nullptr || ref_name[0] == '\0') {
+    if (depth > 8 || ref_name == nullptr || !is_safe_rel_path(ref_name, strlen(ref_name))) {
         return false;
     }
     char buf[512];
@@ -2673,8 +2697,13 @@ static bool verify_worktree_blob_sha1(int wt_fd, const char *path, bool is_symli
         }
         sha1_update(&ctx, link_buf, (size_t)n);
     } else {
-        int fd = openat(wt_fd, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int fd = openat(wt_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
+            return false;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
             return false;
         }
         uint8_t buf[16384];
@@ -4647,6 +4676,11 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                         pos = entry_start + padded_len;
                     }
 
+                    if (!is_safe_rel_path(entry_path, entry_path_len)) {
+                        parse_ok = false;
+                        break;
+                    }
+
                     if (build_tracked) {
                         tracked_set_insert(&tracked, entry_path, entry_path_len);
                     }
@@ -4968,6 +5002,11 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                     // Zero-copy: points directly into index buffer while alive.
                     tracked_set_insert(&tracked, entry_path, entry_path_len);
                 }
+            }
+
+            if (!is_safe_rel_path(entry_path, entry_path_len)) {
+                parse_ok = false;
+                break;
             }
 
             uint16_t stage = (flags >> 12) & 0x3u;

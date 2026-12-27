@@ -1169,10 +1169,13 @@ static void test_fuzz_regressions(void) {
     run_case("reg_huge_line_range", "1,999999999999999999999d", "a\nb\n", "");
     run_case("reg_huge_rel_plus", "1,+999999999999999999999s/a/b/", "a\na\n", "b\nb\n");
 
-    // 5. UTF-8 multi-byte optional quantifier & inline modifier prefilter soundness (PCRE2)
+    // 5. UTF-8 multi-byte optional quantifier, inline modifier & PCRE2 verb prefilter soundness
     run_case_ere("reg_utf8_opt_prefilter", "s/\xc3\xa9?/X/g", "ab\n", "XaXbX\n");
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
     run_case_ere("reg_inline_icase_prefilter", "s/(?i)abc/X/g", "ABC\n", "X\n");
+    run_case_ere("reg_pcre2_verb_prefilter", "s/(*ANYCRLF)foo/bar/g", "foo\r\nfoo\n", "bar\r\nbar\n");
+    run_case_ere("reg_pcre2_verb_utf_prefilter", "s/(*UTF)foo/bar/g", "foo baz foo\n",
+                 "bar baz bar\n");
 #endif
 
     // 6. Exact heap-allocated non-NUL-terminated input slice (catches 1-byte OOB under ASan)

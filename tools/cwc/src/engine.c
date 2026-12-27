@@ -578,12 +578,13 @@ static int load_files0_list(const char *src, ag_buf_t *storage, const char ***ou
         }
         if (count == cap) {
             size_t ncap = 0;
-            if (ckd_mul(&ncap, cap, 2u)) {
+            size_t nbytes = 0;
+            if (ckd_mul(&ncap, cap, 2u) || ckd_mul(&nbytes, ncap, sizeof(const char *))) {
                 free(list);
                 ag_buf_destroy(storage);
                 return -1;
             }
-            const char **nlist = (const char **)realloc(list, ncap * sizeof(const char *));
+            const char **nlist = (const char **)realloc(list, nbytes);
             if (nlist == nullptr) {
                 free(list);
                 ag_buf_destroy(storage);

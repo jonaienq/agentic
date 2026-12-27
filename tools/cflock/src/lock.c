@@ -905,16 +905,19 @@ bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta, bo
     bool opened_rw = false;
 
     if (mode == CFLOCK_MODE_EX && want_meta) {
-        fd = open(path, O_RDWR | O_CREAT | extra, 0666);
+        // Use O_NOFOLLOW when opening/creating for metadata writes so a symlink lockfile path
+        // cannot be tricked into overwriting or truncating an arbitrary target file (CWE-59).
+        fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | extra, 0666);
         if (fd >= 0) {
             opened_rw = true;
         } else if (errno == EISDIR || errno == EACCES || errno == EROFS || errno == EPERM) {
-            fd = open(path, O_RDONLY | extra);
+            fd = open(path, O_RDONLY | O_NOFOLLOW | extra);
         }
     } else {
         fd = open(path, O_RDONLY | extra);
         if (fd < 0 && errno == ENOENT) {
-            fd = open(path, O_RDONLY | O_CREAT | extra, 0666);
+            // Refuse to create an arbitrary file through a dangling symlink.
+            fd = open(path, O_RDONLY | O_CREAT | O_NOFOLLOW | extra, 0666);
         } else if (fd < 0 && (errno == EACCES || errno == EPERM)) {
             fd = open(path, O_WRONLY | extra);
         }
@@ -1239,6 +1242,17 @@ bool cflock_probe_status(const char *path, bool *out_locked, cflock_meta_t *out_
     return false;
 }
 
+static bool append_status_token(ag_buf_t *b, const char *s) {
+    bool safe_bare = true;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        if (*p <= 0x20 || *p >= 0x7f || *p == '"' || *p == '\\') {
+            safe_bare = false;
+            break;
+        }
+    }
+    return safe_bare ? ag_buf_append_str(b, s) : append_json_str(b, s);
+}
+
 AG_COLD bool cflock_format_status(bool locked, const cflock_meta_t *meta, bool json, int64_t now_epoch,
                           ag_buf_t *out) {
     if (!locked) {
@@ -1267,7 +1281,7 @@ AG_COLD bool cflock_format_status(bool locked, const cflock_meta_t *meta, bool j
         return false;
     }
     if (meta->label[0] != '\0') {
-        if (!ag_buf_append_str(out, " label=") || !ag_buf_append_str(out, meta->label)) {
+        if (!ag_buf_append_str(out, " label=") || !append_status_token(out, meta->label)) {
             return false;
         }
     }
@@ -1276,7 +1290,7 @@ AG_COLD bool cflock_format_status(bool locked, const cflock_meta_t *meta, bool j
         return false;
     }
     if (meta->since[0] != '\0') {
-        if (!ag_buf_append_str(out, " since=") || !ag_buf_append_str(out, meta->since)) {
+        if (!ag_buf_append_str(out, " since=") || !append_status_token(out, meta->since)) {
             return false;
         }
     }

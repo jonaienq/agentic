@@ -614,6 +614,7 @@ typedef struct {
     uint64_t seen;
     bool stopped;
     bool io_err;
+    bool epipe;
     slice_out_t writer;
     ag_buf_t line_tmp;
     tail_ring_t ring;
@@ -658,6 +659,7 @@ static bool slice_sink_emit_formatted_line(slice_sink_t *s, const char *data, si
 
     if (!slice_out_write_bytes(&s->writer, data, len)) {
         s->io_err = true;
+        s->epipe = s->writer.epipe;
         s->stopped = true;
         return false;
     }
@@ -669,6 +671,7 @@ static bool slice_sink_emit_chunk_buf(slice_sink_t *s, const char *data, size_t 
     if (!s->has_head && !s->has_tail) {
         if (!slice_out_write_bytes(&s->writer, data, len)) {
             s->io_err = true;
+            s->epipe = s->writer.epipe;
             s->stopped = true;
             return false;
         }
@@ -690,10 +693,16 @@ static bool slice_sink_emit_chunk_buf(slice_sink_t *s, const char *data, size_t 
 static bool slice_sink_finish(slice_sink_t *s) {
     if (s->io_err) return false;
     if (s->has_tail) {
-        return tail_ring_flush(&s->ring, s->out_fd);
+        if (!tail_ring_flush(&s->ring, s->out_fd)) {
+            s->io_err = true;
+            if (errno == EPIPE) s->epipe = true;
+            return false;
+        }
+        return true;
     }
     if (!slice_out_flush(&s->writer)) {
         s->io_err = true;
+        s->epipe = s->writer.epipe;
         return false;
     }
     return true;
@@ -1740,7 +1749,7 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
 
             if (close_fd) close(fd);
             if (!ok) {
-                if (sink.io_err && errno == EPIPE) {
+                if (sink.io_err && sink.epipe) {
                     break;
                 }
                 if (!sink.io_err) {
@@ -1752,7 +1761,7 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
         }
 
         if (!slice_sink_finish(&sink)) {
-            if (errno != EPIPE) rc = 1;
+            if (!sink.epipe) rc = 1;
         }
         slice_sink_destroy(&sink);
         proj_cache_destroy(&pc);

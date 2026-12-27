@@ -1228,7 +1228,7 @@ static int run_adjacent_pread_parallel(const cuniq_cfg_t *cfg, int in_fd, size_t
         return run_adjacent_stream(cfg, in_fd, out);
     }
 
-    size_t total_slices = (fsize + CUNIQ_WAVE_SLICE_SIZE - 1u) / CUNIQ_WAVE_SLICE_SIZE;
+    size_t total_slices = (fsize > 0u) ? ((fsize - 1u) / CUNIQ_WAVE_SLICE_SIZE + 1u) : 0u;
     if (total_slices < 2u) {
         return run_adjacent_stream(cfg, in_fd, out);
     }
@@ -2285,7 +2285,7 @@ int cuniq_run_paths(const cuniq_cfg_t *cfg, const char *in_path, const char *out
         if (close_in && fstat(in_fd, &st_in) == 0 && stat(out_path, &st_out) == 0 &&
             st_in.st_dev == st_out.st_dev && st_in.st_ino == st_out.st_ino) {
             same_file = true;
-            orig_mode = st_out.st_mode & 07777;
+            orig_mode = st_out.st_mode & 0777;
             if (!build_temp_sibling(out_path, &tmp_path)) {
                 fprintf(stderr, "cuniq: out of memory\n");
                 close(in_fd);
@@ -2298,6 +2298,7 @@ int cuniq_run_paths(const cuniq_cfg_t *cfg, const char *in_path, const char *out
                 close(in_fd);
                 return 1;
             }
+            (void)fcntl(out_fd, F_SETFD, FD_CLOEXEC);
             close_out = true;
         } else {
             out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);

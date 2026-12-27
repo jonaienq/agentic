@@ -945,7 +945,7 @@ static void resolve_last_resort_small(csort_rec32_t *a, size_t n, const csort_pl
     }
 }
 
-static void resolve_small_bucket32(csort_rec32_t *a, size_t n, int shift, size_t depth,
+static void resolve_small_bucket32(csort_rec32_t *a, size_t n, int shift, size_t matched_depth,
                                    size_t key_idx, bool cur_exact, const csort_plan_t *plan,
                                    const char *base, size_t lr_prefix) {
     if (n <= 1u) return;
@@ -954,7 +954,7 @@ static void resolve_small_bucket32(csort_rec32_t *a, size_t n, int shift, size_t
         cmp_ctx_t lr_ctx = {
             .plan = plan,
             .base = base,
-            .depth = depth + 8u,
+            .depth = matched_depth,
             .key_idx = CSORT_KEY_LAST_RESORT,
             .use_key_prefix = false,
             .cur_key_exact = false,
@@ -982,7 +982,7 @@ static void resolve_small_bucket32(csort_rec32_t *a, size_t n, int shift, size_t
     cmp_ctx_t tie_ctx = {
         .plan = plan,
         .base = base,
-        .depth = depth + 8u,
+        .depth = matched_depth,
         .key_idx = key_idx,
         .use_key_prefix = false,
         .cur_key_exact = cur_exact,
@@ -1082,11 +1082,12 @@ __attribute__((noinline)) static void stack_scatter32(csort_rec32_t *a, size_t n
 }
 
 // ---- Serial Recursive In-Place MSD 8-bit Radix Sort (Zero tmp Allocation!) ----
-static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t depth, size_t key_idx,
-                              bool cur_exact, uint64_t diff_mask, const csort_plan_t *plan,
-                              const char *base, size_t lr_prefix) {
+static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t matched_depth,
+                              size_t key_idx, bool cur_exact, uint64_t diff_mask,
+                              const csort_plan_t *plan, const char *base, size_t lr_prefix) {
     if (n <= 48u) {
-        resolve_small_bucket32(a, n, shift, depth, key_idx, cur_exact, plan, base, lr_prefix);
+        resolve_small_bucket32(a, n, shift, matched_depth, key_idx, cur_exact, plan, base,
+                               lr_prefix);
         return;
     }
 
@@ -1126,7 +1127,7 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
             unsigned b = active[ai];
             size_t cnt = hist[b];
             if (cnt > 1u) {
-                msd_sort32_serial(a + b_start[b], cnt, shift - 8, depth, key_idx, cur_exact,
+                msd_sort32_serial(a + b_start[b], cnt, shift - 8, matched_depth, key_idx, cur_exact,
                                   actual_diff, plan, base, lr_prefix);
             }
         }
@@ -1135,8 +1136,8 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
 
     // All 8 bytes of current key are identical across [0..n)
     if (key_idx == CSORT_KEY_LAST_RESORT) {
-        if (depth < 64u && n >= 64u) {
-            size_t next_depth = depth + 8u;
+        if (matched_depth < 72u && n >= 64u) {
+            size_t next_depth = matched_depth;
             bool lr_rev = (plan->cfg.global_opts & CSORT_OPT_REVERSE) != 0;
             bool has_more = false;
             uint64_t k_or = 0ULL;
@@ -1152,7 +1153,7 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
                 k_and &= k;
             }
             if (has_more) {
-                msd_sort32_serial(a, n, 56, next_depth, CSORT_KEY_LAST_RESORT, false,
+                msd_sort32_serial(a, n, 56, next_depth + 8u, CSORT_KEY_LAST_RESORT, false,
                                   k_or ^ k_and, plan, base, lr_prefix);
                 return;
             }
@@ -1160,7 +1161,7 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
         cmp_ctx_t lr_ctx = {
             .plan = plan,
             .base = base,
-            .depth = depth + 8u,
+            .depth = matched_depth,
             .key_idx = CSORT_KEY_LAST_RESORT,
             .use_key_prefix = false,
             .cur_key_exact = false,
@@ -1180,7 +1181,7 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
             size_t ref_len = 0;
             csort_extract_key(&plan->cfg, &plan->cfg.keys[key_idx], base + a[0].off, a[0].len,
                               &ref_p, &ref_len);
-            if (ref_len <= depth + 8u) {
+            if (ref_len <= matched_depth) {
                 bool all_ok = true;
                 bool next_exact = true;
                 uint64_t k_or = 0ULL;
@@ -1202,14 +1203,15 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
                     next_exact = next_exact && ex;
                 }
                 if (AG_LIKELY(all_ok)) {
-                    msd_sort32_serial(a, n, 56, 0u, key_idx + 1u, next_exact, k_or ^ k_and, plan,
-                                      base, lr_prefix);
+                    size_t next_matched = (next_mode == CSORT_FAST_LEX) ? 8u : 0u;
+                    msd_sort32_serial(a, n, 56, next_matched, key_idx + 1u, next_exact,
+                                      k_or ^ k_and, plan, base, lr_prefix);
                     return;
                 }
                 cmp_ctx_t ctx = {
                     .plan = plan,
                     .base = base,
-                    .depth = depth,
+                    .depth = 0u,
                     .key_idx = key_idx,
                     .use_key_prefix = false,
                     .cur_key_exact = false,
@@ -1221,9 +1223,9 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
         }
     }
 
-    // LEX repack next 8 bytes (depth + 8)
-    if (cur_mode == CSORT_FAST_LEX && depth < 64u && n >= 64u) {
-        size_t next_depth = depth + 8u;
+    // LEX repack next 8 bytes (starting at matched_depth)
+    if (cur_mode == CSORT_FAST_LEX && matched_depth < 72u && n >= 64u) {
+        size_t next_depth = matched_depth;
         bool has_more = false;
         uint64_t k_or = 0ULL;
         uint64_t k_and = ~0ULL;
@@ -1252,7 +1254,7 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
             }
         }
         if (has_more) {
-            msd_sort32_serial(a, n, 56, next_depth, key_idx, false, k_or ^ k_and, plan, base,
+            msd_sort32_serial(a, n, 56, next_depth + 8u, key_idx, false, k_or ^ k_and, plan, base,
                               lr_prefix);
             return;
         }
@@ -1278,7 +1280,9 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
                 k_and &= k;
                 next_exact = next_exact && ex;
             }
-            msd_sort32_serial(a, n, 56, 0u, nk, next_exact, k_or ^ k_and, plan, base, lr_prefix);
+            size_t next_matched = (next_mode == CSORT_FAST_LEX) ? 8u : 0u;
+            msd_sort32_serial(a, n, 56, next_matched, nk, next_exact, k_or ^ k_and, plan, base,
+                              lr_prefix);
             return;
         }
     }
@@ -1289,7 +1293,7 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
             cmp_ctx_t ctx = {
                 .plan = plan,
                 .base = base,
-                .depth = depth + 8u,
+                .depth = matched_depth,
                 .key_idx = key_idx,
                 .use_key_prefix = false,
                 .cur_key_exact = true,
@@ -1310,15 +1314,15 @@ static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t dept
             k_or |= k;
             k_and &= k;
         }
-        msd_sort32_serial(a, n, 56, lr_prefix, CSORT_KEY_LAST_RESORT, false, k_or ^ k_and, plan,
-                          base, lr_prefix);
+        msd_sort32_serial(a, n, 56, lr_prefix + 8u, CSORT_KEY_LAST_RESORT, false, k_or ^ k_and,
+                          plan, base, lr_prefix);
         return;
     }
 
     cmp_ctx_t ctx = {
         .plan = plan,
         .base = base,
-        .depth = depth + 8u,
+        .depth = matched_depth,
         .key_idx = key_idx,
         .use_key_prefix = false,
         .cur_key_exact = cur_exact,
@@ -2137,8 +2141,8 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
 
         // All 8 bytes of current key are identical across this entire large bucket!
         if (j.key_idx == CSORT_KEY_LAST_RESORT) {
-            if (j.depth < 64u) {
-                size_t next_depth = j.depth + 8u;
+            if (j.depth < 72u) {
+                size_t next_depth = j.depth;
                 for (size_t t = 0; t < nthreads; ++t) {
                     workers[t].recs = src;
                     workers[t].next_depth = next_depth;
@@ -2161,7 +2165,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
                         .off = j.off,
                         .cnt = cnt,
                         .shift = 56,
-                        .depth = next_depth,
+                        .depth = next_depth + 8u,
                         .key_idx = CSORT_KEY_LAST_RESORT,
                         .cur_exact = false,
                         .diff_mask = k_or ^ k_and,
@@ -2173,7 +2177,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
             cmp_ctx_t lr_ctx = {
                 .plan = plan,
                 .base = base,
-                .depth = j.depth + 8u,
+                .depth = j.depth,
                 .key_idx = CSORT_KEY_LAST_RESORT,
                 .use_key_prefix = false,
                 .cur_key_exact = false,
@@ -2194,7 +2198,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
                 size_t ref_len = 0;
                 csort_extract_key(&plan->cfg, &plan->cfg.keys[j.key_idx], base + src[0].off,
                                   src[0].len, &ref_p, &ref_len);
-                if (ref_len <= j.depth + 8u) {
+                if (ref_len <= j.depth) {
                     for (size_t t = 0; t < nthreads; ++t) {
                         workers[t].recs = src;
                         workers[t].key_idx = j.key_idx;
@@ -2221,7 +2225,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
                             .off = j.off,
                             .cnt = cnt,
                             .shift = 56,
-                            .depth = 0u,
+                            .depth = (next_mode == CSORT_FAST_LEX) ? 8u : 0u,
                             .key_idx = j.key_idx + 1u,
                             .cur_exact = next_exact,
                             .diff_mask = k_or ^ k_and,
@@ -2232,7 +2236,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
                         cmp_ctx_t ctx = {
                             .plan = plan,
                             .base = base,
-                            .depth = j.depth,
+                            .depth = 0u,
                             .key_idx = j.key_idx,
                             .use_key_prefix = false,
                             .cur_key_exact = false,
@@ -2246,9 +2250,9 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
         }
         if (cascaded) continue;
 
-        // Parallel LEX repack (depth + 8)
-        if (cur_mode == CSORT_FAST_LEX && j.depth < 64u) {
-            size_t next_depth = j.depth + 8u;
+        // Parallel LEX repack (starting at matched_depth = j.depth)
+        if (cur_mode == CSORT_FAST_LEX && j.depth < 72u) {
+            size_t next_depth = j.depth;
             for (size_t t = 0; t < nthreads; ++t) {
                 workers[t].recs = src;
                 workers[t].next_depth = next_depth;
@@ -2271,7 +2275,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
                     .off = j.off,
                     .cnt = cnt,
                     .shift = 56,
-                    .depth = next_depth,
+                    .depth = next_depth + 8u,
                     .key_idx = j.key_idx,
                     .cur_exact = false,
                     .diff_mask = k_or ^ k_and,
@@ -2307,7 +2311,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
                     .off = j.off,
                     .cnt = cnt,
                     .shift = 56,
-                    .depth = 0u,
+                    .depth = (next_mode == CSORT_FAST_LEX) ? 8u : 0u,
                     .key_idx = nk,
                     .cur_exact = next_exact,
                     .diff_mask = k_or ^ k_and,
@@ -2340,7 +2344,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
                 .off = j.off,
                 .cnt = cnt,
                 .shift = 56,
-                .depth = lr_prefix,
+                .depth = lr_prefix + 8u,
                 .key_idx = CSORT_KEY_LAST_RESORT,
                 .cur_exact = false,
                 .diff_mask = k_or ^ k_and,
@@ -2352,7 +2356,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n
         cmp_ctx_t ctx = {
             .plan = plan,
             .base = base,
-            .depth = j.depth + 8u,
+            .depth = j.depth,
             .key_idx = j.key_idx,
             .use_key_prefix = false,
             .cur_key_exact = j.cur_exact,
@@ -3024,7 +3028,7 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
 
     size_t lr_prefix = all_lr_ok ? cand_lr_prefix : 0u;
     size_t init_key_idx = 0u;
-    size_t init_depth = cand_prefix;
+    size_t init_depth = (plan->fast_mode == CSORT_FAST_LEX) ? (cand_prefix + 8u) : 0u;
     uint64_t init_diff = k_or ^ k_and;
 
     if (active_compound != nullptr) {
@@ -3038,7 +3042,7 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
             free(precomp_hists);
             precomp_hists = nullptr;
             init_key_idx = 0u;
-            init_depth = 0u;
+            init_depth = 8u;
             all_exact = false;
             par_radix_worker_t rw[64];
             for (size_t t = 0; t < actual_nt; ++t) {
@@ -3066,7 +3070,7 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
         // Rare fallback: a non-sampled line differed before cand_prefix -> repack from depth 0
         free(precomp_hists);
         precomp_hists = nullptr;
-        init_depth = 0u;
+        init_depth = 8u;
         par_radix_worker_t rw[64];
         for (size_t t = 0; t < actual_nt; ++t) {
             memset(&rw[t], 0, sizeof(rw[t]));

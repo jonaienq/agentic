@@ -1490,7 +1490,8 @@ obj_key_ready:
                 if (d > 9u) {
                     break;
                 }
-                if (CJQ_UNLIKELY(uval > 922337203685477580ULL)) {
+                if (CJQ_UNLIKELY(uval > 922337203685477580ULL ||
+                                 (uval == 922337203685477580ULL && d > 7u))) {
                     int_ok = false;
                     break;
                 }

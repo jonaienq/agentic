@@ -641,6 +641,65 @@ static void test_fuzz_regressions(const char *root) {
         ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
     }
 
+    // 5. Crafted .git/index v2 with "../escape.txt" and "/etc/passwd" path traversal entries
+    {
+        const char *bad_paths[2] = {"../escape.txt", "/etc/passwd"};
+        for (int bp = 0; bp < 2; ++bp) {
+            const char *pstr = bad_paths[bp];
+            size_t plen = strlen(pstr);
+            size_t raw_len = 62u + plen;
+            size_t pad_len = (raw_len + 8u) & ~(size_t)7u;
+            uint8_t buf[12 + 128 + 20] = {};
+            memcpy(buf, "DIRC", 4);
+            buf[7] = 2; // version 2
+            buf[11] = 1; // 1 entry
+            buf[12 + 24 + 2] = 0x81; buf[12 + 24 + 3] = 0xA4; // mode 0100644
+            buf[12 + 60] = 0; buf[12 + 61] = (uint8_t)plen;
+            memcpy(buf + 12 + 62, pstr, plen);
+            int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            ASSERT_TRUE(fd >= 0);
+            ASSERT_TRUE(ag_write_all_fd(fd, (const char *)buf, 12u + pad_len + 20u));
+            close(fd);
+
+            memset(&entry, 0, sizeof(entry));
+            ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+        }
+    }
+
+    // 6. Crafted .git/HEAD symref path traversal ("ref: ../../../etc/passwd") must not resolve
+    {
+        char head_path[CWT_MAX_PATH];
+        snprintf(head_path, sizeof(head_path), "%s/HEAD", gitdir);
+        ASSERT_TRUE(write_text_file(head_path, "ref: ../../../etc/passwd\n"));
+
+        // Also drop malformed packed-refs (unsorted, peeled '^', missing trailing newline, NULs)
+        char pr_path[CWT_MAX_PATH];
+        snprintf(pr_path, sizeof(pr_path), "%s/packed-refs", gitdir);
+        const char pr_bad[] =
+            "# pack-refs with: peeled fully-peeled sorted\n"
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz refs/heads/z\n"
+            "^0123456789abcdef0123456789abcdef01234567\n"
+            "0123456789abcdef0123456789abcdef01234567 refs/heads/a\0bad";
+        int fd = open(pr_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, pr_bad, sizeof(pr_bad) - 1u));
+        close(fd);
+
+        // Pathological .gitignore patterns (ReDoS '***...' + unclosed '[')
+        char gi_path[CWT_MAX_PATH];
+        snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", repo);
+        ASSERT_TRUE(write_text_file(gi_path, "********************a\n[a-z\n!*.c\n"));
+        char sample_path[CWT_MAX_PATH];
+        snprintf(sample_path, sizeof(sample_path), "%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", repo);
+        ASSERT_TRUE(write_text_file(sample_path, "hello\n"));
+
+        memset(&entry, 0, sizeof(entry));
+        cwt_config_t ucfg = default_cfg();
+        ucfg.check_untracked = true;
+        ASSERT_TRUE(cwt_git_inspect(repo, &ucfg, &entry, &scratch));
+        ASSERT_TRUE(entry.sha[0] == '\0');
+    }
+
     ag_arena_destroy(&scratch);
     g_passed++;
 }

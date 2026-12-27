@@ -1620,6 +1620,139 @@ static void test_wave2_fusions_and_fast_paths(void) {
     }
 }
 
+static void test_security_fuzz_regressions_v036(void) {
+    char out[4096];
+
+    // 1. Stage-2 SIMD inline int64 fast path overflow boundary (INT64_MAX+1 / +2 must not wrap!)
+    {
+        cjq_arena_t a;
+        cjq_arena_init(&a, 65536);
+        cjq_buf_t doc;
+        cjq_buf_init(&doc);
+        const char *hdr =
+            "{\"a\":9223372036854775807,\"b\":9223372036854775808,\"c\":9223372036854775809,"
+            "\"d\":-9223372036854775808,\"pad\":\"";
+        (void)cjq_buf_append(&doc, hdr, strlen(hdr));
+        for (int i = 0; i < 600; ++i) {
+            (void)cjq_buf_append_ch(&doc, 'p');
+        }
+        (void)cjq_buf_append(&doc, "\"}", 2);
+        CHECK(doc.len >= 512);
+        const char *p = doc.data;
+        cjq_val_t v = cjq_null();
+        char err[256] = {};
+        CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) == CJQ_PARSE_OK);
+        cjq_val_t fv;
+        CHECK(cjq_obj_get(v, "a", 1, &fv) && fv.kind == CJQ_INT && fv.u.i64 == INT64_MAX);
+        CHECK(cjq_obj_get(v, "b", 1, &fv) && fv.kind == CJQ_NUM && fv.u.num->raw != nullptr &&
+              fv.u.num->raw_len == 19 && memcmp(fv.u.num->raw, "9223372036854775808", 19) == 0);
+        CHECK(cjq_obj_get(v, "c", 1, &fv) && fv.kind == CJQ_NUM && fv.u.num->raw != nullptr &&
+              fv.u.num->raw_len == 19 && memcmp(fv.u.num->raw, "9223372036854775809", 19) == 0);
+        CHECK(cjq_obj_get(v, "d", 1, &fv) && fv.kind == CJQ_INT && fv.u.i64 == INT64_MIN);
+        cjq_buf_destroy(&doc);
+        cjq_arena_destroy(&a);
+    }
+
+    // 2. jq_eval `to_entries[]` stack-local `tmp_kstr` escape via `+` / `*` (ASan UAR regression)
+    CHECK(run_eval_compact("[to_entries[] | (. + .)]", "{\"a\":1,\"b\":2}", out, sizeof(out)) &&
+          strcmp(out, "[{\"key\":\"a\",\"value\":1},{\"key\":\"b\",\"value\":2}]\n") == 0);
+    CHECK(run_eval_compact("[to_entries[] | (. * .)]", "{\"a\":1,\"b\":2}", out, sizeof(out)) &&
+          strcmp(out, "[{\"key\":\"a\",\"value\":1},{\"key\":\"b\",\"value\":2}]\n") == 0);
+    CHECK(run_eval_compact("[to_entries[] | (.value + .)]",
+                           "{\"a\":{\"x\":1},\"b\":{\"y\":2}}", out, sizeof(out)) &&
+          strcmp(out, "[{\"x\":1,\"key\":\"a\",\"value\":{\"x\":1}},"
+                      "{\"y\":2,\"key\":\"b\",\"value\":{\"y\":2}}]\n") == 0);
+    CHECK(run_eval_compact("[to_entries[] | (. + .value)]",
+                           "{\"a\":{\"x\":1},\"b\":{\"y\":2}}", out, sizeof(out)) &&
+          strcmp(out, "[{\"key\":\"a\",\"value\":{\"x\":1},\"x\":1},"
+                      "{\"key\":\"b\",\"value\":{\"y\":2},\"y\":2}]\n") == 0);
+
+    // 3. fast_path `exec_af_arr_scan` 0x7F DEL escaping (short + >=64B NEON two-field paths)
+    CHECK(run_fast_compact("[.items[] | select(.ms > 40) | .service]",
+                           "{\"items\":[{\"ms\":50,\"service\":\"a\x7f" "b\"}]}", true, out,
+                           sizeof(out)) &&
+          strcmp(out, "[\"a\\u007fb\"]\n") == 0);
+    CHECK(run_fast_compact(
+              "[.items[] | select(.ms > 40) | .service]",
+              "{\"items\":[{\"ms\":50,\"service\":\"a\x7f" "b\","
+              "\"pad\":\"012345678901234567890123456789012345678901234567890123456789\"}]}",
+              true, out, sizeof(out)) &&
+          strcmp(out, "[\"a\\u007fb\"]\n") == 0);
+
+    // 4. fast_path `compile_comma_plan` negative index < -16 and optional `.[0]?, .[-1]?`
+    {
+        cjq_arena_t pa;
+        cjq_arena_init(&pa, 4096);
+        char perr[128] = {};
+        cjq_fmt_opts_t fmt = {.compact = true, .indent = 2};
+        cjq_ast_t *ast_deep =
+            cjq_filter_parse(&pa, ".items[0], .items[-20]", 22, perr, sizeof(perr));
+        CHECK(ast_deep != nullptr);
+        cjq_fast_plan_t *p_deep = cjq_fast_plan_compile(ast_deep, &fmt, false);
+        // Should not compile as COMMA_SHARED_ARR (either nullptr or multi-field)
+        if (p_deep != nullptr) {
+            cjq_fast_plan_destroy(p_deep);
+        }
+        CHECK(run_fast_compact(".[0]?.x, .[-1]?.y", "123", true, out, sizeof(out)) &&
+              strcmp(out, "") == 0);
+        CHECK(run_eval_compact(".[0]?, .[-1]?", "123", out, sizeof(out)) && strcmp(out, "") == 0);
+        cjq_arena_destroy(&pa);
+    }
+
+    // 5. Exact-sized heap buffers with trailing comma at EOF (1-byte OOB read regressions)
+    {
+        static const struct {
+            const char *filter;
+            const char *json;
+        } oob_cases[] = {
+            {"[.items[] | select(.ms > 40) | .service]", "{\"items\":[{\"ms\":50,\"service\":\"a\"},"},
+            {"[.items[] | select(.ms > 40) | .service]",
+             "{\"items\":[{\"ms\":50,\"service\":\"a\"},   "},
+            {"[.items[] | select(.ms > 40) | .service] | length", "{\"items\":[{\"ms\":50},"},
+            {".[] | .service", "[{\"service\":\"a\"},"},
+            {".[] | select(.ms >= 40) | .service", "[{\"ms\":50,\"service\":\"a\"},  "},
+            {"map(select(.ms > 40) | .ms) | add", "[{\"ms\":50},"},
+            {"map(select(.ms > 40) | .ms) | add", "[{\"ms\":50},   "},
+        };
+        cjq_arena_t pa;
+        cjq_arena_init(&pa, 16384);
+        cjq_fmt_opts_t fmt = {.compact = true, .indent = 2};
+        for (size_t i = 0; i < sizeof(oob_cases) / sizeof(oob_cases[0]); ++i) {
+            char perr[128] = {};
+            cjq_ast_t *ast = cjq_filter_parse(&pa, oob_cases[i].filter,
+                                              strlen(oob_cases[i].filter), perr, sizeof(perr));
+            CHECK(ast != nullptr);
+            cjq_fast_plan_t *plan = cjq_fast_plan_compile(ast, &fmt, false);
+            CHECK(plan != nullptr);
+            size_t jlen = strlen(oob_cases[i].json);
+            char *exact = (char *)malloc(jlen);
+            CHECK(exact != nullptr);
+            memcpy(exact, oob_cases[i].json, jlen);
+            int pfd[2];
+            CHECK(pipe(pfd) == 0);
+            cjq_fast_result_t res = {};
+            bool handled = cjq_fast_exec_buffer(plan, exact, jlen, pfd[1], "\n", 1, false, 1, &res);
+            close(pfd[0]);
+            close(pfd[1]);
+            // Must not succeed on truncated trailing-comma JSON (and must not OOB-read under ASan!)
+            CHECK(!handled || !res.ok);
+            free(exact);
+            cjq_fast_plan_destroy(plan);
+        }
+        cjq_arena_destroy(&pa);
+    }
+
+    // 6. Arena allocation size_t overflow guard
+    {
+        cjq_arena_t a;
+        cjq_arena_init(&a, 4096);
+        CHECK(cjq_arena_alloc_aligned(&a, 16, 8) != nullptr);
+        CHECK(cjq_arena_alloc_aligned(&a, SIZE_MAX - 4, 8) == nullptr);
+        CHECK(cjq_arena_alloc_aligned(&a, SIZE_MAX, 8) == nullptr);
+        cjq_arena_destroy(&a);
+    }
+}
+
 int main(void) {
     test_simd();
     test_arena();
@@ -1632,6 +1765,7 @@ int main(void) {
     test_json_stream_fast_fd();
     test_fuzz_regressions();
     test_wave2_fusions_and_fast_paths();
+    test_security_fuzz_regressions_v036();
 
     if (g_fails > 0) {
         fprintf(stderr, "cjq_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

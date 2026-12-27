@@ -1128,13 +1128,14 @@ static cjq_fast_plan_t *compile_comma_plan(const cjq_ast_t *ast, const cjq_fmt_o
            !b0->steps[pcnt].optional) {
         pcnt++;
     }
-    if (pcnt < b0->step_count && b0->steps[pcnt].kind == FAST_STEP_INDEX) {
+    if (pcnt < b0->step_count && b0->steps[pcnt].kind == FAST_STEP_INDEX &&
+        b0->steps[pcnt].u.idx.index >= -16) {
         bool shared_arr = true;
         bool arr_opt = b0->steps[pcnt].optional;
         for (uint32_t bi = 1; bi < bcount && shared_arr; ++bi) {
             const cjq_fast_plan_t *sb = plan->comma.branches[bi].sub_plan;
             if (sb->step_count <= pcnt || sb->steps[pcnt].kind != FAST_STEP_INDEX ||
-                sb->steps[pcnt].optional != arr_opt) {
+                sb->steps[pcnt].u.idx.index < -16 || sb->steps[pcnt].optional != arr_opt) {
                 shared_arr = false;
                 break;
             }
@@ -3776,6 +3777,9 @@ typedef struct {
 
 static bool map_add_process_elem(map_add_acc_t *acc, const char *q, const char *end,
                                  const char **out_elem_end) {
+    if (CJQ_UNLIKELY(q >= end)) {
+        return false;
+    }
     const fast_step_t *subs = acc->subs;
     uint32_t sub_count = acc->sub_count;
     fast_exec_state_t *st = acc->st;
@@ -4041,6 +4045,11 @@ static bool exec_map_add_step(const cjq_fast_plan_t *plan, const fast_step_t *st
                 }
                 if (*q == ',') {
                     q = fast_skip_ws_inline(q + 1, end);
+                    if (CJQ_UNLIKELY(q >= end)) {
+                        snprintf(st->err_msg, sizeof(st->err_msg), "unterminated JSON array");
+                        st->had_error = true;
+                        return false;
+                    }
                     continue;
                 }
                 if (*q == ']') {
@@ -4334,7 +4343,7 @@ static bool exec_fast_step(const cjq_fast_plan_t *plan, uint32_t step_idx, const
 //   - FUSE_SELECT_PROJ:  [select(...) |] {k1, k2: .a.b, ...}
 static bool exec_fused_obj(const cjq_fast_plan_t *plan, const fast_fused_t *fuse, const char *p,
                            const char *end, fast_exec_state_t *st, const char **out_val_end) {
-    if (CJQ_UNLIKELY(*p != '{')) {
+    if (CJQ_UNLIKELY(p >= end || *p != '{')) {
         return exec_fast_step(plan, fuse->start_step, p, end, st, out_val_end);
     }
 
@@ -4816,6 +4825,11 @@ static bool exec_fast_step(const cjq_fast_plan_t *plan, uint32_t step_idx, const
                 }
                 if (*q == ',') {
                     q = fast_skip_ws_inline(q + 1, end);
+                    if (CJQ_UNLIKELY(q >= end)) {
+                        snprintf(st->err_msg, sizeof(st->err_msg), "unterminated JSON array");
+                        st->had_error = true;
+                        return false;
+                    }
                     continue;
                 }
                 if (*q == ']') {
@@ -5165,6 +5179,13 @@ static bool exec_comma_plan(const cjq_fast_plan_t *plan, const char *p, const ch
                 return false;
             }
             arr_state = 1;
+        } else if (cm->arr_optional) {
+            top_end = fast_skip_value_inline(p, end);
+            if (CJQ_UNLIKELY(top_end == nullptr)) {
+                st->had_error = true;
+                return false;
+            }
+            arr_state = 2;
         } else {
             st->had_error = true;
             return false;
@@ -5514,6 +5535,9 @@ static bool exec_af_arr_scan(const cjq_fast_plan_t *plan, const fast_arr_filter_
     }
 
     for (;;) {
+        if (CJQ_UNLIKELY(p >= end)) {
+            return false;
+        }
         const char *el = p;
         const char *el_end = nullptr;
         const char *pvs = nullptr, *pve = nullptr;
@@ -5606,7 +5630,9 @@ static bool exec_af_arr_scan(const cjq_fast_plan_t *plan, const fast_arr_filter_
                     }
                 }
 
-                if (CJQ_LIKELY(otag != VTAG_OTHER)) {
+                if (CJQ_LIKELY(otag != VTAG_OTHER &&
+                               (otag != VTAG_SIMPLE_STR ||
+                                !fast_str_has_del(ovs + 1, (size_t)(ove - ovs - 2))))) {
                     size_t vlen = (size_t)(ove - ovs);
                     size_t need = vlen + ind_n + 4u;
                     if (CJQ_UNLIKELY(st->out.len + need > st->out.cap)) {

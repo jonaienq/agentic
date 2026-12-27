@@ -106,6 +106,7 @@ static int create_unlinked_tmp_fd(const csort_cfg_t *cfg) {
     memcpy(tmpl + dlen, "/csort_run_XXXXXX", sizeof("/csort_run_XXXXXX"));
     int fd = mkstemp(tmpl);
     if (fd >= 0) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
         (void)unlink(tmpl);
     }
     free(tmpl);
@@ -158,7 +159,7 @@ static bool out_target_open(out_target_t *t, const csort_cfg_t *cfg, const char 
     bool existed = false;
     bool aliases = path_aliases_any_input(cfg->output_path, paths, path_count, &out_st, &existed);
     if (existed && S_ISREG(out_st.st_mode)) {
-        t->orig_mode = out_st.st_mode & 07777;
+        t->orig_mode = out_st.st_mode & 0777;
         t->has_orig_mode = true;
     }
 
@@ -177,8 +178,9 @@ static bool out_target_open(out_target_t *t, const csort_cfg_t *cfg, const char 
     // Output aliases an input file: write to a temporary file first
     const char *slash = strrchr(cfg->output_path, '/');
     size_t dlen = (slash != nullptr) ? (size_t)(slash - cfg->output_path) : 0u;
-    size_t tlen = (dlen > 0u ? dlen + 1u : 0u) + sizeof(".csort_tmp_XXXXXX");
-    char *tmpl = (char *)malloc(tlen);
+    size_t tlen = 0;
+    bool tlen_ok = !ckd_add(&tlen, (dlen > 0u ? dlen + 1u : 0u), sizeof(".csort_tmp_XXXXXX"));
+    char *tmpl = tlen_ok ? (char *)malloc(tlen) : nullptr;
     if (tmpl != nullptr) {
         if (dlen > 0u) {
             memcpy(tmpl, cfg->output_path, dlen);
@@ -189,9 +191,7 @@ static bool out_target_open(out_target_t *t, const csort_cfg_t *cfg, const char 
         }
         int fd = mkstemp(tmpl);
         if (fd >= 0) {
-            if (t->has_orig_mode) {
-                (void)fchmod(fd, t->orig_mode);
-            }
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
             t->fd = fd;
             t->owns_fd = true;
             t->use_rename = true;
@@ -215,6 +215,9 @@ static bool out_target_open(out_target_t *t, const csort_cfg_t *cfg, const char 
 
 static bool out_target_commit(out_target_t *t) {
     if (t->use_rename) {
+        if (t->has_orig_mode) {
+            (void)fchmod(t->fd, t->orig_mode);
+        }
         int rc = close(t->fd);
         t->fd = -1;
         t->owns_fd = false;

@@ -1677,7 +1677,7 @@ static flat_key_res_t find_flat_top_key_sse2(const char *obj_start, const char *
     bool any_bs = false;
     uint32_t qpar = 0;
 
-    while (p + 16u + klen + 1u <= end) {
+    while ((size_t)(end - p) >= 16u + klen + 1u) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)p);
         __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 1));
         __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(p + klen + 1u));
@@ -1733,7 +1733,7 @@ CJSONL_TARGET_AVX2 static flat_key_res_t find_flat_top_key_avx2(const char *obj_
     __m256i v_any_bs = _mm256_setzero_si256();
     uint32_t qpar = 0;
 
-    while (p + 32u + klen + 1u <= end) {
+    while ((size_t)(end - p) >= 32u + klen + 1u) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)p);
         __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 1));
         __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + klen + 1u));
@@ -1788,7 +1788,7 @@ CJSONL_TARGET_AVX512 static flat_key_res_t find_flat_top_key_avx512(
     uint64_t any_bs_m = 0;
     uint32_t qpar = 0;
 
-    while (p + 64u + klen + 1u <= end) {
+    while ((size_t)(end - p) >= 64u + klen + 1u) {
         __m512i v0 = _mm512_loadu_si512((const void *)p);
         __m512i v1 = _mm512_loadu_si512((const void *)(p + 1));
         __m512i v2 = _mm512_loadu_si512((const void *)(p + klen + 1u));
@@ -1832,7 +1832,7 @@ static bool find_flat_top_key_clean_prefix(const char *obj_start, const char *cl
     const uint8x16_t vk0 = vdupq_n_u8((uint8_t)key[0]);
     uint8x16_t v_qxor = vdupq_n_u8(0);
 
-    while (p + 16u + klen + 1u <= clean_end) {
+    while ((size_t)(clean_end - p) >= 16u + klen + 1u) {
         uint8x16_t v0 = vld1q_u8((const uint8_t *)p);
         uint8x16_t v1 = vld1q_u8((const uint8_t *)(p + 1));
         uint8x16_t v2 = vld1q_u8((const uint8_t *)(p + klen + 1u));
@@ -1883,7 +1883,7 @@ static bool find_flat_top_key_clean_prefix(const char *obj_start, const char *cl
 #endif
 
     char k0 = key[0];
-    while (p + klen + 2u <= clean_end) {
+    while ((size_t)(clean_end - p) >= klen + 2u) {
         if (p[0] == '"' && p[1] == k0 && p[klen + 1u] == '"') {
             if ((klen <= 1u || (klen == 2u ? p[2] == key[1] : memcmp(p + 1, key, klen) == 0))) {
                 const char *after = skip_ws(p + klen + 2u, full_end);
@@ -1982,7 +1982,7 @@ AG_INLINE bool parse_json_double_inline(const char *p, const char *end, double *
     }
 
     // Fallback: reject non-number tokens quickly, else locate primitive end and use general parser
-    if (int_digits == 0u && (*start != '.' && *start != '-')) {
+    if (int_digits == 0u && *start != '-') {
         if (end_out != nullptr) *end_out = start;
         return false;
     }
@@ -2009,20 +2009,21 @@ AG_INLINE int eval_num_pred_at_ptr(const cjsonl_pred_t *pr, const char *p, const
         if (end_out != nullptr) *end_out = p;
         return (*p == '-') ? -1 : 0;  // Non-number (string/null/bool/etc.) rejects immediately
     }
-    int64_t iv = (int64_t)d0;
+    uint64_t uiv = (uint64_t)d0;
     p++;
     size_t ndig = 1u;
     while (p < end) {
         unsigned d = (unsigned)(*p - '0');
         if (d >= 10u) break;
-        iv = iv * 10 + (int64_t)d;
+        if (AG_UNLIKELY(ndig >= 15u)) {
+            if (end_out != nullptr) *end_out = p;
+            return -1;
+        }
+        uiv = uiv * 10ULL + (uint64_t)d;
         p++;
         ndig++;
     }
-    if (AG_UNLIKELY(ndig > 15u)) {
-        if (end_out != nullptr) *end_out = p;
-        return -1;
-    }
+    int64_t iv = (int64_t)uiv;
 
     if (p == end || *p == ',' || *p == '}' || *p == ']' || (unsigned char)*p <= ' ') {
         if (end_out != nullptr) *end_out = p;
@@ -2117,7 +2118,7 @@ static flat_key_res_t find_key_to_nl_sse2(const char *obj_start, const char *buf
     bool any_bs = false;
     uint32_t qpar = 0;
 
-    while (p + 16u + klen + 1u <= buf_end) {
+    while ((size_t)(buf_end - p) >= 16u + klen + 1u) {
         __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)p);
         __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 1));
         __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(p + klen + 1u));
@@ -2198,7 +2199,7 @@ CJSONL_TARGET_AVX2 static flat_key_res_t find_key_to_nl_avx2(const char *obj_sta
     __m256i v_any_bs = _mm256_setzero_si256();
     uint32_t qpar = 0;
 
-    while (p + 32u + klen + 1u <= buf_end) {
+    while ((size_t)(buf_end - p) >= 32u + klen + 1u) {
         __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)p);
         __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + 1));
         __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + klen + 1u));
@@ -2282,7 +2283,7 @@ CJSONL_TARGET_AVX512 static flat_key_res_t find_key_to_nl_avx512(
     uint64_t any_bs_m = 0;
     uint32_t qpar = 0;
 
-    while (p + 64u + klen + 1u <= buf_end) {
+    while ((size_t)(buf_end - p) >= 64u + klen + 1u) {
         __m512i v0 = _mm512_loadu_si512((const void *)p);
         __m512i v1 = _mm512_loadu_si512((const void *)(p + 1));
         __m512i v2 = _mm512_loadu_si512((const void *)(p + klen + 1u));
@@ -2358,7 +2359,7 @@ AG_INLINE flat_key_res_t find_key_to_nl(const char *obj_start, const char *buf_e
     uint8x16_t v_any_bs = vdupq_n_u8(0);
     uint8x16_t v_qxor = vdupq_n_u8(0);
 
-    while (p + 16u + klen + 1u <= buf_end) {
+    while ((size_t)(buf_end - p) >= 16u + klen + 1u) {
         uint8x16_t v0 = vld1q_u8((const uint8_t *)p);
         uint8x16_t v1 = vld1q_u8((const uint8_t *)(p + 1));
         uint8x16_t v2 = vld1q_u8((const uint8_t *)(p + klen + 1u));
@@ -2464,7 +2465,7 @@ static flat_key_res_t find_flat_top_key_from(const char *obj_start, const char *
     uint8x16_t v_any_bs = vdupq_n_u8(0);
     uint8x16_t v_qxor = vdupq_n_u8(0);
 
-    while (p + 16u + klen + 1u <= end) {
+    while ((size_t)(end - p) >= 16u + klen + 1u) {
         uint8x16_t v0 = vld1q_u8((const uint8_t *)p);
         uint8x16_t v1 = vld1q_u8((const uint8_t *)(p + 1));
         uint8x16_t v2 = vld1q_u8((const uint8_t *)(p + klen + 1u));

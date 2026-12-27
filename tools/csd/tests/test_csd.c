@@ -1299,6 +1299,52 @@ static void test_parallel_pread_ring_edge_cases(void) {
         unlink(bpath);
     }
 
+    // 7. PCRE2 control verbs (*ANYCRLF), (*UTF), (*CR) must never fabricate literal prefilters
+    {
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "(*ANYCRLF)foo", 13, "bar", 3,
+                                  (csd_compile_opts_t){.fixed_strings = false}, err, sizeof(err)),
+               "compile (*ANYCRLF)foo");
+        EXPECT(eng.prefilter_len == 0u, "(*ANYCRLF) must bail prefilter extraction");
+        ag_buf_t out;
+        ag_buf_init(&out);
+        size_t cnt = 0;
+        const char *in = "foo\r\nfoo\n";
+        EXPECT(csd_engine_replace(&eng, nullptr, in, strlen(in), &out, &cnt),
+               "replace (*ANYCRLF)foo");
+        EXPECT(cnt == 2u && out.len == 9u && memcmp(out.data, "bar\r\nbar\n", 9u) == 0,
+               "(*ANYCRLF)foo replaces both occurrences");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+
+        // Bracket ranges spanning '\n' (e.g. [\x00-z], [\t-\r]) & negated POSIX classes [[:^digit:]]
+        // must set can_match_newline = true so cross-line matches are never split by line prefilter!
+        const char range_pat[] = "([\x00-z]+)=";
+        EXPECT(csd_engine_compile(&eng, range_pat, sizeof(range_pat) - 1u, "[$1]", 4,
+                                  (csd_compile_opts_t){.fixed_strings = false}, err, sizeof(err)),
+               "compile bracket range spanning newline");
+        EXPECT(eng.can_match_newline && !eng.can_stream_lines,
+               "bracket range spanning newline disables line splitting");
+        ag_buf_init(&out);
+        cnt = 0;
+        const char range_in[] = "hi\nby=1\n";
+        EXPECT(csd_engine_replace(&eng, nullptr, range_in, sizeof(range_in) - 1u, &out, &cnt),
+               "replace bracket range spanning newline");
+        EXPECT(cnt == 1u && out.len == 9u && memcmp(out.data, "[hi\nby]1\n", 9u) == 0,
+               "bracket range matches across newline");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+
+        EXPECT(csd_engine_compile(&eng, "([[:^digit:]]+)=", 16, "[$1]", 4,
+                                  (csd_compile_opts_t){.fixed_strings = false}, err, sizeof(err)),
+               "compile negated POSIX class");
+        EXPECT(eng.can_match_newline, "negated POSIX class sets can_match_newline");
+        csd_engine_destroy(&eng);
+#endif
+    }
+
     ag_buf_destroy(&big);
     unlink(out_par);
     unlink(out_st);

@@ -1836,7 +1836,7 @@ static ring_status_t fast_ring_pread_file(const fast_plan_t *plan, int fd, size_
         return RING_FALLBACK;
     }
 
-    size_t total_slices = (fsize + CSED_RING_SLICE_SIZE - 1u) / CSED_RING_SLICE_SIZE;
+    size_t total_slices = (fsize > 0u) ? ((fsize - 1u) / CSED_RING_SLICE_SIZE + 1u) : 0u;
     if (total_slices < 2u) {
         return RING_FALLBACK;
     }

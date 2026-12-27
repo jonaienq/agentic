@@ -836,7 +836,7 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
                 }
             } else if (!seen_exp) {
                 if (!mant_overflow) {
-                    if (mant <= (9007199254740991ULL - d) / 10ULL) {
+                    if (mant <= (9007199254740991ULL - d) / 10ULL && frac_exp > -10000) {
                         mant = mant * 10ULL + d;
                         frac_exp--;
                     } else {
@@ -846,6 +846,8 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
             } else {
                 if (explicit_exp < 10000) {
                     explicit_exp = explicit_exp * 10 + (int)d;
+                } else {
+                    mant_overflow = true;
                 }
             }
             continue;

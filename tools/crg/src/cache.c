@@ -311,7 +311,7 @@ bool crg_cache_decode_postings(const uint8_t *src, size_t src_len, uint32_t num_
         bool terminated = false;
         while (pos < src_len) {
             uint8_t b = src[pos++];
-            if (shift >= 32u) {
+            if (shift >= 32u || (shift == 28u && (b & 0x70u) != 0)) {
                 return false;
             }
             delta |= (uint32_t)(b & 0x7Fu) << shift;
@@ -360,7 +360,74 @@ bool crg_cache_decode_postings(const uint8_t *src, size_t src_len, uint32_t num_
 
 static bool check_range(uint64_t off, uint64_t len, uint64_t total) {
     uint64_t end = 0;
-    return !ckd_add(&end, off, len) && end <= total;
+    return off >= sizeof(crg_idx_header_t) && !ckd_add(&end, off, len) && end <= total;
+}
+
+// Strict relative-path validator: rejects absolute paths, trailing slashes, empty components,
+// embedded NULs, and "." / ".." traversal components so a crafted cache cannot escape root_fd.
+static bool idx_is_safe_rel_path(const char *s, size_t len, bool allow_empty) {
+    if (len == 0) {
+        return allow_empty;
+    }
+    if (s[0] == '/' || s[len - 1u] == '/') {
+        return false;
+    }
+    size_t comp_start = 0;
+    for (size_t i = 0; i <= len; ++i) {
+        if (i < len && s[i] == '\0') {
+            return false;
+        }
+        if (i == len || s[i] == '/') {
+            size_t clen = i - comp_start;
+            if (clen == 0) {
+                return false;
+            }
+            if ((clen == 1u && s[comp_start] == '.') ||
+                (clen == 2u && s[comp_start] == '.' && s[comp_start + 1u] == '.')) {
+                return false;
+            }
+            comp_start = i + 1u;
+        }
+    }
+    return true;
+}
+
+static bool idx_valid_path_slice(const crg_idx_view_t *v, uint32_t path_off, uint32_t path_len,
+                                 bool allow_empty) {
+    if (path_len == 0) {
+        if (!allow_empty) {
+            return false;
+        }
+        return v->hdr->paths_len == 0 ||
+               ((uint64_t)path_off < v->hdr->paths_len && v->paths[path_off] == '\0');
+    }
+    if (v->hdr->paths_len == 0) {
+        return false;
+    }
+    uint64_t end_off = (uint64_t)path_off + (uint64_t)path_len;
+    if (end_off >= v->hdr->paths_len || v->paths[end_off] != '\0') {
+        return false;
+    }
+    return idx_is_safe_rel_path(v->paths + path_off, (size_t)path_len, false);
+}
+
+static bool idx_valid_file_entry(const crg_idx_view_t *v, const crg_idx_file_t *fi) {
+    if (!idx_valid_path_slice(v, fi->path_off, fi->path_len, false)) {
+        return false;
+    }
+    if (fi->name_off >= fi->path_len) {
+        return false;
+    }
+    const char *p = v->paths + fi->path_off;
+    if (fi->name_off > 0 && p[fi->name_off - 1u] != '/') {
+        return false;
+    }
+    const char *bname = p + fi->name_off;
+    size_t blen = (size_t)(fi->path_len - fi->name_off);
+    if (memchr(bname, '/', blen) != nullptr) {
+        return false;
+    }
+    return true;
 }
 
 static bool idx_view_init(const void *data, size_t size, uint64_t expected_root_hash,
@@ -387,7 +454,7 @@ static bool idx_view_init(const void *data, size_t size, uint64_t expected_root_
     }
 
     if (hdr.hash_cap < 8u || (hdr.hash_cap & (hdr.hash_cap - 1u)) != 0 ||
-        hdr.hash_cap <= hdr.num_files) {
+        hdr.hash_cap <= hdr.num_files || hdr.num_trigrams > 16777216u) {
         return false;
     }
     if ((hdr.files_off & 7ULL) != 0 || (hdr.dirs_off & 7ULL) != 0 ||
@@ -412,6 +479,10 @@ static bool idx_view_init(const void *data, size_t size, uint64_t expected_root_
         return false;
     }
 
+    if ((hdr.num_files > 0 || hdr.num_dirs > 0 || hdr.num_ignore_files > 0) &&
+        hdr.paths_len == 0) {
+        return false;
+    }
     if (hdr.paths_len > 0 && base[hdr.paths_off + hdr.paths_len - 1u] != '\0') {
         return false;
     }
@@ -436,15 +507,45 @@ static bool idx_view_init(const void *data, size_t size, uint64_t expected_root_
         return false;
     }
 
-    // Individual dir/file/ignore path offsets are bounds-checked lazily on access so warm queries
-    // stay O(1) without faulting in all file table pages sequentially on thread 0.
+    // Individual dir/file/ignore path offsets are bounds-checked and traversal-checked lazily on
+    // access so warm queries stay O(1) without faulting in all file table pages sequentially.
     return true;
 }
 
 bool crg_cache_validate_blob(const void *data, size_t size, uint64_t expected_root_hash,
                              uint32_t expected_scope_flags) {
     crg_idx_view_t v;
-    return idx_view_init(data, size, expected_root_hash, expected_scope_flags, &v);
+    if (!idx_view_init(data, size, expected_root_hash, expected_scope_flags, &v)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < 65536u; ++i) {
+        if (v.prefix[i] > v.prefix[i + 1u] || v.prefix[i + 1u] > v.hdr->num_trigrams) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < v.hdr->num_trigrams; ++i) {
+        if (v.post_offs[i] > v.post_offs[i + 1u] || v.post_offs[i + 1u] > v.hdr->postings_len) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < v.hdr->num_files; ++i) {
+        if (!idx_valid_file_entry(&v, &v.files[i])) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < v.hdr->num_dirs; ++i) {
+        const crg_idx_dir_t *di = &v.dirs[i];
+        if (!idx_valid_path_slice(&v, di->path_off, di->path_len, true) ||
+            (uint64_t)di->first_file + (uint64_t)di->file_count > (uint64_t)v.hdr->num_files) {
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < v.hdr->num_ignore_files; ++i) {
+        if (!idx_valid_path_slice(&v, v.ign_files[i].path_off, v.ign_files[i].path_len, false)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Lookup relative path in mmap'd open-addressing hash table -> file_id or UINT32_MAX
@@ -459,7 +560,7 @@ static uint32_t idx_lookup_file(const crg_idx_view_t *v, const char *rel_path, s
         }
         if (fid < v->hdr->num_files) {
             const crg_idx_file_t *f = &v->files[fid];
-            if (f->path_hash == h && f->path_len == rel_len &&
+            if (f->path_hash == h && f->path_len == rel_len && idx_valid_file_entry(v, f) &&
                 memcmp(v->paths + f->path_off, rel_path, rel_len) == 0) {
                 return fid;
             }
@@ -509,16 +610,47 @@ static bool mkdir_p(const char *dir) {
     for (char *p = tmp + 1; *p != '\0'; ++p) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
                 return false;
             }
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
         return false;
     }
     return true;
+}
+
+static uint64_t cache_random_u64(void) {
+    uint64_t r = 0;
+#if defined(__APPLE__)
+    arc4random_buf(&r, sizeof(r));
+#else
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)read(fd, &r, sizeof(r));
+        close(fd);
+    }
+#endif
+    static _Atomic uint64_t seq = 1;
+    uint64_t s = atomic_fetch_add_explicit(&seq, 1ULL, memory_order_relaxed);
+    return r ^ ((uint64_t)getpid() << 32) ^ (s * 0x9e3779b97f4a7c15ULL);
+}
+
+static int open_cache_ro_safe(const char *path, struct stat *st_out) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_uid != geteuid()) {
+        close(fd);
+        return -1;
+    }
+    *st_out = st;
+    return fd;
 }
 
 static bool resolve_cache_file_path(uint64_t root_hash, uint32_t scope_flags, char *dir_out,
@@ -2398,6 +2530,10 @@ static void *shard_merge_worker(void *arg) {
         if (old_v != nullptr) {
             old_idx = old_v->prefix[b0 << 8];
             old_end = old_v->prefix[(b0 + 1u) << 8];
+            if (old_idx > old_end || old_end > old_v->hdr->num_trigrams) {
+                old_idx = 0;
+                old_end = 0;
+            }
         }
 
         if (total_new_pairs == 0 && old_idx == old_end) {
@@ -2449,7 +2585,7 @@ static void *shard_merge_worker(void *arg) {
                 uint64_t po0 = old_v->post_offs[old_ti];
                 uint64_t po1 = old_v->post_offs[old_ti + 1u];
                 size_t ocnt = 0;
-                if (po1 > po0 &&
+                if (po1 > po0 && po1 <= old_v->hdr->postings_len &&
                     crg_cache_decode_postings(old_v->postings + po0, (size_t)(po1 - po0),
                                               old_v->hdr->num_files, &old_dec, &ocnt,
                                               &old_dec_cap)) {
@@ -2764,6 +2900,17 @@ static bool build_and_write_index(const crg_config_t *cfg, int root_fd, uint64_t
         paths_len += (size_t)snap->igns[i].path_len + 1u;
     }
 
+    if (nfiles > (UINT32_MAX / 2u - 8u) || total_tris > UINT32_MAX || paths_len > UINT32_MAX) {
+        for (int b0 = 0; b0 < 256; ++b0) {
+            free(mctx->out[b0].trigrams);
+            free(mctx->out[b0].post_lens);
+            free(mctx->out[b0].postings);
+        }
+        free(mctx);
+        free(file_flags);
+        return false;
+    }
+
     crg_idx_file_t *idx_files =
         (crg_idx_file_t *)calloc(nfiles > 0 ? nfiles : 1u, sizeof(crg_idx_file_t));
     crg_idx_dir_t *idx_dirs =
@@ -2906,17 +3053,27 @@ static bool build_and_write_index(const crg_config_t *cfg, int root_fd, uint64_t
             .check = hdr.header_checksum ^ hdr.file_size,
         };
 
-        // Atomic temp-file + rename() write (256 KiB buffered to avoid 500+ tiny syscalls)
+        // Atomic temp-file + rename() write with O_CREAT|O_EXCL|O_NOFOLLOW & 0600 (immune to
+        // symlink clobbering and world-readable cache leaks).
         char tmp_path[PATH_MAX];
-        int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu", cache_file,
-                          (long)getpid(), (unsigned long long)hdr.header_checksum);
-        if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        int fd = -1;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            uint64_t nonce = cache_random_u64();
+            int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%016llx", cache_file,
+                              (long)getpid(), (unsigned long long)nonce);
+            if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+                fd = -1;
+                break;
+            }
+            fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0 || errno != EEXIST) {
+                break;
+            }
+        }
+        if (fd < 0) {
             ok = false;
         } else {
-            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (fd < 0) {
-                ok = false;
-            } else {
+            {
                 uint8_t *wbuf = (uint8_t *)malloc(IDX_WBUF_CAP);
                 idx_writer_t wr = {.fd = fd, .buf = wbuf, .len = 0, .pos = 0, .ok = true};
 
@@ -3032,7 +3189,7 @@ static bool intersect_with_encoded(uint32_t *a, size_t *na_io, const uint8_t *sr
         bool term = false;
         while (pos < src_len) {
             uint8_t b = src[pos++];
-            if (shift >= 32u) {
+            if (shift >= 32u || (shift == 28u && (b & 0x70u) != 0)) {
                 return false;
             }
             delta |= (uint32_t)(b & 0x7Fu) << shift;
@@ -3320,12 +3477,25 @@ typedef struct {
 
 #if defined(__APPLE__)
 static uint32_t find_file_in_dir_slice(const crg_idx_view_t *v, const crg_idx_dir_t *di,
-                                       const char *name, uint32_t nlen) {
+                                       const char *name, uint32_t nlen, bool *corrupt_out) {
+    if (di->first_file > v->hdr->num_files ||
+        di->file_count > v->hdr->num_files - di->first_file) {
+        if (corrupt_out != nullptr) {
+            *corrupt_out = true;
+        }
+        return UINT32_MAX;
+    }
     uint32_t lo = di->first_file;
     uint32_t hi = di->first_file + di->file_count;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
         const crg_idx_file_t *fi = &v->files[mid];
+        if (!idx_valid_file_entry(v, fi)) {
+            if (corrupt_out != nullptr) {
+                *corrupt_out = true;
+            }
+            return UINT32_MAX;
+        }
         const char *fname = v->paths + fi->path_off + fi->name_off;
         uint32_t flen = fi->path_len - fi->name_off;
         uint32_t minl = (flen < nlen) ? flen : nlen;
@@ -3394,8 +3564,7 @@ static void *verify_worker(void *arg) {
                 break;
             }
             const crg_idx_dir_t *di = &v->dirs[d];
-            if (((uint64_t)di->path_off + (uint64_t)di->path_len >= v->hdr->paths_len &&
-                 v->hdr->paths_len > 0) ||
+            if (!idx_valid_path_slice(v, di->path_off, di->path_len, true) ||
                 (uint64_t)di->first_file + (uint64_t)di->file_count > (uint64_t)v->hdr->num_files) {
                 atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
                 break;
@@ -3422,8 +3591,7 @@ static void *verify_worker(void *arg) {
                 for (uint32_t k = 0; k < di->file_count; ++k) {
                     uint32_t fid = di->first_file + k;
                     const crg_idx_file_t *fi = &v->files[fid];
-                    if ((uint64_t)fi->path_off + (uint64_t)fi->path_len >= v->hdr->paths_len ||
-                        fi->name_off > fi->path_len) {
+                    if (!idx_valid_file_entry(v, fi)) {
                         atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
                         break;
                     }
@@ -3595,7 +3763,14 @@ static void *verify_worker(void *arg) {
                                 }
                             }
 
-                            uint32_t fid = find_file_in_dir_slice(v, di, name, nlen);
+                            bool slice_corrupt = false;
+                            uint32_t fid =
+                                find_file_in_dir_slice(v, di, name, nlen, &slice_corrupt);
+                            if (slice_corrupt) {
+                                atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
+                                dir_dirty = true;
+                                break;
+                            }
                             if (fid != UINT32_MAX) {
                                 uint32_t rel_i = fid - di->first_file;
                                 if (seen_local[rel_i] == 0) {
@@ -3632,8 +3807,7 @@ static void *verify_worker(void *arg) {
                 for (uint32_t k = 0; k < di->file_count; ++k) {
                     uint32_t fid = di->first_file + k;
                     const crg_idx_file_t *fi = &v->files[fid];
-                    if ((uint64_t)fi->path_off + (uint64_t)fi->path_len >= v->hdr->paths_len ||
-                        fi->name_off > fi->path_len) {
+                    if (!idx_valid_file_entry(v, fi)) {
                         atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
                         break;
                     }
@@ -3952,26 +4126,24 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
         }
     }
 
-    // 1. Try opening & validating existing mmap'd cache file
+    // 1. Try opening & validating existing mmap'd cache file (O_NOFOLLOW + S_ISREG + uid check)
     void *mapped = MAP_FAILED;
     size_t map_size = 0;
     crg_idx_view_t view;
     bool have_valid_idx = false;
 
-    int cfd = open(cache_file, O_RDONLY | O_CLOEXEC);
+    struct stat cst;
+    int cfd = open_cache_ro_safe(cache_file, &cst);
     if (cfd >= 0) {
-        struct stat cst;
-        if (fstat(cfd, &cst) == 0 && cst.st_size > 0) {
-            map_size = (size_t)cst.st_size;
-            mapped = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, cfd, 0);
-            if (mapped != MAP_FAILED) {
-                if (idx_view_init(mapped, map_size, root_hash, scope_flags, &view)) {
-                    have_valid_idx = true;
-                } else {
-                    munmap(mapped, map_size);
-                    mapped = MAP_FAILED;
-                    map_size = 0;
-                }
+        map_size = (size_t)cst.st_size;
+        mapped = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, cfd, 0);
+        if (mapped != MAP_FAILED) {
+            if (idx_view_init(mapped, map_size, root_hash, scope_flags, &view)) {
+                have_valid_idx = true;
+            } else {
+                munmap(mapped, map_size);
+                mapped = MAP_FAILED;
+                map_size = 0;
             }
         }
         close(cfd);
@@ -3992,14 +4164,13 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
                                            nullptr, nullptr, nullptr, cache_dir, cache_file);
         if (built) {
             // Re-open the fresh index and run candidate search immediately
-            int cfd2 = open(cache_file, O_RDONLY | O_CLOEXEC);
+            struct stat cst2;
+            int cfd2 = open_cache_ro_safe(cache_file, &cst2);
             if (cfd2 >= 0) {
-                struct stat cst2;
-                if (fstat(cfd2, &cst2) == 0 && cst2.st_size > 0) {
-                    map_size = (size_t)cst2.st_size;
-                    mapped = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, cfd2, 0);
-                    if (mapped != MAP_FAILED &&
-                        idx_view_init(mapped, map_size, root_hash, scope_flags, &view)) {
+                map_size = (size_t)cst2.st_size;
+                mapped = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, cfd2, 0);
+                if (mapped != MAP_FAILED) {
+                    if (idx_view_init(mapped, map_size, root_hash, scope_flags, &view)) {
                         uint32_t *cands = nullptr;
                         size_t cand_cnt = 0;
                         if (query_index_candidates(&view, q_lits, q_lens, q_count, binary_as_text,
@@ -4009,8 +4180,13 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
                                                      cand_cnt * sizeof(search_target_t))
                                                : nullptr;
                             size_t tcnt = 0;
+                            bool path_ok = true;
                             for (size_t i = 0; i < cand_cnt && targets != nullptr; ++i) {
                                 const crg_idx_file_t *fi = &view.files[cands[i]];
+                                if (!idx_valid_file_entry(&view, fi)) {
+                                    path_ok = false;
+                                    break;
+                                }
                                 const char *rp = view.paths + fi->path_off;
                                 if (filter_target_allowed(cfg, filter_ictx, filter_frame, rp,
                                                           fi->path_len, fi->name_off, fi->size,
@@ -4024,21 +4200,23 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
                                     };
                                 }
                             }
-                            execute_target_search(cfg, pat, out, stop_flag, root_fd, disp_prefix,
-                                                  rlen, targets, tcnt);
+                            if (path_ok) {
+                                execute_target_search(cfg, pat, out, stop_flag, root_fd,
+                                                      disp_prefix, rlen, targets, tcnt);
+                                free(targets);
+                                free(cands);
+                                munmap(mapped, map_size);
+                                close(cfd2);
+                                tree_snap_destroy(&snap);
+                                crg_ignore_ctx_destroy(filter_ictx);
+                                close(root_fd);
+                                return true;
+                            }
                             free(targets);
                             free(cands);
-                            munmap(mapped, map_size);
-                            close(cfd2);
-                            tree_snap_destroy(&snap);
-                            crg_ignore_ctx_destroy(filter_ictx);
-                            close(root_fd);
-                            return true;
-                        }
-                        if (mapped != MAP_FAILED) {
-                            munmap(mapped, map_size);
                         }
                     }
+                    munmap(mapped, map_size);
                 }
                 close(cfd2);
             }
@@ -4068,7 +4246,7 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
     bool ign_changed = false;
     for (uint32_t g = 0; g < view.hdr->num_ignore_files; ++g) {
         const crg_idx_ign_t *ig = &view.ign_files[g];
-        if ((uint64_t)ig->path_off + (uint64_t)ig->path_len >= view.hdr->paths_len) {
+        if (!idx_valid_path_slice(&view, ig->path_off, ig->path_len, false)) {
             munmap(mapped, map_size);
             (void)unlink(cache_file);
             free(cands);
@@ -4152,9 +4330,14 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
         size_t tcnt = 0;
         for (size_t i = 0; i < cand_cnt && targets != nullptr; ++i) {
             const crg_idx_file_t *fi = &view.files[cands[i]];
-            if ((uint64_t)fi->path_off + (uint64_t)fi->path_len >= view.hdr->paths_len ||
-                fi->name_off > fi->path_len) {
-                continue;
+            if (!idx_valid_file_entry(&view, fi)) {
+                free(targets);
+                free(cands);
+                munmap(mapped, map_size);
+                (void)unlink(cache_file);
+                crg_ignore_ctx_destroy(filter_ictx);
+                close(root_fd);
+                return false;
             }
             const char *rp = view.paths + fi->path_off;
             if (filter_target_allowed(cfg, filter_ictx, filter_frame, rp, fi->path_len,

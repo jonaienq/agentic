@@ -64,7 +64,10 @@ static char *make_temp_template(const char *path) {
     const char *slash = strrchr(path, '/');
     static const char k_tmpl[] = ".csed.XXXXXX";
     size_t dir_len = slash != nullptr ? (size_t)(slash - path + 1) : 0;
-    size_t total = dir_len + sizeof(k_tmpl);
+    size_t total = 0;
+    if (ckd_add(&total, dir_len, sizeof(k_tmpl))) {
+        return nullptr;
+    }
     char *out = (char *)malloc(total);
     if (out == nullptr) {
         return nullptr;
@@ -79,7 +82,11 @@ static char *make_temp_template(const char *path) {
 static char *make_backup_path(const char *path, const char *suffix) {
     size_t plen = strlen(path);
     size_t slen = strlen(suffix);
-    char *out = (char *)malloc(plen + slen + 1);
+    size_t total = 0;
+    if (ckd_add(&total, plen, slen) || ckd_add(&total, total, 1u)) {
+        return nullptr;
+    }
+    char *out = (char *)malloc(total);
     if (out == nullptr) {
         return nullptr;
     }
@@ -104,6 +111,10 @@ static bool exec_in_place_file(csed_prog_t *prog, const csed_run_opts_t *opts, c
         fprintf(stderr, "csed: %s: is a directory\n", path);
         return false;
     }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "csed: %s: not a regular file\n", path);
+        return false;
+    }
 
     char *tmp_path = make_temp_template(path);
     if (tmp_path == nullptr) {
@@ -117,12 +128,15 @@ static bool exec_in_place_file(csed_prog_t *prog, const csed_run_opts_t *opts, c
         free(tmp_path);
         return false;
     }
-    (void)fchmod(tmp_fd, st.st_mode & 07777u);
+    (void)fcntl(tmp_fd, F_SETFD, FD_CLOEXEC);
 
     char err_buf[256] = {};
     const char *single[1] = {path};
     int code = 0;
     bool ok = csed_exec_files(prog, opts, single, 1, tmp_fd, &code, err_buf, sizeof(err_buf));
+    if (ok) {
+        (void)fchmod(tmp_fd, st.st_mode & 0777u);
+    }
     int close_rc = close(tmp_fd);
     if (!ok || close_rc != 0) {
         (void)unlink(tmp_path);

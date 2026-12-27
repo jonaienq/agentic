@@ -858,6 +858,70 @@ static void test_inplace_partition_compound_and_slabs(void) {
         CHECK(uo1.len == uo4.len && memcmp(uo1.data, uo4.data, uo1.len) == 0);
     }
 
+    // 5. Compound 2-key LEX+LEX repack & 3-key cascade regression:
+    //    When key0 fits in 2 bytes and key1 shares a prefix longer than (8 - k0_bytes = 6) bytes,
+    //    repacking key1 must resume at byte 6 (NOT skip bytes 6..13!) and must not prematurely
+    //    cascade to key2 before all of key1 is proven equal.
+    {
+        ag_buf_t comp3;
+        ag_buf_init(&comp3);
+        const char *k0s[4] = {"AA", "AB", "BA", "BB"};
+        for (size_t i = 0; i < 4096u; ++i) {
+            char line[96];
+            unsigned v1 = (unsigned)((i * 9973u) % 512u);
+            int v2 = (int)((i * 313u) % 200u) - 100;
+            int n = snprintf(line, sizeof(line), "%s,commonpfx_%04u_tail,%d,r%zu\n", k0s[i & 3u],
+                             v1, v2, i);
+            CHECK(ag_buf_append(&comp3, line, (size_t)n));
+        }
+
+        const char *kdefs[3] = {"1,1", "2,2", "3,3n"};
+        for (size_t nkeys = 2u; nkeys <= 3u; ++nkeys) {
+            csort_cfg_t c1;
+            csort_cfg_init(&c1);
+            c1.has_sep = true;
+            c1.sep = ',';
+            c1.key_count = nkeys;
+            char kerr[128] = {};
+            for (size_t k = 0; k < nkeys; ++k) {
+                CHECK(csort_parse_keydef(kdefs[k], &c1.keys[k], kerr, sizeof(kerr)));
+            }
+            c1.threads = 1u;
+            csort_cfg_t c4 = c1;
+            c4.threads = 4u;
+
+            ag_buf_t o1, o4;
+            ag_buf_init(&o1);
+            ag_buf_init(&o4);
+            CHECK(run_mem_input(&c1, comp3.data, comp3.len, &o1) == 0);
+            CHECK(run_mem_input(&c4, comp3.data, comp3.len, &o4) == 0);
+            CHECK(o1.len == o4.len && memcmp(o1.data, o4.data, o1.len) == 0);
+
+            // Verify strict sortedness with csort_cmp_lines
+            csort_plan_t pl;
+            csort_plan_init(&pl, &c1);
+            const char *prev = nullptr;
+            size_t prev_len = 0;
+            size_t pos = 0;
+            size_t rows = 0;
+            while (pos < o4.len) {
+                const char *nl = (const char *)memchr(o4.data + pos, '\n', o4.len - pos);
+                size_t llen = (nl != nullptr) ? (size_t)(nl - (o4.data + pos)) : (o4.len - pos);
+                if (prev != nullptr) {
+                    CHECK(csort_cmp_lines(&pl, prev, prev_len, o4.data + pos, llen) <= 0);
+                }
+                prev = o4.data + pos;
+                prev_len = llen;
+                rows++;
+                pos = (nl != nullptr) ? ((size_t)(nl - o4.data) + 1u) : o4.len;
+            }
+            CHECK(rows == 4096u);
+            ag_buf_destroy(&o1);
+            ag_buf_destroy(&o4);
+        }
+        ag_buf_destroy(&comp3);
+    }
+
     ag_buf_destroy(&tsv);
     ag_buf_destroy(&slab_in);
     ag_buf_destroy(&uo1);

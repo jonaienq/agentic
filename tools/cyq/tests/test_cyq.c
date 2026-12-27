@@ -978,6 +978,186 @@ static void test_wave2_dom_regressions(void) {
     ag_arena_destroy(&a);
 }
 
+static void test_wave3_security_fuzz_regressions(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 65536);
+    cyq_err_t err = {};
+
+    // 1. YAML fast path duplicate parent key overwrite parity (a:\n  b: 42\na:\n  c: 99\n -> .a.b == null)
+    {
+        const char *yaml = "a:\n  b: 42\na:\n  c: 99\n";
+        cyq_expr_t *ex = cyq_query_compile(&a, ".a.b", 4, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_path_seg_t segs[4];
+        size_t nsegs = 0;
+        ASSERT_TRUE(cyq_query_extract_dotted_path(ex, segs, 4, &nsegs));
+        cyq_emit_opts_t eo = {.format = CYQ_FMT_YAML, .indent = 2};
+        ag_buf_t out;
+        ag_buf_init(&out);
+        bool any = false, truthy = false;
+        cyq_fp_status_t st =
+            cyq_fast_path_yaml(yaml, strlen(yaml), ex, segs, nsegs, -1, &eo, &out, &any, &truthy, &err);
+        ASSERT_TRUE(st == CYQ_FP_HANDLED);
+        ASSERT_STREQ(out.data, "null\n");
+        ASSERT_TRUE(any && !truthy);
+        ag_buf_destroy(&out);
+    }
+
+    // 2. YAML fast path multiline double-quoted value containing col-0 target key
+    {
+        const char *yaml = "other: \"line1\ntarget: 999\nend\"\n";
+        cyq_expr_t *ex = cyq_query_compile(&a, ".target", 7, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_path_seg_t segs[4];
+        size_t nsegs = 0;
+        ASSERT_TRUE(cyq_query_extract_dotted_path(ex, segs, 4, &nsegs));
+        cyq_emit_opts_t eo = {.format = CYQ_FMT_YAML, .indent = 2};
+        ag_buf_t out;
+        ag_buf_init(&out);
+        bool any = false, truthy = false;
+        cyq_fp_status_t st =
+            cyq_fast_path_yaml(yaml, strlen(yaml), ex, segs, nsegs, -1, &eo, &out, &any, &truthy, &err);
+        ASSERT_TRUE(st == CYQ_FP_HANDLED);
+        ASSERT_STREQ(out.data, "null\n");
+        ag_buf_destroy(&out);
+    }
+
+    // 3. YAML bare-CR line breaks, comments, and document markers parity (DOM vs fast path)
+    {
+        const char *yaml = "a: 1\r#comment\r---\ra: 2\r---\ra: 3\r";
+        cyq_expr_t *ex = cyq_query_compile(&a, ".a", 2, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_path_seg_t segs[4];
+        size_t nsegs = 0;
+        ASSERT_TRUE(cyq_query_extract_dotted_path(ex, segs, 4, &nsegs));
+        cyq_emit_opts_t eo = {.format = CYQ_FMT_YAML, .indent = 2};
+        ag_buf_t out;
+        ag_buf_init(&out);
+        bool any = false, truthy = false;
+        cyq_fp_status_t st =
+            cyq_fast_path_yaml(yaml, strlen(yaml), ex, segs, nsegs, -1, &eo, &out, &any, &truthy, &err);
+        ASSERT_TRUE(st == CYQ_FP_HANDLED);
+        ASSERT_STREQ(out.data, "1\n---\n2\n---\n3\n");
+        ag_buf_destroy(&out);
+
+        cyq_val_list_t docs;
+        cyq_list_init(&docs);
+        ASSERT_TRUE(cyq_parse_yaml(&a, yaml, strlen(yaml), &docs, &err));
+        ASSERT_EQ_I64((int64_t)docs.len, 3);
+        ASSERT_EQ_I64(cyq_map_get(docs.items[0], "a", 1)->u.i, 1);
+        ASSERT_EQ_I64(cyq_map_get(docs.items[1], "a", 1)->u.i, 2);
+        ASSERT_EQ_I64(cyq_map_get(docs.items[2], "a", 1)->u.i, 3);
+        cyq_list_destroy(&docs);
+
+        // Bare-CR after "..." doc-end marker with doc_idx=1 skip parity
+        const char *yaml_dots = "x: 1\r...\ra: 42\r";
+        ag_buf_init(&out);
+        any = false;
+        truthy = false;
+        st = cyq_fast_path_yaml(yaml_dots, strlen(yaml_dots), ex, segs, nsegs, 1, &eo, &out, &any,
+                                &truthy, &err);
+        ASSERT_TRUE(st == CYQ_FP_HANDLED);
+        ASSERT_STREQ(out.data, "42\n");
+        ag_buf_destroy(&out);
+
+        // Indented multiline double-quoted string wrapping to col 0 inside non-matching key
+        const char *yaml_wrap = "other:\n  nested: \"line1\na: 999\"\n";
+        ag_buf_init(&out);
+        any = false;
+        truthy = false;
+        st = cyq_fast_path_yaml(yaml_wrap, strlen(yaml_wrap), ex, segs, nsegs, -1, &eo, &out, &any,
+                                &truthy, &err);
+        ASSERT_TRUE(st == CYQ_FP_HANDLED);
+        ASSERT_STREQ(out.data, "null\n");
+        ag_buf_destroy(&out);
+    }
+
+    // 4. YAML unterminated verbatim tag, trailing content without ---, & c-forbidden markers in quotes
+    {
+        const char *bad_tag = "!<tag:example\n---\na: 1\n";
+        cyq_val_list_t docs;
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, bad_tag, strlen(bad_tag), &docs, &err));
+        cyq_list_destroy(&docs);
+
+        const char *trailing = "--\na: 1\n";
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, trailing, strlen(trailing), &docs, &err));
+        cyq_list_destroy(&docs);
+
+        const char *dq_marker = "\"hello\n---\nworld\"\n";
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, dq_marker, strlen(dq_marker), &docs, &err));
+        cyq_list_destroy(&docs);
+
+        const char *sq_marker = "'hello\n...\nworld'\n";
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, sq_marker, strlen(sq_marker), &docs, &err));
+        cyq_list_destroy(&docs);
+    }
+
+    // 5. Clinger float parser saturation guard (0.000...1e100010 must be +Inf, NOT 1.0!)
+    {
+        size_t nzeros = 10000;
+        size_t len = 2 + nzeros + 8;
+        char *num = (char *)malloc(len + 1);
+        ASSERT_TRUE(num != nullptr);
+        num[0] = '0';
+        num[1] = '.';
+        memset(num + 2, '0', nzeros);
+        memcpy(num + 2 + nzeros, "1e100010", 8);
+        num[len] = '\0';
+        cyq_val_t v = {};
+        cyq_yaml_resolve_plain_into(num, len, &v);
+        ASSERT_TRUE(v.type == CYQ_FLOAT && isinf(v.u.f) && v.u.f > 0);
+        free(num);
+    }
+
+    // 6. TOML fast path must reject invalid TOML (fallback to DOM error)
+    {
+        const char *bad_toml1 = "[a]\nb = \"ok\"\n[a]\nc = \"dup\"\n";
+        const char *bad_toml2 = "[a]\nb = \"ok\"\n[a.b.c]\nd = 1\n";
+        const char *bad_toml3 = "[other]\nbad = @@@\n[a]\nb = \"ok\"\n";
+        const char *bad_toml4 = "[a]\nb.= 1\n";
+        cyq_expr_t *ex = cyq_query_compile(&a, ".a.b", 4, &err);
+        cyq_path_seg_t segs[4];
+        size_t nsegs = 0;
+        ASSERT_TRUE(cyq_query_extract_dotted_path(ex, segs, 4, &nsegs));
+        cyq_emit_opts_t eo = {.format = CYQ_FMT_YAML, .indent = 2};
+        const char *bads[4] = {bad_toml1, bad_toml2, bad_toml3, bad_toml4};
+        for (size_t i = 0; i < 4; ++i) {
+            ag_buf_t out;
+            ag_buf_init(&out);
+            bool any = false, truthy = false;
+            cyq_fp_status_t st = cyq_fast_path_toml(bads[i], strlen(bads[i]), segs, nsegs, &eo,
+                                                    &out, &any, &truthy, &err);
+            ASSERT_TRUE(st == CYQ_FP_FALLBACK);
+            ASSERT_TRUE(cyq_parse_toml(&a, bads[i], strlen(bads[i]), &err) == nullptr);
+            ag_buf_destroy(&out);
+        }
+    }
+
+    // 7. cyq_val_map_cap rejects out-of-range initial_cap
+    ASSERT_TRUE(cyq_val_map_cap(&a, ((uint32_t)1u << 30) + 1u) == nullptr);
+
+    // 8. Deep nesting (12,000 levels) rejected cleanly without stack overflow
+    {
+        const size_t N = 12000;
+        char *deep = (char *)malloc(2 * N);
+        ASSERT_TRUE(deep != nullptr);
+        memset(deep, '[', N);
+        memset(deep + N, ']', N);
+        cyq_val_list_t docs;
+        cyq_list_init(&docs);
+        ASSERT_TRUE(!cyq_parse_yaml(&a, deep, 2 * N, &docs, &err));
+        cyq_list_destroy(&docs);
+        ASSERT_TRUE(cyq_parse_json(&a, deep, 2 * N, &err) == nullptr);
+        free(deep);
+    }
+
+    ag_arena_destroy(&a);
+}
+
 int main(void) {
     RUN_TEST(test_json_basic);
     RUN_TEST(test_json_multidoc);
@@ -993,6 +1173,7 @@ int main(void) {
     RUN_TEST(test_fuzz_regressions);
     RUN_TEST(test_yaml_parallel_fast_path);
     RUN_TEST(test_wave2_dom_regressions);
+    RUN_TEST(test_wave3_security_fuzz_regressions);
 
     printf("\nRan %d tests, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

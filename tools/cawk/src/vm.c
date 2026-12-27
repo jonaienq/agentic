@@ -1141,14 +1141,19 @@ static cawk_input_t *cawk_input_open_fd(int fd, bool close_fd) {
 
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-        in->is_reg = true;
-        in->file_size = (uint64_t)st.st_size;
-        if (st.st_size == 0) {
-            in->eof = true;
-        }
+        // Only treat a borrowed fd (e.g. redirected stdin) as parallel-pread/rewind-safe when
+        // its current file offset is 0; otherwise pread(0) or lseek(0) would re-read consumed bytes.
+        off_t cur_off = close_fd ? 0 : lseek(fd, 0, SEEK_CUR);
+        if (cur_off == 0) {
+            in->is_reg = true;
+            in->file_size = (uint64_t)st.st_size;
+            if (st.st_size == 0) {
+                in->eof = true;
+            }
 #ifdef F_RDAHEAD
-        (void)fcntl(fd, F_RDAHEAD, 1);
+            (void)fcntl(fd, F_RDAHEAD, 1);
 #endif
+        }
     }
     return in;
 }
@@ -7072,51 +7077,38 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
         }
     } else if (prog->fast_kind == CAWK_FAST_ARR_INC_FIELD ||
                prog->fast_kind == CAWK_FAST_ARR_ADD_FIELD) {
-        // Verify merged integer totals per key stay within exact IEEE-754 integer range (2^52)
-        if (prog->fast_kind == CAWK_FAST_ARR_ADD_FIELD) {
-            // Check no single worker map had a value beyond 2^51
-            for (uint32_t t = 0; t < nthreads; ++t) {
-                const fast_int_map_t *m = &workers[t].int_map;
-                for (uint32_t i = 0; i < m->cap; ++i) {
-                    if (m->slots[i].key != nullptr &&
-                        (m->slots[i].val > 2000000000000000LL ||
-                         m->slots[i].val < -2000000000000000LL)) {
-                        for (uint32_t u = 0; u < nthreads; ++u) {
-                            fast_int_map_destroy(&workers[u].int_map);
+        // Merge all worker maps into workers[0].int_map BEFORE mutating vm->global_arrays[slot].
+        // Checking fast_int_map_add() prevents silent data loss when per-worker totals (< 2e15)
+        // sum across workers to > 4.5e15 (or on OOM), cleanly falling back to exact ST double mode.
+        bool merge_ok = true;
+        total_recs = workers[0].recs;
+        for (uint32_t t = 1; t < nthreads; ++t) {
+            total_recs += workers[t].recs;
+            const fast_int_map_t *wm = &workers[t].int_map;
+            if (merge_ok) {
+                for (uint32_t i = 0; i < wm->cap; ++i) {
+                    if (wm->slots[i].key != nullptr) {
+                        if (CAWK_UNLIKELY(!fast_int_map_add(&workers[0].int_map, wm->slots[i].key,
+                                                            wm->slots[i].klen,
+                                                            wm->slots[i].val))) {
+                            merge_ok = false;
+                            break;
                         }
-                        free(workers);
-                        cawk_buf_destroy(&pred_cstr_buf);
-                        return false;
                     }
                 }
             }
+            fast_int_map_destroy(&workers[t].int_map);
+        }
+        if (!merge_ok) {
+            fast_int_map_destroy(&workers[0].int_map);
+            free(workers);
+            cawk_buf_destroy(&pred_cstr_buf);
+            return false;
         }
         vm->global_is_arr[prog->fast_slot] = 1;
         cawk_array_t *dst = &vm->global_arrays[prog->fast_slot];
-        if (scale == 100u) {
-            // Sum all worker scaled-by-100 maps into worker[0] BEFORE single division by 100.0
-            // so there is zero intermediate floating-point rounding drift!
-            for (uint32_t t = 1; t < nthreads; ++t) {
-                total_recs += workers[t].recs;
-                const fast_int_map_t *wm = &workers[t].int_map;
-                for (uint32_t i = 0; i < wm->cap; ++i) {
-                    if (wm->slots[i].key != nullptr) {
-                        (void)fast_int_map_add(&workers[0].int_map, wm->slots[i].key,
-                                               wm->slots[i].klen, wm->slots[i].val);
-                    }
-                }
-                fast_int_map_destroy(&workers[t].int_map);
-            }
-            total_recs += workers[0].recs;
-            fast_merge_int_map_into_awk(dst, &workers[0].int_map, 100u);
-            fast_int_map_destroy(&workers[0].int_map);
-        } else {
-            for (uint32_t t = 0; t < nthreads; ++t) {
-                total_recs += workers[t].recs;
-                fast_merge_int_map_into_awk(dst, &workers[t].int_map, 1u);
-                fast_int_map_destroy(&workers[t].int_map);
-            }
-        }
+        fast_merge_int_map_into_awk(dst, &workers[0].int_map, scale);
+        fast_int_map_destroy(&workers[0].int_map);
     } else if (prog->fast_kind == CAWK_FAST_LIT_COUNT) {
         int64_t total_hits = 0;
         for (uint32_t t = 0; t < nthreads; ++t) {
@@ -7143,6 +7135,9 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
 
     free(workers);
     cawk_buf_destroy(&pred_cstr_buf);
+    if (!in->close_fd) {
+        (void)lseek(in->fd, (off_t)in->file_size, SEEK_SET);
+    }
     *out_recs = total_recs;
     return true;
 }
@@ -7710,6 +7705,9 @@ static bool fast_try_lit_filter_parallel(cawk_vm_t *vm, cawk_input_t *in,
     if (ring_failed) {
         vm_error(vm, "read error during parallel filter");
         return true;
+    }
+    if (!in->close_fd) {
+        (void)lseek(in->fd, (off_t)in->file_size, SEEK_SET);
     }
     *out_recs = total_recs;
     return true;

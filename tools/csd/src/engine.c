@@ -622,7 +622,11 @@ static size_t skip_bracket_expr(const char *pat, size_t len, size_t start, regex
         a->ascii_only = false;
         i++;
     }
+    bool have_prev = false;
+    unsigned char prev_ch = 0xffu;
     if (i < len && pat[i] == ']') {
+        have_prev = true;
+        prev_ch = (unsigned char)']';
         i++;
     }
     while (i < len) {
@@ -636,6 +640,16 @@ static size_t skip_bracket_expr(const char *pat, size_t len, size_t start, regex
         if (c == '\n') {
             a->can_match_newline = true;
         }
+        if (c == '-' && have_prev && i + 1 < len && pat[i + 1] != ']') {
+            // Character range lo-hi: if lo <= '\n' (e.g. [\x00-z], [\t-\r]), may include '\n'
+            if (prev_ch <= (unsigned char)'\n') {
+                a->can_match_newline = true;
+            }
+            have_prev = false;
+            prev_ch = 0xffu;
+            i++;
+            continue;
+        }
         if (c == '[' && i + 1 < len &&
             (pat[i + 1] == ':' || pat[i + 1] == '.' || pat[i + 1] == '=')) {
             char kind = pat[i + 1];
@@ -644,12 +658,16 @@ static size_t skip_bracket_expr(const char *pat, size_t len, size_t start, regex
                 j++;
             }
             if (j + 1 < len) {
-                if (kind == ':' && j - (i + 2) == 5 &&
-                    (memcmp(pat + i + 2, "space", 5) == 0 ||
-                     memcmp(pat + i + 2, "cntrl", 5) == 0)) {
+                if (kind == ':' &&
+                    ((j > i + 2 && pat[i + 2] == '^') ||
+                     (j - (i + 2) == 5 &&
+                      (memcmp(pat + i + 2, "space", 5) == 0 ||
+                       memcmp(pat + i + 2, "cntrl", 5) == 0)))) {
                     a->can_match_newline = true;
                 }
                 a->ascii_only = false;
+                have_prev = false;
+                prev_ch = 0xffu;
                 i = j + 2;
                 continue;
             }
@@ -657,16 +675,26 @@ static size_t skip_bracket_expr(const char *pat, size_t len, size_t start, regex
         if (c == '\\' && i + 1 < len) {
             char nx = pat[i + 1];
             if (nx == 'n' || nx == 'r' || nx == 's' || nx == 'v' || nx == 'D' || nx == 'W' ||
-                nx == 'x' || nx == 'u' || nx == 'p' || nx == 'P' || (nx >= '0' && nx <= '7')) {
+                nx == 'x' || nx == 'u' || nx == 'o' || nx == 'c' || nx == 'N' || nx == 'R' ||
+                nx == 'p' || nx == 'P' || nx == 'Q' || (nx >= '0' && nx <= '7')) {
                 a->can_match_newline = true;
             }
             if (nx == 'D' || nx == 'W' || nx == 'S' || nx == 'p' || nx == 'P' || nx == 'x' ||
-                nx == 'u' || (unsigned char)nx >= 0x80u) {
+                nx == 'u' || nx == 'o' || nx == 'c' || nx == 'N' || (unsigned char)nx >= 0x80u) {
                 a->ascii_only = false;
             }
+            have_prev = true;
+            if (nx == 't') prev_ch = (unsigned char)'\t';
+            else if (nx == 'a') prev_ch = (unsigned char)'\a';
+            else if (nx == 'b') prev_ch = (unsigned char)'\b';
+            else if (nx == 'f') prev_ch = (unsigned char)'\f';
+            else if (nx == 'e') prev_ch = 0x1bu;
+            else prev_ch = (unsigned char)nx;
             i += 2;
             continue;
         }
+        have_prev = true;
+        prev_ch = (unsigned char)c;
         i++;
     }
     (void)negated;
@@ -821,6 +849,7 @@ static void scan_regex_properties(const char *pat, size_t len, uint32_t flags,
             case 'P':
             case 'x':
             case 'u':
+            case 'o':
             case 'c':
             case 'C':
             case 'K':
@@ -859,7 +888,8 @@ static void scan_regex_properties(const char *pat, size_t len, uint32_t flags,
             case '7':
             case '8':
             case '9':
-                if (nx == '0') {
+                if (nx == '0' ||
+                    (nx <= '7' && i + 2 < len && pat[i + 2] >= '0' && pat[i + 2] <= '7')) {
                     a->can_match_newline = true;
                 }
                 break;
@@ -886,6 +916,16 @@ static void scan_regex_properties(const char *pat, size_t len, uint32_t flags,
             a->has_eol_anchor = true;
             i++;
             continue;
+        }
+        if (c == '(' && i + 1 < len && pat[i + 1] == '*') {
+            // PCRE2 control / newline / backtrack verbs (*ANYCRLF), (*UTF), (*ACCEPT), etc.
+            a->can_match_newline = true;
+            a->has_bol_anchor = true;
+            a->has_eol_anchor = true;
+            a->has_subject_anchor = true;
+            a->ascii_only = false;
+            a->bail_prefilter = true;
+            return;
         }
         if (c == '(' && i + 1 < len && pat[i + 1] == '?') {
             if (i + 2 < len) {
@@ -3102,12 +3142,15 @@ bool csd_engine_replace(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const c
 
 constexpr size_t CSD_STREAM_CHUNK = 256u * 1024u;
 
-static int open_atomic_tmp(const char *path, mode_t mode, char **tmpl_out, char *err_buf,
-                           size_t err_cap) {
+static int open_atomic_tmp(const char *path, char **tmpl_out, char *err_buf, size_t err_cap) {
     const char *slash = strrchr(path, '/');
     size_t dir_len = slash != nullptr ? (size_t)(slash - path + 1) : 0;
     static const char suffix[] = ".csd.XXXXXX";
-    size_t tmpl_len = dir_len + sizeof(suffix);
+    size_t tmpl_len = 0;
+    if (ckd_add(&tmpl_len, dir_len, sizeof(suffix))) {
+        set_err(err_buf, err_cap, "path too long");
+        return -1;
+    }
 
     char *tmpl = (char *)malloc(tmpl_len);
     if (tmpl == nullptr) {
@@ -3127,16 +3170,7 @@ static int open_atomic_tmp(const char *path, mode_t mode, char **tmpl_out, char 
         free(tmpl);
         return -1;
     }
-    if (fchmod(fd, mode & (mode_t)07777) != 0) {
-        int saved = errno;
-        close(fd);
-        unlink(tmpl);
-        free(tmpl);
-        if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "fchmod failed for %s: %s", path, strerror(saved));
-        }
-        return -1;
-    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     *tmpl_out = tmpl;
     return fd;
 }
@@ -3217,7 +3251,7 @@ static bool sw_activate_lazy_tmp(stream_writer_t *sw, size_t prefix_len, bool al
     if (sw->activated) {
         return true;
     }
-    int tfd = open_atomic_tmp(sw->target_path, sw->target_mode, &sw->tmp_path, err_buf, err_cap);
+    int tfd = open_atomic_tmp(sw->target_path, &sw->tmp_path, err_buf, err_cap);
     if (tfd < 0) {
         sw->err = true;
         return false;
@@ -3303,7 +3337,7 @@ static bool sw_write(stream_writer_t *sw, const char *data, size_t len) {
         }
         return true;
     }
-    if (sw->len + len > sw->cap) {
+    if (len > sw->cap - sw->len) {
         if (!sw_flush(sw)) {
             return false;
         }
@@ -3386,7 +3420,16 @@ static bool sw_finish(stream_writer_t *sw, bool ok, char *err_buf, size_t err_ca
     }
     if (sw->kind == SW_LAZY_TMP && sw->fd >= 0) {
         if (ok) {
-            if (close(sw->fd) != 0) {
+            if (fchmod(sw->fd, sw->target_mode & (mode_t)0777) != 0) {
+                int saved = errno;
+                close(sw->fd);
+                unlink(sw->tmp_path);
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "fchmod failed for %s: %s", sw->target_path,
+                                   strerror(saved));
+                }
+                ok = false;
+            } else if (close(sw->fd) != 0) {
                 int saved = errno;
                 unlink(sw->tmp_path);
                 if (err_buf != nullptr && err_cap > 0) {
@@ -3927,7 +3970,7 @@ bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
 bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_t mode,
                            char *err_buf, size_t err_cap) {
     char *tmpl = nullptr;
-    int fd = open_atomic_tmp(path, mode, &tmpl, err_buf, err_cap);
+    int fd = open_atomic_tmp(path, &tmpl, err_buf, err_cap);
     if (fd < 0) {
         return false;
     }
@@ -3939,6 +3982,17 @@ bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_
         free(tmpl);
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path, strerror(saved));
+        }
+        return false;
+    }
+
+    if (fchmod(fd, mode & (mode_t)0777) != 0) {
+        int saved = errno;
+        close(fd);
+        unlink(tmpl);
+        free(tmpl);
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "fchmod failed for %s: %s", path, strerror(saved));
         }
         return false;
     }
@@ -4508,7 +4562,7 @@ static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t f
                                     int out_fd, size_t threads, size_t *out_replacements,
                                     char *err_buf, size_t err_cap) {
     uint32_t want_workers = csd_detect_ring_workers(threads);
-    size_t total_slices = (fsize + CSD_RING_SLICE_SIZE - 1u) / CSD_RING_SLICE_SIZE;
+    size_t total_slices = (fsize > 0u) ? ((fsize - 1u) / CSD_RING_SLICE_SIZE + 1u) : 0u;
     if (want_workers < 2u || total_slices < 2u) {
         return stream_file_fd(eng, in_fd, mode, path, file_mode, out_fd, out_replacements, err_buf,
                               err_cap);
@@ -4593,7 +4647,7 @@ static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t f
             atomic_store_explicit(&ctx->abort_flag, true, memory_order_seq_cst);
             (void)pthread_mutex_lock(&ctx->wait_mu);
             for (size_t s = 0; s < CSD_RING_SLOTS; ++s) {
-                (void)pthread_cond_signal(&ctx->slots[s].cv_space);
+                (void)pthread_cond_broadcast(&ctx->slots[s].cv_space);
             }
             (void)pthread_mutex_unlock(&ctx->wait_mu);
             for (uint32_t k = 0; k < n_workers; ++k) {

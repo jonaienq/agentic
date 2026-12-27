@@ -637,8 +637,13 @@ static bool ht_grow(cjsonl_ht_t *ht, size_t new_cap) {
 
 bool cjsonl_ht_reserve(cjsonl_ht_t *ht, size_t expected_items) {
     if (expected_items == 0) return true;
+    size_t target = 0;
+    if (ckd_mul(&target, expected_items, 8u)) return false;
     size_t need = 32u;
-    while (need * 7u < expected_items * 8u) {
+    for (;;) {
+        size_t scaled = 0;
+        if (ckd_mul(&scaled, need, 7u)) return false;
+        if (scaled >= target) break;
         size_t doubled = 0;
         if (ckd_mul(&doubled, need, 2u)) return false;
         need = doubled;
@@ -857,6 +862,7 @@ static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, siz
     }
 #endif
 
+    if (AG_UNLIKELY(key_len > UINT32_MAX)) return nullptr;
     char *kcopy = ag_arena_strndup(&ht->arena, key, key_len);
     if (AG_UNLIKELY(kcopy == nullptr)) return nullptr;
     swisstable_set_ctrl(ctrl, cap, ins_idx, h2);
@@ -998,14 +1004,17 @@ cjsonl_group_result_t *cjsonl_ht_finalize(cjsonl_ht_t *ht, bool sort_by_p99, siz
 // ---------------------------------------------------------------------------
 
 size_t cjsonl_fmt_double(char *buf, size_t cap, double v) {
+    if (cap == 0u) return 0u;
     if (!isfinite(v) || v == 0.0) {
         int n = snprintf(buf, cap, "0");
-        return (n > 0) ? (size_t)n : 0;
+        if (n <= 0) return 0u;
+        return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
     }
     double av = fabs(v);
     if (av >= 1e12 || av < 1e-4) {
         int n = snprintf(buf, cap, "%.6g", v);
-        return (n > 0) ? (size_t)n : 0;
+        if (n <= 0) return 0u;
+        return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
     }
     int n = snprintf(buf, cap, "%.6f", v);
     if (n <= 0) return 0;

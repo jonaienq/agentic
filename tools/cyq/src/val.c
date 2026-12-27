@@ -147,6 +147,9 @@ cyq_val_t *cyq_val_map(ag_arena_t *a) {
 }
 
 cyq_val_t *cyq_val_map_cap(ag_arena_t *a, uint32_t initial_cap) {
+    if (AG_UNLIKELY(initial_cap > ((uint32_t)1u << 30))) {
+        return nullptr;
+    }
     cyq_val_t *v = val_alloc_raw(a, CYQ_MAP);
     if (AG_UNLIKELY(v == nullptr)) {
         return nullptr;
@@ -158,7 +161,11 @@ cyq_val_t *cyq_val_map_cap(ag_arena_t *a, uint32_t initial_cap) {
             log2++;
         }
         size_t cap = (size_t)1u << log2;
-        cyq_kv_t *entries = (cyq_kv_t *)cyq_arena_alloc8(a, cap * sizeof(cyq_kv_t));
+        size_t bytes = 0;
+        if (ckd_mul(&bytes, cap, sizeof(cyq_kv_t))) {
+            return nullptr;
+        }
+        cyq_kv_t *entries = (cyq_kv_t *)cyq_arena_alloc8(a, bytes);
         if (AG_UNLIKELY(entries == nullptr)) {
             return nullptr;
         }
@@ -174,7 +181,12 @@ cyq_val_t *cyq_val_map_from_kvs(ag_arena_t *a, const cyq_kv_t *kvs, uint32_t n) 
     if (n == 0) {
         return cyq_val_map(a);
     }
-    size_t total = sizeof(cyq_val_t) + (size_t)n * sizeof(cyq_kv_t);
+    size_t kv_bytes = 0;
+    size_t total = 0;
+    if (ckd_mul(&kv_bytes, (size_t)n, sizeof(cyq_kv_t)) ||
+        ckd_add(&total, sizeof(cyq_val_t), kv_bytes)) {
+        return nullptr;
+    }
     unsigned char *mem = (unsigned char *)cyq_arena_alloc8(a, total);
     if (AG_UNLIKELY(mem == nullptr)) {
         return nullptr;

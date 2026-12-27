@@ -854,6 +854,65 @@ static void test_fuzz_regressions(void) {
             free(exact);
         }
     }
+
+    // 4. Security regression (CWE-59): symlink lockfile must NOT overwrite/truncate target file,
+    //    and dangling symlink must NOT create arbitrary file at target.
+    {
+        char victim[512];
+        char sym[512];
+        char dangling_target[512];
+        char dangling_sym[512];
+        path_in_tmp(victim, sizeof(victim), "symlink_victim.txt");
+        path_in_tmp(sym, sizeof(sym), "evil.lock");
+        path_in_tmp(dangling_target, sizeof(dangling_target), "should_not_exist.txt");
+        path_in_tmp(dangling_sym, sizeof(dangling_sym), "dangling.lock");
+
+        const char *payload = "SECRET_UNTOUCHED_DATA\n";
+        int vfd = open(victim, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(vfd >= 0);
+        CHECK(ag_write_all_fd(vfd, payload, strlen(payload)));
+        close(vfd);
+
+        CHECK(symlink(victim, sym) == 0);
+        char *argv1[] = {(char *)CFLOCK_BIN_PATH, sym, (char *)"true", nullptr};
+        int rc1 = run_cmd_capture(argv1, nullptr, nullptr);
+        CHECK_EQ_I64(rc1, CFLOCK_EX_OSERR);
+
+        ag_buf_t readback;
+        ag_buf_init(&readback);
+        CHECK(ag_read_file(victim, &readback));
+        CHECK_STREQ(readback.data, payload);
+        ag_buf_destroy(&readback);
+
+        CHECK(symlink(dangling_target, dangling_sym) == 0);
+        char *argv2[] = {(char *)CFLOCK_BIN_PATH, (char *)"--no-meta", dangling_sym, (char *)"true",
+                         nullptr};
+        int rc2 = run_cmd_capture(argv2, nullptr, nullptr);
+        CHECK_EQ_I64(rc2, CFLOCK_EX_OSERR);
+        struct stat dst;
+        CHECK(lstat(dangling_target, &dst) != 0 && errno == ENOENT);
+    }
+
+    // 5. Security regression: control chars / newlines / ANSI escapes in label or since
+    //    must be JSON-escaped in human-readable --status output (no line/terminal injection).
+    {
+        cflock_meta_t evil = {
+            .valid = true,
+            .pid = 777,
+            .since_epoch = 1798135200LL,
+        };
+        snprintf(evil.since, sizeof(evil.since), "2026\nFAKE");
+        snprintf(evil.label, sizeof(evil.label), "ok\nunlocked\x1b[31m");
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(cflock_format_status(true, &evil, false, 1798135205LL, &out));
+        // Must be a single line (only one '\n' at the very end) and contain no raw ESC (0x1b)
+        const char *first_nl = (const char *)memchr(out.data, '\n', out.len);
+        CHECK(first_nl == out.data + out.len - 1);
+        CHECK(memchr(out.data, '\x1b', out.len) == nullptr);
+        CHECK(strstr(out.data, "label=\"ok\\nunlocked\\u001b[31m\"") != nullptr);
+        ag_buf_destroy(&out);
+    }
 }
 
 static void cleanup_temp_dir(void) {

@@ -667,19 +667,211 @@ static void test_trigram_cache_primitives(void) {
         uint8_t dup_fid[2] = {5, 0};
         CHECK(!crg_cache_decode_postings(dup_fid, sizeof(dup_fid), 100u, &dec, &dec_cnt, &dec_cap));
 
+        // Reject non-canonical 5-byte varint with bits above 32-bit range (shift == 28, upper bits set)
+        uint8_t over32[5] = {0x80, 0x80, 0x80, 0x80, 0x10};
+        CHECK(!crg_cache_decode_postings(over32, sizeof(over32), UINT32_MAX, &dec, &dec_cnt, &dec_cap));
+
         // Empty posting list decodes to 0 items
         CHECK(crg_cache_decode_postings(enc, 0, 100u, &dec, &dec_cnt, &dec_cap));
         CHECK(dec_cnt == 0);
         free(dec);
     }
 
-    // 2. Corrupt / truncated cache blob rejection
+    // 2. Corrupt / truncated / adversarial CRGIDX01 cache blob rejection
     {
         uint8_t garbage[64];
         memset(garbage, 0xAB, sizeof(garbage));
         CHECK(!crg_cache_validate_blob(nullptr, 0, 12345ULL, 0));
         CHECK(!crg_cache_validate_blob(garbage, 12, 12345ULL, 0));
         CHECK(!crg_cache_validate_blob(garbage, sizeof(garbage), 12345ULL, 0));
+
+        // Build a valid minimal CRGIDX01 blob and verify security invariants against crafted mutations
+        typedef struct {
+            uint64_t magic;
+            uint32_t version;
+            uint32_t scope_flags;
+            uint64_t header_checksum;
+            uint64_t file_size;
+            uint64_t root_hash;
+            uint32_t num_files;
+            uint32_t num_dirs;
+            uint32_t num_ignore_files;
+            uint32_t num_trigrams;
+            uint32_t hash_cap;
+            uint32_t special_flags_mask;
+            uint64_t files_off;
+            uint64_t dirs_off;
+            uint64_t ignore_files_off;
+            uint64_t paths_off;
+            uint64_t paths_len;
+            uint64_t hash_tab_off;
+            uint64_t prefix_off;
+            uint64_t trigrams_off;
+            uint64_t post_offs_off;
+            uint64_t postings_off;
+            uint64_t postings_len;
+        } test_hdr_t;
+        typedef struct {
+            uint64_t size;
+            int64_t mtime_sec;
+            int64_t mtime_nsec;
+            uint64_t ino;
+            uint64_t path_hash;
+            uint32_t path_off;
+            uint32_t path_len;
+            uint32_t name_off;
+            uint32_t flags;
+        } test_file_t;
+        typedef struct {
+            int64_t mtime_sec;
+            int64_t mtime_nsec;
+            uint64_t ino;
+            uint32_t path_off;
+            uint32_t path_len;
+            uint32_t first_file;
+            uint32_t file_count;
+        } test_dir_t;
+        typedef struct {
+            uint64_t magic;
+            uint64_t check;
+        } test_tr_t;
+
+        const uint64_t k_root = 0x1122334455667788ULL;
+        const uint64_t files_off = (sizeof(test_hdr_t) + 7u) & ~7ULL;
+        const uint64_t dirs_off = (files_off + sizeof(test_file_t) + 7u) & ~7ULL;
+        const uint64_t ign_off = (dirs_off + sizeof(test_dir_t) + 7u) & ~7ULL;
+        const uint64_t paths_off = ign_off;
+        const uint64_t paths_len = 16ULL; // "\0a.txt\0..."
+        const uint64_t hash_off = (paths_off + paths_len + 7u) & ~7ULL;
+        const uint64_t prefix_off = (hash_off + 8ULL * sizeof(uint32_t) + 7u) & ~7ULL;
+        const uint64_t tris_off = (prefix_off + 65537ULL * sizeof(uint32_t) + 7u) & ~7ULL;
+        const uint64_t poffs_off = (tris_off + 1ULL * sizeof(uint32_t) + 7u) & ~7ULL;
+        const uint64_t posts_off = (poffs_off + 2ULL * sizeof(uint64_t) + 7u) & ~7ULL;
+        const uint64_t posts_len = 1ULL;
+        const uint64_t total_sz = ((posts_off + posts_len + 7u) & ~7ULL) + sizeof(test_tr_t);
+
+        uint8_t *blob = (uint8_t *)calloc(1, (size_t)total_sz);
+        CHECK(blob != nullptr);
+        if (blob != nullptr) {
+            test_hdr_t h = {
+                .magic = 0x3130584449475243ULL,
+                .version = 1u,
+                .scope_flags = 0u,
+                .header_checksum = 0ULL,
+                .file_size = total_sz,
+                .root_hash = k_root,
+                .num_files = 1u,
+                .num_dirs = 1u,
+                .num_ignore_files = 0u,
+                .num_trigrams = 1u,
+                .hash_cap = 8u,
+                .special_flags_mask = 0u,
+                .files_off = files_off,
+                .dirs_off = dirs_off,
+                .ignore_files_off = ign_off,
+                .paths_off = paths_off,
+                .paths_len = paths_len,
+                .hash_tab_off = hash_off,
+                .prefix_off = prefix_off,
+                .trigrams_off = tris_off,
+                .post_offs_off = poffs_off,
+                .postings_off = posts_off,
+                .postings_len = posts_len,
+            };
+            test_file_t f = {
+                .size = 10,
+                .path_hash = crg_hash_bytes("a.txt", 5),
+                .path_off = 1u,
+                .path_len = 5u,
+                .name_off = 0u,
+                .flags = 0u,
+            };
+            test_dir_t d = {
+                .path_off = 0u,
+                .path_len = 0u,
+                .first_file = 0u,
+                .file_count = 1u,
+            };
+            memcpy(blob + files_off, &f, sizeof(f));
+            memcpy(blob + dirs_off, &d, sizeof(d));
+            memcpy(blob + paths_off + 1u, "a.txt", 6u);
+            memset(blob + hash_off, 0xFF, 8u * sizeof(uint32_t));
+            uint32_t *pfx = (uint32_t *)(blob + prefix_off);
+            for (uint32_t p = 0x6163u; p <= 65536u; ++p) pfx[p] = 1u;
+            uint32_t tri = 0x616263u;
+            memcpy(blob + tris_off, &tri, sizeof(tri));
+            uint64_t po[2] = {0ULL, 1ULL};
+            memcpy(blob + poffs_off, po, sizeof(po));
+            blob[posts_off] = 0u; // fid 0
+
+            // Sign header + trailer helper macro
+#define RESIGN_TEST_BLOB()                                                                        \
+    do {                                                                                          \
+        h.header_checksum = 0ULL;                                                                 \
+        h.header_checksum = crg_hash_bytes((const char *)&h, sizeof(h));                          \
+        memcpy(blob, &h, sizeof(h));                                                              \
+        test_tr_t tr_ = {.magic = 0x3130444E45475243ULL, .check = h.header_checksum ^ total_sz};  \
+        memcpy(blob + total_sz - sizeof(tr_), &tr_, sizeof(tr_));                                 \
+    } while (0)
+
+            RESIGN_TEST_BLOB();
+            CHECK(crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+
+            // Mut 1: Path traversal "../x" must be rejected
+            memcpy(blob + paths_off + 1u, "../x", 5u);
+            f.path_len = 4u;
+            f.name_off = 3u;
+            memcpy(blob + files_off, &f, sizeof(f));
+            CHECK(!crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+
+            // Mut 2: Absolute path "/etc" must be rejected
+            memcpy(blob + paths_off + 1u, "/etc", 5u);
+            f.path_len = 4u;
+            f.name_off = 1u;
+            memcpy(blob + files_off, &f, sizeof(f));
+            CHECK(!crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+
+            // Mut 3: Non-NUL-terminated path at path_off + path_len must be rejected
+            memcpy(blob + paths_off + 1u, "a.txtZ", 7u);
+            f.path_len = 5u;
+            f.name_off = 0u;
+            memcpy(blob + files_off, &f, sizeof(f));
+            CHECK(!crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+
+            // Restore valid file path
+            memcpy(blob + paths_off + 1u, "a.txt", 6u);
+            f.path_len = 5u;
+            f.name_off = 0u;
+            memcpy(blob + files_off, &f, sizeof(f));
+            CHECK(crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+
+            // Mut 4: name_off >= path_len (underflow in find_file_in_dir_slice) must be rejected
+            f.name_off = 5u;
+            memcpy(blob + files_off, &f, sizeof(f));
+            CHECK(!crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+            f.name_off = 0u;
+            memcpy(blob + files_off, &f, sizeof(f));
+
+            // Mut 5: dir.first_file + dir.file_count > num_files must be rejected
+            d.file_count = 2u;
+            memcpy(blob + dirs_off, &d, sizeof(d));
+            CHECK(!crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+            d.file_count = 1u;
+            memcpy(blob + dirs_off, &d, sizeof(d));
+
+            // Mut 6: Non-monotonic prefix[] must be rejected
+            pfx[10] = 1u;
+            pfx[11] = 0u;
+            CHECK(!crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+            pfx[10] = 0u;
+
+            // Mut 7: Section overlapping header (files_off = 0) must be rejected
+            h.files_off = 0ULL;
+            RESIGN_TEST_BLOB();
+            CHECK(!crg_cache_validate_blob(blob, (size_t)total_sz, k_root, 0u));
+#undef RESIGN_TEST_BLOB
+            free(blob);
+        }
     }
 
     // 3. Query literal extraction for trigram index pruning
