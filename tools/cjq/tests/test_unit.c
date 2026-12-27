@@ -839,16 +839,799 @@ static void test_fuzz_regressions(void) {
     cjq_arena_destroy(&ast_a);
 }
 
+static void test_simd_stage1_parser(void) {
+    cjq_arena_t a;
+    cjq_arena_init(&a, 65536);
+    char err[256];
+
+    // 1. Direct cjq_simd_index_chunk consistency across arbitrary chunk sizes (1, 7, 13, 63, 64, 65, 128, 8192)
+    {
+        const char *sample =
+            "{\"k1\":\"plain\",\"k2\":\"a\\\"b\\\\c\\\\\\\"d\","
+            "\"k3\":\"\\uD83D\\uDE00\",\"arr\":[1,2.5,-0,true,false,null,{}],"
+            "\"pad\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}";
+        size_t slen = strlen(sample);
+
+        uint16_t ref_toks[512];
+        cjq_s1_state_t ref_st = {.prev_delim = 1};
+        uint32_t ref_n = cjq_simd_index_chunk(sample, slen, ref_toks, &ref_st);
+        CHECK(ref_n > 20);
+
+        static const size_t k_splits[] = {1, 7, 13, 63, 64, 65, 128, 8192};
+        for (size_t si = 0; si < sizeof(k_splits) / sizeof(k_splits[0]); ++si) {
+            size_t step = k_splits[si];
+            cjq_s1_state_t st = {.prev_delim = 1};
+            uint16_t got_toks[512];
+            uint32_t got_n = 0;
+            size_t off = 0;
+            while (off < slen) {
+                size_t take = slen - off;
+                if (take > step) {
+                    take = step;
+                }
+                uint16_t chunk_toks[512];
+                uint32_t cn = cjq_simd_index_chunk(sample + off, take, chunk_toks, &st);
+                for (uint32_t j = 0; j < cn; ++j) {
+                    uint16_t raw = chunk_toks[j];
+                    got_toks[got_n++] = (uint16_t)(((raw & CJQ_S1_TOK_OFF_MASK) + off) |
+                                                   (raw & CJQ_S1_TOK_STR_SPECIAL));
+                }
+                off += take;
+            }
+            CHECK(got_n == ref_n);
+            for (uint32_t j = 0; j < ref_n && j < got_n; ++j) {
+                CHECK(got_toks[j] == ref_toks[j]);
+            }
+        }
+    }
+
+    // 2. Backslash & quote runs straddling exact 64-byte boundaries (63/64, 127/128, 255/256, 8191/8192)
+    //    Tests \", \\", \\\", \\\\", \\\\\" across boundaries in >= 4096-byte docs!
+    {
+        static const struct {
+            const char *esc_seq; // raw JSON escape sequence inside string
+            const char *want;    // expected unescaped suffix
+            bool closes_quote;   // true if sequence itself ends the string (even backslash + quote)
+        } bcases[] = {
+            {"\\\"", "\"", false},
+            {"\\\\", "\\", false},
+            {"\\\\\\\"", "\\\"", false},
+            {"\\\\\\\\", "\\\\", false},
+            {"\\\\\\\\\\\"", "\\\\\"", false},
+        };
+        static const size_t k_bounds[] = {64, 128, 256, 4096, 8192};
+
+        for (size_t bi = 0; bi < sizeof(k_bounds) / sizeof(k_bounds[0]); ++bi) {
+            size_t boundary = k_bounds[bi];
+            for (size_t ci = 0; ci < sizeof(bcases) / sizeof(bcases[0]); ++ci) {
+                size_t elen = strlen(bcases[ci].esc_seq);
+                // Place every split position of esc_seq across `boundary`
+                for (size_t split = 1; split < elen; ++split) {
+                    cjq_buf_t doc;
+                    cjq_buf_init(&doc);
+                    // Prefix: {"v":" + padding so esc_seq starts at (boundary - split)
+                    const char *pfx = "{\"v\":\"";
+                    size_t pfx_len = strlen(pfx);
+                    CHECK(boundary > pfx_len + split);
+                    size_t pad_len = boundary - pfx_len - split;
+                    (void)cjq_buf_append(&doc, pfx, pfx_len);
+                    for (size_t k = 0; k < pad_len; ++k) {
+                        (void)cjq_buf_append_ch(&doc, 'x');
+                    }
+                    (void)cjq_buf_append(&doc, bcases[ci].esc_seq, elen);
+                    (void)cjq_buf_append(&doc, "tail\",\"pad\":\"", 13);
+                    // Ensure total doc size >= 4096 so Stage-1 SIMD path is guaranteed active
+                    for (size_t k = 0; k < 4200; ++k) {
+                        (void)cjq_buf_append_ch(&doc, 'p');
+                    }
+                    (void)cjq_buf_append(&doc, "\"}", 2);
+
+                    cjq_arena_reset(&a);
+                    const char *p = doc.data;
+                    cjq_val_t v;
+                    CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+                          CJQ_PARSE_OK);
+                    CHECK(p == doc.data + doc.len && v.kind == CJQ_OBJ);
+                    cjq_val_t fv;
+                    CHECK(cjq_obj_get(v, "v", 1, &fv) && fv.kind == CJQ_STR);
+                    size_t wlen = strlen(bcases[ci].want);
+                    CHECK(fv.u.str->len == pad_len + wlen + 4);
+                    CHECK(memcmp(fv.u.str->ptr + pad_len, bcases[ci].want, wlen) == 0);
+                    CHECK(memcmp(fv.u.str->ptr + pad_len + wlen, "tail", 4) == 0);
+                    cjq_buf_destroy(&doc);
+                }
+            }
+        }
+
+        // Also test closing quote right at byte 64 after \\ at 62..63 (even backslash run!)
+        for (size_t bs_cnt = 1; bs_cnt <= 5; ++bs_cnt) {
+            cjq_buf_t doc;
+            cjq_buf_init(&doc);
+            const char *pfx = "{\"v\":\"";
+            size_t pad_len = 64 - strlen(pfx) - bs_cnt;
+            (void)cjq_buf_append(&doc, pfx, strlen(pfx));
+            for (size_t k = 0; k < pad_len; ++k) {
+                (void)cjq_buf_append_ch(&doc, 'a');
+            }
+            for (size_t k = 0; k < bs_cnt; ++k) {
+                (void)cjq_buf_append_ch(&doc, '\\');
+            }
+            // Byte 64 is '"'
+            if ((bs_cnt & 1u) == 1u) {
+                // Odd backslashes escape byte 64 '"', then byte 65 '"' closes the string
+                (void)cjq_buf_append(&doc, "\"\",\"z\":\"", 8);
+            } else {
+                // Even backslashes: byte 64 '"' closes the string directly
+                (void)cjq_buf_append(&doc, "\",\"z\":\"", 7);
+            }
+            for (size_t k = 0; k < 4200; ++k) {
+                (void)cjq_buf_append_ch(&doc, 'z');
+            }
+            (void)cjq_buf_append(&doc, "\"}", 2);
+
+            cjq_arena_reset(&a);
+            const char *p = doc.data;
+            cjq_val_t v;
+            CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+                  CJQ_PARSE_OK);
+            CHECK(p == doc.data + doc.len && v.kind == CJQ_OBJ);
+            cjq_val_t fv;
+            CHECK(cjq_obj_get(v, "v", 1, &fv) && fv.kind == CJQ_STR);
+            size_t exp_bs = bs_cnt / 2;
+            size_t exp_qt = bs_cnt & 1u;
+            CHECK(fv.u.str->len == pad_len + exp_bs + exp_qt);
+            cjq_buf_destroy(&doc);
+        }
+    }
+
+    // 3. Multibyte UTF-8 & \uD83D\uDE00 surrogate pairs straddling byte 63/64 and 8191/8192
+    {
+        static const size_t k_bounds[] = {64, 8192};
+        for (size_t bi = 0; bi < sizeof(k_bounds) / sizeof(k_bounds[0]); ++bi) {
+            size_t b = k_bounds[bi];
+            // Raw 4-byte UTF-8 emoji F0 9F 98 80 split at every offset across b
+            for (size_t split = 1; split <= 3; ++split) {
+                cjq_buf_t doc;
+                cjq_buf_init(&doc);
+                const char *pfx = "{\"u\":\"";
+                size_t pad = b - strlen(pfx) - split;
+                (void)cjq_buf_append(&doc, pfx, strlen(pfx));
+                for (size_t k = 0; k < pad; ++k) {
+                    (void)cjq_buf_append_ch(&doc, 'm');
+                }
+                (void)cjq_buf_append(&doc, "\xF0\x9F\x98\x80", 4);
+                (void)cjq_buf_append(&doc, "\",\"p\":\"", 7);
+                for (size_t k = 0; k < 4200; ++k) {
+                    (void)cjq_buf_append_ch(&doc, 'q');
+                }
+                (void)cjq_buf_append(&doc, "\"}", 2);
+
+                cjq_arena_reset(&a);
+                const char *p = doc.data;
+                cjq_val_t v;
+                CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+                      CJQ_PARSE_OK);
+                cjq_val_t fv;
+                CHECK(cjq_obj_get(v, "u", 1, &fv) && fv.kind == CJQ_STR &&
+                      fv.u.str->len == pad + 4 &&
+                      memcmp(fv.u.str->ptr + pad, "\xF0\x9F\x98\x80", 4) == 0);
+                cjq_buf_destroy(&doc);
+            }
+
+            // Escaped \uD83D\uDE00 (12 bytes) split across b at multiple offsets (including between high/low!)
+            const char *surr = "\\uD83D\\uDE00";
+            for (size_t split = 1; split < 12; ++split) {
+                cjq_buf_t doc;
+                cjq_buf_init(&doc);
+                const char *pfx = "{\"s\":\"";
+                size_t pad = b - strlen(pfx) - split;
+                (void)cjq_buf_append(&doc, pfx, strlen(pfx));
+                for (size_t k = 0; k < pad; ++k) {
+                    (void)cjq_buf_append_ch(&doc, 's');
+                }
+                (void)cjq_buf_append(&doc, surr, 12);
+                (void)cjq_buf_append(&doc, "\",\"p\":\"", 7);
+                for (size_t k = 0; k < 4200; ++k) {
+                    (void)cjq_buf_append_ch(&doc, 'r');
+                }
+                (void)cjq_buf_append(&doc, "\"}", 2);
+
+                cjq_arena_reset(&a);
+                const char *p = doc.data;
+                cjq_val_t v;
+                CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+                      CJQ_PARSE_OK);
+                cjq_val_t fv;
+                CHECK(cjq_obj_get(v, "s", 1, &fv) && fv.kind == CJQ_STR &&
+                      fv.u.str->len == pad + 4 &&
+                      memcmp(fv.u.str->ptr + pad, "\xF0\x9F\x98\x80", 4) == 0);
+                cjq_buf_destroy(&doc);
+            }
+        }
+    }
+
+    // 4. Multi-chunk (> 20 KiB) clean string + escaped string with escape in chunk 1 & close in chunk 3
+    {
+        cjq_buf_t doc;
+        cjq_buf_init(&doc);
+        (void)cjq_buf_append(&doc, "{\"clean\":\"", 10);
+        for (size_t i = 0; i < 20000; ++i) {
+            (void)cjq_buf_append_ch(&doc, (char)('a' + (i % 26)));
+        }
+        (void)cjq_buf_append(&doc, "\",\"esc\":\"hi\\n", 13);
+        for (size_t i = 0; i < 20000; ++i) {
+            (void)cjq_buf_append_ch(&doc, (char)('A' + (i % 26)));
+        }
+        (void)cjq_buf_append(&doc, "\"}", 2);
+
+        cjq_arena_reset(&a);
+        const char *p = doc.data;
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+              CJQ_PARSE_OK);
+        cjq_val_t fc, fe;
+        CHECK(cjq_obj_get(v, "clean", 5, &fc) && fc.kind == CJQ_STR && fc.u.str->len == 20000);
+        CHECK(cjq_obj_get(v, "esc", 3, &fe) && fe.kind == CJQ_STR && fe.u.str->len == 20003 &&
+              memcmp(fe.u.str->ptr, "hi\n", 3) == 0);
+        cjq_buf_destroy(&doc);
+    }
+
+    // 5. Duplicate keys in both small (<16) and large (>=16) objects (first-key order, last-value wins)
+    {
+        cjq_buf_t doc;
+        cjq_buf_init(&doc);
+        const char *dup_prefix = "{\"small\":{\"a\":1,\"b\":2,\"a\":3,\"c\":4,\"b\":5},\"large\":{";
+        (void)cjq_buf_append(&doc, dup_prefix, strlen(dup_prefix));
+        for (int i = 0; i < 40; ++i) {
+            char tmp[32];
+            int n = snprintf(tmp, sizeof(tmp), "\"k%02d\":%d,", i, i);
+            (void)cjq_buf_append(&doc, tmp, (size_t)n);
+        }
+        const char *dup_tail = "\"k05\":555,\"k39\":999,\"k00\":111},\"pad\":\"";
+        (void)cjq_buf_append(&doc, dup_tail, strlen(dup_tail));
+        for (int i = 0; i < 4200; ++i) {
+            (void)cjq_buf_append_ch(&doc, 'x');
+        }
+        (void)cjq_buf_append(&doc, "\"}", 2);
+
+        cjq_arena_reset(&a);
+        const char *p = doc.data;
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+              CJQ_PARSE_OK);
+        cjq_val_t sm, lg, out;
+        CHECK(cjq_obj_get(v, "small", 5, &sm) && sm.kind == CJQ_OBJ && sm.u.obj->len == 3);
+        CHECK(sm.u.obj->pairs[0].key_len == 1 && sm.u.obj->pairs[0].key[0] == 'a' &&
+              sm.u.obj->pairs[0].val.u.i64 == 3);
+        CHECK(sm.u.obj->pairs[1].key_len == 1 && sm.u.obj->pairs[1].key[0] == 'b' &&
+              sm.u.obj->pairs[1].val.u.i64 == 5);
+        CHECK(sm.u.obj->pairs[2].key_len == 1 && sm.u.obj->pairs[2].key[0] == 'c' &&
+              sm.u.obj->pairs[2].val.u.i64 == 4);
+
+        CHECK(cjq_obj_get(v, "large", 5, &lg) && lg.kind == CJQ_OBJ && lg.u.obj->len == 40);
+        CHECK(cjq_obj_get(lg, "k00", 3, &out) && out.u.i64 == 111);
+        CHECK(cjq_obj_get(lg, "k05", 3, &out) && out.u.i64 == 555);
+        CHECK(cjq_obj_get(lg, "k39", 3, &out) && out.u.i64 == 999);
+        CHECK(lg.u.obj->pairs[0].key_len == 3 && memcmp(lg.u.obj->pairs[0].key, "k00", 3) == 0);
+        cjq_buf_destroy(&doc);
+    }
+
+    // 6. Deep nesting (1500 succeeds; 10001 exceeds CJQ_MAX_DEPTH cleanly)
+    {
+        cjq_buf_t deep_ok;
+        cjq_buf_init(&deep_ok);
+        for (int i = 0; i < 1500; ++i) {
+            (void)cjq_buf_append(&deep_ok, "[{\"x\":", 6);
+        }
+        (void)cjq_buf_append(&deep_ok, "7", 1);
+        for (int i = 0; i < 1500; ++i) {
+            (void)cjq_buf_append(&deep_ok, "}]", 2);
+        }
+        cjq_arena_reset(&a);
+        const char *p = deep_ok.data;
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one(&a, &p, deep_ok.data + deep_ok.len, &v, err, sizeof(err)) ==
+              CJQ_PARSE_OK);
+        CHECK(p == deep_ok.data + deep_ok.len && v.kind == CJQ_ARR);
+        cjq_buf_destroy(&deep_ok);
+
+        cjq_buf_t too_deep;
+        cjq_buf_init(&too_deep);
+        for (int i = 0; i < 10001; ++i) {
+            (void)cjq_buf_append_ch(&too_deep, '[');
+        }
+        (void)cjq_buf_append_ch(&too_deep, '1');
+        for (int i = 0; i < 10001; ++i) {
+            (void)cjq_buf_append_ch(&too_deep, ']');
+        }
+        cjq_arena_reset(&a);
+        p = too_deep.data;
+        CHECK(cjq_json_parse_one(&a, &p, too_deep.data + too_deep.len, &v, err, sizeof(err)) ==
+              CJQ_PARSE_ERR);
+        CHECK(strstr(err, "depth") != nullptr);
+        cjq_buf_destroy(&too_deep);
+    }
+
+    // 7. Invalid JSON rejection in Stage-1 (>= 4096-byte docs): control chars at 63/64,
+    //    attached garbage, outside-string backslashes, invalid numbers, trailing commas
+    {
+        static const char *const bad_snippets[] = {
+            "[123foo]",
+            "[1.2.3]",
+            "[truebar]",
+            "[falsex]",
+            "[nullx]",
+            "[\"a\"bar]",
+            "{\"a\":\\\"b\"}",
+            "[\"a\"\\\"b\"]",
+            "[123\\\"b\"]",
+            "[01]",
+            "[-01]",
+            "[1.]",
+            "[1e]",
+            "[1e+]",
+            "[-]",
+            "[+1]",
+            "[.5]",
+            "[1,2,]",
+            "{\"a\":1,}",
+            "{\"a\"\"b\":1}",
+            "{\"a\":\"bad\\x\"}",
+            "{\"a\":\"bad\\u123Z\"}",
+            "{\"a\":\"unterminated",
+        };
+        for (size_t i = 0; i < sizeof(bad_snippets) / sizeof(bad_snippets[0]); ++i) {
+            cjq_buf_t doc;
+            cjq_buf_init(&doc);
+            (void)cjq_buf_append(&doc, "{\"pad\":\"", 8);
+            for (int k = 0; k < 4200; ++k) {
+                (void)cjq_buf_append_ch(&doc, 'a');
+            }
+            (void)cjq_buf_append(&doc, "\",\"bad\":", 8);
+            (void)cjq_buf_append(&doc, bad_snippets[i], strlen(bad_snippets[i]));
+            (void)cjq_buf_append_ch(&doc, '}');
+
+            cjq_arena_reset(&a);
+            const char *p = doc.data;
+            cjq_val_t v;
+            CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+                  CJQ_PARSE_ERR);
+            cjq_buf_destroy(&doc);
+        }
+
+        // Unescaped control chars (< 0x20, including NUL and \n) placed at byte 63 and byte 64!
+        static const char k_ctrls[] = {'\x00', '\x01', '\x0a', '\x1f'};
+        for (size_t ci = 0; ci < sizeof(k_ctrls); ++ci) {
+            for (size_t target = 63; target <= 64; ++target) {
+                cjq_buf_t doc;
+                cjq_buf_init(&doc);
+                const char *pfx = "{\"c\":\"";
+                size_t pad = target - strlen(pfx);
+                (void)cjq_buf_append(&doc, pfx, strlen(pfx));
+                for (size_t k = 0; k < pad; ++k) {
+                    (void)cjq_buf_append_ch(&doc, 'x');
+                }
+                (void)cjq_buf_append_ch(&doc, k_ctrls[ci]);
+                (void)cjq_buf_append(&doc, "\",\"p\":\"", 7);
+                for (size_t k = 0; k < 4200; ++k) {
+                    (void)cjq_buf_append_ch(&doc, 'y');
+                }
+                (void)cjq_buf_append(&doc, "\"}", 2);
+
+                cjq_arena_reset(&a);
+                const char *p = doc.data;
+                cjq_val_t v;
+                CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+                      CJQ_PARSE_ERR);
+                cjq_buf_destroy(&doc);
+            }
+        }
+    }
+
+    // 8. Clinger fast-float exact IEEE-754 bit parity vs strtod across edge numbers
+    {
+        static const char *const num_strs[] = {
+            "0.0",
+            "-0.0",
+            "37.1",
+            "-37.1",
+            "3.141592653589793",
+            "123456789012345.6",
+            "9007199254740991.0",
+            "9007199254740992.0",
+            "0.0000000000000000000001",
+            "0.00000000000000000000001",
+            "1e22",
+            "1e23",
+            "1e-22",
+            "1e-23",
+            "1.5e+0",
+            "0.0e+500",
+            "1e500",
+            "-1e500",
+            "1e-500",
+            "18446744073709551616",
+        };
+        cjq_buf_t doc;
+        cjq_buf_init(&doc);
+        (void)cjq_buf_append(&doc, "{\"nums\":[", 9);
+        size_t ncnt = sizeof(num_strs) / sizeof(num_strs[0]);
+        for (size_t i = 0; i < ncnt; ++i) {
+            if (i > 0) {
+                (void)cjq_buf_append_ch(&doc, ',');
+            }
+            (void)cjq_buf_append(&doc, num_strs[i], strlen(num_strs[i]));
+        }
+        (void)cjq_buf_append(&doc, "],\"pad\":\"", 9);
+        for (int i = 0; i < 4200; ++i) {
+            (void)cjq_buf_append_ch(&doc, 'n');
+        }
+        (void)cjq_buf_append(&doc, "\"}", 2);
+
+        cjq_arena_reset(&a);
+        const char *p = doc.data;
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) ==
+              CJQ_PARSE_OK);
+        cjq_val_t arr;
+        CHECK(cjq_obj_get(v, "nums", 4, &arr) && arr.kind == CJQ_ARR && arr.u.arr->len == ncnt);
+        for (size_t i = 0; i < ncnt; ++i) {
+            double got_d = cjq_val_as_double(arr.u.arr->items[i]);
+            double ref_d = strtod(num_strs[i], nullptr);
+            uint64_t gb = 0, rb = 0;
+            memcpy(&gb, &got_d, 8);
+            memcpy(&rb, &ref_d, 8);
+            CHECK(gb == rb);
+        }
+        cjq_buf_destroy(&doc);
+    }
+
+    // 9. Multi-value NDJSON & trailing garbage detection after large root document
+    {
+        cjq_buf_t nd;
+        cjq_buf_init(&nd);
+        for (int i = 0; i < 60; ++i) {
+            char line[160];
+            int n = snprintf(line, sizeof(line),
+                             "{\"idx\":%d,\"msg\":\"record_%03d_abcdefghijklmnopqrstuvwxyz\"}\n", i,
+                             i);
+            (void)cjq_buf_append(&nd, line, (size_t)n);
+        }
+        (void)cjq_buf_append(&nd, "TRAILING_GARBAGE", 16);
+
+        const char *p = nd.data;
+        const char *end = nd.data + nd.len;
+        int parsed = 0;
+        for (int i = 0; i < 60; ++i) {
+            cjq_arena_reset(&a);
+            cjq_val_t doc_v;
+            CHECK(cjq_json_parse_one(&a, &p, end, &doc_v, err, sizeof(err)) == CJQ_PARSE_OK);
+            cjq_val_t iv;
+            CHECK(cjq_obj_get(doc_v, "idx", 3, &iv) && iv.kind == CJQ_INT && iv.u.i64 == i);
+            parsed++;
+        }
+        CHECK(parsed == 60);
+        // Trailing garbage must fail on the next parse call
+        cjq_arena_reset(&a);
+        cjq_val_t bad_v;
+        CHECK(cjq_json_parse_one(&a, &p, end, &bad_v, err, sizeof(err)) == CJQ_PARSE_ERR);
+        cjq_buf_destroy(&nd);
+
+        // Empty and whitespace-only inputs return CJQ_PARSE_EOF
+        const char *emp = "";
+        p = emp;
+        CHECK(cjq_json_parse_one(&a, &p, emp, &bad_v, err, sizeof(err)) == CJQ_PARSE_EOF);
+        const char *ws_only = "   \t\r\n   ";
+        p = ws_only;
+        CHECK(cjq_json_parse_one(&a, &p, ws_only + strlen(ws_only), &bad_v, err, sizeof(err)) ==
+              CJQ_PARSE_EOF);
+    }
+
+    cjq_arena_destroy(&a);
+}
+
+static bool run_eval_compact(const char *filter, const char *json, char *out_buf, size_t out_cap) {
+    cjq_arena_t pa, da;
+    cjq_arena_init(&pa, 16384);
+    cjq_arena_init(&da, 65536);
+    char err[256] = {};
+    cjq_ast_t *ast = cjq_filter_parse(&pa, filter, strlen(filter), err, sizeof(err));
+    if (ast == nullptr) {
+        cjq_arena_destroy(&da);
+        cjq_arena_destroy(&pa);
+        return false;
+    }
+    const char *p = json;
+    cjq_val_t doc;
+    if (cjq_json_parse_one(&da, &p, json + strlen(json), &doc, err, sizeof(err)) != CJQ_PARSE_OK) {
+        cjq_arena_destroy(&da);
+        cjq_arena_destroy(&pa);
+        return false;
+    }
+    cjq_eval_ctx_t ctx;
+    cjq_eval_ctx_init(&ctx, &da, nullptr);
+    collect_t col = {.a = &da, .count = 0};
+    bool ok = cjq_eval(&ctx, ast, doc, collect_emit, &col) && !ctx.has_error;
+    if (ok && out_buf != nullptr && out_cap > 0) {
+        cjq_buf_t b;
+        cjq_buf_init(&b);
+        cjq_fmt_opts_t fmt = {.compact = true, .indent = 2};
+        for (size_t i = 0; i < col.count; ++i) {
+            (void)cjq_val_fmt(&b, col.items[i], &fmt);
+            (void)cjq_buf_append_ch(&b, '\n');
+        }
+        size_t n = b.len < out_cap - 1 ? b.len : out_cap - 1;
+        if (n > 0) memcpy(out_buf, b.data, n);
+        out_buf[n] = '\0';
+        cjq_buf_destroy(&b);
+    }
+    cjq_arena_destroy(&da);
+    cjq_arena_destroy(&pa);
+    return ok;
+}
+
+static bool run_fast_compact(const char *filter, const char *json, bool compact, char *out_buf,
+                             size_t out_cap) {
+    cjq_arena_t pa;
+    cjq_arena_init(&pa, 16384);
+    char err[256] = {};
+    cjq_ast_t *ast = cjq_filter_parse(&pa, filter, strlen(filter), err, sizeof(err));
+    if (ast == nullptr) {
+        cjq_arena_destroy(&pa);
+        return false;
+    }
+    cjq_fmt_opts_t fmt = {.compact = compact, .indent = 2};
+    cjq_fast_plan_t *plan = cjq_fast_plan_compile(ast, &fmt, false);
+    if (plan == nullptr) {
+        cjq_arena_destroy(&pa);
+        return false;
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        cjq_fast_plan_destroy(plan);
+        cjq_arena_destroy(&pa);
+        return false;
+    }
+    cjq_fast_result_t fres = {};
+    bool handled = cjq_fast_exec_buffer(plan, json, strlen(json), fds[1], "\n", 1, false, 1, &fres);
+    close(fds[1]);
+    size_t got = 0;
+    if (out_buf != nullptr && out_cap > 0) {
+        while (got + 1 < out_cap) {
+            ssize_t r = read(fds[0], out_buf + got, out_cap - 1 - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        out_buf[got] = '\0';
+    }
+    close(fds[0]);
+    cjq_fast_plan_destroy(plan);
+    cjq_arena_destroy(&pa);
+    return handled && fres.ok;
+}
+
+static void test_wave2_fusions_and_fast_paths(void) {
+    char out[4096];
+
+    // 1. jq_eval `[expr] | length` and `map(...) | length` fusions
+    CHECK(run_eval_compact("[] | length", "null", out, sizeof(out)) && strcmp(out, "0\n") == 0);
+    CHECK(run_eval_compact("[empty] | length", "null", out, sizeof(out)) && strcmp(out, "0\n") == 0);
+    CHECK(run_eval_compact("[1, 2, 3] | length", "null", out, sizeof(out)) &&
+          strcmp(out, "3\n") == 0);
+    CHECK(run_eval_compact("[.items[] | select(.ms > 40) | .service] | length",
+                           "{\"items\":[{\"ms\":10,\"service\":\"a\"},{\"ms\":50,\"service\":\"b\"},"
+                           "{\"ms\":80,\"service\":\"c\"}]}",
+                           out, sizeof(out)) &&
+          strcmp(out, "2\n") == 0);
+    // Error propagation inside `[...] | length`
+    CHECK(!run_eval_compact("[1, error(\"boom\")] | length", "null", out, sizeof(out)));
+    CHECK(!run_eval_compact("[.items[] | select(.ms > 40) | .service] | length",
+                            "{\"items\":[{\"ms\":50,\"service\":\"a\"}, 42]}", out, sizeof(out)));
+    // Optional `?` inside select suppresses error and emits nothing
+    CHECK(run_eval_compact("[.items[] | select(.ms? > 40) | .service] | length",
+                           "{\"items\":[{\"ms\":50,\"service\":\"a\"}, 42, {\"ms\":10}]}", out,
+                           sizeof(out)) &&
+          strcmp(out, "1\n") == 0);
+    // User-defined `def length` / `def select` / `def map` / `def to_entries` shadowing
+    CHECK(run_eval_compact("def length: 999; [1, 2, 3] | length", "null", out, sizeof(out)) &&
+          strcmp(out, "999\n") == 0);
+    CHECK(run_eval_compact("def select(f): .; [1, 2, 3] | [.[] | select(. > 10)] | length", "null",
+                           out, sizeof(out)) &&
+          strcmp(out, "3\n") == 0);
+    CHECK(run_eval_compact("map(. + 1) | length", "[10, 20, 30]", out, sizeof(out)) &&
+          strcmp(out, "3\n") == 0);
+    CHECK(run_eval_compact("map(select(. > 15)) | length", "[10, 20, 30]", out, sizeof(out)) &&
+          strcmp(out, "2\n") == 0);
+    CHECK(run_eval_compact("def map(f): [42]; [1, 2, 3] | map(.) | length", "null", out,
+                           sizeof(out)) &&
+          strcmp(out, "1\n") == 0);
+    CHECK(run_eval_compact("def to_entries: [{\"key\":\"x\",\"value\":{\"dev\":true}}]; "
+                           "{} | [to_entries[] | select(.value.dev == true) | .key] | length",
+                           "null", out, sizeof(out)) &&
+          strcmp(out, "1\n") == 0);
+
+    // 2. jq_eval `to_entries[]` streaming, virtual entry escape, and duplicate keys
+    const char *pkg_json =
+        "{\"packages\":{\"a\":{\"dev\":true},\"b\":{\"dev\":false},\"c\":{\"dev\":true}}}";
+    CHECK(run_eval_compact(
+              "[.packages | to_entries[] | select(.value.dev == true) | .key] | length", pkg_json,
+              out, sizeof(out)) &&
+          strcmp(out, "2\n") == 0);
+    CHECK(run_eval_compact("[.packages | to_entries[] | select(.value.dev == true) | .key]",
+                           pkg_json, out, sizeof(out)) &&
+          strcmp(out, "[\"a\",\"c\"]\n") == 0);
+    // Escaping whole entry object must materialize on arena (ASan-verified!)
+    CHECK(run_eval_compact("[.packages | to_entries[] | select(.value.dev == true)]", pkg_json, out,
+                           sizeof(out)) &&
+          strcmp(out, "[{\"key\":\"a\",\"value\":{\"dev\":true}},"
+                      "{\"key\":\"c\",\"value\":{\"dev\":true}}]\n") == 0);
+    // Duplicate keys in JSON input: last key wins!
+    const char *pkg_dup =
+        "{\"packages\":{\"a\":{\"dev\":true},\"a\":{\"dev\":false},\"b\":{\"dev\":true}}}";
+    CHECK(run_eval_compact(
+              "[.packages | to_entries[] | select(.value.dev == true) | .key] | length", pkg_dup,
+              out, sizeof(out)) &&
+          strcmp(out, "1\n") == 0);
+    // Array `to_entries[]`
+    CHECK(run_eval_compact("[to_entries[] | select(.value > 10) | .key]", "[5, 20, 3, 40]", out,
+                           sizeof(out)) &&
+          strcmp(out, "[1,3]\n") == 0);
+
+    // 3. SIMD multi-index array scanner (`cjq_simd_find_arr_indices`) on small and large arrays
+    {
+        const char *small = "[10, 20, 30, 40]";
+        cjq_arr_idx_req_t reqs[4] = {{.idx = 0}, {.idx = -1}, {.idx = -2}, {.idx = 99}};
+        const char *aend = nullptr;
+        CHECK(cjq_simd_find_arr_indices(small, small + strlen(small), reqs, 4, &aend));
+        CHECK(aend == small + strlen(small));
+        CHECK(reqs[0].found && (reqs[0].elem_e - reqs[0].elem_s) == 2 &&
+              memcmp(reqs[0].elem_s, "10", 2) == 0);
+        CHECK(reqs[1].found && (reqs[1].elem_e - reqs[1].elem_s) == 2 &&
+              memcmp(reqs[1].elem_s, "40", 2) == 0);
+        CHECK(reqs[2].found && (reqs[2].elem_e - reqs[2].elem_s) == 2 &&
+              memcmp(reqs[2].elem_s, "30", 2) == 0);
+        CHECK(!reqs[3].found);
+
+        // Large array (> 256B -> exercises 64-byte SIMD loop!)
+        cjq_buf_t big;
+        cjq_buf_init(&big);
+        (void)cjq_buf_append_ch(&big, '[');
+        for (int i = 0; i < 64; ++i) {
+            if (i > 0) (void)cjq_buf_append_ch(&big, ',');
+            char item[64];
+            int n = snprintf(item, sizeof(item), "{\"id\":%d,\"tag\":\"item-%03d\"}", i, i);
+            (void)cjq_buf_append(&big, item, (size_t)n);
+        }
+        (void)cjq_buf_append_ch(&big, ']');
+
+        cjq_arr_idx_req_t breqs[3] = {{.idx = 0}, {.idx = -1}, {.idx = 999}};
+        CHECK(cjq_simd_find_arr_indices(big.data, big.data + big.len, breqs, 3, &aend));
+        CHECK(aend == big.data + big.len);
+        const char *exp0 = "{\"id\":0,\"tag\":\"item-000\"}";
+        const char *exp63 = "{\"id\":63,\"tag\":\"item-063\"}";
+        CHECK(breqs[0].found && (size_t)(breqs[0].elem_e - breqs[0].elem_s) == strlen(exp0) &&
+              memcmp(breqs[0].elem_s, exp0, strlen(exp0)) == 0);
+        CHECK(breqs[1].found && (size_t)(breqs[1].elem_e - breqs[1].elem_s) == strlen(exp63) &&
+              memcmp(breqs[1].elem_s, exp63, strlen(exp63)) == 0);
+        CHECK(!breqs[2].found);
+        // idx < -16 cleanly declines SIMD fast path (returns false -> DOM fallback)
+        cjq_arr_idx_req_t deep_neg = {.idx = -17};
+        CHECK(!cjq_simd_find_arr_indices(big.data, big.data + big.len, &deep_neg, 1, &aend));
+        cjq_buf_destroy(&big);
+
+        // Empty array and malformed trailing comma
+        const char *empty_a = "[]";
+        cjq_arr_idx_req_t ereq = {.idx = -1};
+        CHECK(cjq_simd_find_arr_indices(empty_a, empty_a + 2, &ereq, 1, &aend) && !ereq.found);
+        const char *bad_a = "[1, 2,]";
+        CHECK(!cjq_simd_find_arr_indices(bad_a, bad_a + strlen(bad_a), &ereq, 1, &aend));
+    }
+
+    // 4. Zero-DOM fast_path: comma multi-field, shared-arr [0]/[-1], arr_filter count/collect,
+    //    and to_entries[] count (including duplicate-key parity!)
+    CHECK(run_fast_compact(".name, .lockfileVersion",
+                           "{\"name\":\"app\",\"lockfileVersion\":3,\"extra\":1}", true, out,
+                           sizeof(out)) &&
+          strcmp(out, "\"app\"\n3\n") == 0);
+    // Duplicate key in root object: last key wins!
+    CHECK(run_fast_compact(".name, .lockfileVersion",
+                           "{\"name\":\"old\",\"lockfileVersion\":2,\"name\":\"new\"}", true, out,
+                           sizeof(out)) &&
+          strcmp(out, "\"new\"\n2\n") == 0);
+    CHECK(run_fast_compact(".items[0], .items[-1]",
+                           "{\"items\":[{\"id\":1},{\"id\":2},{\"id\":3}]}", true, out,
+                           sizeof(out)) &&
+          strcmp(out, "{\"id\":1}\n{\"id\":3}\n") == 0);
+    CHECK(run_fast_compact(".items[0], .items[-1]", "{\"items\":[]}", true, out, sizeof(out)) &&
+          strcmp(out, "null\nnull\n") == 0);
+    CHECK(run_fast_compact(
+              "[.items[] | select(.ms > 40) | .service] | length",
+              "{\"items\":[{\"ms\":10,\"service\":\"a\"},{\"ms\":55,\"service\":\"b\"},"
+              "{\"ms\":90,\"service\":\"c\"}]}",
+              true, out, sizeof(out)) &&
+          strcmp(out, "2\n") == 0);
+    CHECK(run_fast_compact(
+              "[.items[] | select(.ms > 40) | .service]",
+              "{\"items\":[{\"ms\":10,\"service\":\"a\"},{\"ms\":55,\"service\":\"b\"},"
+              "{\"ms\":90,\"service\":\"c\"}]}",
+              true, out, sizeof(out)) &&
+          strcmp(out, "[\"b\",\"c\"]\n") == 0);
+    CHECK(run_fast_compact(
+              "[.items[] | select(.ms > 40) | .service]",
+              "{\"items\":[{\"ms\":10,\"service\":\"a\"},{\"ms\":55,\"service\":\"b\"},"
+              "{\"ms\":90,\"service\":\"c\"}]}",
+              false, out, sizeof(out)) &&
+          strcmp(out, "[\n  \"b\",\n  \"c\"\n]\n") == 0);
+    CHECK(run_fast_compact("[.items[] | select(.ms > 999) | .service]",
+                           "{\"items\":[{\"ms\":10,\"service\":\"a\"}]}", false, out,
+                           sizeof(out)) &&
+          strcmp(out, "[]\n") == 0);
+    CHECK(run_fast_compact(
+              "[.packages | to_entries[] | select(.value.dev == true) | .key] | length", pkg_dup,
+              true, out, sizeof(out)) &&
+          strcmp(out, "1\n") == 0);
+    // Duplicate outer `"items"` key: last `"items"` wins!
+    CHECK(run_fast_compact("[.items[] | select(.ms > 40) | .service] | length",
+                           "{\"items\":[{\"ms\":99}],\"items\":[{\"ms\":5},{\"ms\":50}]}", true,
+                           out, sizeof(out)) &&
+          strcmp(out, "1\n") == 0);
+
+    // 5. Stage-2 inline int/bool fast path validation (edge cases & rejections)
+    {
+        cjq_arena_t a;
+        cjq_arena_init(&a, 65536);
+        char err[256] = {};
+        // Build > 256B doc to guarantee SIMD Stage-1/Stage-2 path
+        cjq_buf_t doc;
+        cjq_buf_init(&doc);
+        const char *hdr = "{\"a\":0,\"b\":9223372036854775807,\"c\":true,\"d\":false,\"pad\":\"";
+        (void)cjq_buf_append(&doc, hdr, strlen(hdr));
+        for (int i = 0; i < 300; ++i) (void)cjq_buf_append_ch(&doc, 'x');
+        (void)cjq_buf_append(&doc, "\"}", 2);
+        const char *p = doc.data;
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one(&a, &p, doc.data + doc.len, &v, err, sizeof(err)) == CJQ_PARSE_OK);
+        cjq_val_t fv;
+        CHECK(cjq_obj_get(v, "a", 1, &fv) && fv.kind == CJQ_INT && fv.u.i64 == 0);
+        CHECK(cjq_obj_get(v, "b", 1, &fv) && fv.kind == CJQ_INT && fv.u.i64 == INT64_MAX);
+        CHECK(cjq_obj_get(v, "c", 1, &fv) && fv.kind == CJQ_TRUE);
+        CHECK(cjq_obj_get(v, "d", 1, &fv) && fv.kind == CJQ_FALSE);
+        cjq_buf_destroy(&doc);
+
+        // Reject leading zero and trailing junk after int/bool on SIMD path
+        const char *bad_docs[3] = {
+            "{\"a\":01,\"pad\":\"",
+            "{\"a\":42x,\"pad\":\"",
+            "{\"a\":truee,\"pad\":\"",
+        };
+        for (int bi = 0; bi < 3; ++bi) {
+            cjq_buf_t bd;
+            cjq_buf_init(&bd);
+            (void)cjq_buf_append(&bd, bad_docs[bi], strlen(bad_docs[bi]));
+            for (int i = 0; i < 300; ++i) (void)cjq_buf_append_ch(&bd, 'y');
+            (void)cjq_buf_append(&bd, "\"}", 2);
+            cjq_arena_reset(&a);
+            p = bd.data;
+            CHECK(cjq_json_parse_one(&a, &p, bd.data + bd.len, &v, err, sizeof(err)) ==
+                  CJQ_PARSE_ERR);
+            cjq_buf_destroy(&bd);
+        }
+        cjq_arena_destroy(&a);
+    }
+}
+
 int main(void) {
     test_simd();
     test_arena();
     test_json_parse_and_val();
+    test_simd_stage1_parser();
     test_fast_path_planner();
     test_eval_basics();
     test_json_stream_parse();
     test_json_stream_parse_fd();
     test_json_stream_fast_fd();
     test_fuzz_regressions();
+    test_wave2_fusions_and_fast_paths();
 
     if (g_fails > 0) {
         fprintf(stderr, "cjq_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

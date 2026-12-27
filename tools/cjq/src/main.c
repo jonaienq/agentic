@@ -893,11 +893,16 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
         }
     }
 
-    // 3. Sequential Streaming General VM (O(1) arena reset per document)
+    // 3. Sequential Streaming General VM (O(1) arena reset between documents)
     const char *p = buf;
     const char *end = buf + len;
     char perr[256] = {};
+    bool need_reset = false;
     while (p < end) {
+        if (need_reset) {
+            cjq_arena_reset(doc_arena);
+            need_reset = false;
+        }
         cjq_val_t doc;
         cjq_parse_status_t pst = cjq_json_parse_one(doc_arena, &p, end, &doc, perr, sizeof(perr));
         if (pst == CJQ_PARSE_EOF) {
@@ -912,8 +917,9 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
         bool prev_truthy = es->last_truthy;
         int rc =
             run_eval_one(ast, doc_arena, globals, doc, nullptr, nullptr, 0, es, halted, halt_code);
-        cjq_arena_reset(doc_arena);
+        need_reset = true;
         if (*halted || es->pipe_broken) {
+            cjq_arena_reset(doc_arena);
             return rc;
         }
         if (rc != 0) {
@@ -923,6 +929,7 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
         } else {
             *last_doc_rc = 0;
         }
+        p = cjq_simd_skip_ws(p, end);
     }
     return 0;
 }
@@ -1719,10 +1726,19 @@ int main(int argc, char **argv) {
                 exit_code = run_raw_lines_buf(ast, ib.data, ib.len, &raw_carry, &doc_arena, globals,
                                               &es, &halted, &halt_code, &last_doc_rc);
             } else {
+                if (i > 0) {
+                    cjq_arena_reset(&doc_arena);
+                }
                 exit_code = run_json_stream_buf(ast, fast_plan, &cfg, ib.data, ib.len, &doc_arena,
                                                 globals, &es, &halted, &halt_code, &last_doc_rc);
             }
+#if CJQ_FAST_EXIT_ALLOWED
+            if (nfiles > 1 || cfg.raw_input) {
+                input_buf_destroy(&ib);
+            }
+#else
             input_buf_destroy(&ib);
+#endif
         }
         if (exit_code == 0 && cfg.raw_input && raw_carry.len > 0 && !halted && !es.pipe_broken) {
             cjq_val_t line_val = make_raw_str_val(&doc_arena, raw_carry.data, raw_carry.len);

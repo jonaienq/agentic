@@ -2,12 +2,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #define CSORT_READ_BUF_SIZE (64u * 1024u)
@@ -715,46 +716,20 @@ static bool kway_merge_fds(const csort_plan_t *plan, int *fds, bool *owns_fds, s
     return ok;
 }
 
-// ---- Write Sorted Records with Parallel Wave Gather + Inline -u Dedup ----
-static bool writev_all_fd(int fd, struct iovec *iov, int iovcnt) {
-    int idx = 0;
-    while (idx < iovcnt) {
-        int batch = iovcnt - idx;
-        if (batch > 16) batch = 16; // POSIX guaranteed IOV_MAX >= 16
-        ssize_t n = writev(fd, iov + idx, batch);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        size_t rem = (size_t)n;
-        while (idx < iovcnt && rem > 0u) {
-            if (rem >= iov[idx].iov_len) {
-                rem -= iov[idx].iov_len;
-                idx++;
-            } else {
-                iov[idx].iov_base = (char *)iov[idx].iov_base + rem;
-                iov[idx].iov_len -= rem;
-                rem = 0u;
-            }
-        }
-    }
-    return true;
-}
-
+// ---- Write Sorted Records with Pipelined Double-Buffered Contiguous Slabs ----
 typedef struct {
     alignas(AG_CACHE_LINE) const csort_plan_t *plan;
     const char *buf;
     const csort_rec32_t *recs;
     size_t start;
     size_t end;
-    char *out_buf;
+    char *slab_dst;
+    size_t max_bytes;
     size_t out_len;
-    size_t out_cap;
-    bool err;
-} gather32_task_t;
+} gather32_slab_task_t;
 
-static void gather32_worker(void *arg) {
-    gather32_task_t *t = (gather32_task_t *)arg;
+static void gather32_slab_worker(void *arg) {
+    gather32_slab_task_t *t = (gather32_slab_task_t *)arg;
     const csort_plan_t *plan = t->plan;
     const char *buf = t->buf;
     const csort_rec32_t *recs = t->recs;
@@ -763,25 +738,7 @@ static void gather32_worker(void *arg) {
     unsigned char delim = plan->cfg.delim;
     bool unique = plan->cfg.unique;
     bool whole_lex = plan->whole_line_lex;
-
-    // Exact byte sizing pass (sequential over 16B descriptors only; zero random DRAM reads)
-    size_t max_bytes = 0;
-    for (size_t i = start; i < end; ++i) {
-        max_bytes += (size_t)recs[i].len + 1u;
-    }
-    if (max_bytes > t->out_cap) {
-        size_t ncap = max_bytes + 4096u;
-        char *nb = (char *)realloc(t->out_buf, ncap);
-        if (nb == nullptr) {
-            t->err = true;
-            t->out_len = 0;
-            return;
-        }
-        t->out_buf = nb;
-        t->out_cap = ncap;
-    }
-
-    char *dst = t->out_buf;
+    char *dst = t->slab_dst;
     size_t pos = 0;
 
     if (!unique) {
@@ -804,7 +761,8 @@ static void gather32_worker(void *arg) {
             if (i > 0u) {
                 bool dup = false;
                 if (whole_lex) {
-                    dup = (recs[i].len == recs[i - 1u].len) &&
+                    dup = (recs[i].key == recs[i - 1u].key) &&
+                          (recs[i].len == recs[i - 1u].len) &&
                           (recs[i].len == 0u ||
                            memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
                 } else {
@@ -842,7 +800,8 @@ static bool write_sorted32_serial(const csort_plan_t *plan, const char *buf,
         if (unique && i > 0u) {
             bool dup = false;
             if (whole_lex) {
-                dup = (recs[i].len == recs[i - 1u].len) &&
+                dup = (recs[i].key == recs[i - 1u].key) &&
+                      (recs[i].len == recs[i - 1u].len) &&
                       (recs[i].len == 0u ||
                        memcmp(buf + recs[i - 1u].off, buf + recs[i].off, recs[i].len) == 0);
             } else {
@@ -862,62 +821,349 @@ static bool write_sorted32_serial(const csort_plan_t *plan, const char *buf,
     return ok;
 }
 
+// Compact worker sub-slices in-place if -u dropped duplicates inside a slab.
+static size_t finalize_slab(char *slab, const gather32_slab_task_t *tasks, size_t active,
+                            size_t total_max, bool unique) {
+    if (!unique) {
+        return total_max;
+    }
+    bool contiguous = true;
+    for (size_t t = 0; t < active; ++t) {
+        if (tasks[t].out_len != tasks[t].max_bytes) {
+            contiguous = false;
+            break;
+        }
+    }
+    if (contiguous) {
+        return total_max;
+    }
+    size_t pos = 0;
+    for (size_t t = 0; t < active; ++t) {
+        size_t len = tasks[t].out_len;
+        if (len > 0u) {
+            if (slab + pos != tasks[t].slab_dst) {
+                memmove(slab + pos, tasks[t].slab_dst, len);
+            }
+            pos += len;
+        }
+    }
+    return pos;
+}
+
+AG_INLINE void pipe_cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+typedef struct {
+    gather32_slab_task_t tasks[32];
+    size_t task_count;
+    size_t ngather;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work;
+    pthread_cond_t cv_done;
+    alignas(AG_CACHE_LINE) atomic_uint_fast64_t wave_gen;
+    alignas(AG_CACHE_LINE) atomic_size_t next_task;
+    alignas(AG_CACHE_LINE) atomic_size_t remaining;
+    alignas(AG_CACHE_LINE) atomic_size_t sleepers;
+    alignas(AG_CACHE_LINE) atomic_bool main_sleeping;
+    alignas(AG_CACHE_LINE) atomic_bool done;
+} slab_pipe_t;
+
+typedef struct {
+    alignas(AG_CACHE_LINE) slab_pipe_t *pipe;
+} slab_pipe_warg_t;
+
+static void slab_pipe_worker(void *arg) {
+    slab_pipe_t *pipe = ((slab_pipe_warg_t *)arg)->pipe;
+
+    uint64_t my_gen = 0;
+    for (;;) {
+        uint64_t g = atomic_load_explicit(&pipe->wave_gen, memory_order_acquire);
+        if (g == my_gen) {
+            // Brief spin covers short gap while main finishes contiguous 1 MiB write()
+            for (int spin = 0; spin < 4096; ++spin) {
+                pipe_cpu_relax();
+                g = atomic_load_explicit(&pipe->wave_gen, memory_order_acquire);
+                if (g != my_gen || atomic_load_explicit(&pipe->done, memory_order_acquire)) {
+                    break;
+                }
+            }
+        }
+        if (g == my_gen) {
+            pthread_mutex_lock(&pipe->mu);
+            atomic_fetch_add_explicit(&pipe->sleepers, 1u, memory_order_seq_cst);
+            while ((g = atomic_load_explicit(&pipe->wave_gen, memory_order_seq_cst)) == my_gen &&
+                   !atomic_load_explicit(&pipe->done, memory_order_seq_cst)) {
+                pthread_cond_wait(&pipe->cv_work, &pipe->mu);
+            }
+            atomic_fetch_sub_explicit(&pipe->sleepers, 1u, memory_order_relaxed);
+            pthread_mutex_unlock(&pipe->mu);
+        }
+
+        if (atomic_load_explicit(&pipe->done, memory_order_acquire)) {
+            break;
+        }
+        my_gen = g;
+
+        // Dynamic work-stealing across 16 micro-slices eliminates P-core vs E-core stragglers!
+        size_t tcnt = pipe->task_count;
+        for (;;) {
+            size_t idx = atomic_fetch_add_explicit(&pipe->next_task, 1u, memory_order_relaxed);
+            if (idx >= tcnt) break;
+            gather32_slab_worker(&pipe->tasks[idx]);
+        }
+
+        if (atomic_fetch_sub_explicit(&pipe->remaining, 1u, memory_order_seq_cst) == 1u) {
+            if (atomic_load_explicit(&pipe->main_sleeping, memory_order_seq_cst)) {
+                pthread_mutex_lock(&pipe->mu);
+                pthread_cond_signal(&pipe->cv_done);
+                pthread_mutex_unlock(&pipe->mu);
+            }
+        }
+    }
+}
+
+static void slab_pipe_wait_wave(slab_pipe_t *pipe) {
+    if (atomic_load_explicit(&pipe->remaining, memory_order_acquire) == 0u) {
+        return;
+    }
+    for (int spin = 0; spin < 1024; ++spin) {
+        pipe_cpu_relax();
+        if (atomic_load_explicit(&pipe->remaining, memory_order_acquire) == 0u) {
+            return;
+        }
+    }
+    pthread_mutex_lock(&pipe->mu);
+    atomic_store_explicit(&pipe->main_sleeping, true, memory_order_seq_cst);
+    while (atomic_load_explicit(&pipe->remaining, memory_order_seq_cst) > 0u) {
+        pthread_cond_wait(&pipe->cv_done, &pipe->mu);
+    }
+    atomic_store_explicit(&pipe->main_sleeping, false, memory_order_relaxed);
+    pthread_mutex_unlock(&pipe->mu);
+}
+
 static bool write_sorted32_pool(const csort_plan_t *plan, csort_pool_t *pool, const char *buf,
                                 const csort_rec32_t *recs, size_t count, int out_fd) {
-    if (pool == nullptr || count < 16384u || plan->num_threads <= 1u) {
+    size_t workers = csort_pool_worker_count(pool);
+    if (pool == nullptr || workers == 0u || count < 16384u || plan->num_threads <= 1u) {
         return write_sorted32_serial(plan, buf, recs, count, out_fd);
     }
 
-    size_t nt = plan->num_threads;
-    if (nt > 16u) nt = 16u;
+    // Up to 8 dynamic work-stealing gather workers over 16 micro-slices/slab (zero E-core stragglers)
+    size_t nt = (workers < 8u) ? workers : 8u;
+    constexpr size_t k_max_slices = 16u;
 
-    gather32_task_t tasks[16];
-    memset(tasks, 0, sizeof(tasks));
-    for (size_t t = 0; t < nt; ++t) {
-        tasks[t].plan = plan;
-        tasks[t].buf = buf;
-        tasks[t].recs = recs;
+    // Two 1.125 MiB slabs (= 2.25 MiB total, reused from pool sort scratch) with exact 1 MiB
+    // page-aligned write() calls to avoid macOS APFS partial-page RMW stalls!
+    constexpr size_t k_write_align = 1024u * 1024u;
+    constexpr size_t k_slab_cap = 1152u * 1024u;
+    char *scratch = (char *)csort_pool_scratch(pool, 2u * k_slab_cap);
+    void *pipe_raw = nullptr;
+    if (scratch == nullptr ||
+        posix_memalign(&pipe_raw, AG_CACHE_LINE, sizeof(slab_pipe_t)) != 0 || pipe_raw == nullptr) {
+        free(pipe_raw);
+        return write_sorted32_serial(plan, buf, recs, count, out_fd);
+    }
+    memset(pipe_raw, 0, sizeof(slab_pipe_t));
+    slab_pipe_t *pipe = (slab_pipe_t *)pipe_raw;
+    pipe->ngather = nt;
+    pthread_mutex_init(&pipe->mu, nullptr);
+    pthread_cond_init(&pipe->cv_work, nullptr);
+    pthread_cond_init(&pipe->cv_done, nullptr);
+    atomic_init(&pipe->wave_gen, 0u);
+    atomic_init(&pipe->next_task, 0u);
+    atomic_init(&pipe->remaining, 0u);
+    atomic_init(&pipe->sleepers, 0u);
+    atomic_init(&pipe->main_sleeping, false);
+    atomic_init(&pipe->done, false);
+
+    for (size_t s = 0; s < k_max_slices; ++s) {
+        pipe->tasks[s].plan = plan;
+        pipe->tasks[s].buf = buf;
+        pipe->tasks[s].recs = recs;
     }
 
-    constexpr size_t k_wave_recs = 65536u;
+    slab_pipe_warg_t wargs[8];
+    for (size_t t = 0; t < nt; ++t) {
+        wargs[t].pipe = pipe;
+    }
+
+    // Launch persistent gather workers ONCE for the entire output stream!
+    csort_pool_start_workers(pool, slab_pipe_worker, wargs, sizeof(wargs[0]), nt);
+
+    char *slabs[2] = {scratch, scratch + k_slab_cap};
+    bool unique = plan->cfg.unique;
+    bool whole_lex = plan->whole_line_lex;
+    unsigned char delim = plan->cfg.delim;
     bool ok = true;
 
-    for (size_t wstart = 0; wstart < count && ok; wstart += k_wave_recs) {
-        size_t wend = wstart + k_wave_recs;
-        if (wend > count) wend = count;
-        size_t wlen = wend - wstart;
+    int prev_slab = -1;
+    size_t prev_write_len = 0; // aligned bytes in slabs[prev_slab] pending write()
+    size_t carry_len = 0;      // small tail (< 128 KiB) already copied into slabs[cur_slab][0..]
+    size_t wstart = 0;
+    uint64_t next_gen = 0;
 
-        size_t active = (wlen < nt) ? wlen : nt;
-        for (size_t t = 0; t < active; ++t) {
-            tasks[t].start = wstart + (wlen * t) / active;
-            tasks[t].end = wstart + (wlen * (t + 1u)) / active;
-            tasks[t].out_len = 0;
-            tasks[t].err = false;
+    while (wstart < count && ok) {
+        int cur_slab = (prev_slab < 0) ? 0 : (prev_slab ^ 1);
+        char *dst_base = slabs[cur_slab];
+
+        // Handle gigantic single line that doesn't fit in remaining slab headroom
+        size_t first_need = (size_t)recs[wstart].len + 1u;
+        if (AG_UNLIKELY(carry_len + first_need > k_slab_cap)) {
+            if (prev_slab >= 0 && prev_write_len > 0u) {
+                if (!ag_write_all_fd(out_fd, slabs[prev_slab], prev_write_len)) {
+                    ok = false;
+                    break;
+                }
+                prev_slab = -1;
+                prev_write_len = 0;
+            }
+            if (carry_len > 0u) {
+                if (!ag_write_all_fd(out_fd, dst_base, carry_len)) {
+                    ok = false;
+                    break;
+                }
+                carry_len = 0;
+            }
+            bool dup = false;
+            if (unique && wstart > 0u) {
+                if (whole_lex) {
+                    dup = (recs[wstart].key == recs[wstart - 1u].key) &&
+                          (recs[wstart].len == recs[wstart - 1u].len) &&
+                          (recs[wstart].len == 0u ||
+                           memcmp(buf + recs[wstart - 1u].off, buf + recs[wstart].off,
+                                  recs[wstart].len) == 0);
+                } else {
+                    dup = (csort_cmp_keys(plan, buf + recs[wstart - 1u].off, recs[wstart - 1u].len,
+                                          buf + recs[wstart].off, recs[wstart].len) == 0);
+                }
+            }
+            if (!dup) {
+                if (recs[wstart].len > 0u &&
+                    !ag_write_all_fd(out_fd, buf + recs[wstart].off, recs[wstart].len)) {
+                    ok = false;
+                    break;
+                }
+                char d = (char)delim;
+                if (!ag_write_all_fd(out_fd, &d, 1u)) {
+                    ok = false;
+                    break;
+                }
+            }
+            wstart++;
+            continue;
         }
 
-        csort_pool_run(pool, gather32_worker, tasks, sizeof(tasks[0]), active);
+        // Gather just enough bytes so (carry_len + wave_bytes) >= 1 MiB across 16 micro-slices
+        size_t goal_bytes =
+            (carry_len < k_write_align) ? (k_write_align - carry_len) : 0u;
+        size_t target_per = (goal_bytes + k_max_slices - 1u) / k_max_slices;
+        if (target_per < 4096u) target_per = 4096u;
 
-        struct iovec iov[16];
-        int iovcnt = 0;
-        for (size_t t = 0; t < active; ++t) {
-            if (tasks[t].err) {
+        size_t active = 0;
+        size_t pos = wstart;
+        size_t wave_bytes = 0;
+        for (size_t s = 0; s < k_max_slices && pos < count && (carry_len + wave_bytes) < k_write_align;
+             ++s) {
+            size_t t_start = pos;
+            size_t t_bytes = 0;
+            size_t t_lim = target_per;
+            size_t avail = k_slab_cap - carry_len - wave_bytes;
+            if (t_lim > avail) t_lim = avail;
+            while (pos < count && t_bytes < t_lim) {
+                size_t need = (size_t)recs[pos].len + 1u;
+                if (carry_len + wave_bytes + t_bytes + need > k_slab_cap) break;
+                t_bytes += need;
+                pos++;
+            }
+            if (pos == t_start) break;
+            pipe->tasks[active].start = t_start;
+            pipe->tasks[active].end = pos;
+            pipe->tasks[active].slab_dst = dst_base + carry_len + wave_bytes;
+            pipe->tasks[active].max_bytes = t_bytes;
+            pipe->tasks[active].out_len = 0;
+            wave_bytes += t_bytes;
+            active++;
+        }
+        size_t wend = pos;
+
+        // Dispatch wave to persistent gather workers while main writes exact 1 MiB slabs[prev_slab]
+        pipe->task_count = active;
+        atomic_store_explicit(&pipe->next_task, 0u, memory_order_relaxed);
+        atomic_store_explicit(&pipe->remaining, nt, memory_order_release);
+        next_gen++;
+        atomic_store_explicit(&pipe->wave_gen, next_gen, memory_order_seq_cst);
+        if (atomic_load_explicit(&pipe->sleepers, memory_order_seq_cst) > 0u) {
+            pthread_mutex_lock(&pipe->mu);
+            pthread_cond_broadcast(&pipe->cv_work);
+            pthread_mutex_unlock(&pipe->mu);
+        }
+
+        if (prev_slab >= 0 && prev_write_len > 0u) {
+            if (!ag_write_all_fd(out_fd, slabs[prev_slab], prev_write_len)) {
                 ok = false;
-                break;
-            }
-            if (tasks[t].out_len > 0u) {
-                iov[iovcnt].iov_base = tasks[t].out_buf;
-                iov[iovcnt].iov_len = tasks[t].out_len;
-                iovcnt++;
             }
         }
-        if (ok && iovcnt > 0 && !writev_all_fd(out_fd, iov, iovcnt)) {
+
+        slab_pipe_wait_wave(pipe);
+
+        if (!ok) break;
+        size_t gathered =
+            finalize_slab(dst_base + carry_len, pipe->tasks, active, wave_bytes, unique);
+        size_t cur_total = carry_len + gathered;
+
+        // Split cur_total into aligned write_len + small carry into the other slab
+        if (wend == count) {
+            // Final wave: write everything on exit
+            prev_slab = cur_slab;
+            prev_write_len = cur_total;
+            carry_len = 0;
+        } else {
+            size_t wlen = 0;
+            if (cur_total >= k_write_align) {
+                wlen = cur_total & ~(k_write_align - 1u);
+            } else if (cur_total >= AG_PAGE_SIZE) {
+                wlen = cur_total & ~(size_t)(AG_PAGE_SIZE - 1u);
+            }
+            size_t rem = cur_total - wlen;
+            char *next_dst = slabs[cur_slab ^ 1];
+            if (rem > 0u) {
+                memcpy(next_dst, dst_base + wlen, rem);
+            }
+            prev_slab = cur_slab;
+            prev_write_len = wlen;
+            carry_len = rem;
+        }
+        wstart = wend;
+    }
+
+    // Signal persistent gather workers to exit before writing final slab
+    pthread_mutex_lock(&pipe->mu);
+    atomic_store_explicit(&pipe->done, true, memory_order_seq_cst);
+    pthread_cond_broadcast(&pipe->cv_work);
+    pthread_mutex_unlock(&pipe->mu);
+
+    if (ok && prev_slab >= 0 && prev_write_len > 0u) {
+        if (!ag_write_all_fd(out_fd, slabs[prev_slab], prev_write_len)) {
+            ok = false;
+        }
+    }
+    if (ok && carry_len > 0u) {
+        int last_carry_slab = (prev_slab < 0) ? 0 : (prev_slab ^ 1);
+        if (!ag_write_all_fd(out_fd, slabs[last_carry_slab], carry_len)) {
             ok = false;
         }
     }
 
-    for (size_t t = 0; t < nt; ++t) {
-        free(tasks[t].out_buf);
-    }
+    csort_pool_wait(pool);
+    pthread_cond_destroy(&pipe->cv_done);
+    pthread_cond_destroy(&pipe->cv_work);
+    pthread_mutex_destroy(&pipe->mu);
+    free(pipe);
     return ok;
 }
 
@@ -1263,9 +1509,6 @@ static int run_inmem_sort(const csort_plan_t *plan, const char *const *paths, si
                 close(fd);
                 if (p != MAP_FAILED) {
                     (void)madvise(p, fsz, MADV_SEQUENTIAL);
-                    if (fsz <= 256u * 1024u * 1024u) {
-                        (void)madvise(p, fsz, MADV_WILLNEED);
-                    }
                     mapped = p;
                     mapped_len = fsz;
                     data = (const char *)p;
@@ -1354,6 +1597,11 @@ static int run_inmem_sort(const csort_plan_t *plan, const char *const *paths, si
             ok = csort_index_and_sort32_pool(plan, pool, data, data_len, &recs, &count);
             if (ok) {
                 ok = write_sorted32_pool(plan, pool, data, recs, count, out.fd);
+#if AG_FAST_EXIT_ALLOWED
+                if (ok && plan->cfg.fast_exit) {
+                    _exit(0);
+                }
+#endif
                 free(recs);
             }
             csort_pool_destroy(pool);

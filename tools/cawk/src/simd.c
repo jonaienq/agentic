@@ -3248,6 +3248,125 @@ const char *cawk_simd_char_fields_2(const char *p, const char *end, char sep, ui
     const char *e2 = nullptr;
     const char *next = nullptr;
 
+#if defined(__aarch64__)
+    // Single-pass NEON dual-field extractor: touches every byte of the line at most once!
+    {
+        const uint8_t *cur = (const uint8_t *)p;
+        const uint8_t *e = (const uint8_t *)end;
+        const uint8_t u_sep = (uint8_t)sep;
+        const uint8x16_t vsep = vdupq_n_u8(u_sep);
+        const uint8x16_t vnl = vdupq_n_u8('\n');
+        const uint8x16_t vbm = vld1q_u8(NEON_BITMASK_16);
+
+        uint32_t seen = 0; // 1-based index of delimiters seen so far on this line
+        if (f1 == 1u) {
+            s1 = p;
+        }
+        // Scan 16B chunks until we locate e2 (delimiter f2) or hit '\n'
+        while (cur + 16 <= e) {
+            uint8x16_t v = vld1q_u8(cur);
+            uint32_t both = neon_movemask16_pair(vceqq_u8(v, vsep), vceqq_u8(v, vnl), vbm);
+            uint32_t sep_mask = both & 0xFFFFu;
+            uint32_t nl_mask = both >> 16;
+
+            if (CAWK_LIKELY(nl_mask == 0)) {
+                while (sep_mask != 0) {
+                    unsigned off = (unsigned)__builtin_ctz(sep_mask);
+                    sep_mask &= sep_mask - 1u;
+                    seen++;
+                    if (seen == f1 - 1u) {
+                        s1 = (const char *)(cur + off + 1u);
+                    } else if (seen == f1) {
+                        e1 = (const char *)(cur + off);
+                        if (f2 == f1 + 1u) {
+                            s2 = (const char *)(cur + off + 1u);
+                        }
+                    } else if (seen == f2 - 1u) {
+                        s2 = (const char *)(cur + off + 1u);
+                    } else if (seen == f2) {
+                        e2 = (const char *)(cur + off);
+                        cur += 16;
+                        goto neon2_find_nl;
+                    }
+                }
+                cur += 16;
+            } else {
+                unsigned nl_pos = (unsigned)__builtin_ctz(nl_mask);
+                const char *nl_ptr = (const char *)(cur + nl_pos);
+                next = nl_ptr + 1;
+                uint32_t seps = sep_mask & ((1u << nl_pos) - 1u);
+                while (seps != 0) {
+                    unsigned off = (unsigned)__builtin_ctz(seps);
+                    seps &= seps - 1u;
+                    seen++;
+                    if (seen == f1 - 1u) {
+                        s1 = (const char *)(cur + off + 1u);
+                    } else if (seen == f1) {
+                        e1 = (const char *)(cur + off);
+                        if (f2 == f1 + 1u) {
+                            s2 = (const char *)(cur + off + 1u);
+                        }
+                    } else if (seen == f2 - 1u) {
+                        s2 = (const char *)(cur + off + 1u);
+                    } else if (seen == f2) {
+                        e2 = (const char *)(cur + off);
+                        goto char2_done;
+                    }
+                }
+                if (s1 == nullptr) s1 = nl_ptr;
+                if (e1 == nullptr) e1 = nl_ptr;
+                if (s2 == nullptr) s2 = nl_ptr;
+                if (e2 == nullptr) e2 = nl_ptr;
+                goto char2_done;
+            }
+        }
+        // Scalar tail for final <16 bytes of sentinel-terminated buffer
+        for (;;) {
+            uint8_t c = *cur;
+            if (c == '\n') {
+                const char *nl_ptr = (const char *)cur;
+                next = nl_ptr + 1;
+                if (s1 == nullptr) s1 = nl_ptr;
+                if (e1 == nullptr) e1 = nl_ptr;
+                if (s2 == nullptr) s2 = nl_ptr;
+                if (e2 == nullptr) e2 = nl_ptr;
+                goto char2_done;
+            }
+            if (c == u_sep) {
+                seen++;
+                if (seen == f1 - 1u) {
+                    s1 = (const char *)(cur + 1);
+                } else if (seen == f1) {
+                    e1 = (const char *)cur;
+                    if (f2 == f1 + 1u) {
+                        s2 = (const char *)(cur + 1);
+                    }
+                } else if (seen == f2 - 1u) {
+                    s2 = (const char *)(cur + 1);
+                } else if (seen == f2) {
+                    e2 = (const char *)cur;
+                    ++cur;
+                    goto neon2_find_nl;
+                }
+            }
+            ++cur;
+        }
+
+    neon2_find_nl:
+        while (cur + 16 <= e) {
+            uint64_t nm = neon_movemask4(vceqq_u8(vld1q_u8(cur), vnl));
+            if (nm != 0) {
+                next = (const char *)(cur + ((unsigned)__builtin_ctzll(nm) >> 2) + 1u);
+                goto char2_done;
+            }
+            cur += 16;
+        }
+        while (*cur != '\n') {
+            ++cur;
+        }
+        next = (const char *)(cur + 1);
+    }
+#else
     if (f1 == 1u) {
         const char *q = p;
         s1 = q;
@@ -3277,6 +3396,8 @@ const char *cawk_simd_char_fields_2(const char *p, const char *end, char sep, ui
             }
         }
     }
+#endif
+char2_done:
 
     if (k < m) {
         *out_ks = s1;

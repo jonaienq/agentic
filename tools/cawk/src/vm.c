@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,8 +30,10 @@ enum : uint32_t {
     CAWK_MAX_LOCALS = 16384,
     CAWK_OUT_BUF_SIZE = 65536,
     CAWK_IO_CHUNK_SIZE = 262144, // 256 KiB streaming buffer (L2-hot, ~2.5 MiB RSS!)
-    CAWK_PAR_READ_BUF = 131072,  // 128 KiB per-thread pread buffer (6 * 128 KiB = 768 KiB!)
-    CAWK_PAR_MAX_THREADS = 6,    // 6 Super/P cores -> peak speed & ~2.5 MiB RSS
+    CAWK_PAR_READ_BUF = 131072,  // 128 KiB per-thread pread buffer
+    CAWK_PAR_MAX_THREADS = 8,    // Up to 8 P-cores
+    CAWK_FILTER_SLOTS = 8,       // Bounded 8-slot ordered chunk ring for parallel LIT_FILTER
+    CAWK_FILTER_CHUNK = 524288,  // 512 KiB target chunk size (lazy slot out_buf keeps RSS low)
 };
 
 static constexpr uint64_t CAWK_PAR_MIN_SIZE = 4ULL * 1024ULL * 1024ULL;
@@ -4486,9 +4491,8 @@ slow:
     return fast_parse_i64_slow(s, e, out);
 }
 
-// Parse AWK numeric value with up to 2 decimal places scaled by 100 into exact int64_t.
-// Returns false if >2 decimal places, exponent, or >13 integer digits.
-CAWK_INLINE bool fast_parse_i64_scaled100(const char *s, const char *e, int64_t *out) {
+// Cold fallback for fast_parse_i64_scaled100 (handles whitespace, signs, hex, non-numeric)
+static CAWK_COLD bool fast_parse_i64_scaled100_slow(const char *s, const char *e, int64_t *out) {
     while (s < e && (*s == ' ' || (unsigned char)(*s - '\t') <= 4u)) {
         ++s;
     }
@@ -4551,6 +4555,62 @@ CAWK_INLINE bool fast_parse_i64_scaled100(const char *s, const char *e, int64_t 
     uint64_t scaled = v * 100ULL + frac;
     *out = neg ? -(int64_t)scaled : (int64_t)scaled;
     return true;
+}
+
+// Parse AWK numeric value with up to 2 decimal places scaled by 100 into exact int64_t.
+// Fast inline path for unsigned digits[.d[d]]; cold fallback handles signs/spaces/edge cases.
+CAWK_INLINE bool fast_parse_i64_scaled100(const char *s, const char *e, int64_t *out) {
+    size_t len = (size_t)(e - s);
+    if (CAWK_LIKELY(len >= 1u && len <= 15u)) {
+        const char *q = s;
+        unsigned d0 = (unsigned)((unsigned char)*q - '0');
+        if (CAWK_LIKELY(d0 <= 9u)) {
+            uint64_t v = d0;
+            ++q;
+            while (q < e) {
+                unsigned d = (unsigned)((unsigned char)*q - '0');
+                if (d <= 9u) {
+                    v = v * 10ULL + d;
+                    ++q;
+                } else {
+                    break;
+                }
+            }
+            if (q == e) {
+                if (CAWK_LIKELY(len <= 13u)) {
+                    *out = (int64_t)(v * 100ULL);
+                    return true;
+                }
+                return fast_parse_i64_scaled100_slow(s, e, out);
+            }
+            if (CAWK_LIKELY(*q == '.' && (size_t)(q - s) <= 13u)) {
+                ++q;
+                uint64_t frac = 0;
+                if (q < e) {
+                    unsigned f1 = (unsigned)((unsigned char)*q - '0');
+                    if (CAWK_UNLIKELY(f1 > 9u)) {
+                        return fast_parse_i64_scaled100_slow(s, e, out);
+                    }
+                    frac = (uint64_t)f1 * 10ULL;
+                    ++q;
+                    if (q < e) {
+                        unsigned f2 = (unsigned)((unsigned char)*q - '0');
+                        if (CAWK_UNLIKELY(f2 > 9u)) {
+                            return fast_parse_i64_scaled100_slow(s, e, out);
+                        }
+                        frac += (uint64_t)f2;
+                        ++q;
+                        if (CAWK_UNLIKELY(q < e)) {
+                            return fast_parse_i64_scaled100_slow(s, e, out);
+                        }
+                    }
+                }
+                *out = (int64_t)(v * 100ULL + frac);
+                return true;
+            }
+        }
+    }
+    return fast_parse_i64_scaled100_slow(s, e, out);
 }
 
 // Fast inline AWK double parser (integers & fixed decimals inline, strtod fallback for exponents).
@@ -4709,25 +4769,33 @@ static bool fast_int_map_grow(fast_int_map_t *m) {
     return true;
 }
 
-// Ultra-fast inline hash for short/medium field keys (word-at-a-time instead of byte FNV-1a)
+// Ultra-fast inline hash for short/medium field keys (word-at-a-time, <=16B zero-loop!)
 CAWK_INLINE uint64_t fast_hash_key(const char *data, uint32_t len) {
     uint64_t h = (uint64_t)len * 0x9e3779b97f4a7c15ULL;
     const unsigned char *p = (const unsigned char *)data;
-    if (CAWK_LIKELY(len <= 8)) {
+    if (CAWK_LIKELY(len <= 16u)) {
+        if (len >= 8u) {
+            uint64_t lo = 0;
+            uint64_t hi = 0;
+            memcpy(&lo, p, 8);
+            memcpy(&hi, p + len - 8u, 8);
+            h = (h ^ lo) * 0x9e3779b97f4a7c15ULL;
+            h = (h ^ hi) * 0xbf58476d1ce4e5b9ULL;
+            return h ^ (h >> 31);
+        }
         uint64_t v = 0;
-        if (len >= 4) {
+        if (len >= 4u) {
             uint32_t lo = 0;
             uint32_t hi = 0;
             memcpy(&lo, p, 4);
-            memcpy(&hi, p + len - 4, 4);
+            memcpy(&hi, p + len - 4u, 4);
             v = ((uint64_t)hi << 32) | (uint64_t)lo;
-        } else if (len > 0) {
+        } else if (len > 0u) {
             v = ((uint64_t)p[0]) | ((uint64_t)p[len >> 1] << 8) | ((uint64_t)p[len - 1] << 16);
         }
         h ^= v;
         h *= 0xbf58476d1ce4e5b9ULL;
-        h ^= h >> 31;
-        return h;
+        return h ^ (h >> 31);
     }
     uint32_t rem = len;
     while (rem >= 8) {
@@ -4748,9 +4816,20 @@ CAWK_INLINE uint64_t fast_hash_key(const char *data, uint32_t len) {
     return h;
 }
 
-// Inline short-key equality (avoids libc memcmp call for keys <= 8 bytes like "200", "auth")
+// Inline short/medium-key equality (avoids libc memcmp call for keys <= 16 bytes!)
 CAWK_INLINE bool fast_key_eq(const char *a, const char *b, uint32_t len) {
-    if (CAWK_LIKELY(len <= 8u)) {
+    if (CAWK_LIKELY(len <= 16u)) {
+        if (len >= 8u) {
+            uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+            memcpy(&a0, a, 8);
+            memcpy(&b0, b, 8);
+            if (a0 != b0) {
+                return false;
+            }
+            memcpy(&a1, a + len - 8u, 8);
+            memcpy(&b1, b + len - 8u, 8);
+            return a1 == b1;
+        }
         if (len >= 4u) {
             uint32_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
             memcpy(&a0, a, 4);
@@ -5133,8 +5212,20 @@ static uint32_t fast_choose_threads(uint64_t file_size) {
         }
         return (uint32_t)v;
     }
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    uint32_t max_t = (ncpu > 1) ? (uint32_t)ncpu : 1u;
+    uint32_t max_t = 1u;
+#if defined(__APPLE__)
+    int pcores = 0;
+    size_t sz = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
+        max_t = (uint32_t)pcores;
+    } else
+#endif
+    {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu > 1) {
+            max_t = (uint32_t)ncpu;
+        }
+    }
     if (max_t > CAWK_PAR_MAX_THREADS) {
         max_t = CAWK_PAR_MAX_THREADS;
     }
@@ -5314,25 +5405,97 @@ static bool fast_worker_process_chunk(fast_worker_t *w, const char *p, const cha
         const bool neg = w->neg;
         const bool scaled100 = (w->scale == 100u);
         uint64_t lines = 0;
-        while (p < end) {
-            const char *ks = nullptr;
-            const char *ke = nullptr;
-            const char *vs = nullptr;
-            const char *ve = nullptr;
-            p = fast_extract_field2(p, end, fm, sep, k, m, &ks, &ke, &vs, &ve);
-            lines++;
-            int64_t v = 0;
-            bool ok = scaled100 ? fast_parse_i64_scaled100(vs, ve, &v) : fast_parse_i64(vs, ve, &v);
-            if (CAWK_UNLIKELY(!ok)) {
-                atomic_store_explicit(w->abort_par, true, memory_order_relaxed);
-                return false;
+        if (fm == FS_MODE_SINGLE) {
+            if (!scaled100) {
+                while (p < end) {
+                    const char *ks = nullptr;
+                    const char *ke = nullptr;
+                    const char *vs = nullptr;
+                    const char *ve = nullptr;
+                    p = cawk_simd_char_fields_2(p, end, sep, k, m, &ks, &ke, &vs, &ve);
+                    lines++;
+                    int64_t v = 0;
+                    if (CAWK_UNLIKELY(!fast_parse_i64(vs, ve, &v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                    if (neg) {
+                        v = -v;
+                    }
+                    if (CAWK_UNLIKELY(
+                            !fast_int_map_add(&w->int_map, ks, (uint32_t)(ke - ks), v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                }
+            } else {
+                while (p < end) {
+                    const char *ks = nullptr;
+                    const char *ke = nullptr;
+                    const char *vs = nullptr;
+                    const char *ve = nullptr;
+                    p = cawk_simd_char_fields_2(p, end, sep, k, m, &ks, &ke, &vs, &ve);
+                    lines++;
+                    int64_t v = 0;
+                    if (CAWK_UNLIKELY(!fast_parse_i64_scaled100(vs, ve, &v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                    if (neg) {
+                        v = -v;
+                    }
+                    if (CAWK_UNLIKELY(
+                            !fast_int_map_add(&w->int_map, ks, (uint32_t)(ke - ks), v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                }
             }
-            if (neg) {
-                v = -v;
-            }
-            if (CAWK_UNLIKELY(!fast_int_map_add(&w->int_map, ks, (uint32_t)(ke - ks), v))) {
-                atomic_store_explicit(w->abort_par, true, memory_order_relaxed);
-                return false;
+        } else {
+            if (!scaled100) {
+                while (p < end) {
+                    const char *ks = nullptr;
+                    const char *ke = nullptr;
+                    const char *vs = nullptr;
+                    const char *ve = nullptr;
+                    p = cawk_simd_ws_fields_2(p, end, k, m, &ks, &ke, &vs, &ve);
+                    lines++;
+                    int64_t v = 0;
+                    if (CAWK_UNLIKELY(!fast_parse_i64(vs, ve, &v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                    if (neg) {
+                        v = -v;
+                    }
+                    if (CAWK_UNLIKELY(
+                            !fast_int_map_add(&w->int_map, ks, (uint32_t)(ke - ks), v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                }
+            } else {
+                while (p < end) {
+                    const char *ks = nullptr;
+                    const char *ke = nullptr;
+                    const char *vs = nullptr;
+                    const char *ve = nullptr;
+                    p = cawk_simd_ws_fields_2(p, end, k, m, &ks, &ke, &vs, &ve);
+                    lines++;
+                    int64_t v = 0;
+                    if (CAWK_UNLIKELY(!fast_parse_i64_scaled100(vs, ve, &v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                    if (neg) {
+                        v = -v;
+                    }
+                    if (CAWK_UNLIKELY(
+                            !fast_int_map_add(&w->int_map, ks, (uint32_t)(ke - ks), v))) {
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                        return false;
+                    }
+                }
             }
         }
         w->recs += lines;
@@ -5343,6 +5506,8 @@ static bool fast_worker_process_chunk(fast_worker_t *w, const char *p, const cha
         const cawk_prog_t *prog = w->prog;
         const fs_mode_t fm = w->fs_mode;
         const char sep = w->fs_char;
+        const bool has_lit = prog->pred_has_lit;
+        const bool lit_neg = prog->pred_lit_neg;
         const bool has_field = prog->pred_has_field;
         const uint32_t pk = prog->pred_field_idx;
         const cawk_cmp_op_t pop = prog->pred_field_op;
@@ -5363,6 +5528,111 @@ static bool fast_worker_process_chunk(fast_worker_t *w, const char *p, const cha
         }
         uint64_t lines = 0;
         uint64_t hits = 0;
+
+        if (has_lit) {
+            const cawk_lit_finder_t *lit = w->lit;
+            if (w->count_nr) {
+                lines = (uint64_t)cawk_simd_count_nl(p, (size_t)(end - p));
+            }
+            if (!lit_neg) {
+                // Positive /literal/ { accums }: jump straight hit-to-hit with SIMD!
+                const char *cur = p;
+                while (cur < end) {
+                    const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(end - cur));
+                    if (hit == nullptr) {
+                        break;
+                    }
+                    const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                    const char *line = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                    const char *after = hit + lit->len;
+                    const char *nl = cawk_simd_memchr(after, '\n', (size_t)(end - after));
+                    const char *next_line = (nl != nullptr) ? (nl + 1) : end;
+                    hits++;
+                    for (uint8_t j = 0; j < nact; ++j) {
+                        int64_t delta = 0;
+                        if (prog->pred_acts[j].kind == CAWK_PACT_CONST) {
+                            delta = cdelta[j];
+                        } else {
+                            const char *vs = nullptr;
+                            const char *ve = nullptr;
+                            fast_extract_pred_act_field(line, next_line, fm, sep, 0u, nullptr,
+                                                        nullptr, prog->pred_acts[j].field, &vs,
+                                                        &ve);
+                            int64_t v = 0;
+                            if (CAWK_UNLIKELY(!fast_parse_i64(vs, ve, &v))) {
+                                atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                                return false;
+                            }
+                            delta = prog->pred_acts[j].neg ? -v : v;
+                        }
+                        int64_t next = 0;
+                        if (CAWK_UNLIKELY(ckd_add(&next, acc[j], delta) ||
+                                          next > 4500000000000000LL ||
+                                          next < -4500000000000000LL)) {
+                            atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                            return false;
+                        }
+                        acc[j] = next;
+                    }
+                    cur = next_line;
+                }
+            } else {
+                // Negated !/literal/ { accums }: jump to hits, accumulate lines before each hit!
+                const char *cur = p;
+                while (cur < end) {
+                    const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(end - cur));
+                    const char *span_end = end;
+                    const char *skip_to = end;
+                    if (hit != nullptr) {
+                        const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                        span_end = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                        const char *after = hit + lit->len;
+                        const char *nl = cawk_simd_memchr(after, '\n', (size_t)(end - after));
+                        skip_to = (nl != nullptr) ? (nl + 1) : end;
+                    }
+                    const char *lp = cur;
+                    while (lp < span_end) {
+                        const char *nl = cawk_simd_memchr(lp, '\n', (size_t)(span_end - lp));
+                        const char *next_line = (nl != nullptr) ? (nl + 1) : span_end;
+                        hits++;
+                        for (uint8_t j = 0; j < nact; ++j) {
+                            int64_t delta = 0;
+                            if (prog->pred_acts[j].kind == CAWK_PACT_CONST) {
+                                delta = cdelta[j];
+                            } else {
+                                const char *vs = nullptr;
+                                const char *ve = nullptr;
+                                fast_extract_pred_act_field(lp, next_line, fm, sep, 0u, nullptr,
+                                                            nullptr, prog->pred_acts[j].field, &vs,
+                                                            &ve);
+                                int64_t v = 0;
+                                if (CAWK_UNLIKELY(!fast_parse_i64(vs, ve, &v))) {
+                                    atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                                    return false;
+                                }
+                                delta = prog->pred_acts[j].neg ? -v : v;
+                            }
+                            int64_t next = 0;
+                            if (CAWK_UNLIKELY(ckd_add(&next, acc[j], delta) ||
+                                              next > 4500000000000000LL ||
+                                              next < -4500000000000000LL)) {
+                                atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                                return false;
+                            }
+                            acc[j] = next;
+                        }
+                        lp = next_line;
+                    }
+                    cur = skip_to;
+                }
+            }
+            for (uint8_t j = 0; j < nact; ++j) {
+                w->pred_acc[j] = acc[j];
+            }
+            w->pred_hits += hits;
+            w->recs += lines;
+            return true;
+        }
 
         while (p < end) {
             const char *line = p;
@@ -5392,7 +5662,7 @@ static bool fast_worker_process_chunk(fast_worker_t *w, const char *p, const cha
                                                 prog->pred_acts[j].field, &vs, &ve);
                     int64_t v = 0;
                     if (CAWK_UNLIKELY(!fast_parse_i64(vs, ve, &v))) {
-                        atomic_store_explicit(w->abort_par, true, memory_order_relaxed);
+                        atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
                         return false;
                     }
                     delta = prog->pred_acts[j].neg ? -v : v;
@@ -5400,7 +5670,7 @@ static bool fast_worker_process_chunk(fast_worker_t *w, const char *p, const cha
                 int64_t next = 0;
                 if (CAWK_UNLIKELY(ckd_add(&next, acc[j], delta) || next > 4500000000000000LL ||
                                   next < -4500000000000000LL)) {
-                    atomic_store_explicit(w->abort_par, true, memory_order_relaxed);
+                    atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
                     return false;
                 }
                 acc[j] = next;
@@ -6143,11 +6413,14 @@ static void fast_pred_apply_actions(const cawk_prog_t *prog, fast_pred_state_t *
 }
 
 static bool fast_run_file_st_pred_agg(cawk_vm_t *vm, cawk_input_t *in, const cawk_prog_t *prog,
-                                      uint64_t start_nr, uint64_t *out_recs) {
+                                      const cawk_lit_finder_t *lit, uint64_t start_nr,
+                                      uint64_t *out_recs) {
     const fs_mode_t fm = vm->fs_mode;
     const char sep = vm->fs_char;
     const bool has_nr = prog->pred_has_nr;
     const bool has_field = prog->pred_has_field;
+    const bool has_lit = prog->pred_has_lit;
+    const bool lit_neg = prog->pred_lit_neg;
     const cawk_cmp_op_t nr_op = prog->pred_nr_op;
     const double nr_val = prog->pred_nr_val;
     const uint32_t pk = prog->pred_field_idx;
@@ -6229,7 +6502,54 @@ static bool fast_run_file_st_pred_agg(cawk_vm_t *vm, cawk_input_t *in, const caw
             const char *p = buf;
             const char *end = last_nl + 1;
 
-            if (CAWK_UNLIKELY(nr_always_false)) {
+            if (has_lit) {
+                if (prog->end_uses_nr) {
+                    recs += (uint64_t)cawk_simd_count_nl(p, (size_t)(end - p));
+                }
+                if (!lit_neg) {
+                    const char *cur = p;
+                    while (cur < end) {
+                        const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(end - cur));
+                        if (hit == nullptr) {
+                            break;
+                        }
+                        const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                        const char *line = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                        const char *after = hit + lit->len;
+                        const char *nl = cawk_simd_memchr(after, '\n', (size_t)(end - after));
+                        const char *next_line = (nl != nullptr) ? (nl + 1) : end;
+                        hits++;
+                        fast_pred_apply_actions(prog, &st, fm, sep, line, next_line, 0u, nullptr,
+                                                nullptr);
+                        cur = next_line;
+                    }
+                } else {
+                    const char *cur = p;
+                    while (cur < end) {
+                        const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(end - cur));
+                        const char *span_end = end;
+                        const char *skip_to = end;
+                        if (hit != nullptr) {
+                            const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                            span_end = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                            const char *after = hit + lit->len;
+                            const char *nl = cawk_simd_memchr(after, '\n', (size_t)(end - after));
+                            skip_to = (nl != nullptr) ? (nl + 1) : end;
+                        }
+                        const char *lp = cur;
+                        while (lp < span_end) {
+                            const char *nl = cawk_simd_memchr(lp, '\n', (size_t)(span_end - lp));
+                            const char *next_line = (nl != nullptr) ? (nl + 1) : span_end;
+                            hits++;
+                            fast_pred_apply_actions(prog, &st, fm, sep, lp, next_line, 0u, nullptr,
+                                                    nullptr);
+                            lp = next_line;
+                        }
+                        cur = skip_to;
+                    }
+                }
+                p = end;
+            } else if (CAWK_UNLIKELY(nr_always_false)) {
                 if (prog->end_uses_nr) {
                     recs += (uint64_t)cawk_simd_count_nl(p, (size_t)(end - p));
                 }
@@ -6348,7 +6668,10 @@ static bool fast_run_file_st_pred_agg(cawk_vm_t *vm, cawk_input_t *in, const caw
             const char *ps = nullptr;
             const char *pe = nullptr;
             bool fld_ok = true;
-            if (has_field) {
+            if (has_lit) {
+                bool found = (cawk_simd_find_lit(lit, line, rem) != nullptr);
+                fld_ok = lit_neg ? !found : found;
+            } else if (has_field) {
                 (void)fast_extract_field1(line, end, fm, sep, pk, &ps, &pe);
                 fld_ok =
                     fast_eval_field_cmp(ps, pe, pop, c_is_int, c_i64, c_dbl, c_str, c_str_len);
@@ -6606,9 +6929,15 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
     }
 
     _Atomic bool abort_par = false;
-    fast_worker_t workers[CAWK_PAR_MAX_THREADS];
+    void *wraw = nullptr;
+    if (posix_memalign(&wraw, CAWK_CACHE_LINE, (size_t)nthreads * sizeof(fast_worker_t)) != 0 ||
+        wraw == nullptr) {
+        cawk_buf_destroy(&pred_cstr_buf);
+        return false;
+    }
+    fast_worker_t *workers = (fast_worker_t *)wraw;
     pthread_t tids[CAWK_PAR_MAX_THREADS];
-    memset(workers, 0, sizeof(workers));
+    memset(workers, 0, (size_t)nthreads * sizeof(fast_worker_t));
 
     bool needs_map =
         (prog->fast_kind == CAWK_FAST_ARR_INC_FIELD || prog->fast_kind == CAWK_FAST_ARR_ADD_FIELD);
@@ -6641,13 +6970,13 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
     uint32_t spawned = 0;
     for (uint32_t t = 1; t < nthreads; ++t) {
         if (pthread_create(&tids[t], nullptr, fast_worker_main, &workers[t]) != 0) {
-            atomic_store_explicit(&abort_par, true, memory_order_relaxed);
+            atomic_store_explicit(&abort_par, true, memory_order_seq_cst);
             break;
         }
         spawned++;
     }
 
-    if (!atomic_load_explicit(&abort_par, memory_order_relaxed)) {
+    if (!atomic_load_explicit(&abort_par, memory_order_seq_cst)) {
         (void)fast_worker_main(&workers[0]);
     }
 
@@ -6655,7 +6984,7 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
         (void)pthread_join(tids[t], nullptr);
     }
 
-    bool failed = atomic_load_explicit(&abort_par, memory_order_relaxed);
+    bool failed = atomic_load_explicit(&abort_par, memory_order_seq_cst);
     for (uint32_t t = 0; t < nthreads; ++t) {
         if (workers[t].io_error) {
             failed = true;
@@ -6668,6 +6997,7 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
                 fast_int_map_destroy(&workers[t].int_map);
             }
         }
+        free(workers);
         cawk_buf_destroy(&pred_cstr_buf);
         return false;
     }
@@ -6707,6 +7037,7 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
             total_recs += workers[t].recs;
             if (ckd_add(&total_sum, total_sum, workers[t].int_sum) ||
                 total_sum > 4500000000000000LL || total_sum < -4500000000000000LL) {
+                free(workers);
                 cawk_buf_destroy(&pred_cstr_buf);
                 return false; // Overflowed exact-double int range -> ST fallback
             }
@@ -6726,6 +7057,7 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
             for (uint8_t j = 0; j < prog->pred_act_count; ++j) {
                 if (ckd_add(&total_acc[j], total_acc[j], workers[t].pred_acc[j]) ||
                     total_acc[j] > 4500000000000000LL || total_acc[j] < -4500000000000000LL) {
+                    free(workers);
                     cawk_buf_destroy(&pred_cstr_buf);
                     return false;
                 }
@@ -6752,6 +7084,7 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
                         for (uint32_t u = 0; u < nthreads; ++u) {
                             fast_int_map_destroy(&workers[u].int_map);
                         }
+                        free(workers);
                         cawk_buf_destroy(&pred_cstr_buf);
                         return false;
                     }
@@ -6808,6 +7141,7 @@ static bool fast_try_file_parallel(cawk_vm_t *vm, cawk_input_t *in, const cawk_p
         }
     }
 
+    free(workers);
     cawk_buf_destroy(&pred_cstr_buf);
     *out_recs = total_recs;
     return true;
@@ -6870,6 +7204,11 @@ static bool vm_try_run_fused_fast(cawk_vm_t *vm) {
         if (!cawk_regex_is_literal(prog->regexes[prog->fast_regex_idx], &lit) || lit == nullptr) {
             return false;
         }
+    } else if (kind == CAWK_FAST_PRED_AGG && prog->pred_has_lit) {
+        if (!cawk_regex_is_literal(prog->regexes[prog->pred_lit_regex_idx], &lit) ||
+            lit == nullptr) {
+            return false;
+        }
     }
 
     while (vm_open_next_main_input(vm)) {
@@ -6905,7 +7244,7 @@ static bool vm_try_run_fused_fast(cawk_vm_t *vm) {
                     ok = fast_run_file_st_sum_nf(vm, in, prog->fast_slot, prog->fast_neg, &recs);
                 } else if (kind == CAWK_FAST_PRED_AGG) {
                     uint64_t start_nr = vm_double_to_u64(cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]));
-                    ok = fast_run_file_st_pred_agg(vm, in, prog, start_nr, &recs);
+                    ok = fast_run_file_st_pred_agg(vm, in, prog, lit, start_nr, &recs);
                 }
                 if (!ok) {
                     (void)cawk_input_close(vm->cur_in);
@@ -6927,7 +7266,458 @@ static bool vm_try_run_fused_fast(cawk_vm_t *vm) {
     return true;
 }
 
-// Fast Path F: /literal/ { general_action } — 256 KiB whole-chunk SIMD literal jump!
+// ============================================================================
+// Parallel Ordered Bounded-Ring Literal Filter (/pat/ & !/pat/ default print)
+// ============================================================================
+
+typedef struct {
+    alignas(CAWK_CACHE_LINE) char *out_buf;
+    size_t out_cap;
+    size_t out_len;
+    uint64_t recs;
+    bool ready;
+    bool io_error;
+} filter_slot_t;
+
+typedef struct {
+    alignas(CAWK_CACHE_LINE) pthread_mutex_t mu;
+    pthread_cond_t cv_free;
+    pthread_cond_t cv_ready;
+
+    int fd;
+    uint64_t file_size;
+    const cawk_lit_finder_t *lit;
+    bool neg;
+    bool need_nr;
+
+    uint64_t cur_off;
+    uint64_t next_seq;
+    uint64_t write_seq;
+    uint32_t active_workers;
+    uint32_t waiters;
+    _Atomic bool failed;
+
+    filter_slot_t *slots;
+} filter_ring_t;
+
+static bool filter_pread_all(int fd, char *dst, size_t len, uint64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, dst + done, len - done, (off_t)(off + done));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static bool filter_write_all_stdout(const char *p, size_t len) {
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t w = write(STDOUT_FILENO, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    return true;
+}
+
+static bool filter_slot_ensure(filter_slot_t *slot, size_t need) {
+    if (CAWK_LIKELY(need <= slot->out_cap)) {
+        return true;
+    }
+    size_t ncap = slot->out_cap == 0 ? 65536 : slot->out_cap;
+    while (ncap < need) {
+        ncap *= 2;
+    }
+    char *ob = (char *)realloc(slot->out_buf, ncap);
+    if (CAWK_UNLIKELY(ob == nullptr)) {
+        return false;
+    }
+    slot->out_buf = ob;
+    slot->out_cap = ncap;
+    return true;
+}
+
+static void *fast_filter_worker_main(void *arg) {
+    filter_ring_t *r = (filter_ring_t *)arg;
+    fast_set_worker_qos();
+
+    size_t in_cap = CAWK_FILTER_CHUNK + 4096;
+    char *in_buf = (char *)malloc(in_cap);
+    if (in_buf == nullptr) {
+        pthread_mutex_lock(&r->mu);
+        atomic_store_explicit(&r->failed, true, memory_order_seq_cst);
+        r->active_workers--;
+        pthread_cond_broadcast(&r->cv_free);
+        pthread_cond_broadcast(&r->cv_ready);
+        pthread_mutex_unlock(&r->mu);
+        return nullptr;
+    }
+
+    const cawk_lit_finder_t *lit = r->lit;
+    const bool neg = r->neg;
+    const bool need_nr = r->need_nr;
+
+    for (;;) {
+        uint64_t seq = 0;
+        uint64_t start_off = 0;
+        uint64_t end_off = 0;
+
+        pthread_mutex_lock(&r->mu);
+        while (!atomic_load_explicit(&r->failed, memory_order_seq_cst) &&
+               r->cur_off < r->file_size && (r->next_seq - r->write_seq) >= CAWK_FILTER_SLOTS) {
+            r->waiters++;
+            pthread_cond_wait(&r->cv_free, &r->mu);
+            r->waiters--;
+        }
+        if (atomic_load_explicit(&r->failed, memory_order_seq_cst) || r->cur_off >= r->file_size) {
+            r->active_workers--;
+            if (r->active_workers == 0) {
+                pthread_cond_broadcast(&r->cv_ready);
+            }
+            pthread_mutex_unlock(&r->mu);
+            break;
+        }
+
+        seq = r->next_seq++;
+        start_off = r->cur_off;
+        uint64_t pos = start_off + CAWK_FILTER_CHUNK;
+        if (pos >= r->file_size) {
+            end_off = r->file_size;
+        } else {
+            char probe[4096];
+            bool probe_err = false;
+            while (pos < r->file_size) {
+                size_t want = sizeof(probe);
+                if (r->file_size - pos < want) {
+                    want = (size_t)(r->file_size - pos);
+                }
+                ssize_t n = pread(r->fd, probe, want, (off_t)pos);
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    probe_err = true;
+                    break;
+                }
+                if (n == 0) {
+                    pos = r->file_size;
+                    break;
+                }
+                const char *nl = cawk_simd_memchr(probe, '\n', (size_t)n);
+                if (nl != nullptr) {
+                    pos += (uint64_t)(nl - probe) + 1ULL;
+                    break;
+                }
+                pos += (uint64_t)n;
+            }
+            if (probe_err) {
+                atomic_store_explicit(&r->failed, true, memory_order_seq_cst);
+                r->active_workers--;
+                pthread_cond_broadcast(&r->cv_free);
+                pthread_cond_broadcast(&r->cv_ready);
+                pthread_mutex_unlock(&r->mu);
+                break;
+            }
+            end_off = pos;
+        }
+        r->cur_off = end_off;
+        pthread_mutex_unlock(&r->mu);
+
+        size_t chunk_len = (size_t)(end_off - start_off);
+        filter_slot_t *slot = &r->slots[seq & (CAWK_FILTER_SLOTS - 1u)];
+        bool ok = true;
+
+        if (chunk_len > in_cap) {
+            char *nb = (char *)realloc(in_buf, chunk_len);
+            if (nb == nullptr) {
+                ok = false;
+            } else {
+                in_buf = nb;
+                in_cap = chunk_len;
+            }
+        }
+        if (ok && !filter_pread_all(r->fd, in_buf, chunk_len, start_off)) {
+            ok = false;
+        }
+
+        size_t out_len = 0;
+        uint64_t recs = 0;
+        if (ok && chunk_len > 0) {
+            const char *chunk_end = in_buf + chunk_len;
+            if (need_nr) {
+                recs = (uint64_t)cawk_simd_count_nl(in_buf, chunk_len);
+                if (chunk_end[-1] != '\n') {
+                    recs++;
+                }
+            }
+            if (!neg) {
+                const char *cur = in_buf;
+                while (cur < chunk_end) {
+                    const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(chunk_end - cur));
+                    if (hit == nullptr) {
+                        break;
+                    }
+                    const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                    const char *line_start = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                    const char *after = hit + lit->len;
+                    const char *nl = cawk_simd_memchr(after, '\n', (size_t)(chunk_end - after));
+                    if (nl != nullptr) {
+                        size_t nbytes = (size_t)((nl + 1) - line_start);
+                        if (CAWK_UNLIKELY(!filter_slot_ensure(slot, out_len + nbytes))) {
+                            ok = false;
+                            break;
+                        }
+                        memcpy(slot->out_buf + out_len, line_start, nbytes);
+                        out_len += nbytes;
+                        cur = nl + 1;
+                    } else {
+                        size_t nbytes = (size_t)(chunk_end - line_start);
+                        if (CAWK_UNLIKELY(!filter_slot_ensure(slot, out_len + nbytes + 1))) {
+                            ok = false;
+                            break;
+                        }
+                        memcpy(slot->out_buf + out_len, line_start, nbytes);
+                        out_len += nbytes;
+                        slot->out_buf[out_len++] = '\n';
+                        cur = chunk_end;
+                    }
+                }
+            } else {
+                const char *cur = in_buf;
+                const char *emit_from = in_buf;
+                while (cur < chunk_end) {
+                    const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(chunk_end - cur));
+                    if (hit == nullptr) {
+                        break;
+                    }
+                    const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                    const char *line_start = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                    if (line_start > emit_from) {
+                        size_t span = (size_t)(line_start - emit_from);
+                        if (CAWK_UNLIKELY(!filter_slot_ensure(slot, out_len + span))) {
+                            ok = false;
+                            break;
+                        }
+                        memcpy(slot->out_buf + out_len, emit_from, span);
+                        out_len += span;
+                    }
+                    const char *after = hit + lit->len;
+                    const char *nl = cawk_simd_memchr(after, '\n', (size_t)(chunk_end - after));
+                    cur = (nl != nullptr) ? (nl + 1) : chunk_end;
+                    emit_from = cur;
+                }
+                if (ok && emit_from < chunk_end) {
+                    size_t span = (size_t)(chunk_end - emit_from);
+                    size_t extra = (chunk_end[-1] != '\n') ? 1 : 0;
+                    if (CAWK_UNLIKELY(!filter_slot_ensure(slot, out_len + span + extra))) {
+                        ok = false;
+                    } else {
+                        memcpy(slot->out_buf + out_len, emit_from, span);
+                        out_len += span;
+                        if (extra) {
+                            slot->out_buf[out_len++] = '\n';
+                        }
+                    }
+                }
+            }
+        }
+
+        pthread_mutex_lock(&r->mu);
+        if (!ok) {
+            slot->io_error = true;
+            atomic_store_explicit(&r->failed, true, memory_order_seq_cst);
+            pthread_cond_broadcast(&r->cv_free);
+            pthread_cond_broadcast(&r->cv_ready);
+            r->active_workers--;
+            pthread_mutex_unlock(&r->mu);
+            break;
+        }
+        slot->out_len = out_len;
+        slot->recs = recs;
+        slot->ready = true;
+        pthread_cond_signal(&r->cv_ready);
+        pthread_mutex_unlock(&r->mu);
+    }
+
+    free(in_buf);
+    return nullptr;
+}
+
+static bool fast_try_lit_filter_parallel(cawk_vm_t *vm, cawk_input_t *in,
+                                         const cawk_lit_finder_t *lit, bool neg, bool need_nr,
+                                         uint64_t *out_recs) {
+    if (!in->is_reg || in->file_size < CAWK_PAR_MIN_SIZE) {
+        return false;
+    }
+    uint32_t nthreads = fast_choose_threads(in->file_size);
+    if (nthreads <= 1u) {
+        return false;
+    }
+
+    // Flush any prior buffered stdout (e.g. BEGIN output or earlier file) before direct writes
+    vm_out_flush(vm);
+    if (vm->had_error) {
+        return true;
+    }
+
+    void *rraw = nullptr;
+    void *sraw = nullptr;
+    if (posix_memalign(&rraw, CAWK_CACHE_LINE, sizeof(filter_ring_t)) != 0 || rraw == nullptr) {
+        return false;
+    }
+    if (posix_memalign(&sraw, CAWK_CACHE_LINE, CAWK_FILTER_SLOTS * sizeof(filter_slot_t)) != 0 ||
+        sraw == nullptr) {
+        free(rraw);
+        return false;
+    }
+
+    filter_ring_t *ring = (filter_ring_t *)rraw;
+    filter_slot_t *slots = (filter_slot_t *)sraw;
+    memset(ring, 0, sizeof(*ring));
+    memset(slots, 0, CAWK_FILTER_SLOTS * sizeof(filter_slot_t));
+
+    if (pthread_mutex_init(&ring->mu, nullptr) != 0) {
+        free(slots);
+        free(ring);
+        return false;
+    }
+    if (pthread_cond_init(&ring->cv_free, nullptr) != 0) {
+        pthread_mutex_destroy(&ring->mu);
+        free(slots);
+        free(ring);
+        return false;
+    }
+    if (pthread_cond_init(&ring->cv_ready, nullptr) != 0) {
+        pthread_cond_destroy(&ring->cv_free);
+        pthread_mutex_destroy(&ring->mu);
+        free(slots);
+        free(ring);
+        return false;
+    }
+
+    ring->fd = in->fd;
+    ring->file_size = in->file_size;
+    ring->lit = lit;
+    ring->neg = neg;
+    ring->need_nr = need_nr;
+    ring->slots = slots;
+    ring->active_workers = nthreads;
+    atomic_init(&ring->failed, false);
+
+    pthread_t tids[CAWK_PAR_MAX_THREADS];
+    uint32_t spawned = 0;
+    for (uint32_t t = 0; t < nthreads; ++t) {
+        if (pthread_create(&tids[t], nullptr, fast_filter_worker_main, ring) != 0) {
+            pthread_mutex_lock(&ring->mu);
+            ring->active_workers -= (nthreads - t);
+            if (t == 0) {
+                atomic_store_explicit(&ring->failed, true, memory_order_seq_cst);
+            }
+            if (ring->active_workers == 0) {
+                pthread_cond_broadcast(&ring->cv_ready);
+            }
+            pthread_mutex_unlock(&ring->mu);
+            break;
+        }
+        spawned++;
+    }
+
+    if (spawned == 0) {
+        pthread_cond_destroy(&ring->cv_ready);
+        pthread_cond_destroy(&ring->cv_free);
+        pthread_mutex_destroy(&ring->mu);
+        free(slots);
+        free(ring);
+        return false;
+    }
+
+    // Main thread acts as the dedicated ordered writer (overlaps write() with parallel pread+SIMD)
+    uint64_t total_recs = 0;
+    bool write_err = false;
+    for (;;) {
+        pthread_mutex_lock(&ring->mu);
+        uint32_t widx = (uint32_t)(ring->write_seq & (CAWK_FILTER_SLOTS - 1u));
+        while (!slots[widx].ready &&
+               !atomic_load_explicit(&ring->failed, memory_order_seq_cst) &&
+               !(ring->write_seq == ring->next_seq && ring->active_workers == 0)) {
+            ring->waiters++;
+            pthread_cond_wait(&ring->cv_ready, &ring->mu);
+            ring->waiters--;
+        }
+        if (atomic_load_explicit(&ring->failed, memory_order_seq_cst)) {
+            pthread_mutex_unlock(&ring->mu);
+            break;
+        }
+        if (!slots[widx].ready && ring->write_seq == ring->next_seq && ring->active_workers == 0) {
+            pthread_mutex_unlock(&ring->mu);
+            break;
+        }
+        const char *wbuf = slots[widx].out_buf;
+        size_t wlen = slots[widx].out_len;
+        uint64_t wrecs = slots[widx].recs;
+        pthread_mutex_unlock(&ring->mu);
+
+        if (wlen > 0 && !filter_write_all_stdout(wbuf, wlen)) {
+            write_err = true;
+            pthread_mutex_lock(&ring->mu);
+            atomic_store_explicit(&ring->failed, true, memory_order_seq_cst);
+            pthread_cond_broadcast(&ring->cv_free);
+            pthread_mutex_unlock(&ring->mu);
+            break;
+        }
+        total_recs += wrecs;
+
+        pthread_mutex_lock(&ring->mu);
+        slots[widx].ready = false;
+        ring->write_seq++;
+        pthread_cond_broadcast(&ring->cv_free);
+        pthread_mutex_unlock(&ring->mu);
+    }
+
+    for (uint32_t t = 0; t < spawned; ++t) {
+        (void)pthread_join(tids[t], nullptr);
+    }
+
+    bool ring_failed = atomic_load_explicit(&ring->failed, memory_order_seq_cst);
+    for (uint32_t i = 0; i < CAWK_FILTER_SLOTS; ++i) {
+        free(slots[i].out_buf);
+    }
+    pthread_cond_destroy(&ring->cv_ready);
+    pthread_cond_destroy(&ring->cv_free);
+    pthread_mutex_destroy(&ring->mu);
+    free(slots);
+    free(ring);
+
+    if (write_err) {
+        vm->had_error = true;
+        vm->exit_code = 2;
+        return true;
+    }
+    if (ring_failed) {
+        vm_error(vm, "read error during parallel filter");
+        return true;
+    }
+    *out_recs = total_recs;
+    return true;
+}
+
+// Fast Path F: /literal/ or !/literal/ { default print or general_action }
+// Uses parallel bounded-ring pread() for default-print on large regular files, and
+// 256 KiB whole-chunk SIMD literal jump for small files / stdin / general actions.
 // Returns true if finished all input; returns false if RS mutated mid-stream (caller resumes generic loop).
 static bool vm_try_run_lit_filter_fast(cawk_vm_t *vm) {
     const cawk_prog_t *prog = vm->prog;
@@ -6940,6 +7730,7 @@ static bool vm_try_run_lit_filter_fast(cawk_vm_t *vm) {
         return false;
     }
 
+    const bool neg = prog->fast_neg;
     const bool need_nr = prog->main_uses_nr || prog->end_uses_nr;
     vm->section = VM_SEC_MAIN;
 
@@ -6948,6 +7739,23 @@ static bool vm_try_run_lit_filter_fast(cawk_vm_t *vm) {
             return false; // VAR=val changed RS; resume in generic loop with cur_in open
         }
         cawk_input_t *in = vm->cur_in;
+        const bool fast_raw_print = prog->fast_lit_print_only && vm->ors_buf.len == 1 &&
+                                    vm->ors_buf.data != nullptr && vm->ors_buf.data[0] == '\n' &&
+                                    vm->steps_left == 0;
+
+        // Parallel bounded-ring fast path for large regular files with default print & ORS="\n"
+        if (fast_raw_print && !in->eof) {
+            uint64_t par_recs = 0;
+            if (fast_try_lit_filter_parallel(vm, in, lit, neg, need_nr, &par_recs)) {
+                (void)cawk_input_close(vm->cur_in);
+                vm->cur_in = nullptr;
+                if (!vm->had_error && need_nr) {
+                    fast_add_nr_fnr(vm, par_recs);
+                }
+                continue;
+            }
+        }
+
         bool nextfile = false;
 
         while (!vm->exiting && !vm->had_error && !nextfile) {
@@ -6983,74 +7791,211 @@ static bool vm_try_run_lit_filter_fast(cawk_vm_t *vm) {
                 chunk_end = chunk_start + rem;
             }
 
-            const char *cur = chunk_start;
-            while (cur < chunk_end) {
-                const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(chunk_end - cur));
-                if (hit == nullptr) {
-                    if (need_nr) {
-                        uint64_t skipped =
-                            (uint64_t)cawk_simd_count_nl(cur, (size_t)(chunk_end - cur));
-                        if (chunk_end > cur && chunk_end[-1] != '\n') {
-                            skipped++;
-                        }
-                        if (skipped > 0) {
-                            double nr = cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]) + (double)skipped;
-                            cawk_val_release(&vm->globals[CAWK_SLOT_NR]);
-                            vm->globals[CAWK_SLOT_NR] = cawk_val_num(nr);
-                            double fnr =
-                                cawk_val_to_num(&vm->globals[CAWK_SLOT_FNR]) + (double)skipped;
-                            cawk_val_release(&vm->globals[CAWK_SLOT_FNR]);
-                            vm->globals[CAWK_SLOT_FNR] = cawk_val_num(fnr);
-                        }
-                    }
-                    cur = chunk_end;
-                    break;
-                }
-
-                // Locate exact boundaries [line_start, line_end) of the matching line
-                const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
-                const char *line_start = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
-                const char *after_hit = hit + lit->len;
-                const char *nl =
-                    cawk_simd_memchr(after_hit, '\n', (size_t)(chunk_end - after_hit));
-                const char *line_end = (nl != nullptr) ? nl : chunk_end;
-                const char *next_cur = (nl != nullptr) ? (nl + 1) : chunk_end;
-
+            if (fast_raw_print) {
                 if (need_nr) {
-                    uint64_t skipped =
-                        (uint64_t)cawk_simd_count_nl(cur, (size_t)(line_start - cur));
-                    uint64_t inc = skipped + 1ULL;
-                    if (CAWK_LIKELY(vm->globals[CAWK_SLOT_NR].flags == CAWK_V_NUM)) {
-                        vm->globals[CAWK_SLOT_NR].num += (double)inc;
-                    } else {
-                        double nr = cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]) + (double)inc;
+                    uint64_t lines = (uint64_t)cawk_simd_count_nl(
+                        chunk_start, (size_t)(chunk_end - chunk_start));
+                    if (chunk_end > chunk_start && chunk_end[-1] != '\n') {
+                        lines++;
+                    }
+                    if (lines > 0) {
+                        double nr = cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]) + (double)lines;
                         cawk_val_release(&vm->globals[CAWK_SLOT_NR]);
                         vm->globals[CAWK_SLOT_NR] = cawk_val_num(nr);
-                    }
-                    if (CAWK_LIKELY(vm->globals[CAWK_SLOT_FNR].flags == CAWK_V_NUM)) {
-                        vm->globals[CAWK_SLOT_FNR].num += (double)inc;
-                    } else {
-                        double fnr = cawk_val_to_num(&vm->globals[CAWK_SLOT_FNR]) + (double)inc;
+                        double fnr = cawk_val_to_num(&vm->globals[CAWK_SLOT_FNR]) + (double)lines;
                         cawk_val_release(&vm->globals[CAWK_SLOT_FNR]);
                         vm->globals[CAWK_SLOT_FNR] = cawk_val_num(fnr);
                     }
                 }
-
-                vm_set_record_slice(vm, line_start, (size_t)(line_end - line_start));
-                cur = next_cur;
-                in->buf_start = (size_t)(cur - in->buf);
-
-                vm_status_t st = vm_exec(vm, prog->fast_action_ip);
-                if (st == VM_RUN_ERROR || st == VM_RUN_EXIT) {
-                    break;
+                if (!neg) {
+                    const char *cur = chunk_start;
+                    while (cur < chunk_end) {
+                        const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(chunk_end - cur));
+                        if (hit == nullptr) {
+                            break;
+                        }
+                        const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                        const char *line_start = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                        const char *after = hit + lit->len;
+                        const char *nl = cawk_simd_memchr(after, '\n', (size_t)(chunk_end - after));
+                        if (nl != nullptr) {
+                            vm_out_write(vm, line_start, (size_t)((nl + 1) - line_start));
+                            cur = nl + 1;
+                        } else {
+                            vm_out_write(vm, line_start, (size_t)(chunk_end - line_start));
+                            vm_out_write(vm, "\n", 1);
+                            cur = chunk_end;
+                        }
+                    }
+                } else {
+                    const char *cur = chunk_start;
+                    const char *emit_from = chunk_start;
+                    while (cur < chunk_end) {
+                        const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(chunk_end - cur));
+                        if (hit == nullptr) {
+                            break;
+                        }
+                        const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                        const char *line_start = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                        if (line_start > emit_from) {
+                            vm_out_write(vm, emit_from, (size_t)(line_start - emit_from));
+                        }
+                        const char *after = hit + lit->len;
+                        const char *nl = cawk_simd_memchr(after, '\n', (size_t)(chunk_end - after));
+                        cur = (nl != nullptr) ? (nl + 1) : chunk_end;
+                        emit_from = cur;
+                    }
+                    if (emit_from < chunk_end) {
+                        vm_out_write(vm, emit_from, (size_t)(chunk_end - emit_from));
+                        if (chunk_end[-1] != '\n') {
+                            vm_out_write(vm, "\n", 1);
+                        }
+                    }
                 }
-                if (st == VM_RUN_NEXTFILE) {
-                    nextfile = true;
-                    break;
+                in->buf_start = (size_t)(chunk_end - in->buf);
+                continue;
+            }
+
+            // General action path (handles both /lit/ and !/lit/)
+            const char *cur = chunk_start;
+            if (!neg) {
+                while (cur < chunk_end) {
+                    const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(chunk_end - cur));
+                    if (hit == nullptr) {
+                        if (need_nr) {
+                            uint64_t skipped =
+                                (uint64_t)cawk_simd_count_nl(cur, (size_t)(chunk_end - cur));
+                            if (chunk_end > cur && chunk_end[-1] != '\n') {
+                                skipped++;
+                            }
+                            if (skipped > 0) {
+                                double nr =
+                                    cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]) + (double)skipped;
+                                cawk_val_release(&vm->globals[CAWK_SLOT_NR]);
+                                vm->globals[CAWK_SLOT_NR] = cawk_val_num(nr);
+                                double fnr =
+                                    cawk_val_to_num(&vm->globals[CAWK_SLOT_FNR]) + (double)skipped;
+                                cawk_val_release(&vm->globals[CAWK_SLOT_FNR]);
+                                vm->globals[CAWK_SLOT_FNR] = cawk_val_num(fnr);
+                            }
+                        }
+                        cur = chunk_end;
+                        break;
+                    }
+
+                    const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                    const char *line_start = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                    const char *after_hit = hit + lit->len;
+                    const char *nl =
+                        cawk_simd_memchr(after_hit, '\n', (size_t)(chunk_end - after_hit));
+                    const char *line_end = (nl != nullptr) ? nl : chunk_end;
+                    const char *next_cur = (nl != nullptr) ? (nl + 1) : chunk_end;
+
+                    if (need_nr) {
+                        uint64_t skipped =
+                            (uint64_t)cawk_simd_count_nl(cur, (size_t)(line_start - cur));
+                        uint64_t inc = skipped + 1ULL;
+                        if (CAWK_LIKELY(vm->globals[CAWK_SLOT_NR].flags == CAWK_V_NUM)) {
+                            vm->globals[CAWK_SLOT_NR].num += (double)inc;
+                        } else {
+                            double nr = cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]) + (double)inc;
+                            cawk_val_release(&vm->globals[CAWK_SLOT_NR]);
+                            vm->globals[CAWK_SLOT_NR] = cawk_val_num(nr);
+                        }
+                        if (CAWK_LIKELY(vm->globals[CAWK_SLOT_FNR].flags == CAWK_V_NUM)) {
+                            vm->globals[CAWK_SLOT_FNR].num += (double)inc;
+                        } else {
+                            double fnr = cawk_val_to_num(&vm->globals[CAWK_SLOT_FNR]) + (double)inc;
+                            cawk_val_release(&vm->globals[CAWK_SLOT_FNR]);
+                            vm->globals[CAWK_SLOT_FNR] = cawk_val_num(fnr);
+                        }
+                    }
+
+                    vm_set_record_slice(vm, line_start, (size_t)(line_end - line_start));
+                    cur = next_cur;
+                    in->buf_start = (size_t)(cur - in->buf);
+
+                    vm_status_t st = vm_exec(vm, prog->fast_action_ip);
+                    if (st == VM_RUN_ERROR || st == VM_RUN_EXIT) {
+                        break;
+                    }
+                    if (st == VM_RUN_NEXTFILE) {
+                        nextfile = true;
+                        break;
+                    }
+                    if (CAWK_UNLIKELY(vm->rs_mode != RS_MODE_NEWLINE)) {
+                        return false;
+                    }
                 }
-                if (CAWK_UNLIKELY(vm->rs_mode != RS_MODE_NEWLINE)) {
-                    // Action mutated RS; seamlessly continue remaining records in generic loop!
-                    return false;
+            } else {
+                while (cur < chunk_end && !vm->exiting && !vm->had_error && !nextfile) {
+                    const char *hit = cawk_simd_find_lit(lit, cur, (size_t)(chunk_end - cur));
+                    const char *span_end = chunk_end;
+                    const char *skip_to = chunk_end;
+                    if (hit != nullptr) {
+                        const char *prev_nl = cawk_simd_memrchr(cur, '\n', (size_t)(hit - cur));
+                        span_end = (prev_nl != nullptr) ? (prev_nl + 1) : cur;
+                        const char *after_hit = hit + lit->len;
+                        const char *nl =
+                            cawk_simd_memchr(after_hit, '\n', (size_t)(chunk_end - after_hit));
+                        skip_to = (nl != nullptr) ? (nl + 1) : chunk_end;
+                    }
+                    const char *lp = cur;
+                    while (lp < span_end) {
+                        const char *nl = cawk_simd_memchr(lp, '\n', (size_t)(span_end - lp));
+                        const char *line_end = (nl != nullptr) ? nl : span_end;
+                        const char *next_lp = (nl != nullptr) ? (nl + 1) : span_end;
+                        if (need_nr) {
+                            if (CAWK_LIKELY(vm->globals[CAWK_SLOT_NR].flags == CAWK_V_NUM)) {
+                                vm->globals[CAWK_SLOT_NR].num += 1.0;
+                            } else {
+                                double nr = cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]) + 1.0;
+                                cawk_val_release(&vm->globals[CAWK_SLOT_NR]);
+                                vm->globals[CAWK_SLOT_NR] = cawk_val_num(nr);
+                            }
+                            if (CAWK_LIKELY(vm->globals[CAWK_SLOT_FNR].flags == CAWK_V_NUM)) {
+                                vm->globals[CAWK_SLOT_FNR].num += 1.0;
+                            } else {
+                                double fnr = cawk_val_to_num(&vm->globals[CAWK_SLOT_FNR]) + 1.0;
+                                cawk_val_release(&vm->globals[CAWK_SLOT_FNR]);
+                                vm->globals[CAWK_SLOT_FNR] = cawk_val_num(fnr);
+                            }
+                        }
+                        vm_set_record_slice(vm, lp, (size_t)(line_end - lp));
+                        lp = next_lp;
+                        in->buf_start = (size_t)(lp - in->buf);
+                        vm_status_t st = vm_exec(vm, prog->fast_action_ip);
+                        if (st == VM_RUN_ERROR || st == VM_RUN_EXIT) {
+                            break;
+                        }
+                        if (st == VM_RUN_NEXTFILE) {
+                            nextfile = true;
+                            break;
+                        }
+                        if (CAWK_UNLIKELY(vm->rs_mode != RS_MODE_NEWLINE)) {
+                            return false;
+                        }
+                    }
+                    if (!vm->exiting && !vm->had_error && !nextfile && hit != nullptr) {
+                        // Account for the skipped matching line in NR/FNR
+                        if (need_nr) {
+                            if (CAWK_LIKELY(vm->globals[CAWK_SLOT_NR].flags == CAWK_V_NUM)) {
+                                vm->globals[CAWK_SLOT_NR].num += 1.0;
+                            } else {
+                                double nr = cawk_val_to_num(&vm->globals[CAWK_SLOT_NR]) + 1.0;
+                                cawk_val_release(&vm->globals[CAWK_SLOT_NR]);
+                                vm->globals[CAWK_SLOT_NR] = cawk_val_num(nr);
+                            }
+                            if (CAWK_LIKELY(vm->globals[CAWK_SLOT_FNR].flags == CAWK_V_NUM)) {
+                                vm->globals[CAWK_SLOT_FNR].num += 1.0;
+                            } else {
+                                double fnr = cawk_val_to_num(&vm->globals[CAWK_SLOT_FNR]) + 1.0;
+                                cawk_val_release(&vm->globals[CAWK_SLOT_FNR]);
+                                vm->globals[CAWK_SLOT_FNR] = cawk_val_num(fnr);
+                            }
+                        }
+                    }
+                    cur = skip_to;
                 }
             }
 

@@ -9,8 +9,8 @@ constexpr size_t CT_MAX_WORD_LEN = 63;
 constexpr size_t CT_MAX_LINE_LEN = 2000;
 constexpr size_t CT_MAX_FILE_SIZE = 16U * 1024U * 1024U;
 constexpr size_t CT_BINARY_CHECK_BYTES = 8192;
-constexpr size_t CT_BLOOM_WORDS = 256; // 256 * 64 = 16384 bits = 2 KiB (L1d-resident)
-constexpr size_t CT_BLOOM_MASK = (CT_BLOOM_WORDS * 64U) - 1U;
+constexpr size_t CT_BLOOM_WORDS = 512; // 512 * 64 = 32768 bits = 4 KiB (L1d-resident)
+constexpr size_t CT_BLOOM_WORD_MASK = CT_BLOOM_WORDS - 1U;
 
 typedef enum {
     CT_FMT_LONG = 0,
@@ -153,40 +153,98 @@ bool ct_dict_set_word(ct_dict_t *d, const char *key, size_t klen,
 bool ct_dict_set_identifier(ct_dict_t *d, const char *key, size_t klen,
                             const char *val, size_t vlen);
 
-// Fast hash for already-lowercase ASCII bytes (zero copy). Returns non-zero 64-bit hash.
-AG_INLINE uint64_t ct_hash_lower(const char *src, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (unsigned char)src[i];
-        h *= 0x100000001b3ULL;
-    }
+// 1-load register-blocked 3-bit Bloom filter (~0.5% FP rate on ~2059 entries)
+static inline uint64_t ct_bloom_mask(uint64_t h) {
+    return (1ULL << (h & 63U)) | (1ULL << ((h >> 6) & 63U)) | (1ULL << ((h >> 12) & 63U));
+}
+
+static inline bool ct_bloom_maybe_contains(const uint64_t bloom[CT_BLOOM_WORDS], uint64_t h) {
+    uint64_t w = bloom[(h >> 18) & CT_BLOOM_WORD_MASK];
+    uint64_t m = ct_bloom_mask(h);
+    return (w & m) == m;
+}
+
+static inline uint64_t ct_hash_mix(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+    uint64_t h = (uint64_t)r ^ (uint64_t)(r >> 64);
+    return h == 0 ? 1ULL : h;
+#else
+    uint64_t h = a ^ b;
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
     return h == 0 ? 1ULL : h;
+#endif
+}
+
+// Fast word-at-a-time hash for already-lowercase ASCII bytes (zero copy). Returns non-zero 64-bit hash.
+static inline uint64_t ct_hash_lower(const char *src, size_t len) {
+    const unsigned char *p = (const unsigned char *)src;
+    if (AG_LIKELY(len <= 8)) {
+        uint64_t w = 0;
+        if (AG_LIKELY(len >= 4)) {
+            uint32_t lo = 0, hi = 0;
+            memcpy(&lo, p, 4);
+            memcpy(&hi, p + len - 4, 4);
+            w = (uint64_t)lo | ((uint64_t)hi << 32);
+        } else if (len == 3) {
+            w = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16);
+        } else {
+            for (size_t i = 0; i < len; ++i) {
+                w |= (uint64_t)p[i] << (i * 8);
+            }
+        }
+        return ct_hash_mix(w ^ (0x9e3779b97f4a7c15ULL + (uint64_t)len), 0xa0761d6478bd642fULL);
+    }
+    if (AG_LIKELY(len <= 16)) {
+        uint64_t w0 = 0, w1 = 0;
+        memcpy(&w0, p, 8);
+        memcpy(&w1, p + len - 8, 8);
+        return ct_hash_mix(w0 ^ 0x9e3779b97f4a7c15ULL, w1 ^ (0xe7037ed1a0b428dbULL + (uint64_t)len));
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w = 0;
+        memcpy(&w, p + i, 8);
+        h = ct_hash_mix(h ^ w, 0xa0761d6478bd642fULL);
+    }
+    if (i < len) {
+        uint64_t w = 0;
+        memcpy(&w, p + len - 8, 8);
+        h = ct_hash_mix(h ^ w, 0xe7037ed1a0b428dbULL);
+    }
+    return h;
 }
 
 // Fast case-insensitive hash + lowercase copy into dst (must fit len bytes).
-// Returns non-zero 64-bit hash.
-AG_INLINE uint64_t ct_lower_and_hash(const char *src, size_t len, char *dst) {
-    uint64_t h = 0xcbf29ce484222325ULL;
+// Returns non-zero 64-bit hash guaranteed equal to ct_hash_lower(dst, len).
+static inline uint64_t ct_lower_and_hash(const char *src, size_t len, char *dst) {
     for (size_t i = 0; i < len; ++i) {
         unsigned char c = (unsigned char)src[i];
         if (c >= 'A' && c <= 'Z') {
             c = (unsigned char)(c | 0x20U);
         }
         dst[i] = (char)c;
-        h ^= c;
-        h *= 0x100000001b3ULL;
     }
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return h == 0 ? 1ULL : h;
+    return ct_hash_lower(dst, len);
 }
 
+const ct_dict_slot_t *ct_htab_find_probe(const ct_htab_t *t, const char *lower,
+                                         size_t len, uint64_t hash);
 const ct_dict_slot_t *ct_htab_find(const ct_htab_t *t, const char *lower,
                                    size_t len, uint64_t hash);
+
+static inline const ct_dict_slot_t *ct_htab_find_fast(const ct_htab_t *t, const char *lower,
+                                                      size_t len, uint64_t hash) {
+    if (AG_LIKELY(!ct_bloom_maybe_contains(t->bloom, hash))) {
+        return nullptr;
+    }
+    return ct_htab_find_probe(t, lower, len, hash);
+}
 
 // Case-preserving correction formatter: writes NUL-terminated result into out[out_cap].
 size_t ct_apply_case(const char *orig, size_t orig_len,

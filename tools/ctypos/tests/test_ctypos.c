@@ -643,6 +643,84 @@ static void test_fuzz_regressions(void) {
     }
 }
 
+static void test_simd_primitives_and_boundary_chunks(void) {
+    // 1. Exhaustive ag_simd_memchr / ag_simd_find_lit / ag_simd_count_nl boundary tests (0..320B)
+    char buf[350];
+    memset(buf, 'a', sizeof(buf));
+    for (size_t len = 0; len <= 300; ++len) {
+        ASSERT_TRUE(ag_simd_memchr(buf, 'z', len) == nullptr);
+        ASSERT_EQ_U64(ag_simd_count_nl(buf, len), 0);
+        if (len > 0) {
+            size_t pos = len - 1;
+            buf[pos] = '\n';
+            ASSERT_TRUE(ag_simd_memchr(buf, '\n', len) == buf + pos);
+            ASSERT_EQ_U64(ag_simd_count_nl(buf, len), 1);
+            buf[pos] = 'a';
+        }
+    }
+
+    // Multiple newlines across 64B/128B/256B boundaries
+    size_t expected_nl = 0;
+    for (size_t i = 0; i < 300; ++i) {
+        if (i % 13 == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 255 || i == 256) {
+            buf[i] = '\n';
+            expected_nl++;
+        } else {
+            buf[i] = 'x';
+        }
+    }
+    ASSERT_EQ_U64(ag_simd_count_nl(buf, 300), expected_nl);
+
+    // ag_simd_find_lit at every offset across 0..200
+    memset(buf, 'b', sizeof(buf));
+    const char *lit = "needle";
+    size_t lit_len = strlen(lit);
+    ASSERT_TRUE(ag_simd_find_lit(buf, 200, lit, lit_len) == nullptr);
+    for (size_t pos = 0; pos <= 194; pos += 7) {
+        memcpy(buf + pos, lit, lit_len);
+        const char *hit = ag_simd_find_lit(buf, 200, lit, lit_len);
+        ASSERT_TRUE(hit == buf + pos);
+        memset(buf + pos, 'b', lit_len);
+    }
+
+    // 2. Single-pass 64B SIMD scanner chunk-straddle & line-length boundary tests
+    ct_config_t cfg;
+    ASSERT_TRUE(ct_config_init(&cfg));
+    ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER};
+
+    // Place typos straddling byte offsets 60..68 (pure lower, snake_case, camelCase, CRLF)
+    ag_buf_t src;
+    ag_buf_init(&src);
+    for (int pad = 55; pad <= 68; ++pad) {
+        for (int k = 0; k < pad; ++k) ASSERT_TRUE(ag_buf_append_ch(&src, ' '));
+        ASSERT_TRUE(ag_buf_append_str(&src, "recieve my_paramter getSeperateValue\r\n"));
+    }
+    // Exact 2000-byte line with CRLF should be scanned; 2001-byte line should be skipped
+    ASSERT_TRUE(ag_buf_append_str(&src, "teh "));
+    for (int k = 0; k < 1996; ++k) ASSERT_TRUE(ag_buf_append_ch(&src, 'x'));
+    ASSERT_TRUE(ag_buf_append_str(&src, "\r\n"));
+    ASSERT_TRUE(ag_buf_append_str(&src, "teh "));
+    for (int k = 0; k < 1997; ++k) ASSERT_TRUE(ag_buf_append_ch(&src, 'x'));
+    ASSERT_TRUE(ag_buf_append_str(&src, "\n"));
+    // Short tail (< 16 bytes) without trailing newline
+    ASSERT_TRUE(ag_buf_append_str(&src, "recieved"));
+
+    ct_results_t res;
+    ct_results_init(&res);
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "straddle.c", 10, src.data, src.len, &res,
+                               nullptr));
+    // 14 padded lines * 3 typos = 42, + 1 on 2000-byte line, + 0 on 2001-byte line, + 1 at EOF = 44
+    ASSERT_EQ_U64(res.len, 44);
+    ASSERT_STREQ(res.items[42].typo, "teh");
+    ASSERT_EQ_U64(res.items[42].line_num, 15);
+    ASSERT_STREQ(res.items[43].typo, "recieved");
+    ASSERT_EQ_U64(res.items[43].line_num, 17);
+
+    ct_results_destroy(&res);
+    ag_buf_destroy(&src);
+    ct_config_destroy(&cfg);
+}
+
 int main(void) {
     RUN_TEST(test_builtin_dict_invariants);
     RUN_TEST(test_case_preservation);
@@ -652,6 +730,7 @@ int main(void) {
     RUN_TEST(test_output_formats);
     RUN_TEST(test_filesystem_walk_gitignore_write_and_cli_exit_codes);
     RUN_TEST(test_fuzz_regressions);
+    RUN_TEST(test_simd_primitives_and_boundary_chunks);
 
     printf("ctypos_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

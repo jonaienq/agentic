@@ -322,6 +322,11 @@ __attribute__((noinline)) static bool cjq_parse_double_leaf(cjq_parser_t *ps, co
     return true;
 }
 
+static const double CJQ_POW10[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
+
 static bool cjq_parse_number(cjq_parser_t *ps, cjq_val_t *out) {
     const char *p = ps->p;
     const char *end = ps->end;
@@ -342,15 +347,19 @@ static bool cjq_parse_number(cjq_parser_t *ps, cjq_val_t *out) {
     bool overflow = false;
     if (*p == '0') {
         p++;
-        if (p < end && *p >= '0' && *p <= '9') {
+        if (CJQ_UNLIKELY(p < end && *p >= '0' && *p <= '9')) {
             ps->p = p;
             cjq_parse_set_err(ps, "leading zeros are not allowed in JSON numbers");
             return false;
         }
-    } else if (*p >= '1' && *p <= '9') {
+    } else if (CJQ_LIKELY(*p >= '1' && *p <= '9')) {
+        uval = (uint64_t)(*p - '0');
+        p++;
         while (p < end && *p >= '0' && *p <= '9') {
             uint64_t d = (uint64_t)(*p - '0');
-            if (!overflow) {
+            if (CJQ_LIKELY(uval <= 1844674407370955160ULL)) {
+                uval = uval * 10ULL + d;
+            } else if (!overflow) {
                 uint64_t tmp = 0;
                 if (ckd_mul(&tmp, uval, (uint64_t)10) || ckd_add(&uval, tmp, d)) {
                     overflow = true;
@@ -365,6 +374,8 @@ static bool cjq_parse_number(cjq_parser_t *ps, cjq_val_t *out) {
     }
 
     bool is_float = false;
+    int64_t frac_digits = 0;
+    bool float_sig_ok = !overflow && (uval <= 9007199254740991ULL);
     if (p < end && *p == '.') {
         is_float = true;
         p++;
@@ -373,16 +384,29 @@ static bool cjq_parse_number(cjq_parser_t *ps, cjq_val_t *out) {
             cjq_parse_set_err(ps, "expected digit after decimal point");
             return false;
         }
-        p++;
-        while (p < end && *p >= '0' && *p <= '9') {
+        do {
+            uint64_t d = (uint64_t)(*p - '0');
+            if (float_sig_ok) {
+                if (uval <= 900719925474098ULL) {
+                    uval = uval * 10ULL + d;
+                } else if (uval == 900719925474099ULL && d <= 1ULL) {
+                    uval = uval * 10ULL + d;
+                } else {
+                    float_sig_ok = false;
+                }
+            }
+            frac_digits++;
             p++;
-        }
+        } while (p < end && *p >= '0' && *p <= '9');
     }
 
+    int64_t exp_val = 0;
     if (p < end && (*p == 'e' || *p == 'E')) {
         is_float = true;
         p++;
+        bool exp_neg = false;
         if (p < end && (*p == '+' || *p == '-')) {
+            exp_neg = (*p == '-');
             p++;
         }
         if (CJQ_UNLIKELY(p >= end || *p < '0' || *p > '9')) {
@@ -390,9 +414,14 @@ static bool cjq_parse_number(cjq_parser_t *ps, cjq_val_t *out) {
             cjq_parse_set_err(ps, "expected digit in number exponent");
             return false;
         }
-        p++;
-        while (p < end && *p >= '0' && *p <= '9') {
+        do {
+            if (exp_val < 1000000) {
+                exp_val = exp_val * 10 + (int64_t)(*p - '0');
+            }
             p++;
+        } while (p < end && *p >= '0' && *p <= '9');
+        if (exp_neg) {
+            exp_val = -exp_val;
         }
     }
 
@@ -419,6 +448,32 @@ static bool cjq_parse_number(cjq_parser_t *ps, cjq_val_t *out) {
             }
         } else if (uval <= (uint64_t)INT64_MAX) {
             *out = cjq_int((int64_t)uval);
+            return true;
+        }
+    }
+
+    // Exact IEEE-754 double fast path (Clinger's theorem: sig < 2^53 and |exp10| <= 22)
+    if (CJQ_LIKELY(float_sig_ok)) {
+        if (uval == 0) {
+            *out = cjq_num_raw(ps->a, neg ? -0.0 : 0.0, start, (uint32_t)raw_len);
+            if (CJQ_UNLIKELY(out->kind != CJQ_NUM)) {
+                cjq_parse_set_err(ps, "out of memory");
+                return false;
+            }
+            return true;
+        }
+        int64_t exp10 = exp_val - frac_digits;
+        if (exp10 >= -22 && exp10 <= 22) {
+            double d = (exp10 >= 0) ? ((double)uval * CJQ_POW10[exp10])
+                                    : ((double)uval / CJQ_POW10[-exp10]);
+            if (neg) {
+                d = -d;
+            }
+            *out = cjq_num_raw(ps->a, d, start, (uint32_t)raw_len);
+            if (CJQ_UNLIKELY(out->kind != CJQ_NUM)) {
+                cjq_parse_set_err(ps, "out of memory");
+                return false;
+            }
             return true;
         }
     }
@@ -740,6 +795,1269 @@ static bool cjq_parse_value(cjq_parser_t *ps, cjq_val_t *out) {
     return cjq_parse_scalar(ps, out);
 }
 
+// ============================================================================
+// Stage-1 64-byte SIMD Structural Indexer + Iterative Stage-2 DOM Builder
+// ============================================================================
+
+static constexpr size_t CJQ_SIMD_PARSE_MIN_BYTES = 512;
+static constexpr size_t CJQ_S1_CHUNK_MAX = 8192; // 128 x 64B SIMD blocks -> 16 KiB tokens (L1 hot)
+static constexpr uint32_t CJQ_S2_FRAMES_INLINE = 64;
+static constexpr uint32_t CJQ_S2_VALS_INLINE = 256;
+static constexpr uint32_t CJQ_S2_KVS_INLINE = 128;
+
+typedef struct {
+    uint64_t bloom;
+    uint32_t base;
+    bool is_obj;
+    bool maybe_dup;
+} cjq_s2_frame_t;
+
+typedef struct {
+    cjq_arena_t *a;
+    unsigned char *bump_cur;
+    unsigned char *bump_end;
+
+    const char *buf_cur;
+    const char *buf_end;
+    const char *chunk_base;
+    const char *err_pos;
+    char *err_buf;
+    size_t err_cap;
+
+    size_t next_chunk_bytes;
+    const uint16_t *tok_p;
+    const uint16_t *tok_end;
+    cjq_s1_state_t s1;
+
+    cjq_s2_frame_t *frames;
+    uint32_t depth;
+    uint32_t frame_cap;
+    bool frames_heap;
+
+    cjq_val_t *vals;
+    uint32_t val_len;
+    uint32_t val_cap;
+    bool vals_heap;
+
+    cjq_kv_t *kvs;
+    uint32_t kv_len;
+    uint32_t kv_cap;
+    bool kvs_heap;
+
+    uint16_t toks[CJQ_S1_CHUNK_MAX + 64];
+    cjq_s2_frame_t frames_inline[CJQ_S2_FRAMES_INLINE];
+    cjq_val_t vals_inline[CJQ_S2_VALS_INLINE];
+    cjq_kv_t kvs_inline[CJQ_S2_KVS_INLINE];
+} cjq_s2_t;
+
+CJQ_INLINE bool cjq_s2_is_ws(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+CJQ_COLD static void cjq_s2_set_err(cjq_s2_t *s, const char *pos, const char *msg) {
+    s->err_pos = pos;
+    if (s->err_buf != nullptr && s->err_cap > 0) {
+        snprintf(s->err_buf, s->err_cap, "%s", msg);
+    }
+}
+
+CJQ_INLINE void cjq_s2_arena_sync_in(cjq_s2_t *s) {
+    cjq_arena_block_t *b = s->a->head;
+    if (b != nullptr) {
+        size_t aligned = (b->used + 7u) & ~(size_t)7u;
+        if (aligned <= b->cap) {
+            s->bump_cur = b->data + aligned;
+            s->bump_end = b->data + b->cap;
+            return;
+        }
+    }
+    s->bump_cur = nullptr;
+    s->bump_end = nullptr;
+}
+
+CJQ_INLINE void cjq_s2_arena_sync_out(cjq_s2_t *s) {
+    cjq_arena_block_t *b = s->a->head;
+    if (b != nullptr && s->bump_cur != nullptr) {
+        b->used = (size_t)(s->bump_cur - b->data);
+    }
+}
+
+CJQ_NOINLINE static void *cjq_s2_alloc8_slow(cjq_s2_t *s, size_t size) {
+    cjq_s2_arena_sync_out(s);
+    void *ptr = cjq_arena_alloc_aligned(s->a, size, 8);
+    cjq_s2_arena_sync_in(s);
+    return ptr;
+}
+
+CJQ_INLINE void *cjq_s2_alloc8(cjq_s2_t *s, size_t size) {
+    if (CJQ_LIKELY((size_t)(s->bump_end - s->bump_cur) >= size)) {
+        void *ptr = s->bump_cur;
+        s->bump_cur += size;
+        return ptr;
+    }
+    return cjq_s2_alloc8_slow(s, size);
+}
+
+CJQ_NOINLINE static bool cjq_s2_refill(cjq_s2_t *s) {
+    while (s->buf_cur < s->buf_end) {
+        size_t rem = (size_t)(s->buf_end - s->buf_cur);
+        size_t take = s->next_chunk_bytes;
+        if (take > rem) {
+            take = rem;
+        }
+        if (s->next_chunk_bytes < CJQ_S1_CHUNK_MAX) {
+            size_t grown = s->next_chunk_bytes * 4u;
+            s->next_chunk_bytes = grown < CJQ_S1_CHUNK_MAX ? grown : CJQ_S1_CHUNK_MAX;
+        }
+        s->chunk_base = s->buf_cur;
+        uint32_t n = cjq_simd_index_chunk(s->buf_cur, take, s->toks, &s->s1);
+        s->buf_cur += take;
+        if (n > 0) {
+            s->tok_p = s->toks;
+            s->tok_end = s->toks + n;
+            return true;
+        }
+    }
+    s->tok_p = s->toks;
+    s->tok_end = s->toks;
+    return false;
+}
+
+CJQ_NOINLINE static bool cjq_s2_grow_frames(cjq_s2_t *s) {
+    uint32_t new_cap = s->frame_cap * 2u;
+    if (new_cap > CJQ_MAX_DEPTH) {
+        new_cap = CJQ_MAX_DEPTH;
+    }
+    if (new_cap <= s->frame_cap) {
+        return false;
+    }
+    cjq_s2_frame_t *nf = nullptr;
+    if (s->frames_heap) {
+        nf = (cjq_s2_frame_t *)realloc(s->frames, (size_t)new_cap * sizeof(cjq_s2_frame_t));
+        if (nf == nullptr) {
+            return false;
+        }
+    } else {
+        nf = (cjq_s2_frame_t *)malloc((size_t)new_cap * sizeof(cjq_s2_frame_t));
+        if (nf == nullptr) {
+            return false;
+        }
+        memcpy(nf, s->frames, (size_t)s->depth * sizeof(cjq_s2_frame_t));
+        s->frames_heap = true;
+    }
+    s->frames = nf;
+    s->frame_cap = new_cap;
+    return true;
+}
+
+CJQ_NOINLINE static bool cjq_s2_grow_vals(cjq_s2_t *s) {
+    uint32_t new_cap = 0;
+    if (ckd_mul(&new_cap, s->val_cap, (uint32_t)2)) {
+        return false;
+    }
+    size_t bytes = 0;
+    if (ckd_mul(&bytes, (size_t)new_cap, sizeof(cjq_val_t))) {
+        return false;
+    }
+    cjq_val_t *nv = nullptr;
+    if (s->vals_heap) {
+        nv = (cjq_val_t *)realloc(s->vals, bytes);
+        if (nv == nullptr) {
+            return false;
+        }
+    } else {
+        nv = (cjq_val_t *)malloc(bytes);
+        if (nv == nullptr) {
+            return false;
+        }
+        memcpy(nv, s->vals, (size_t)s->val_len * sizeof(cjq_val_t));
+        s->vals_heap = true;
+    }
+    s->vals = nv;
+    s->val_cap = new_cap;
+    return true;
+}
+
+CJQ_NOINLINE static bool cjq_s2_grow_kvs(cjq_s2_t *s) {
+    uint32_t new_cap = 0;
+    if (ckd_mul(&new_cap, s->kv_cap, (uint32_t)2)) {
+        return false;
+    }
+    size_t bytes = 0;
+    if (ckd_mul(&bytes, (size_t)new_cap, sizeof(cjq_kv_t))) {
+        return false;
+    }
+    cjq_kv_t *nk = nullptr;
+    if (s->kvs_heap) {
+        nk = (cjq_kv_t *)realloc(s->kvs, bytes);
+        if (nk == nullptr) {
+            return false;
+        }
+    } else {
+        nk = (cjq_kv_t *)malloc(bytes);
+        if (nk == nullptr) {
+            return false;
+        }
+        memcpy(nk, s->kvs, (size_t)s->kv_len * sizeof(cjq_kv_t));
+        s->kvs_heap = true;
+    }
+    s->kvs = nk;
+    s->kv_cap = new_cap;
+    return true;
+}
+
+CJQ_NOINLINE static bool cjq_s2_parse_str_slow(cjq_s2_t *s, const char *open_ptr,
+                                               const char *close_ptr, bool had_close,
+                                               const char **out_ptr, size_t *out_len) {
+    cjq_s2_arena_sync_out(s);
+    cjq_parser_t tmp = {
+        .a = s->a,
+        .p = open_ptr,
+        .end = s->buf_end,
+        .err_buf = s->err_buf,
+        .err_cap = s->err_cap,
+        .depth = s->depth,
+    };
+    const char *start = open_ptr + 1;
+    const char *hit = cjq_simd_scan_str(start, s->buf_end);
+    bool ok = cjq_parse_str_escaped_ex(&tmp, start, hit, false, out_ptr, out_len);
+    cjq_s2_arena_sync_in(s);
+    if (CJQ_UNLIKELY(!ok)) {
+        s->err_pos = tmp.p;
+        return false;
+    }
+    if (CJQ_UNLIKELY(!had_close || tmp.p != close_ptr + 1)) {
+        cjq_s2_set_err(s, tmp.p, "unterminated string");
+        return false;
+    }
+    return true;
+}
+
+CJQ_NOINLINE static bool cjq_s2_parse_double_slow(cjq_s2_t *s, const char *start, size_t raw_len,
+                                                  cjq_val_t *out) {
+    cjq_s2_arena_sync_out(s);
+    cjq_parser_t tmp = {
+        .a = s->a,
+        .p = start + raw_len,
+        .end = s->buf_end,
+        .err_buf = s->err_buf,
+        .err_cap = s->err_cap,
+        .depth = s->depth,
+    };
+    bool ok = cjq_parse_double_leaf(&tmp, start, raw_len, out);
+    cjq_s2_arena_sync_in(s);
+    if (!ok) {
+        s->err_pos = tmp.p;
+    }
+    return ok;
+}
+
+CJQ_NOINLINE static bool cjq_s2_parse_literal_rare(cjq_s2_t *s, const char *p,
+                                                   const char *next_ptr, cjq_val_t *out) {
+    const char *end = s->buf_end;
+    const char *after = nullptr;
+    double d = 0.0;
+    char c = *p;
+
+    if (c == 'n' || c == 'N') {
+        if ((size_t)(end - p) >= 3 && (memcmp(p, "nan", 3) == 0 || memcmp(p, "NaN", 3) == 0)) {
+            after = p + 3;
+            if (after < end && cjq_parse_is_ident_u8((uint8_t)*after)) {
+                while (after < end && cjq_parse_is_ident_u8((uint8_t)*after)) {
+                    after++;
+                }
+                size_t tlen = (size_t)(after - p);
+                s->err_pos = after;
+                if (s->err_buf != nullptr && s->err_cap > 0) {
+                    snprintf(s->err_buf, s->err_cap,
+                             "Invalid numeric literal at EOF at line 1, column %zu (while parsing '%.*s')",
+                             tlen, (int)tlen, p);
+                }
+                return false;
+            }
+            d = (double)NAN;
+        } else {
+            cjq_s2_set_err(s, p, "invalid literal");
+            return false;
+        }
+    } else if (c == 'I') {
+        if ((size_t)(end - p) >= 8 && memcmp(p, "Infinity", 8) == 0) {
+            after = p + 8;
+            if (after < end && cjq_parse_is_ident_u8((uint8_t)*after)) {
+                cjq_s2_set_err(s, after, "invalid literal");
+                return false;
+            }
+            d = (double)INFINITY;
+        } else {
+            cjq_s2_set_err(s, p, "invalid literal");
+            return false;
+        }
+    } else if (c == '-') {
+        if ((size_t)(end - p) >= 4 &&
+            (memcmp(p, "-NaN", 4) == 0 || memcmp(p, "-nan", 4) == 0)) {
+            after = p + 4;
+            if (after < end && cjq_parse_is_ident_u8((uint8_t)*after)) {
+                while (after < end && cjq_parse_is_ident_u8((uint8_t)*after)) {
+                    after++;
+                }
+                size_t tlen = (size_t)(after - p);
+                s->err_pos = after;
+                if (s->err_buf != nullptr && s->err_cap > 0) {
+                    snprintf(s->err_buf, s->err_cap,
+                             "Invalid numeric literal at EOF at line 1, column %zu (while parsing '%.*s')",
+                             tlen, (int)tlen, p);
+                }
+                return false;
+            }
+            d = -(double)NAN;
+        } else if ((size_t)(end - p) >= 9 && memcmp(p, "-Infinity", 9) == 0) {
+            after = p + 9;
+            if (after < end && cjq_parse_is_ident_u8((uint8_t)*after)) {
+                cjq_s2_set_err(s, after, "invalid literal");
+                return false;
+            }
+            d = -(double)INFINITY;
+        } else {
+            cjq_s2_set_err(s, p + 1, "invalid number");
+            return false;
+        }
+    } else {
+        cjq_s2_set_err(s, p, "unexpected character in JSON");
+        return false;
+    }
+
+    if (CJQ_UNLIKELY(after != next_ptr && (after >= end || !cjq_s2_is_ws((uint8_t)*after)))) {
+        cjq_s2_set_err(s, after, "expected ',' or closing delimiter");
+        return false;
+    }
+    cjq_num_t *num = (cjq_num_t *)cjq_s2_alloc8(s, sizeof(cjq_num_t));
+    if (CJQ_UNLIKELY(num == nullptr)) {
+        cjq_s2_set_err(s, after, "out of memory");
+        return false;
+    }
+    num->d = d;
+    num->raw = nullptr;
+    num->raw_len = 0;
+    *out = (cjq_val_t){.kind = CJQ_NUM, .u.num = num};
+    return true;
+}
+
+CJQ_NOINLINE static bool cjq_s2_finalize_obj_large(cjq_s2_t *s, const cjq_kv_t *src, uint32_t n,
+                                                   cjq_val_t *out) {
+    uint32_t table_size = 32u;
+    while (table_size < n * 2u) {
+        uint32_t doubled = table_size * 2u;
+        if (CJQ_UNLIKELY(doubled <= table_size)) {
+            cjq_s2_set_err(s, s->buf_cur, "out of memory");
+            return false;
+        }
+        table_size = doubled;
+    }
+
+    size_t kv_bytes = 0;
+    size_t obj_total = 0;
+    size_t idx_bytes = 0;
+    if (CJQ_UNLIKELY(ckd_mul(&kv_bytes, (size_t)n, sizeof(cjq_kv_t)) ||
+                     ckd_add(&obj_total, sizeof(cjq_obj_t), kv_bytes) ||
+                     ckd_mul(&idx_bytes, (size_t)table_size, sizeof(int32_t)))) {
+        cjq_s2_set_err(s, s->buf_cur, "out of memory");
+        return false;
+    }
+    size_t idx_alloc = (idx_bytes + 7u) & ~(size_t)7u;
+    size_t grand_total = 0;
+    if (CJQ_UNLIKELY(ckd_add(&grand_total, obj_total, idx_alloc))) {
+        cjq_s2_set_err(s, s->buf_cur, "out of memory");
+        return false;
+    }
+
+    unsigned char *mem = (unsigned char *)cjq_s2_alloc8(s, grand_total);
+    if (CJQ_UNLIKELY(mem == nullptr)) {
+        cjq_s2_set_err(s, s->buf_cur, "out of memory");
+        return false;
+    }
+    cjq_obj_t *o = (cjq_obj_t *)mem;
+    cjq_kv_t *pairs = (cjq_kv_t *)(mem + sizeof(cjq_obj_t));
+    int32_t *idx = (int32_t *)(mem + obj_total);
+    memset(idx, 0xFF, idx_bytes);
+
+    uint32_t mask = table_size - 1u;
+    uint32_t out_len = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        cjq_kv_t kv = src[i];
+        uint32_t kh = cjq_key_hash32(kv.key, kv.key_len);
+        kv.key_hash = kh;
+        uint32_t slot = kh & mask;
+        for (;;) {
+            int32_t pi = idx[slot];
+            if (pi < 0) {
+                idx[slot] = (int32_t)out_len;
+                pairs[out_len++] = kv;
+                break;
+            }
+            cjq_kv_t *ex = &pairs[(uint32_t)pi];
+            if (CJQ_UNLIKELY(ex->key_hash == kh && ex->key_len == kv.key_len &&
+                             (kv.key_len == 0 || memcmp(ex->key, kv.key, kv.key_len) == 0))) {
+                ex->val = kv.val;
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+
+    o->pairs = pairs;
+    o->len = out_len;
+    o->cap = n;
+    o->index = idx;
+    o->index_mask = mask;
+    *out = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = o};
+    return true;
+}
+
+CJQ_NOINLINE static cjq_parse_status_t cjq_json_parse_simd(cjq_arena_t *a, const char **pos,
+                                                           const char *end, cjq_val_t *out,
+                                                           char *err_buf, size_t err_cap) {
+    cjq_s2_t s;
+    s.a = a;
+    s.buf_cur = *pos;
+    s.buf_end = end;
+    s.chunk_base = *pos;
+    s.err_pos = *pos;
+    s.err_buf = err_buf;
+    s.err_cap = err_cap;
+    s.next_chunk_bytes = 256u; // adaptive: 256 -> 1024 -> 4096 -> 8192 (zero NDJSON over-scan!)
+    s.tok_p = s.toks;
+    s.tok_end = s.toks;
+    s.s1 = (cjq_s1_state_t){
+        .prev_in_str = 0,
+        .prev_esc = 0,
+        .prev_delim = 1,
+        .cur_str_special = false,
+    };
+
+    s.frames = s.frames_inline;
+    s.depth = 0;
+    s.frame_cap = CJQ_S2_FRAMES_INLINE;
+    s.frames_heap = false;
+
+    s.vals = s.vals_inline;
+    s.val_len = 0;
+    s.val_cap = CJQ_S2_VALS_INLINE;
+    s.vals_heap = false;
+
+    s.kvs = s.kvs_inline;
+    s.kv_len = 0;
+    s.kv_cap = CJQ_S2_KVS_INLINE;
+    s.kvs_heap = false;
+
+    cjq_s2_arena_sync_in(&s);
+
+    // Pin hot state in local CPU registers (avoid reloading across cold slow-path calls)
+    const uint16_t *tok_p = s.tok_p;
+    const uint16_t *tok_end = s.tok_end;
+    const char *chunk_base = s.chunk_base;
+    unsigned char *bump_cur = s.bump_cur;
+    unsigned char *bump_end = s.bump_end;
+
+    cjq_s2_frame_t *frames = s.frames;
+    uint32_t depth = 0;
+    uint32_t frame_cap = CJQ_S2_FRAMES_INLINE;
+
+    cjq_val_t *vals = s.vals;
+    uint32_t val_len = 0;
+    uint32_t val_cap = CJQ_S2_VALS_INLINE;
+
+    cjq_kv_t *kvs = s.kvs;
+    uint32_t kv_len = 0;
+    uint32_t kv_cap = CJQ_S2_KVS_INLINE;
+
+#define S2_REFILL_OR_FAIL(eof_msg)                                                                 \
+    do {                                                                                           \
+        if (CJQ_UNLIKELY(tok_p >= tok_end)) {                                                      \
+            if (!cjq_s2_refill(&s)) {                                                              \
+                cjq_s2_set_err(&s, end, (eof_msg));                                                \
+                goto done;                                                                         \
+            }                                                                                      \
+            tok_p = s.tok_p;                                                                       \
+            tok_end = s.tok_end;                                                                   \
+            chunk_base = s.chunk_base;                                                             \
+        }                                                                                          \
+    } while (0)
+
+#define S2_ALLOC8(dst_ptr, bytes_expr, err_p)                                                      \
+    do {                                                                                           \
+        size_t _sz = (bytes_expr);                                                                 \
+        if (CJQ_LIKELY((size_t)(bump_end - bump_cur) >= _sz)) {                                    \
+            (dst_ptr) = (void *)bump_cur;                                                          \
+            bump_cur += _sz;                                                                       \
+        } else {                                                                                   \
+            s.bump_cur = bump_cur;                                                                 \
+            s.bump_end = bump_end;                                                                 \
+            (dst_ptr) = cjq_s2_alloc8_slow(&s, _sz);                                               \
+            bump_cur = s.bump_cur;                                                                 \
+            bump_end = s.bump_end;                                                                 \
+            if (CJQ_UNLIKELY((dst_ptr) == nullptr)) {                                              \
+                cjq_s2_set_err(&s, (err_p), "out of memory");                                      \
+                goto done;                                                                         \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
+
+    cjq_parse_status_t status = CJQ_PARSE_ERR;
+    const char *last_close = *pos;
+    cjq_val_t cur_val = cjq_null();
+
+    // Consume opening '{' or '[' token (caller guarantees *pos points to '{' or '[')
+    S2_REFILL_OR_FAIL("unexpected end of JSON input");
+    const char *tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+    if (*tp == '{') {
+        frames[depth++] = (cjq_s2_frame_t){.bloom = 0, .base = 0, .is_obj = true, .maybe_dup = false};
+        goto obj_first_key;
+    }
+    frames[depth++] = (cjq_s2_frame_t){.bloom = 0, .base = 0, .is_obj = false, .maybe_dup = false};
+    goto arr_first_elem;
+
+obj_first_key:
+    S2_REFILL_OR_FAIL("unterminated object");
+    tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+    if (*tp == '}') {
+        last_close = tp;
+        depth--;
+        cjq_obj_t *eo = nullptr;
+        S2_ALLOC8(eo, sizeof(cjq_obj_t), tp);
+        eo->pairs = nullptr;
+        eo->len = 0;
+        eo->cap = 0;
+        eo->index = nullptr;
+        eo->index_mask = 0;
+        cur_val = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = eo};
+        goto after_value;
+    }
+    goto obj_parse_key;
+
+obj_next_key:
+    S2_REFILL_OR_FAIL("unterminated object");
+    tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+    if (CJQ_UNLIKELY(*tp == '}')) {
+        cjq_s2_set_err(&s, tp, "trailing comma in object");
+        goto done;
+    }
+
+obj_parse_key: {
+    if (CJQ_UNLIKELY(*tp != '"')) {
+        cjq_s2_set_err(&s, tp, "expected string key in object");
+        goto done;
+    }
+    const char *kptr = nullptr;
+    size_t klen = 0;
+    const char *vp = nullptr;
+
+    // Ultra-hot batched path: close_q, ':', and val_tok all already in current L1 token buffer!
+    if (CJQ_LIKELY(tok_p + 3 <= tok_end)) {
+        uint16_t r_close = tok_p[0];
+        uint16_t r_colon = tok_p[1];
+        uint16_t r_val = tok_p[2];
+        if (CJQ_LIKELY((r_close & CJQ_S1_TOK_STR_SPECIAL) == 0 &&
+                       chunk_base[r_colon & CJQ_S1_TOK_OFF_MASK] == ':')) {
+            tok_p += 3;
+            kptr = tp + 1;
+            klen = (size_t)((chunk_base + r_close) - kptr);
+            vp = chunk_base + (r_val & CJQ_S1_TOK_OFF_MASK);
+            goto obj_key_ready;
+        }
+    }
+
+    // General path across chunk boundary or escaped key
+    {
+        bool had_close = true;
+        uint16_t close_raw = 0;
+        const char *close_ptr = nullptr;
+        if (CJQ_UNLIKELY(tok_p >= tok_end)) {
+            if (!cjq_s2_refill(&s)) {
+                had_close = false;
+            } else {
+                tok_p = s.tok_p;
+                tok_end = s.tok_end;
+                chunk_base = s.chunk_base;
+            }
+        }
+        if (had_close) {
+            close_raw = *tok_p++;
+            close_ptr = chunk_base + (close_raw & CJQ_S1_TOK_OFF_MASK);
+        }
+        if (CJQ_LIKELY(had_close && (close_raw & CJQ_S1_TOK_STR_SPECIAL) == 0)) {
+            kptr = tp + 1;
+            klen = (size_t)(close_ptr - kptr);
+        } else {
+            s.bump_cur = bump_cur;
+            s.bump_end = bump_end;
+            s.depth = depth;
+            if (!cjq_s2_parse_str_slow(&s, tp, close_ptr, had_close, &kptr, &klen)) {
+                goto done;
+            }
+            bump_cur = s.bump_cur;
+            bump_end = s.bump_end;
+        }
+        S2_REFILL_OR_FAIL("expected ':' after object key");
+        const char *colon_p = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+        if (CJQ_UNLIKELY(*colon_p != ':')) {
+            cjq_s2_set_err(&s, colon_p, "expected ':' after object key");
+            goto done;
+        }
+        S2_REFILL_OR_FAIL("unexpected end of JSON input");
+        vp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+    }
+
+obj_key_ready:
+    if (CJQ_UNLIKELY(kv_len == kv_cap)) {
+        s.kv_len = kv_len;
+        s.kv_cap = kv_cap;
+        if (!cjq_s2_grow_kvs(&s)) {
+            cjq_s2_set_err(&s, tp, "out of memory");
+            goto done;
+        }
+        kvs = s.kvs;
+        kv_cap = s.kv_cap;
+    }
+    {
+        // Update 64-bit Bloom filter on the current object frame (zero work at '}' if unique!)
+        cjq_s2_frame_t *of = &frames[depth - 1];
+        uint32_t sig = (uint32_t)klen * 17u +
+                       (klen != 0 ? (uint32_t)(uint8_t)kptr[0] +
+                                        (uint32_t)(uint8_t)kptr[klen - 1] * 3u
+                                  : 0u);
+        uint64_t bbit = 1ULL << (sig & 63u);
+        if (CJQ_UNLIKELY((of->bloom & bbit) != 0)) {
+            of->maybe_dup = true;
+        }
+        of->bloom |= bbit;
+    }
+
+    // Ultra-hot inline fast path for `"key": "unescaped_str" , / }` (no jump through parse_val/after_value!)
+    if (*vp == '"' && CJQ_LIKELY(tok_p + 2 <= tok_end && (*tok_p & CJQ_S1_TOK_STR_SPECIAL) == 0)) {
+        const char *vclose = chunk_base + tok_p[0];
+        const char *vsep = chunk_base + (tok_p[1] & CJQ_S1_TOK_OFF_MASK);
+        tok_p += 2;
+        cjq_str_t *st = nullptr;
+        S2_ALLOC8(st, sizeof(cjq_str_t), vp);
+        st->ptr = vp + 1;
+        st->len = (uint32_t)(vclose - (vp + 1));
+        st->hash = 0;
+        kvs[kv_len++] = (cjq_kv_t){
+            .key = kptr,
+            .key_len = (uint32_t)klen,
+            .key_hash = 0,
+            .val = (cjq_val_t){.kind = CJQ_STR, .u.str = st},
+        };
+        if (*vsep == ',') {
+            if (CJQ_LIKELY(tok_p < tok_end)) {
+                tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+                if (CJQ_LIKELY(*tp == '"')) {
+                    goto obj_parse_key;
+                }
+                if (*tp == '}') {
+                    cjq_s2_set_err(&s, tp, "trailing comma in object");
+                    goto done;
+                }
+                cjq_s2_set_err(&s, tp, "expected string key in object");
+                goto done;
+            }
+            goto obj_next_key;
+        }
+        if (CJQ_LIKELY(*vsep == '}')) {
+            last_close = vsep;
+            goto obj_close_direct;
+        }
+        cjq_s2_set_err(&s, vsep, "expected ',' or '}' in object");
+        goto done;
+    }
+
+    // Ultra-hot inline fast path for `"key": <uint64> , / }`
+    if ((unsigned)(uint8_t)(*vp - '0') <= 9u && CJQ_LIKELY(tok_p < tok_end)) {
+        const char *vsep = chunk_base + ((*tok_p) & CJQ_S1_TOK_OFF_MASK);
+        const char *np = vp;
+        uint64_t uval = 0;
+        bool int_ok = true;
+        if (*np == '0') {
+            np++;
+            if (CJQ_UNLIKELY(np < end && (unsigned)(uint8_t)(*np - '0') <= 9u)) {
+                int_ok = false;
+            }
+        } else {
+            uval = (uint64_t)(*np - '0');
+            np++;
+            while (np < end) {
+                unsigned d = (unsigned)(uint8_t)(*np - '0');
+                if (d > 9u) {
+                    break;
+                }
+                if (CJQ_UNLIKELY(uval > 922337203685477580ULL)) {
+                    int_ok = false;
+                    break;
+                }
+                uval = uval * 10ULL + d;
+                np++;
+            }
+        }
+        if (CJQ_LIKELY(int_ok && (np == vsep || (np < vsep && cjq_s2_is_ws((uint8_t)*np))))) {
+            if (CJQ_UNLIKELY(np < vsep)) {
+                while (np < vsep && cjq_s2_is_ws((uint8_t)*np)) {
+                    np++;
+                }
+            }
+            if (CJQ_LIKELY(np == vsep)) {
+                tok_p++;
+                kvs[kv_len++] = (cjq_kv_t){
+                    .key = kptr,
+                    .key_len = (uint32_t)klen,
+                    .key_hash = 0,
+                    .val = cjq_int((int64_t)uval),
+                };
+                if (*vsep == ',') {
+                    if (CJQ_LIKELY(tok_p < tok_end)) {
+                        tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+                        if (CJQ_LIKELY(*tp == '"')) {
+                            goto obj_parse_key;
+                        }
+                        if (*tp == '}') {
+                            cjq_s2_set_err(&s, tp, "trailing comma in object");
+                            goto done;
+                        }
+                        cjq_s2_set_err(&s, tp, "expected string key in object");
+                        goto done;
+                    }
+                    goto obj_next_key;
+                }
+                if (CJQ_LIKELY(*vsep == '}')) {
+                    last_close = vsep;
+                    goto obj_close_direct;
+                }
+                cjq_s2_set_err(&s, vsep, "expected ',' or '}' in object");
+                goto done;
+            }
+        }
+    }
+
+    // Ultra-hot inline fast path for `"key": true / false , / }`
+    if ((*vp == 't' || *vp == 'f') && CJQ_LIKELY(tok_p < tok_end)) {
+        const char *vsep = chunk_base + ((*tok_p) & CJQ_S1_TOK_OFF_MASK);
+        bool is_true = (*vp == 't');
+        size_t lit_len = is_true ? 4u : 5u;
+        if (CJQ_LIKELY((size_t)(vsep - vp) >= lit_len &&
+                       memcmp(vp, is_true ? "true" : "false", lit_len) == 0)) {
+            const char *np = vp + lit_len;
+            while (np < vsep && cjq_s2_is_ws((uint8_t)*np)) {
+                np++;
+            }
+            if (CJQ_LIKELY(np == vsep)) {
+                tok_p++;
+                kvs[kv_len++] = (cjq_kv_t){
+                    .key = kptr,
+                    .key_len = (uint32_t)klen,
+                    .key_hash = 0,
+                    .val = cjq_bool(is_true),
+                };
+                if (*vsep == ',') {
+                    if (CJQ_LIKELY(tok_p < tok_end)) {
+                        tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+                        if (CJQ_LIKELY(*tp == '"')) {
+                            goto obj_parse_key;
+                        }
+                        if (*tp == '}') {
+                            cjq_s2_set_err(&s, tp, "trailing comma in object");
+                            goto done;
+                        }
+                        cjq_s2_set_err(&s, tp, "expected string key in object");
+                        goto done;
+                    }
+                    goto obj_next_key;
+                }
+                if (CJQ_LIKELY(*vsep == '}')) {
+                    last_close = vsep;
+                    goto obj_close_direct;
+                }
+                cjq_s2_set_err(&s, vsep, "expected ',' or '}' in object");
+                goto done;
+            }
+        }
+    }
+
+    // key_hash stays 0 (lazy) for small objects (<16 keys); computed only if >=16 keys!
+    kvs[kv_len++] = (cjq_kv_t){
+        .key = kptr,
+        .key_len = (uint32_t)klen,
+        .key_hash = 0,
+        .val = cjq_null(),
+    };
+    tp = vp;
+    goto parse_val;
+}
+
+arr_first_elem:
+    S2_REFILL_OR_FAIL("unterminated array");
+    tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+    if (*tp == ']') {
+        last_close = tp;
+        depth--;
+        cjq_arr_t *ea = nullptr;
+        S2_ALLOC8(ea, sizeof(cjq_arr_t), tp);
+        ea->items = nullptr;
+        ea->len = 0;
+        ea->cap = 0;
+        cur_val = (cjq_val_t){.kind = CJQ_ARR, .u.arr = ea};
+        goto after_value;
+    }
+    goto parse_val;
+
+arr_next_elem:
+    S2_REFILL_OR_FAIL("unterminated array");
+    tp = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+    if (CJQ_UNLIKELY(*tp == ']')) {
+        cjq_s2_set_err(&s, tp, "trailing comma in array");
+        goto done;
+    }
+
+parse_val: {
+    char vc = *tp;
+    if (vc == '"') {
+        const char *sptr = nullptr;
+        size_t slen = 0;
+        if (CJQ_LIKELY(tok_p < tok_end && (*tok_p & CJQ_S1_TOK_STR_SPECIAL) == 0)) {
+            const char *close_ptr = chunk_base + (*tok_p++);
+            sptr = tp + 1;
+            slen = (size_t)(close_ptr - sptr);
+        } else {
+            bool had_close = true;
+            uint16_t close_raw = 0;
+            const char *close_ptr = nullptr;
+            if (tok_p >= tok_end) {
+                if (!cjq_s2_refill(&s)) {
+                    had_close = false;
+                } else {
+                    tok_p = s.tok_p;
+                    tok_end = s.tok_end;
+                    chunk_base = s.chunk_base;
+                }
+            }
+            if (had_close) {
+                close_raw = *tok_p++;
+                close_ptr = chunk_base + (close_raw & CJQ_S1_TOK_OFF_MASK);
+            }
+            if (CJQ_LIKELY(had_close && (close_raw & CJQ_S1_TOK_STR_SPECIAL) == 0)) {
+                sptr = tp + 1;
+                slen = (size_t)(close_ptr - sptr);
+            } else {
+                s.bump_cur = bump_cur;
+                s.bump_end = bump_end;
+                s.depth = depth;
+                if (!cjq_s2_parse_str_slow(&s, tp, close_ptr, had_close, &sptr, &slen)) {
+                    goto done;
+                }
+                bump_cur = s.bump_cur;
+                bump_end = s.bump_end;
+            }
+        }
+        cjq_str_t *st = nullptr;
+        S2_ALLOC8(st, sizeof(cjq_str_t), tp);
+        st->ptr = sptr;
+        st->len = (uint32_t)slen;
+        st->hash = 0;
+        cur_val = (cjq_val_t){.kind = CJQ_STR, .u.str = st};
+        goto after_value;
+    }
+    if (vc == '{') {
+        if (CJQ_UNLIKELY(depth >= CJQ_MAX_DEPTH)) {
+            cjq_s2_set_err(&s, tp, "Exceeds depth limit for parsing");
+            goto done;
+        }
+        if (CJQ_UNLIKELY(depth == frame_cap)) {
+            s.depth = depth;
+            s.frame_cap = frame_cap;
+            if (!cjq_s2_grow_frames(&s)) {
+                cjq_s2_set_err(&s, tp, "out of memory");
+                goto done;
+            }
+            frames = s.frames;
+            frame_cap = s.frame_cap;
+        }
+        frames[depth++] = (cjq_s2_frame_t){.bloom = 0, .base = kv_len, .is_obj = true, .maybe_dup = false};
+        goto obj_first_key;
+    }
+    if (vc == '[') {
+        if (CJQ_UNLIKELY(depth >= CJQ_MAX_DEPTH)) {
+            cjq_s2_set_err(&s, tp, "Exceeds depth limit for parsing");
+            goto done;
+        }
+        if (CJQ_UNLIKELY(depth == frame_cap)) {
+            s.depth = depth;
+            s.frame_cap = frame_cap;
+            if (!cjq_s2_grow_frames(&s)) {
+                cjq_s2_set_err(&s, tp, "out of memory");
+                goto done;
+            }
+            frames = s.frames;
+            frame_cap = s.frame_cap;
+        }
+        frames[depth++] = (cjq_s2_frame_t){.bloom = 0, .base = val_len, .is_obj = false, .maybe_dup = false};
+        goto arr_first_elem;
+    }
+
+    // Peek next structural token boundary for scalar validation
+    const char *next_ptr = end;
+    if (CJQ_LIKELY(tok_p < tok_end)) {
+        next_ptr = chunk_base + ((*tok_p) & CJQ_S1_TOK_OFF_MASK);
+    } else if (cjq_s2_refill(&s)) {
+        tok_p = s.tok_p;
+        tok_end = s.tok_end;
+        chunk_base = s.chunk_base;
+        next_ptr = chunk_base + ((*tok_p) & CJQ_S1_TOK_OFF_MASK);
+    }
+
+    // Inline fast number parser (int64 + Clinger IEEE-754 double fast path)
+    if ((unsigned)(uint8_t)(vc - '0') <= 9u ||
+        (vc == '-' && tp + 1 < end && (unsigned)(uint8_t)(tp[1] - '0') <= 9u)) {
+        const char *p = tp;
+        bool neg = (vc == '-');
+        if (neg) {
+            p++;
+        }
+        uint64_t uval = 0;
+        bool overflow = false;
+        if (*p == '0') {
+            p++;
+            if (CJQ_UNLIKELY(p < end && (unsigned)(uint8_t)(*p - '0') <= 9u)) {
+                cjq_s2_set_err(&s, p, "leading zeros are not allowed in JSON numbers");
+                goto done;
+            }
+        } else {
+            uval = (uint64_t)(*p - '0');
+            p++;
+            while (p < end) {
+                unsigned d = (unsigned)(uint8_t)(*p - '0');
+                if (d > 9u) {
+                    break;
+                }
+                if (CJQ_LIKELY(uval <= 1844674407370955160ULL)) {
+                    uval = uval * 10ULL + d;
+                } else if (!overflow) {
+                    uint64_t tmp = 0;
+                    if (ckd_mul(&tmp, uval, (uint64_t)10) || ckd_add(&uval, tmp, (uint64_t)d)) {
+                        overflow = true;
+                    }
+                }
+                p++;
+            }
+        }
+
+        // Ultra-hot integer fast path: stops right at next_ptr (',' / '}' / ']') or whitespace
+        if (CJQ_LIKELY(p == next_ptr || (p < end && cjq_s2_is_ws((uint8_t)*p)))) {
+            if (CJQ_LIKELY(!overflow)) {
+                if (!neg) {
+                    if (CJQ_LIKELY(uval <= (uint64_t)INT64_MAX)) {
+                        cur_val = cjq_int((int64_t)uval);
+                        goto after_value;
+                    }
+                } else if (uval != 0) {
+                    if (uval <= (uint64_t)INT64_MAX) {
+                        cur_val = cjq_int(-(int64_t)uval);
+                        goto after_value;
+                    }
+                    if (uval == (uint64_t)INT64_MAX + 1ULL) {
+                        cur_val = cjq_int(INT64_MIN);
+                        goto after_value;
+                    }
+                } else {
+                    cjq_num_t *num = nullptr;
+                    S2_ALLOC8(num, sizeof(cjq_num_t), tp);
+                    num->d = -0.0;
+                    num->raw = tp;
+                    num->raw_len = (uint32_t)(p - tp);
+                    cur_val = (cjq_val_t){.kind = CJQ_NUM, .u.num = num};
+                    goto after_value;
+                }
+            }
+            s.bump_cur = bump_cur;
+            s.bump_end = bump_end;
+            s.depth = depth;
+            if (!cjq_s2_parse_double_slow(&s, tp, (size_t)(p - tp), &cur_val)) {
+                goto done;
+            }
+            bump_cur = s.bump_cur;
+            bump_end = s.bump_end;
+            goto after_value;
+        }
+
+        // Fractional / exponent number path
+        int64_t frac_digits = 0;
+        bool float_sig_ok = !overflow && (uval <= 9007199254740991ULL);
+        if (p < end && *p == '.') {
+            p++;
+            if (CJQ_UNLIKELY(p >= end || (unsigned)(uint8_t)(*p - '0') > 9u)) {
+                cjq_s2_set_err(&s, p, "expected digit after decimal point");
+                goto done;
+            }
+            do {
+                unsigned d = (unsigned)(uint8_t)(*p - '0');
+                if (float_sig_ok) {
+                    if (uval <= 900719925474098ULL) {
+                        uval = uval * 10ULL + d;
+                    } else if (uval == 900719925474099ULL && d <= 1u) {
+                        uval = uval * 10ULL + d;
+                    } else {
+                        float_sig_ok = false;
+                    }
+                }
+                frac_digits++;
+                p++;
+            } while (p < end && (unsigned)(uint8_t)(*p - '0') <= 9u);
+        }
+
+        int64_t exp_val = 0;
+        if (p < end && (*p == 'e' || *p == 'E')) {
+            p++;
+            bool exp_neg = false;
+            if (p < end && (*p == '+' || *p == '-')) {
+                exp_neg = (*p == '-');
+                p++;
+            }
+            if (CJQ_UNLIKELY(p >= end || (unsigned)(uint8_t)(*p - '0') > 9u)) {
+                cjq_s2_set_err(&s, p, "expected digit in number exponent");
+                goto done;
+            }
+            do {
+                if (exp_val < 1000000) {
+                    exp_val = exp_val * 10 + (int64_t)(*p - '0');
+                }
+                p++;
+            } while (p < end && (unsigned)(uint8_t)(*p - '0') <= 9u);
+            if (exp_neg) {
+                exp_val = -exp_val;
+            }
+        }
+
+        if (CJQ_UNLIKELY(p != next_ptr && (p >= end || !cjq_s2_is_ws((uint8_t)*p)))) {
+            cjq_s2_set_err(&s, p, "expected ',' or closing delimiter");
+            goto done;
+        }
+
+        size_t raw_len = (size_t)(p - tp);
+        if (CJQ_LIKELY(float_sig_ok)) {
+            int64_t exp10 = exp_val - frac_digits;
+            if (uval == 0) {
+                cjq_num_t *num = nullptr;
+                S2_ALLOC8(num, sizeof(cjq_num_t), tp);
+                num->d = neg ? -0.0 : 0.0;
+                num->raw = tp;
+                num->raw_len = (uint32_t)raw_len;
+                cur_val = (cjq_val_t){.kind = CJQ_NUM, .u.num = num};
+                goto after_value;
+            }
+            if (CJQ_LIKELY(exp10 >= -22 && exp10 <= 22)) {
+                double d = (exp10 >= 0) ? ((double)uval * CJQ_POW10[exp10])
+                                        : ((double)uval / CJQ_POW10[-exp10]);
+                if (neg) {
+                    d = -d;
+                }
+                cjq_num_t *num = nullptr;
+                S2_ALLOC8(num, sizeof(cjq_num_t), tp);
+                num->d = d;
+                num->raw = tp;
+                num->raw_len = (uint32_t)raw_len;
+                cur_val = (cjq_val_t){.kind = CJQ_NUM, .u.num = num};
+                goto after_value;
+            }
+        }
+        s.bump_cur = bump_cur;
+        s.bump_end = bump_end;
+        s.depth = depth;
+        if (!cjq_s2_parse_double_slow(&s, tp, raw_len, &cur_val)) {
+            goto done;
+        }
+        bump_cur = s.bump_cur;
+        bump_end = s.bump_end;
+        goto after_value;
+    }
+
+    if (vc == 't') {
+        if (CJQ_LIKELY((size_t)(end - tp) >= 4 && memcmp(tp, "true", 4) == 0)) {
+            const char *after = tp + 4;
+            if (CJQ_LIKELY(after == next_ptr || (after < end && cjq_s2_is_ws((uint8_t)*after)))) {
+                cur_val = cjq_bool(true);
+                goto after_value;
+            }
+        }
+        cjq_s2_set_err(&s, tp, "invalid literal");
+        goto done;
+    }
+    if (vc == 'f') {
+        if (CJQ_LIKELY((size_t)(end - tp) >= 5 && memcmp(tp, "false", 5) == 0)) {
+            const char *after = tp + 5;
+            if (CJQ_LIKELY(after == next_ptr || (after < end && cjq_s2_is_ws((uint8_t)*after)))) {
+                cur_val = cjq_bool(false);
+                goto after_value;
+            }
+        }
+        cjq_s2_set_err(&s, tp, "invalid literal");
+        goto done;
+    }
+    if (vc == 'n') {
+        if (CJQ_LIKELY((size_t)(end - tp) >= 4 && memcmp(tp, "null", 4) == 0)) {
+            const char *after = tp + 4;
+            if (CJQ_LIKELY(after == next_ptr || (after < end && cjq_s2_is_ws((uint8_t)*after)))) {
+                cur_val = cjq_null();
+                goto after_value;
+            }
+        }
+    }
+    s.bump_cur = bump_cur;
+    s.bump_end = bump_end;
+    s.depth = depth;
+    if (!cjq_s2_parse_literal_rare(&s, tp, next_ptr, &cur_val)) {
+        goto done;
+    }
+    bump_cur = s.bump_cur;
+    bump_end = s.bump_end;
+}
+
+after_value:
+    for (;;) {
+        if (CJQ_UNLIKELY(depth == 0)) {
+            *out = cur_val;
+            *pos = last_close + 1;
+            status = CJQ_PARSE_OK;
+            goto done;
+        }
+        cjq_s2_frame_t *f = &frames[depth - 1];
+        if (f->is_obj) {
+            kvs[kv_len - 1].val = cur_val;
+            S2_REFILL_OR_FAIL("unterminated object");
+            const char *sep = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+            if (*sep == ',') {
+                goto obj_next_key;
+            }
+            if (CJQ_LIKELY(*sep == '}')) {
+                last_close = sep;
+            obj_close_direct: {
+                cjq_s2_frame_t closed_f = frames[--depth];
+                uint32_t base = closed_f.base;
+                uint32_t n = kv_len - base;
+                kv_len = base;
+                if (CJQ_UNLIKELY(n >= 16u)) {
+                    s.bump_cur = bump_cur;
+                    s.bump_end = bump_end;
+                    if (!cjq_s2_finalize_obj_large(&s, kvs + base, n, &cur_val)) {
+                        goto done;
+                    }
+                    bump_cur = s.bump_cur;
+                    bump_end = s.bump_end;
+                } else {
+                    unsigned char *mem = nullptr;
+                    S2_ALLOC8(mem, sizeof(cjq_obj_t) + (size_t)n * sizeof(cjq_kv_t), last_close);
+                    cjq_obj_t *o = (cjq_obj_t *)mem;
+                    cjq_kv_t *pairs = (cjq_kv_t *)(mem + sizeof(cjq_obj_t));
+                    const cjq_kv_t *src = kvs + base;
+                    if (CJQ_LIKELY(!closed_f.maybe_dup)) {
+                        // Fast path (>98% of small objects): Bloom proved all keys unique!
+                        memcpy(pairs, src, (size_t)n * sizeof(cjq_kv_t));
+                        o->len = n;
+                    } else {
+                        uint32_t out_len = 0;
+                        for (uint32_t i = 0; i < n; ++i) {
+                            cjq_kv_t kv = src[i];
+                            bool dup = false;
+                            for (uint32_t j = 0; j < out_len; ++j) {
+                                if (pairs[j].key_len == kv.key_len &&
+                                    (kv.key_len == 0 ||
+                                     memcmp(pairs[j].key, kv.key, kv.key_len) == 0)) {
+                                    pairs[j].val = kv.val;
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                pairs[out_len++] = kv;
+                            }
+                        }
+                        o->len = out_len;
+                    }
+                    o->pairs = pairs;
+                    o->cap = n;
+                    o->index = nullptr;
+                    o->index_mask = 0;
+                    cur_val = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = o};
+                }
+                continue;
+            }
+            }
+            cjq_s2_set_err(&s, sep, "expected ',' or '}' in object");
+            goto done;
+        } else {
+            if (CJQ_UNLIKELY(val_len == val_cap)) {
+                s.val_len = val_len;
+                s.val_cap = val_cap;
+                if (!cjq_s2_grow_vals(&s)) {
+                    cjq_s2_set_err(&s, tp, "out of memory");
+                    goto done;
+                }
+                vals = s.vals;
+                val_cap = s.val_cap;
+            }
+            vals[val_len++] = cur_val;
+            S2_REFILL_OR_FAIL("unterminated array");
+            const char *sep = chunk_base + ((*tok_p++) & CJQ_S1_TOK_OFF_MASK);
+            if (*sep == ',') {
+                goto arr_next_elem;
+            }
+            if (CJQ_LIKELY(*sep == ']')) {
+                last_close = sep;
+                uint32_t base = f->base;
+                depth--;
+                uint32_t n = val_len - base;
+                val_len = base;
+                size_t elem_bytes = 0;
+                size_t total = 0;
+                if (CJQ_UNLIKELY(ckd_mul(&elem_bytes, (size_t)n, sizeof(cjq_val_t)) ||
+                                 ckd_add(&total, sizeof(cjq_arr_t), elem_bytes))) {
+                    cjq_s2_set_err(&s, sep, "out of memory");
+                    goto done;
+                }
+                unsigned char *mem = nullptr;
+                S2_ALLOC8(mem, total, sep);
+                cjq_arr_t *ar = (cjq_arr_t *)mem;
+                cjq_val_t *items = (cjq_val_t *)(mem + sizeof(cjq_arr_t));
+                memcpy(items, vals + base, elem_bytes);
+                ar->items = items;
+                ar->len = n;
+                ar->cap = n;
+                cur_val = (cjq_val_t){.kind = CJQ_ARR, .u.arr = ar};
+                continue;
+            }
+            cjq_s2_set_err(&s, sep, "expected ',' or ']' in array");
+            goto done;
+        }
+    }
+
+#undef S2_ALLOC8
+#undef S2_REFILL_OR_FAIL
+
+done:
+    s.bump_cur = bump_cur;
+    s.bump_end = bump_end;
+    cjq_s2_arena_sync_out(&s);
+    if (s.frames_heap) {
+        free(s.frames);
+    }
+    if (s.vals_heap) {
+        free(s.vals);
+    }
+    if (s.kvs_heap) {
+        free(s.kvs);
+    }
+    if (status != CJQ_PARSE_OK) {
+        *pos = s.err_pos;
+    }
+    return status;
+}
+
 cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const char *end,
                                       cjq_val_t *out, char *err_buf, size_t err_cap) {
     if (err_buf != nullptr && err_cap > 0) {
@@ -749,6 +2067,11 @@ cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const ch
     if (p >= end) {
         *pos = p;
         return CJQ_PARSE_EOF;
+    }
+
+    if ((size_t)(end - p) >= CJQ_SIMD_PARSE_MIN_BYTES && (*p == '{' || *p == '[')) {
+        *pos = p;
+        return cjq_json_parse_simd(a, pos, end, out, err_buf, err_cap);
     }
 
     cjq_parser_t ps = {

@@ -1,6 +1,7 @@
 #include "cuniq.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -564,6 +565,42 @@ static void test_parallel_chunk_stitching(void) {
             CHECK(elen > 0 && out_m.len == (size_t)elen && memcmp(out_m.data, exp, (size_t)elen) == 0);
             ag_buf_destroy(&out_m);
 
+            // default, -d, -u on single giant group spanning >16 chunks
+            cuniq_cfg_init(&cfg);
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == ulen && memcmp(out_m.data, unit, ulen) == 0);
+            ag_buf_destroy(&out_m);
+
+            cfg.repeated = true;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == ulen && memcmp(out_m.data, unit, ulen) == 0);
+            ag_buf_destroy(&out_m);
+
+            cuniq_cfg_init(&cfg);
+            cfg.unique = true;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == 0u);
+            ag_buf_destroy(&out_m);
+
+            // -D (none) and -D=prepend on single giant group
+            cuniq_cfg_init(&cfg);
+            cfg.all_repeated = true;
+            cfg.all_dup_mode = CUNIQ_ALL_DUP_NONE;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == total && memcmp(out_m.data, buf, total) == 0);
+            ag_buf_destroy(&out_m);
+
+            cfg.all_dup_mode = CUNIQ_ALL_DUP_PREPEND;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == total + 1u && out_m.data[0] == '\n' &&
+                  memcmp(out_m.data + 1u, buf, total) == 0);
+            ag_buf_destroy(&out_m);
+
             // -D=separate on single giant group should emit the entire file with no extra blank line
             cuniq_cfg_init(&cfg);
             cfg.all_repeated = true;
@@ -580,7 +617,157 @@ static void test_parallel_chunk_stitching(void) {
             CHECK(out_m.len == total - ulen && memcmp(out_m.data, buf + ulen, total - ulen) == 0);
             ag_buf_destroy(&out_m);
 
+            // -i alternating case across > 4.5 MiB (>16 chunks): must collapse into 1 group preserving first casing
+            const char *unit_up = "2026-01-15T12:00:00Z info IDENTICAL LINE ACROSS ALL CHUNKS\n";
+            for (size_t i = 1u; i < reps; i += 2u) {
+                memcpy(buf + i * ulen, unit_up, ulen);
+            }
+            cuniq_cfg_init(&cfg);
+            cfg.ignore_case = true;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(out_m.len == ulen && memcmp(out_m.data, unit, ulen) == 0);
+            ag_buf_destroy(&out_m);
+
+            cfg.count = true;
+            ag_buf_init(&out_m);
+            CHECK(run_mmap(&cfg, buf, total, &out_m) == 0);
+            CHECK(elen > 0 && out_m.len == (size_t)elen && memcmp(out_m.data, exp, (size_t)elen) == 0);
+            ag_buf_destroy(&out_m);
+
             free(buf);
+        }
+    }
+
+    // 1b. Exact 256 KiB chunk-edge boundary stitching (>4.5 MiB) + -z NUL-delimited parallel test
+    {
+        ag_buf_t edge;
+        ag_buf_init(&edge);
+        const size_t slice_sz = 256u * 1024u;
+        for (size_t chunk = 0; chunk < 18u; ++chunk) {
+            size_t target = (chunk + 1u) * slice_sz;
+            // Alternate landing delimiter at target-1, target, target+1 with boundary duplicate pair
+            int mode = (int)(chunk % 3u);
+            size_t guard = (mode == 0) ? 32u : ((mode == 1) ? 31u : 30u);
+            size_t line_idx = 0;
+            while (edge.len + guard + 48u < target) {
+                char line[64];
+                int n = snprintf(line, sizeof(line), "f%zu k%02zu_%05zu_u\n", chunk % 4u, chunk,
+                                 line_idx++);
+                (void)ag_buf_append(&edge, line, (size_t)n);
+            }
+            // Pad exact number of bytes so boundary line lands precisely on 256 KiB edge
+            size_t pad = (target > edge.len + guard) ? (target - edge.len - guard) : 0u;
+            if (pad > 2u) {
+                for (size_t k = 0; k + 1u < pad; ++k) {
+                    (void)ag_buf_append_ch(&edge, 'p');
+                }
+                (void)ag_buf_append_ch(&edge, '\n');
+            }
+            char bline[64];
+            int bn = snprintf(bline, sizeof(bline), "f1 edge_%02zu_dup_pair_boundary_line\n", chunk);
+            (void)ag_buf_append(&edge, bline, (size_t)bn);
+            (void)ag_buf_append(&edge, bline, (size_t)bn);
+            if ((chunk % 2u) == 0u) {
+                char bline_up[64];
+                int bnu =
+                    snprintf(bline_up, sizeof(bline_up), "F1 EDGE_%02zu_DUP_PAIR_BOUNDARY_LINE\n",
+                             chunk);
+                (void)ag_buf_append(&edge, bline_up, (size_t)bnu);
+            }
+        }
+        // Strip final newline to cover EOF without trailing delim
+        if (edge.len > 0u && edge.data[edge.len - 1u] == '\n') {
+            edge.len--;
+        }
+        CHECK(edge.len > 4u * 1024u * 1024u);
+
+        const cuniq_cfg_t ecfgs[] = {
+            {.count = false},
+            {.count = true},
+            {.repeated = true},
+            {.unique = true},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_NONE},
+            {.all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_SEPARATE},
+            {.ignore_case = true},
+            {.ignore_case = true, .unique = true},
+            {.skip_fields = 1u, .skip_chars = 1u, .has_check_chars = true, .check_chars = 8u},
+        };
+        for (size_t k = 0; k < sizeof(ecfgs) / sizeof(ecfgs[0]); ++k) {
+            ag_buf_t out_f, out_p;
+            ag_buf_init(&out_f);
+            ag_buf_init(&out_p);
+            int rc_f = run_mmap(&ecfgs[k], edge.data, edge.len, &out_f);
+            int rc_p = run_pipe(&ecfgs[k], edge.data, edge.len, &out_p);
+            CHECK(rc_f == 0 && rc_p == 0);
+            CHECK(out_f.len == out_p.len);
+            if (out_f.len == out_p.len && out_f.len > 0u) {
+                CHECK(memcmp(out_f.data, out_p.data, out_f.len) == 0);
+            }
+            ag_buf_destroy(&out_f);
+            ag_buf_destroy(&out_p);
+        }
+
+        // Convert '\n' -> '\0' to exercise >4.5 MiB parallel -z NUL-delimited boundary stitching
+        for (size_t i = 0; i < edge.len; ++i) {
+            if (edge.data[i] == '\n') {
+                edge.data[i] = '\0';
+            }
+        }
+        const cuniq_cfg_t zcfgs[] = {
+            {.zero_terminated = true},
+            {.zero_terminated = true, .count = true},
+            {.zero_terminated = true, .unique = true},
+            {.zero_terminated = true, .all_repeated = true, .all_dup_mode = CUNIQ_ALL_DUP_NONE},
+        };
+        for (size_t k = 0; k < sizeof(zcfgs) / sizeof(zcfgs[0]); ++k) {
+            ag_buf_t out_f, out_p;
+            ag_buf_init(&out_f);
+            ag_buf_init(&out_p);
+            int rc_f = run_mmap(&zcfgs[k], edge.data, edge.len, &out_f);
+            int rc_p = run_pipe(&zcfgs[k], edge.data, edge.len, &out_p);
+            CHECK(rc_f == 0 && rc_p == 0);
+            CHECK(out_f.len == out_p.len);
+            if (out_f.len == out_p.len && out_f.len > 0u) {
+                CHECK(memcmp(out_f.data, out_p.data, out_f.len) == 0);
+            }
+            ag_buf_destroy(&out_f);
+            ag_buf_destroy(&out_p);
+        }
+        ag_buf_destroy(&edge);
+    }
+
+    // 1c. Early EPIPE abort on >4.5 MiB parallel ring (verifies abort_flag + cv_space broadcast)
+    {
+        char in_tmpl[] = "/tmp/cuniq_epipe_XXXXXX";
+        int in_fd = mkstemp(in_tmpl);
+        CHECK(in_fd >= 0);
+        if (in_fd >= 0) {
+            unlink(in_tmpl);
+            ag_buf_t big;
+            ag_buf_init(&big);
+            for (int i = 0; i < 200000; ++i) {
+                char line[48];
+                int n = snprintf(line, sizeof(line), "epipe_test_line_%07d\n", i);
+                (void)ag_buf_append(&big, line, (size_t)n);
+            }
+            CHECK(big.len > 4u * 1024u * 1024u);
+            CHECK(ag_write_all_fd(in_fd, big.data, big.len));
+            lseek(in_fd, 0, SEEK_SET);
+            ag_buf_destroy(&big);
+
+            int pfd[2];
+            CHECK(pipe(pfd) == 0);
+            if (pfd[0] >= 0) {
+                // Close read end immediately so writes hit EPIPE during parallel ring execution
+                close(pfd[0]);
+                cuniq_cfg_t cfg;
+                cuniq_cfg_init(&cfg);
+                int rc = cuniq_run_fd(&cfg, in_fd, pfd[1]);
+                CHECK(rc == 0);
+                close(pfd[1]);
+            }
+            close(in_fd);
         }
     }
 
@@ -853,6 +1040,7 @@ static void test_chunked_streaming_boundaries(void) {
 }
 
 int main(void) {
+    (void)signal(SIGPIPE, SIG_IGN);
     test_simd_icase_and_hash();
     test_fmt_count();
     test_adjacent_basic();

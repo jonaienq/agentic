@@ -294,22 +294,125 @@ def run_large_parallel_stitch_tests(r: Runner) -> None:
                     f"len={len(rf.stdout)}/{len(rp.stdout)}",
                 )
 
-        # 2. 5 MiB all-identical lines (1 single duplicate run spanning every chunk!)
+        # 2. 5 MiB all-identical lines (1 single duplicate run spanning >16 chunks!)
         p_same = os.path.join(d, "same_5m.txt")
         line = b"identical line spanning all parallel worker chunks 0123456789\n"
         reps = (5 * 1024 * 1024) // len(line) + 5
+        raw_same = line * reps
         with open(p_same, "wb") as f:
-            f.write(line * reps)
+            f.write(raw_same)
 
         for flags, exp in [
             ([], line),
             (["-c"], f"{reps:7d} ".encode() + line),
             (["-d"], line),
             (["-u"], b""),
+            (["-D"], raw_same),
+            (["--all-repeated=prepend"], b"\n" + raw_same),
+            (["--all-repeated=separate"], raw_same),
+            (["-D", "-u"], raw_same[len(line):]),
         ]:
             label = " ".join(flags) if flags else "default"
             rf = r._run(r.cuniq, [*flags, p_same], None)
             r.check(rf.returncode == 0 and rf.stdout == exp, f"parallel_all_same_{label}", f"got={rf.stdout[:80]!r}")
+
+        # 2b. 5 MiB alternating-case single group (-i across >16 chunks)
+        p_same_i = os.path.join(d, "same_icase_5m.txt")
+        line_up = line.upper()
+        raw_same_i = b"".join(line if (k % 2 == 0) else line_up for k in range(reps))
+        with open(p_same_i, "wb") as f:
+            f.write(raw_same_i)
+        for flags, exp in [
+            (["-i"], line),
+            (["-i", "-c"], f"{reps:7d} ".encode() + line),
+            (["-i", "-d"], line),
+            (["-i", "-u"], b""),
+            (["-i", "-D"], raw_same_i),
+        ]:
+            label = " ".join(flags)
+            rf = r._run(r.cuniq, [*flags, p_same_i], None)
+            r.check(rf.returncode == 0 and rf.stdout == exp, f"parallel_all_same_icase_{label}", f"len={len(rf.stdout)}/{len(exp)}")
+
+        # 2c. Exact 256 KiB chunk-edge boundary duplicates (>4.5 MiB) + -z NUL-delimited parallel parity
+        p_edge = os.path.join(d, "edge_256k_5m.txt")
+        eparts: list[bytes] = []
+        cur_len = 0
+        for chunk in range(18):
+            target = (chunk + 1) * 256 * 1024
+            guard = 32 - (chunk % 3)
+            lidx = 0
+            while cur_len + guard + 48 < target:
+                s = f"f{chunk % 4} k{chunk:02d}_{lidx:05d}_u\n".encode()
+                eparts.append(s)
+                cur_len += len(s)
+                lidx += 1
+            pad = max(0, target - cur_len - guard)
+            if pad > 2:
+                s = (b"p" * (pad - 1)) + b"\n"
+                eparts.append(s)
+                cur_len += len(s)
+            bline = f"f1 edge_{chunk:02d}_dup_boundary_line\n".encode()
+            eparts.append(bline)
+            eparts.append(bline)
+            cur_len += 2 * len(bline)
+            if chunk % 2 == 0:
+                bup = bline.upper()
+                eparts.append(bup)
+                cur_len += len(bup)
+        raw_edge = b"".join(eparts)[:-1]
+        assert len(raw_edge) > 4 * 1024 * 1024
+        with open(p_edge, "wb") as f:
+            f.write(raw_edge)
+
+        for flags in [
+            [],
+            ["-c"],
+            ["-d"],
+            ["-u"],
+            ["-D"],
+            ["--all-repeated=separate"],
+            ["-i"],
+            ["-i", "-u"],
+            ["-f", "1", "-s", "1", "-w", "8"],
+        ]:
+            label = " ".join(flags) if flags else "default"
+            rf = r._run(r.cuniq, [*flags, p_edge], None)
+            rp = r._run(r.cuniq, flags, raw_edge)
+            r.check(
+                rf.returncode == 0 and rp.returncode == 0 and rf.stdout == rp.stdout,
+                f"parallel_edge_256k_{label} [file vs pipe]",
+                f"len={len(rf.stdout)}/{len(rp.stdout)}",
+            )
+            if r.guniq is not None:
+                rg = r._run(r.guniq, [*flags, p_edge], None)
+                r.diff_checks += 1
+                r.check(
+                    rg.returncode == 0 and rf.stdout == rg.stdout,
+                    f"parallel_edge_256k_{label} [vs guniq]",
+                    f"len={len(rf.stdout)}/{len(rg.stdout)}",
+                )
+
+        p_z5m = os.path.join(d, "zero_5m.bin")
+        raw_z5m = raw_edge.replace(b"\n", b"\x00")
+        with open(p_z5m, "wb") as f:
+            f.write(raw_z5m)
+        for flags in [["-z"], ["-z", "-c"], ["-z", "-u"], ["-z", "-D"]]:
+            label = " ".join(flags)
+            rf = r._run(r.cuniq, [*flags, p_z5m], None)
+            rp = r._run(r.cuniq, flags, raw_z5m)
+            r.check(
+                rf.returncode == 0 and rp.returncode == 0 and rf.stdout == rp.stdout,
+                f"parallel_zero_5m_{label} [file vs pipe]",
+                f"len={len(rf.stdout)}/{len(rp.stdout)}",
+            )
+            if r.guniq is not None:
+                rg = r._run(r.guniq, [*flags, p_z5m], None)
+                r.diff_checks += 1
+                r.check(
+                    rg.returncode == 0 and rf.stdout == rg.stdout,
+                    f"parallel_zero_5m_{label} [vs guniq]",
+                    f"len={len(rf.stdout)}/{len(rg.stdout)}",
+                )
 
         # 3. >650 KiB regular file (256 KiB chunked streaming) with runs spanning 256 KiB
         #    and 512 KiB boundaries + >280 KiB single line duplicated across boundaries

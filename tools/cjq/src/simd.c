@@ -2548,6 +2548,350 @@ bool cjq_simd_count_array(const char *p, const char *end, int64_t *out_count,
     }
 }
 
+bool cjq_simd_find_arr_indices(const char *p, const char *end, cjq_arr_idx_req_t *reqs,
+                               uint32_t req_count, const char **out_arr_end) {
+    if (CJQ_UNLIKELY(p == nullptr || p >= end || *p != '[' || reqs == nullptr || req_count == 0 ||
+                     req_count > 16)) {
+        return false;
+    }
+    int64_t max_pos_idx = -1;
+    bool need_tail = false;
+    for (uint32_t r = 0; r < req_count; ++r) {
+        reqs[r].elem_s = nullptr;
+        reqs[r].elem_e = nullptr;
+        reqs[r].found = false;
+        if (reqs[r].idx >= 0) {
+            if (reqs[r].idx > max_pos_idx) {
+                max_pos_idx = reqs[r].idx;
+            }
+        } else {
+            if (reqs[r].idx < -16) {
+                return false;
+            }
+            need_tail = true;
+        }
+    }
+
+    p = cjq_simd_skip_ws(p + 1, end);
+    if (CJQ_UNLIKELY(p >= end)) {
+        return false;
+    }
+    if (*p == ']') {
+        *out_arr_end = p + 1;
+        return true;
+    }
+    if (CJQ_UNLIKELY(*p == ',')) {
+        return false;
+    }
+
+    const char *pos_starts[16] = {};
+    const char *tail_ring[16] = {};
+    for (uint32_t r = 0; r < req_count; ++r) {
+        if (reqs[r].idx == 0) {
+            pos_starts[r] = p;
+        }
+    }
+    tail_ring[0] = p;
+
+#if defined(CJQ_HAVE_SIMD64_STRUCT)
+    if ((size_t)(end - p) >= 256) {
+        uint8_t stack[1024];
+        size_t depth = 1;
+        stack[0] = ']';
+        int64_t elem_idx = 0;
+        bool need_comma = false;
+        uint64_t prev_in_str = 0;
+        uint64_t prev_esc = 0;
+        const char *close_p = nullptr;
+
+        while ((size_t)(end - p) >= 64) {
+            uint64_t bs_mask = 0, quote_mask = 0, open_mask = 0, close_mask = 0, comma_mask = 0,
+                     ctrl_mask = 0;
+            cjq_simd64_classify(p, &bs_mask, &quote_mask, &open_mask, &close_mask, &comma_mask,
+                                &ctrl_mask);
+            uint64_t esc = cjq_find_escaped64(bs_mask, &prev_esc);
+            uint64_t uq = quote_mask & ~esc;
+            uint64_t in_str = cjq_prefix_xor64(uq) ^ prev_in_str;
+            prev_in_str = (uint64_t)((int64_t)in_str >> 63);
+
+            uint64_t open_out = open_mask & ~in_str;
+            uint64_t close_out = close_mask & ~in_str;
+            uint64_t comma_out = comma_mask & ~in_str;
+            uint64_t br = open_out | close_out;
+            uint64_t bad_mask = (ctrl_mask & in_str) | (bs_mask & ~in_str);
+
+            if (CJQ_LIKELY(br == 0)) {
+                if (CJQ_UNLIKELY(bad_mask != 0)) {
+                    return false;
+                }
+                if (depth == 1 && comma_out != 0) {
+                    uint64_t cm = comma_out;
+                    while (cm != 0) {
+                        unsigned cpos = (unsigned)__builtin_ctzll(cm);
+                        const char *ns = p + cpos + 1;
+                        if (CJQ_UNLIKELY(!cjq_check_after_comma(ns, end))) {
+                            return false;
+                        }
+                        elem_idx++;
+                        if (need_tail) {
+                            tail_ring[(uint64_t)elem_idx & 15u] = ns;
+                        }
+                        if (CJQ_UNLIKELY(elem_idx <= max_pos_idx)) {
+                            for (uint32_t r = 0; r < req_count; ++r) {
+                                if (reqs[r].idx == elem_idx) {
+                                    pos_starts[r] = ns;
+                                }
+                            }
+                        }
+                        cm &= cm - 1ULL;
+                    }
+                    need_comma = false;
+                }
+                p += 64;
+                continue;
+            }
+
+            unsigned prev_pos = 0;
+            while (br != 0) {
+                unsigned pos = (unsigned)__builtin_ctzll(br);
+                uint64_t bit = 1ULL << pos;
+                if (CJQ_UNLIKELY((bad_mask & (bit - 1ULL)) != 0)) {
+                    return false;
+                }
+                if (depth == 1) {
+                    uint64_t range = (bit - 1ULL) & (~0ULL << prev_pos);
+                    uint64_t cm = comma_out & range;
+                    if (cm != 0) {
+                        while (cm != 0) {
+                            unsigned cpos = (unsigned)__builtin_ctzll(cm);
+                            const char *ns = p + cpos + 1;
+                            if (CJQ_UNLIKELY(!cjq_check_after_comma(ns, end))) {
+                                return false;
+                            }
+                            elem_idx++;
+                            if (need_tail) {
+                                tail_ring[(uint64_t)elem_idx & 15u] = ns;
+                            }
+                            if (CJQ_UNLIKELY(elem_idx <= max_pos_idx)) {
+                                for (uint32_t r = 0; r < req_count; ++r) {
+                                    if (reqs[r].idx == elem_idx) {
+                                        pos_starts[r] = ns;
+                                    }
+                                }
+                            }
+                            cm &= cm - 1ULL;
+                        }
+                        need_comma = false;
+                    }
+                }
+                if (open_out & bit) {
+                    if (depth == 1 && CJQ_UNLIKELY(need_comma)) {
+                        return false;
+                    }
+                    if (CJQ_UNLIKELY(depth >= sizeof(stack))) {
+                        return false;
+                    }
+                    stack[depth++] = (uint8_t)((uint8_t)p[pos] + 2u);
+                } else {
+                    if (CJQ_UNLIKELY(stack[depth - 1] != (uint8_t)p[pos])) {
+                        return false;
+                    }
+                    depth--;
+                    if (depth == 0) {
+                        close_p = p + pos;
+                        goto simd_arr_found_end;
+                    }
+                    if (depth == 1) {
+                        need_comma = true;
+                    }
+                }
+                prev_pos = pos + 1;
+                br &= br - 1ULL;
+            }
+
+            if (CJQ_UNLIKELY(bad_mask != 0)) {
+                return false;
+            }
+            if (depth == 1 && prev_pos < 64) {
+                uint64_t cm = comma_out & (~0ULL << prev_pos);
+                if (cm != 0) {
+                    while (cm != 0) {
+                        unsigned cpos = (unsigned)__builtin_ctzll(cm);
+                        const char *ns = p + cpos + 1;
+                        if (CJQ_UNLIKELY(!cjq_check_after_comma(ns, end))) {
+                            return false;
+                        }
+                        elem_idx++;
+                        if (need_tail) {
+                            tail_ring[(uint64_t)elem_idx & 15u] = ns;
+                        }
+                        if (CJQ_UNLIKELY(elem_idx <= max_pos_idx)) {
+                            for (uint32_t r = 0; r < req_count; ++r) {
+                                if (reqs[r].idx == elem_idx) {
+                                    pos_starts[r] = ns;
+                                }
+                            }
+                        }
+                        cm &= cm - 1ULL;
+                    }
+                    need_comma = false;
+                }
+            }
+            p += 64;
+        }
+
+        // Scalar tail (< 64 bytes remaining)
+        bool in_str = (prev_in_str != 0);
+        bool esc = (prev_esc != 0);
+        while (p < end) {
+            uint8_t ch = (uint8_t)*p;
+            if (in_str) {
+                if (esc) {
+                    esc = false;
+                } else if (CJQ_UNLIKELY(ch < 0x20u)) {
+                    return false;
+                } else if (ch == '\\') {
+                    esc = true;
+                } else if (ch == '"') {
+                    in_str = false;
+                }
+                p++;
+                continue;
+            }
+            if (ch == '"') {
+                in_str = true;
+            } else if (ch == '{' || ch == '[') {
+                if (depth == 1 && CJQ_UNLIKELY(need_comma)) {
+                    return false;
+                }
+                if (CJQ_UNLIKELY(depth >= sizeof(stack))) {
+                    return false;
+                }
+                stack[depth++] = (uint8_t)(ch + 2u);
+            } else if (ch == '}' || ch == ']') {
+                if (CJQ_UNLIKELY(stack[depth - 1] != ch)) {
+                    return false;
+                }
+                depth--;
+                if (depth == 0) {
+                    close_p = p;
+                    goto simd_arr_found_end;
+                }
+                if (depth == 1) {
+                    need_comma = true;
+                }
+            } else if (ch == ',' && depth == 1) {
+                const char *ns = p + 1;
+                if (CJQ_UNLIKELY(!cjq_check_after_comma(ns, end))) {
+                    return false;
+                }
+                elem_idx++;
+                if (need_tail) {
+                    tail_ring[(uint64_t)elem_idx & 15u] = ns;
+                }
+                if (CJQ_UNLIKELY(elem_idx <= max_pos_idx)) {
+                    for (uint32_t r = 0; r < req_count; ++r) {
+                        if (reqs[r].idx == elem_idx) {
+                            pos_starts[r] = ns;
+                        }
+                    }
+                }
+                need_comma = false;
+            } else if (CJQ_UNLIKELY(ch == '\\')) {
+                return false;
+            }
+            p++;
+        }
+        return false;
+
+    simd_arr_found_end: {
+        int64_t total_count = elem_idx + 1;
+        *out_arr_end = close_p + 1;
+        for (uint32_t r = 0; r < req_count; ++r) {
+            int64_t target = reqs[r].idx >= 0 ? reqs[r].idx : (total_count + reqs[r].idx);
+            if (target < 0 || target >= total_count) {
+                reqs[r].found = false;
+                continue;
+            }
+            const char *raw_s =
+                (reqs[r].idx >= 0) ? pos_starts[r] : tail_ring[(uint64_t)target & 15u];
+            if (CJQ_UNLIKELY(raw_s == nullptr)) {
+                return false;
+            }
+            const char *es = cjq_simd_skip_ws(raw_s, close_p);
+            const char *ee = cjq_simd_skip_value(es, close_p);
+            if (CJQ_UNLIKELY(ee == nullptr)) {
+                return false;
+            }
+            const char *after = cjq_simd_skip_ws(ee, close_p + 1);
+            char expected = (target + 1 < total_count) ? ',' : ']';
+            if (CJQ_UNLIKELY(after > close_p || *after != expected)) {
+                return false;
+            }
+            reqs[r].elem_s = es;
+            reqs[r].elem_e = ee;
+            reqs[r].found = true;
+        }
+        return true;
+    }
+    }
+#endif
+
+    // Small array (< 256 bytes) or non-SIMD architecture: strict per-element validation
+    int64_t idx = 0;
+    const char *tail_e[16] = {};
+    const char *pos_e[16] = {};
+    for (;;) {
+        const char *es = p;
+        const char *ee = cjq_simd_skip_value(p, end);
+        if (CJQ_UNLIKELY(ee == nullptr)) {
+            return false;
+        }
+        if (need_tail) {
+            tail_ring[(uint64_t)idx & 15u] = es;
+            tail_e[(uint64_t)idx & 15u] = ee;
+        }
+        if (idx <= max_pos_idx) {
+            for (uint32_t r = 0; r < req_count; ++r) {
+                if (reqs[r].idx == idx) {
+                    pos_starts[r] = es;
+                    pos_e[r] = ee;
+                }
+            }
+        }
+        idx++;
+        p = cjq_simd_skip_ws(ee, end);
+        if (CJQ_UNLIKELY(p >= end)) {
+            return false;
+        }
+        if (*p == ',') {
+            p = cjq_simd_skip_ws(p + 1, end);
+            continue;
+        }
+        if (*p == ']') {
+            *out_arr_end = p + 1;
+            int64_t total_count = idx;
+            for (uint32_t r = 0; r < req_count; ++r) {
+                int64_t target = reqs[r].idx >= 0 ? reqs[r].idx : (total_count + reqs[r].idx);
+                if (target < 0 || target >= total_count) {
+                    reqs[r].found = false;
+                    continue;
+                }
+                if (reqs[r].idx >= 0) {
+                    reqs[r].elem_s = pos_starts[r];
+                    reqs[r].elem_e = pos_e[r];
+                } else {
+                    reqs[r].elem_s = tail_ring[(uint64_t)target & 15u];
+                    reqs[r].elem_e = tail_e[(uint64_t)target & 15u];
+                }
+                reqs[r].found = true;
+            }
+            return true;
+        }
+        return false;
+    }
+}
+
 bool cjq_simd_filter_array_objs(const char *p, const char *end, const char *needle, size_t nlen,
                                 cjq_arr_obj_cb cb, void *udata, const char **out_end) {
 #if defined(CJQ_HAVE_SIMD64_STRUCT)
@@ -2782,5 +3126,770 @@ bool cjq_simd_filter_array_objs(const char *p, const char *end, const char *need
     (void)udata;
     (void)out_end;
     return false;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Stage-1 64-byte SIMD JSON Structural Bitmask Indexer (chunked, L1-resident)
+// ---------------------------------------------------------------------------
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+// 4 KiB L1-resident byte-to-bit-indices LUT for branchless SIMD bitmask flattening (5.5x vs CTZ)
+static const uint16_t CJQ_S1_BIT_LUT16[256][8] = {
+    {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0}, {1,0,0,0,0,0,0,0}, {0,1,0,0,0,0,0,0},
+    {2,0,0,0,0,0,0,0}, {0,2,0,0,0,0,0,0}, {1,2,0,0,0,0,0,0}, {0,1,2,0,0,0,0,0},
+    {3,0,0,0,0,0,0,0}, {0,3,0,0,0,0,0,0}, {1,3,0,0,0,0,0,0}, {0,1,3,0,0,0,0,0},
+    {2,3,0,0,0,0,0,0}, {0,2,3,0,0,0,0,0}, {1,2,3,0,0,0,0,0}, {0,1,2,3,0,0,0,0},
+    {4,0,0,0,0,0,0,0}, {0,4,0,0,0,0,0,0}, {1,4,0,0,0,0,0,0}, {0,1,4,0,0,0,0,0},
+    {2,4,0,0,0,0,0,0}, {0,2,4,0,0,0,0,0}, {1,2,4,0,0,0,0,0}, {0,1,2,4,0,0,0,0},
+    {3,4,0,0,0,0,0,0}, {0,3,4,0,0,0,0,0}, {1,3,4,0,0,0,0,0}, {0,1,3,4,0,0,0,0},
+    {2,3,4,0,0,0,0,0}, {0,2,3,4,0,0,0,0}, {1,2,3,4,0,0,0,0}, {0,1,2,3,4,0,0,0},
+    {5,0,0,0,0,0,0,0}, {0,5,0,0,0,0,0,0}, {1,5,0,0,0,0,0,0}, {0,1,5,0,0,0,0,0},
+    {2,5,0,0,0,0,0,0}, {0,2,5,0,0,0,0,0}, {1,2,5,0,0,0,0,0}, {0,1,2,5,0,0,0,0},
+    {3,5,0,0,0,0,0,0}, {0,3,5,0,0,0,0,0}, {1,3,5,0,0,0,0,0}, {0,1,3,5,0,0,0,0},
+    {2,3,5,0,0,0,0,0}, {0,2,3,5,0,0,0,0}, {1,2,3,5,0,0,0,0}, {0,1,2,3,5,0,0,0},
+    {4,5,0,0,0,0,0,0}, {0,4,5,0,0,0,0,0}, {1,4,5,0,0,0,0,0}, {0,1,4,5,0,0,0,0},
+    {2,4,5,0,0,0,0,0}, {0,2,4,5,0,0,0,0}, {1,2,4,5,0,0,0,0}, {0,1,2,4,5,0,0,0},
+    {3,4,5,0,0,0,0,0}, {0,3,4,5,0,0,0,0}, {1,3,4,5,0,0,0,0}, {0,1,3,4,5,0,0,0},
+    {2,3,4,5,0,0,0,0}, {0,2,3,4,5,0,0,0}, {1,2,3,4,5,0,0,0}, {0,1,2,3,4,5,0,0},
+    {6,0,0,0,0,0,0,0}, {0,6,0,0,0,0,0,0}, {1,6,0,0,0,0,0,0}, {0,1,6,0,0,0,0,0},
+    {2,6,0,0,0,0,0,0}, {0,2,6,0,0,0,0,0}, {1,2,6,0,0,0,0,0}, {0,1,2,6,0,0,0,0},
+    {3,6,0,0,0,0,0,0}, {0,3,6,0,0,0,0,0}, {1,3,6,0,0,0,0,0}, {0,1,3,6,0,0,0,0},
+    {2,3,6,0,0,0,0,0}, {0,2,3,6,0,0,0,0}, {1,2,3,6,0,0,0,0}, {0,1,2,3,6,0,0,0},
+    {4,6,0,0,0,0,0,0}, {0,4,6,0,0,0,0,0}, {1,4,6,0,0,0,0,0}, {0,1,4,6,0,0,0,0},
+    {2,4,6,0,0,0,0,0}, {0,2,4,6,0,0,0,0}, {1,2,4,6,0,0,0,0}, {0,1,2,4,6,0,0,0},
+    {3,4,6,0,0,0,0,0}, {0,3,4,6,0,0,0,0}, {1,3,4,6,0,0,0,0}, {0,1,3,4,6,0,0,0},
+    {2,3,4,6,0,0,0,0}, {0,2,3,4,6,0,0,0}, {1,2,3,4,6,0,0,0}, {0,1,2,3,4,6,0,0},
+    {5,6,0,0,0,0,0,0}, {0,5,6,0,0,0,0,0}, {1,5,6,0,0,0,0,0}, {0,1,5,6,0,0,0,0},
+    {2,5,6,0,0,0,0,0}, {0,2,5,6,0,0,0,0}, {1,2,5,6,0,0,0,0}, {0,1,2,5,6,0,0,0},
+    {3,5,6,0,0,0,0,0}, {0,3,5,6,0,0,0,0}, {1,3,5,6,0,0,0,0}, {0,1,3,5,6,0,0,0},
+    {2,3,5,6,0,0,0,0}, {0,2,3,5,6,0,0,0}, {1,2,3,5,6,0,0,0}, {0,1,2,3,5,6,0,0},
+    {4,5,6,0,0,0,0,0}, {0,4,5,6,0,0,0,0}, {1,4,5,6,0,0,0,0}, {0,1,4,5,6,0,0,0},
+    {2,4,5,6,0,0,0,0}, {0,2,4,5,6,0,0,0}, {1,2,4,5,6,0,0,0}, {0,1,2,4,5,6,0,0},
+    {3,4,5,6,0,0,0,0}, {0,3,4,5,6,0,0,0}, {1,3,4,5,6,0,0,0}, {0,1,3,4,5,6,0,0},
+    {2,3,4,5,6,0,0,0}, {0,2,3,4,5,6,0,0}, {1,2,3,4,5,6,0,0}, {0,1,2,3,4,5,6,0},
+    {7,0,0,0,0,0,0,0}, {0,7,0,0,0,0,0,0}, {1,7,0,0,0,0,0,0}, {0,1,7,0,0,0,0,0},
+    {2,7,0,0,0,0,0,0}, {0,2,7,0,0,0,0,0}, {1,2,7,0,0,0,0,0}, {0,1,2,7,0,0,0,0},
+    {3,7,0,0,0,0,0,0}, {0,3,7,0,0,0,0,0}, {1,3,7,0,0,0,0,0}, {0,1,3,7,0,0,0,0},
+    {2,3,7,0,0,0,0,0}, {0,2,3,7,0,0,0,0}, {1,2,3,7,0,0,0,0}, {0,1,2,3,7,0,0,0},
+    {4,7,0,0,0,0,0,0}, {0,4,7,0,0,0,0,0}, {1,4,7,0,0,0,0,0}, {0,1,4,7,0,0,0,0},
+    {2,4,7,0,0,0,0,0}, {0,2,4,7,0,0,0,0}, {1,2,4,7,0,0,0,0}, {0,1,2,4,7,0,0,0},
+    {3,4,7,0,0,0,0,0}, {0,3,4,7,0,0,0,0}, {1,3,4,7,0,0,0,0}, {0,1,3,4,7,0,0,0},
+    {2,3,4,7,0,0,0,0}, {0,2,3,4,7,0,0,0}, {1,2,3,4,7,0,0,0}, {0,1,2,3,4,7,0,0},
+    {5,7,0,0,0,0,0,0}, {0,5,7,0,0,0,0,0}, {1,5,7,0,0,0,0,0}, {0,1,5,7,0,0,0,0},
+    {2,5,7,0,0,0,0,0}, {0,2,5,7,0,0,0,0}, {1,2,5,7,0,0,0,0}, {0,1,2,5,7,0,0,0},
+    {3,5,7,0,0,0,0,0}, {0,3,5,7,0,0,0,0}, {1,3,5,7,0,0,0,0}, {0,1,3,5,7,0,0,0},
+    {2,3,5,7,0,0,0,0}, {0,2,3,5,7,0,0,0}, {1,2,3,5,7,0,0,0}, {0,1,2,3,5,7,0,0},
+    {4,5,7,0,0,0,0,0}, {0,4,5,7,0,0,0,0}, {1,4,5,7,0,0,0,0}, {0,1,4,5,7,0,0,0},
+    {2,4,5,7,0,0,0,0}, {0,2,4,5,7,0,0,0}, {1,2,4,5,7,0,0,0}, {0,1,2,4,5,7,0,0},
+    {3,4,5,7,0,0,0,0}, {0,3,4,5,7,0,0,0}, {1,3,4,5,7,0,0,0}, {0,1,3,4,5,7,0,0},
+    {2,3,4,5,7,0,0,0}, {0,2,3,4,5,7,0,0}, {1,2,3,4,5,7,0,0}, {0,1,2,3,4,5,7,0},
+    {6,7,0,0,0,0,0,0}, {0,6,7,0,0,0,0,0}, {1,6,7,0,0,0,0,0}, {0,1,6,7,0,0,0,0},
+    {2,6,7,0,0,0,0,0}, {0,2,6,7,0,0,0,0}, {1,2,6,7,0,0,0,0}, {0,1,2,6,7,0,0,0},
+    {3,6,7,0,0,0,0,0}, {0,3,6,7,0,0,0,0}, {1,3,6,7,0,0,0,0}, {0,1,3,6,7,0,0,0},
+    {2,3,6,7,0,0,0,0}, {0,2,3,6,7,0,0,0}, {1,2,3,6,7,0,0,0}, {0,1,2,3,6,7,0,0},
+    {4,6,7,0,0,0,0,0}, {0,4,6,7,0,0,0,0}, {1,4,6,7,0,0,0,0}, {0,1,4,6,7,0,0,0},
+    {2,4,6,7,0,0,0,0}, {0,2,4,6,7,0,0,0}, {1,2,4,6,7,0,0,0}, {0,1,2,4,6,7,0,0},
+    {3,4,6,7,0,0,0,0}, {0,3,4,6,7,0,0,0}, {1,3,4,6,7,0,0,0}, {0,1,3,4,6,7,0,0},
+    {2,3,4,6,7,0,0,0}, {0,2,3,4,6,7,0,0}, {1,2,3,4,6,7,0,0}, {0,1,2,3,4,6,7,0},
+    {5,6,7,0,0,0,0,0}, {0,5,6,7,0,0,0,0}, {1,5,6,7,0,0,0,0}, {0,1,5,6,7,0,0,0},
+    {2,5,6,7,0,0,0,0}, {0,2,5,6,7,0,0,0}, {1,2,5,6,7,0,0,0}, {0,1,2,5,6,7,0,0},
+    {3,5,6,7,0,0,0,0}, {0,3,5,6,7,0,0,0}, {1,3,5,6,7,0,0,0}, {0,1,3,5,6,7,0,0},
+    {2,3,5,6,7,0,0,0}, {0,2,3,5,6,7,0,0}, {1,2,3,5,6,7,0,0}, {0,1,2,3,5,6,7,0},
+    {4,5,6,7,0,0,0,0}, {0,4,5,6,7,0,0,0}, {1,4,5,6,7,0,0,0}, {0,1,4,5,6,7,0,0},
+    {2,4,5,6,7,0,0,0}, {0,2,4,5,6,7,0,0}, {1,2,4,5,6,7,0,0}, {0,1,2,4,5,6,7,0},
+    {3,4,5,6,7,0,0,0}, {0,3,4,5,6,7,0,0}, {1,3,4,5,6,7,0,0}, {0,1,3,4,5,6,7,0},
+    {2,3,4,5,6,7,0,0}, {0,2,3,4,5,6,7,0}, {1,2,3,4,5,6,7,0}, {0,1,2,3,4,5,6,7},
+};
+
+static const uint8_t CJQ_S1_POP8[256] = {
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    4, 5, 5, 6, 5, 6, 6, 7, 5, 6, 6, 7, 6, 7, 7, 8,
+};
+#endif
+
+CJQ_INLINE uint32_t cjq_s1_flatten_bits64(uint64_t bits, uint32_t base_off, uint16_t *out,
+                                          uint32_t cnt) {
+    if (CJQ_UNLIKELY(bits == 0)) {
+        return cnt;
+    }
+    uint32_t lo = (uint32_t)bits;
+    uint32_t hi = (uint32_t)(bits >> 32);
+    uint32_t n_lo = (uint32_t)__builtin_popcount(lo);
+    uint32_t n_hi = (uint32_t)__builtin_popcount(hi);
+    uint16_t *dlo = out + cnt;
+    uint16_t *dhi = dlo + n_lo;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint16x8_t v8 = vdupq_n_u16(8);
+    if (lo != 0) {
+        uint16x8_t vb = vdupq_n_u16((uint16_t)base_off);
+        uint8_t b0 = (uint8_t)lo;
+        vst1q_u16(dlo, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b0]), vb));
+        dlo += CJQ_S1_POP8[b0];
+        vb = vaddq_u16(vb, v8);
+        uint8_t b1 = (uint8_t)(lo >> 8);
+        vst1q_u16(dlo, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b1]), vb));
+        dlo += CJQ_S1_POP8[b1];
+        vb = vaddq_u16(vb, v8);
+        uint8_t b2 = (uint8_t)(lo >> 16);
+        vst1q_u16(dlo, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b2]), vb));
+        dlo += CJQ_S1_POP8[b2];
+        vb = vaddq_u16(vb, v8);
+        uint8_t b3 = (uint8_t)(lo >> 24);
+        vst1q_u16(dlo, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b3]), vb));
+    }
+    if (hi != 0) {
+        uint16x8_t vb = vdupq_n_u16((uint16_t)(base_off + 32u));
+        uint8_t b4 = (uint8_t)hi;
+        vst1q_u16(dhi, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b4]), vb));
+        dhi += CJQ_S1_POP8[b4];
+        vb = vaddq_u16(vb, v8);
+        uint8_t b5 = (uint8_t)(hi >> 8);
+        vst1q_u16(dhi, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b5]), vb));
+        dhi += CJQ_S1_POP8[b5];
+        vb = vaddq_u16(vb, v8);
+        uint8_t b6 = (uint8_t)(hi >> 16);
+        vst1q_u16(dhi, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b6]), vb));
+        dhi += CJQ_S1_POP8[b6];
+        vb = vaddq_u16(vb, v8);
+        uint8_t b7 = (uint8_t)(hi >> 24);
+        vst1q_u16(dhi, vaddq_u16(vld1q_u16(CJQ_S1_BIT_LUT16[b7]), vb));
+    }
+#elif defined(__x86_64__) || defined(_M_X64)
+    const __m128i v8 = _mm_set1_epi16(8);
+    if (lo != 0) {
+        __m128i vb = _mm_set1_epi16((short)(uint16_t)base_off);
+        uint8_t b0 = (uint8_t)lo;
+        _mm_storeu_si128((__m128i *)(void *)dlo,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b0]), vb));
+        dlo += CJQ_S1_POP8[b0];
+        vb = _mm_add_epi16(vb, v8);
+        uint8_t b1 = (uint8_t)(lo >> 8);
+        _mm_storeu_si128((__m128i *)(void *)dlo,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b1]), vb));
+        dlo += CJQ_S1_POP8[b1];
+        vb = _mm_add_epi16(vb, v8);
+        uint8_t b2 = (uint8_t)(lo >> 16);
+        _mm_storeu_si128((__m128i *)(void *)dlo,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b2]), vb));
+        dlo += CJQ_S1_POP8[b2];
+        vb = _mm_add_epi16(vb, v8);
+        uint8_t b3 = (uint8_t)(lo >> 24);
+        _mm_storeu_si128((__m128i *)(void *)dlo,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b3]), vb));
+    }
+    if (hi != 0) {
+        __m128i vb = _mm_set1_epi16((short)(uint16_t)(base_off + 32u));
+        uint8_t b4 = (uint8_t)hi;
+        _mm_storeu_si128((__m128i *)(void *)dhi,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b4]), vb));
+        dhi += CJQ_S1_POP8[b4];
+        vb = _mm_add_epi16(vb, v8);
+        uint8_t b5 = (uint8_t)(hi >> 8);
+        _mm_storeu_si128((__m128i *)(void *)dhi,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b5]), vb));
+        dhi += CJQ_S1_POP8[b5];
+        vb = _mm_add_epi16(vb, v8);
+        uint8_t b6 = (uint8_t)(hi >> 16);
+        _mm_storeu_si128((__m128i *)(void *)dhi,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b6]), vb));
+        dhi += CJQ_S1_POP8[b6];
+        vb = _mm_add_epi16(vb, v8);
+        uint8_t b7 = (uint8_t)(hi >> 24);
+        _mm_storeu_si128((__m128i *)(void *)dhi,
+                         _mm_add_epi16(_mm_loadu_si128((const __m128i *)(const void *)CJQ_S1_BIT_LUT16[b7]), vb));
+    }
+#else
+    uint32_t base_hi = base_off + 32u;
+    constexpr uint32_t SAFE32 = 1u << 31;
+    while (lo != 0) {
+        dlo[0] = (uint16_t)(base_off + (uint32_t)__builtin_ctz(lo));
+        lo &= lo - 1u;
+        dlo[1] = (uint16_t)(base_off + (uint32_t)__builtin_ctz(lo | SAFE32));
+        lo &= lo - 1u;
+        dlo[2] = (uint16_t)(base_off + (uint32_t)__builtin_ctz(lo | SAFE32));
+        lo &= lo - 1u;
+        dlo[3] = (uint16_t)(base_off + (uint32_t)__builtin_ctz(lo | SAFE32));
+        lo &= lo - 1u;
+        dlo += 4;
+    }
+    while (hi != 0) {
+        dhi[0] = (uint16_t)(base_hi + (uint32_t)__builtin_ctz(hi));
+        hi &= hi - 1u;
+        dhi[1] = (uint16_t)(base_hi + (uint32_t)__builtin_ctz(hi | SAFE32));
+        hi &= hi - 1u;
+        dhi[2] = (uint16_t)(base_hi + (uint32_t)__builtin_ctz(hi | SAFE32));
+        hi &= hi - 1u;
+        dhi[3] = (uint16_t)(base_hi + (uint32_t)__builtin_ctz(hi | SAFE32));
+        hi &= hi - 1u;
+        dhi += 4;
+    }
+#endif
+    return cnt + n_lo + n_hi;
+}
+
+CJQ_INLINE uint32_t cjq_s1_emit_slow(uint64_t structural, uint64_t open_quotes,
+                                     uint64_t close_quotes, uint64_t str_special,
+                                     uint32_t base_off, uint16_t *out_toks, uint32_t cnt,
+                                     cjq_s1_state_t *st) {
+    bool cur_sp = st->cur_str_special;
+    uint32_t open_bit = 0;
+    uint64_t m = structural;
+    while (m != 0) {
+        uint32_t pos = (uint32_t)__builtin_ctzll(m);
+        uint64_t bit = 1ULL << pos;
+        uint16_t tok = (uint16_t)(base_off + pos);
+        if (open_quotes & bit) {
+            open_bit = pos;
+            cur_sp = false;
+        } else if (close_quotes & bit) {
+            uint64_t span_mask = (bit - 1ULL) & ~((1ULL << open_bit) - 1ULL);
+            if (cur_sp || (str_special & span_mask) != 0) {
+                tok |= CJQ_S1_TOK_STR_SPECIAL;
+            }
+            cur_sp = false;
+        }
+        out_toks[cnt++] = tok;
+        m &= m - 1ULL;
+    }
+    if (st->prev_in_str != 0) {
+        uint64_t tail_mask = ~((1ULL << open_bit) - 1ULL);
+        st->cur_str_special = cur_sp || ((str_special & tail_mask) != 0);
+    } else {
+        st->cur_str_special = false;
+    }
+    return cnt;
+}
+
+CJQ_INLINE uint32_t cjq_s1_process_block64(uint64_t bs_mask, uint64_t quote_mask, uint64_t op_mask,
+                                           uint64_t ws_mask, uint64_t ctrl_mask, uint32_t base_off,
+                                           uint16_t *out_toks, uint32_t cnt, cjq_s1_state_t *st) {
+    uint64_t esc = cjq_find_escaped64(bs_mask, &st->prev_esc);
+    uint64_t uq = quote_mask & ~esc;
+    uint64_t in_str = cjq_prefix_xor64(uq) ^ st->prev_in_str;
+    st->prev_in_str = 0ULL - (in_str >> 63);
+
+    uint64_t not_in_str = ~in_str;
+    uint64_t op_out = op_mask & not_in_str;
+    uint64_t delim_out = (ws_mask | op_mask | uq) & not_in_str;
+    uint64_t prev_is_delim = (delim_out << 1) | st->prev_delim;
+    st->prev_delim = delim_out >> 63;
+
+    uint64_t scalar_chars = ~(ws_mask | op_mask | in_str | uq);
+    uint64_t scalar_starts = scalar_chars & prev_is_delim;
+    uint64_t structural = op_out | uq | scalar_starts;
+
+    uint64_t str_special = (bs_mask | ctrl_mask) & in_str;
+    if (CJQ_LIKELY(str_special == 0 && !st->cur_str_special)) {
+        return cjq_s1_flatten_bits64(structural, base_off, out_toks, cnt);
+    }
+    return cjq_s1_emit_slow(structural, uq & in_str, uq & not_in_str, str_special, base_off,
+                            out_toks, cnt, st);
+}
+
+CJQ_INLINE uint32_t cjq_s1_process_tail(uint64_t bs_mask, uint64_t quote_mask, uint64_t op_mask,
+                                        uint64_t ws_mask, uint64_t ctrl_mask, uint32_t base_off,
+                                        uint32_t rem, uint16_t *out_toks, uint32_t cnt,
+                                        cjq_s1_state_t *st) {
+    // Caller guarantees 1 <= rem <= 63 and tail bytes [rem..63] were padded with ' ' (0x20).
+    uint64_t valid_mask = (1ULL << rem) - 1ULL;
+    bs_mask &= valid_mask;
+    quote_mask &= valid_mask;
+    op_mask &= valid_mask;
+    ws_mask &= valid_mask;
+    ctrl_mask &= valid_mask;
+
+    uint64_t tmp_pe = st->prev_esc;
+    uint64_t esc = cjq_find_escaped64(bs_mask, &tmp_pe);
+    st->prev_esc = ((bs_mask & ~esc) >> (rem - 1u)) & 1ULL;
+
+    uint64_t uq = quote_mask & ~esc;
+    uint64_t in_str = cjq_prefix_xor64(uq) ^ st->prev_in_str;
+    st->prev_in_str = 0ULL - ((in_str >> (rem - 1u)) & 1ULL);
+
+    uint64_t not_in_str = ~in_str;
+    uint64_t op_out = op_mask & not_in_str;
+    uint64_t delim_out = (ws_mask | op_mask | uq) & not_in_str;
+    uint64_t prev_is_delim = (delim_out << 1) | st->prev_delim;
+    st->prev_delim = (delim_out >> (rem - 1u)) & 1ULL;
+
+    uint64_t scalar_chars = ~(ws_mask | op_mask | in_str | uq);
+    uint64_t scalar_starts = scalar_chars & prev_is_delim;
+    uint64_t structural = (op_out | uq | scalar_starts) & valid_mask;
+
+    uint64_t str_special = (bs_mask | ctrl_mask) & in_str & valid_mask;
+    if (CJQ_LIKELY(str_special == 0 && !st->cur_str_special)) {
+        return cjq_s1_flatten_bits64(structural, base_off, out_toks, cnt);
+    }
+    return cjq_s1_emit_slow(structural, uq & in_str & valid_mask, uq & not_in_str & valid_mask,
+                            str_special, base_off, out_toks, cnt, st);
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+CJQ_INLINE void cjq_neon_movemask64_pair(uint8x16_t a0, uint8x16_t a1, uint8x16_t a2, uint8x16_t a3,
+                                         uint8x16_t b0, uint8x16_t b1, uint8x16_t b2, uint8x16_t b3,
+                                         uint8x16_t bit_mask, uint64_t *out_a, uint64_t *out_b) {
+    uint8x16_t as0 = vpaddq_u8(vandq_u8(a0, bit_mask), vandq_u8(a1, bit_mask));
+    uint8x16_t as1 = vpaddq_u8(vandq_u8(a2, bit_mask), vandq_u8(a3, bit_mask));
+    uint8x16_t bs0 = vpaddq_u8(vandq_u8(b0, bit_mask), vandq_u8(b1, bit_mask));
+    uint8x16_t bs1 = vpaddq_u8(vandq_u8(b2, bit_mask), vandq_u8(b3, bit_mask));
+    uint8x16_t ab = vpaddq_u8(vpaddq_u8(as0, as1), vpaddq_u8(bs0, bs1));
+    uint64x2_t ab64 = vreinterpretq_u64_u8(ab);
+    *out_a = vgetq_lane_u64(ab64, 0);
+    *out_b = vgetq_lane_u64(ab64, 1);
+}
+
+static uint32_t cjq_s1_index_chunk_neon(const char *buf, size_t len, uint16_t *out_toks,
+                                        cjq_s1_state_t *st) {
+    static const uint8_t bit_mask_arr[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+    };
+    static const uint8_t lo_tbl_arr[16] = {
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x0A, 0x10, 0x04, 0x12, 0x00, 0x00,
+    };
+    static const uint8_t hi_tbl_arr[16] = {
+        0x02, 0x00, 0x05, 0x08, 0x00, 0x10, 0x00, 0x10,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    const uint8x16_t bit_mask = vld1q_u8(bit_mask_arr);
+    const uint8x16_t lo_tbl = vld1q_u8(lo_tbl_arr);
+    const uint8x16_t hi_tbl = vld1q_u8(hi_tbl_arr);
+    const uint8x16_t v_0f = vdupq_n_u8(0x0F);
+    const uint8x16_t v_bs = vdupq_n_u8('\\');
+    const uint8x16_t v_qt = vdupq_n_u8('"');
+    const uint8x16_t v_20 = vdupq_n_u8(0x20);
+    const uint8x16_t v_03 = vdupq_n_u8(0x03);
+    const uint8x16_t v_1c = vdupq_n_u8(0x1C);
+
+    uint32_t cnt = 0;
+    size_t off = 0;
+
+    while (off + 64u <= len) {
+        const uint8_t *p = (const uint8_t *)(buf + off);
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + 16);
+        uint8x16_t v2 = vld1q_u8(p + 32);
+        uint8x16_t v3 = vld1q_u8(p + 48);
+
+        uint8x16_t cls0 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v0, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0, 4)));
+        uint8x16_t cls1 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v1, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v1, 4)));
+        uint8x16_t cls2 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v2, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v2, 4)));
+        uint8x16_t cls3 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v3, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v3, 4)));
+
+        uint8x16_t bs0 = vceqq_u8(v0, v_bs);
+        uint8x16_t bs1 = vceqq_u8(v1, v_bs);
+        uint8x16_t bs2 = vceqq_u8(v2, v_bs);
+        uint8x16_t bs3 = vceqq_u8(v3, v_bs);
+        uint8x16_t bs_any = vorrq_u8(vorrq_u8(bs0, bs1), vorrq_u8(bs2, bs3));
+        uint64_t bs_mask = 0;
+        if (CJQ_UNLIKELY(vmaxvq_u32(vreinterpretq_u32_u8(bs_any)) != 0u)) {
+            bs_mask = cjq_neon_movemask64(bs0, bs1, bs2, bs3);
+        }
+
+        uint64_t quote_mask = 0;
+        uint64_t ctrl_mask = 0;
+        cjq_neon_movemask64_pair(vceqq_u8(v0, v_qt), vceqq_u8(v1, v_qt), vceqq_u8(v2, v_qt),
+                                 vceqq_u8(v3, v_qt), vcltq_u8(v0, v_20), vcltq_u8(v1, v_20),
+                                 vcltq_u8(v2, v_20), vcltq_u8(v3, v_20), bit_mask, &quote_mask,
+                                 &ctrl_mask);
+
+        uint64_t op_mask = 0;
+        uint64_t ws_mask = 0;
+        cjq_neon_movemask64_pair(vtstq_u8(cls0, v_1c), vtstq_u8(cls1, v_1c), vtstq_u8(cls2, v_1c),
+                                 vtstq_u8(cls3, v_1c), vtstq_u8(cls0, v_03), vtstq_u8(cls1, v_03),
+                                 vtstq_u8(cls2, v_03), vtstq_u8(cls3, v_03), bit_mask, &op_mask,
+                                 &ws_mask);
+
+        cnt = cjq_s1_process_block64(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask,
+                                     (uint32_t)off, out_toks, cnt, st);
+        off += 64u;
+    }
+
+    if (off < len) {
+        uint32_t rem = (uint32_t)(len - off);
+        uint8_t tail[64];
+        memcpy(tail, buf + off, rem);
+        memset(tail + rem, ' ', 64u - rem);
+
+        uint8x16_t v0 = vld1q_u8(tail);
+        uint8x16_t v1 = vld1q_u8(tail + 16);
+        uint8x16_t v2 = vld1q_u8(tail + 32);
+        uint8x16_t v3 = vld1q_u8(tail + 48);
+
+        uint8x16_t cls0 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v0, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v0, 4)));
+        uint8x16_t cls1 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v1, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v1, 4)));
+        uint8x16_t cls2 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v2, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v2, 4)));
+        uint8x16_t cls3 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(v3, v_0f)),
+                                   vqtbl1q_u8(hi_tbl, vshrq_n_u8(v3, 4)));
+
+        uint8x16_t bs0 = vceqq_u8(v0, v_bs);
+        uint8x16_t bs1 = vceqq_u8(v1, v_bs);
+        uint8x16_t bs2 = vceqq_u8(v2, v_bs);
+        uint8x16_t bs3 = vceqq_u8(v3, v_bs);
+        uint8x16_t bs_any = vorrq_u8(vorrq_u8(bs0, bs1), vorrq_u8(bs2, bs3));
+        uint64_t bs_mask = 0;
+        if (CJQ_UNLIKELY(vmaxvq_u32(vreinterpretq_u32_u8(bs_any)) != 0u)) {
+            bs_mask = cjq_neon_movemask64(bs0, bs1, bs2, bs3);
+        }
+
+        uint64_t quote_mask = 0;
+        uint64_t ctrl_mask = 0;
+        cjq_neon_movemask64_pair(vceqq_u8(v0, v_qt), vceqq_u8(v1, v_qt), vceqq_u8(v2, v_qt),
+                                 vceqq_u8(v3, v_qt), vcltq_u8(v0, v_20), vcltq_u8(v1, v_20),
+                                 vcltq_u8(v2, v_20), vcltq_u8(v3, v_20), bit_mask, &quote_mask,
+                                 &ctrl_mask);
+
+        uint64_t op_mask = 0;
+        uint64_t ws_mask = 0;
+        cjq_neon_movemask64_pair(vtstq_u8(cls0, v_1c), vtstq_u8(cls1, v_1c), vtstq_u8(cls2, v_1c),
+                                 vtstq_u8(cls3, v_1c), vtstq_u8(cls0, v_03), vtstq_u8(cls1, v_03),
+                                 vtstq_u8(cls2, v_03), vtstq_u8(cls3, v_03), bit_mask, &op_mask,
+                                 &ws_mask);
+
+        cnt = cjq_s1_process_tail(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask, (uint32_t)off,
+                                  rem, out_toks, cnt, st);
+    }
+
+    return cnt;
+}
+
+#elif defined(__x86_64__) || defined(_M_X64)
+
+#if defined(CJQ_X86_DISPATCH)
+static void cjq_s1_classify_sse2(const char *p, uint64_t *bs_mask, uint64_t *quote_mask,
+                                 uint64_t *op_mask, uint64_t *ws_mask, uint64_t *ctrl_mask) {
+    __m128i v0 = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i v1 = _mm_loadu_si128((const __m128i *)(const void *)(p + 16));
+    __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(p + 32));
+    __m128i v3 = _mm_loadu_si128((const __m128i *)(const void *)(p + 48));
+
+    const __m128i v_bs = _mm_set1_epi8('\\');
+    const __m128i v_qt = _mm_set1_epi8('"');
+    const __m128i v_20 = _mm_set1_epi8(0x20);
+    const __m128i v_op = _mm_set1_epi8(0x7B);
+    const __m128i v_cl = _mm_set1_epi8(0x7D);
+    const __m128i v_cm = _mm_set1_epi8(',');
+    const __m128i v_co = _mm_set1_epi8(':');
+    const __m128i v_tb = _mm_set1_epi8('\t');
+    const __m128i v_nl = _mm_set1_epi8('\n');
+    const __m128i v_cr = _mm_set1_epi8('\r');
+    const __m128i v_00 = _mm_setzero_si128();
+    const __m128i v_1f = _mm_set1_epi8(0x1F);
+
+#define CJQ_S1_X86_M64(e0, e1, e2, e3)                                                             \
+    ((uint64_t)(uint16_t)_mm_movemask_epi8(e0) | ((uint64_t)(uint16_t)_mm_movemask_epi8(e1) << 16) | \
+     ((uint64_t)(uint16_t)_mm_movemask_epi8(e2) << 32) |                                           \
+     ((uint64_t)(uint16_t)_mm_movemask_epi8(e3) << 48))
+
+    *bs_mask = CJQ_S1_X86_M64(_mm_cmpeq_epi8(v0, v_bs), _mm_cmpeq_epi8(v1, v_bs),
+                              _mm_cmpeq_epi8(v2, v_bs), _mm_cmpeq_epi8(v3, v_bs));
+    *quote_mask = CJQ_S1_X86_M64(_mm_cmpeq_epi8(v0, v_qt), _mm_cmpeq_epi8(v1, v_qt),
+                                 _mm_cmpeq_epi8(v2, v_qt), _mm_cmpeq_epi8(v3, v_qt));
+
+    __m128i o0 = _mm_or_si128(v0, v_20);
+    __m128i o1 = _mm_or_si128(v1, v_20);
+    __m128i o2 = _mm_or_si128(v2, v_20);
+    __m128i o3 = _mm_or_si128(v3, v_20);
+    __m128i op0 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(o0, v_op), _mm_cmpeq_epi8(o0, v_cl)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v0, v_cm), _mm_cmpeq_epi8(v0, v_co)));
+    __m128i op1 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(o1, v_op), _mm_cmpeq_epi8(o1, v_cl)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v1, v_cm), _mm_cmpeq_epi8(v1, v_co)));
+    __m128i op2 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(o2, v_op), _mm_cmpeq_epi8(o2, v_cl)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v2, v_cm), _mm_cmpeq_epi8(v2, v_co)));
+    __m128i op3 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(o3, v_op), _mm_cmpeq_epi8(o3, v_cl)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v3, v_cm), _mm_cmpeq_epi8(v3, v_co)));
+    *op_mask = CJQ_S1_X86_M64(op0, op1, op2, op3);
+
+    __m128i ws0 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v0, v_20), _mm_cmpeq_epi8(v0, v_tb)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v0, v_nl), _mm_cmpeq_epi8(v0, v_cr)));
+    __m128i ws1 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v1, v_20), _mm_cmpeq_epi8(v1, v_tb)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v1, v_nl), _mm_cmpeq_epi8(v1, v_cr)));
+    __m128i ws2 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v2, v_20), _mm_cmpeq_epi8(v2, v_tb)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v2, v_nl), _mm_cmpeq_epi8(v2, v_cr)));
+    __m128i ws3 = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v3, v_20), _mm_cmpeq_epi8(v3, v_tb)),
+                               _mm_or_si128(_mm_cmpeq_epi8(v3, v_nl), _mm_cmpeq_epi8(v3, v_cr)));
+    *ws_mask = CJQ_S1_X86_M64(ws0, ws1, ws2, ws3);
+
+    *ctrl_mask = CJQ_S1_X86_M64(_mm_cmpeq_epi8(_mm_subs_epu8(v0, v_1f), v_00),
+                                _mm_cmpeq_epi8(_mm_subs_epu8(v1, v_1f), v_00),
+                                _mm_cmpeq_epi8(_mm_subs_epu8(v2, v_1f), v_00),
+                                _mm_cmpeq_epi8(_mm_subs_epu8(v3, v_1f), v_00));
+#undef CJQ_S1_X86_M64
+}
+
+static uint32_t cjq_s1_index_chunk_sse2(const char *buf, size_t len, uint16_t *out_toks,
+                                        cjq_s1_state_t *st) {
+    uint32_t cnt = 0;
+    size_t off = 0;
+    while (off + 64u <= len) {
+        uint64_t bs_mask = 0, quote_mask = 0, op_mask = 0, ws_mask = 0, ctrl_mask = 0;
+        cjq_s1_classify_sse2(buf + off, &bs_mask, &quote_mask, &op_mask, &ws_mask, &ctrl_mask);
+        cnt = cjq_s1_process_block64(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask,
+                                     (uint32_t)off, out_toks, cnt, st);
+        off += 64u;
+    }
+    if (off < len) {
+        uint32_t rem = (uint32_t)(len - off);
+        char tail[64];
+        memcpy(tail, buf + off, rem);
+        memset(tail + rem, ' ', 64u - rem);
+        uint64_t bs_mask = 0, quote_mask = 0, op_mask = 0, ws_mask = 0, ctrl_mask = 0;
+        cjq_s1_classify_sse2(tail, &bs_mask, &quote_mask, &op_mask, &ws_mask, &ctrl_mask);
+        cnt = cjq_s1_process_tail(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask, (uint32_t)off,
+                                  rem, out_toks, cnt, st);
+    }
+    return cnt;
+}
+#endif
+
+#if defined(CJQ_X86_DISPATCH) || defined(CJQ_X86_STATIC_AVX2)
+CJQ_TARGET_AVX2 static uint32_t cjq_s1_index_chunk_avx2(const char *buf, size_t len,
+                                                        uint16_t *out_toks, cjq_s1_state_t *st) {
+    const __m256i lo_tbl = _mm256_setr_epi8(
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0A, 0x10, 0x04, 0x12, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0A, 0x10, 0x04, 0x12,
+        0x00, 0x00);
+    const __m256i hi_tbl = _mm256_setr_epi8(
+        0x02, 0x00, 0x05, 0x08, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x05, 0x08, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00);
+    const __m256i v_0f = _mm256_set1_epi8(0x0F);
+    const __m256i v_bs = _mm256_set1_epi8('\\');
+    const __m256i v_qt = _mm256_set1_epi8('"');
+    const __m256i v_00 = _mm256_setzero_si256();
+    const __m256i v_03 = _mm256_set1_epi8(0x03);
+    const __m256i v_1f = _mm256_set1_epi8(0x1F);
+
+#define CJQ_S1_AVX2_M64(e0, e1)                                                                    \
+    ((uint64_t)(uint32_t)_mm256_movemask_epi8(e0) |                                                \
+     ((uint64_t)(uint32_t)_mm256_movemask_epi8(e1) << 32))
+
+    uint32_t cnt = 0;
+    size_t off = 0;
+    while (off + 64u <= len) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + off));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(buf + off + 32));
+
+        __m256i cls0 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v0, v_0f)),
+            _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v0, 4), v_0f)));
+        __m256i cls1 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v1, v_0f)),
+            _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v1, 4), v_0f)));
+
+        uint64_t bs_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpeq_epi8(v0, v_bs), _mm256_cmpeq_epi8(v1, v_bs));
+        uint64_t quote_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpeq_epi8(v0, v_qt), _mm256_cmpeq_epi8(v1, v_qt));
+        uint64_t op_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpgt_epi8(cls0, v_03), _mm256_cmpgt_epi8(cls1, v_03));
+        uint64_t ws_or_op =
+            CJQ_S1_AVX2_M64(_mm256_cmpgt_epi8(cls0, v_00), _mm256_cmpgt_epi8(cls1, v_00));
+        uint64_t ws_mask = ws_or_op & ~op_mask;
+        uint64_t ctrl_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpeq_epi8(_mm256_subs_epu8(v0, v_1f), v_00),
+                            _mm256_cmpeq_epi8(_mm256_subs_epu8(v1, v_1f), v_00));
+
+        cnt = cjq_s1_process_block64(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask,
+                                     (uint32_t)off, out_toks, cnt, st);
+        off += 64u;
+    }
+
+    if (off < len) {
+        uint32_t rem = (uint32_t)(len - off);
+        char tail[64];
+        memcpy(tail, buf + off, rem);
+        memset(tail + rem, ' ', 64u - rem);
+
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)tail);
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(tail + 32));
+
+        __m256i cls0 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v0, v_0f)),
+            _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v0, 4), v_0f)));
+        __m256i cls1 = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v1, v_0f)),
+            _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v1, 4), v_0f)));
+
+        uint64_t bs_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpeq_epi8(v0, v_bs), _mm256_cmpeq_epi8(v1, v_bs));
+        uint64_t quote_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpeq_epi8(v0, v_qt), _mm256_cmpeq_epi8(v1, v_qt));
+        uint64_t op_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpgt_epi8(cls0, v_03), _mm256_cmpgt_epi8(cls1, v_03));
+        uint64_t ws_or_op =
+            CJQ_S1_AVX2_M64(_mm256_cmpgt_epi8(cls0, v_00), _mm256_cmpgt_epi8(cls1, v_00));
+        uint64_t ws_mask = ws_or_op & ~op_mask;
+        uint64_t ctrl_mask =
+            CJQ_S1_AVX2_M64(_mm256_cmpeq_epi8(_mm256_subs_epu8(v0, v_1f), v_00),
+                            _mm256_cmpeq_epi8(_mm256_subs_epu8(v1, v_1f), v_00));
+
+        cnt = cjq_s1_process_tail(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask, (uint32_t)off,
+                                  rem, out_toks, cnt, st);
+    }
+#undef CJQ_S1_AVX2_M64
+    return cnt;
+}
+#endif
+
+#if defined(CJQ_X86_DISPATCH) || defined(CJQ_X86_STATIC_AVX512)
+CJQ_TARGET_AVX512 static uint32_t cjq_s1_index_chunk_avx512(const char *buf, size_t len,
+                                                            uint16_t *out_toks,
+                                                            cjq_s1_state_t *st) {
+    const __m128i lo128 = _mm_setr_epi8(0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+                                        0x0A, 0x10, 0x04, 0x12, 0x00, 0x00);
+    const __m128i hi128 = _mm_setr_epi8(0x02, 0x00, 0x05, 0x08, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00,
+                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+    const __m512i lo_tbl = _mm512_broadcast_i32x4(lo128);
+    const __m512i hi_tbl = _mm512_broadcast_i32x4(hi128);
+    const __m512i v_0f = _mm512_set1_epi8(0x0F);
+    const __m512i v_bs = _mm512_set1_epi8('\\');
+    const __m512i v_qt = _mm512_set1_epi8('"');
+    const __m512i v_00 = _mm512_setzero_si512();
+    const __m512i v_03 = _mm512_set1_epi8(0x03);
+    const __m512i v_20 = _mm512_set1_epi8(0x20);
+
+    uint32_t cnt = 0;
+    size_t off = 0;
+    while (off + 64u <= len) {
+        __m512i v = _mm512_loadu_si512((const void *)(buf + off));
+        __m512i cls = _mm512_and_si512(
+            _mm512_shuffle_epi8(lo_tbl, _mm512_and_si512(v, v_0f)),
+            _mm512_shuffle_epi8(hi_tbl, _mm512_and_si512(_mm512_srli_epi16(v, 4), v_0f)));
+        uint64_t bs_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, v_bs);
+        uint64_t quote_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, v_qt);
+        uint64_t op_mask = (uint64_t)_mm512_cmpgt_epi8_mask(cls, v_03);
+        uint64_t ws_mask = ((uint64_t)_mm512_cmpgt_epi8_mask(cls, v_00)) & ~op_mask;
+        uint64_t ctrl_mask = (uint64_t)_mm512_cmplt_epu8_mask(v, v_20);
+
+        cnt = cjq_s1_process_block64(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask,
+                                     (uint32_t)off, out_toks, cnt, st);
+        off += 64u;
+    }
+
+    if (off < len) {
+        uint32_t rem = (uint32_t)(len - off);
+        char tail[64];
+        memcpy(tail, buf + off, rem);
+        memset(tail + rem, ' ', 64u - rem);
+
+        __m512i v = _mm512_loadu_si512((const void *)tail);
+        __m512i cls = _mm512_and_si512(
+            _mm512_shuffle_epi8(lo_tbl, _mm512_and_si512(v, v_0f)),
+            _mm512_shuffle_epi8(hi_tbl, _mm512_and_si512(_mm512_srli_epi16(v, 4), v_0f)));
+        uint64_t bs_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, v_bs);
+        uint64_t quote_mask = (uint64_t)_mm512_cmpeq_epi8_mask(v, v_qt);
+        uint64_t op_mask = (uint64_t)_mm512_cmpgt_epi8_mask(cls, v_03);
+        uint64_t ws_mask = ((uint64_t)_mm512_cmpgt_epi8_mask(cls, v_00)) & ~op_mask;
+        uint64_t ctrl_mask = (uint64_t)_mm512_cmplt_epu8_mask(v, v_20);
+
+        cnt = cjq_s1_process_tail(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask, (uint32_t)off,
+                                  rem, out_toks, cnt, st);
+    }
+    return cnt;
+}
+#endif
+
+#else
+
+static void cjq_s1_classify_scalar(const char *p, uint32_t n, uint64_t *bs_mask,
+                                   uint64_t *quote_mask, uint64_t *op_mask, uint64_t *ws_mask,
+                                   uint64_t *ctrl_mask) {
+    uint64_t bs = 0, qt = 0, op = 0, ws = 0, ct = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint8_t c = (uint8_t)p[i];
+        uint64_t bit = 1ULL << i;
+        if (c == '\\') {
+            bs |= bit;
+        } else if (c == '"') {
+            qt |= bit;
+        } else if (c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',') {
+            op |= bit;
+        } else if (cjq_is_ws_u8(c)) {
+            ws |= bit;
+        }
+        if (c < 0x20u) {
+            ct |= bit;
+        }
+    }
+    *bs_mask = bs;
+    *quote_mask = qt;
+    *op_mask = op;
+    *ws_mask = ws;
+    *ctrl_mask = ct;
+}
+
+static uint32_t cjq_s1_index_chunk_scalar(const char *buf, size_t len, uint16_t *out_toks,
+                                          cjq_s1_state_t *st) {
+    uint32_t cnt = 0;
+    size_t off = 0;
+    while (off + 64u <= len) {
+        uint64_t bs_mask = 0, quote_mask = 0, op_mask = 0, ws_mask = 0, ctrl_mask = 0;
+        cjq_s1_classify_scalar(buf + off, 64u, &bs_mask, &quote_mask, &op_mask, &ws_mask,
+                               &ctrl_mask);
+        cnt = cjq_s1_process_block64(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask,
+                                     (uint32_t)off, out_toks, cnt, st);
+        off += 64u;
+    }
+    if (off < len) {
+        uint32_t rem = (uint32_t)(len - off);
+        uint64_t bs_mask = 0, quote_mask = 0, op_mask = 0, ws_mask = 0, ctrl_mask = 0;
+        cjq_s1_classify_scalar(buf + off, rem, &bs_mask, &quote_mask, &op_mask, &ws_mask,
+                               &ctrl_mask);
+        cnt = cjq_s1_process_tail(bs_mask, quote_mask, op_mask, ws_mask, ctrl_mask, (uint32_t)off,
+                                  rem, out_toks, cnt, st);
+    }
+    return cnt;
+}
+
+#endif
+
+uint32_t cjq_simd_index_chunk(const char *buf, size_t len, uint16_t *out_toks, cjq_s1_state_t *st) {
+    if (len == 0) {
+        return 0;
+    }
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return cjq_s1_index_chunk_neon(buf, len, out_toks, st);
+#elif defined(__x86_64__) || defined(_M_X64)
+#if defined(CJQ_X86_STATIC_AVX512)
+    return cjq_s1_index_chunk_avx512(buf, len, out_toks, st);
+#elif defined(CJQ_X86_STATIC_AVX2)
+    return cjq_s1_index_chunk_avx2(buf, len, out_toks, st);
+#else
+    uint32_t caps = cjq_x86_detect_caps();
+    if ((caps & CJQ_X86_AVX512BW) != 0u) {
+        return cjq_s1_index_chunk_avx512(buf, len, out_toks, st);
+    }
+    if ((caps & CJQ_X86_AVX2) != 0u) {
+        return cjq_s1_index_chunk_avx2(buf, len, out_toks, st);
+    }
+    return cjq_s1_index_chunk_sse2(buf, len, out_toks, st);
+#endif
+#else
+    return cjq_s1_index_chunk_scalar(buf, len, out_toks, st);
 #endif
 }

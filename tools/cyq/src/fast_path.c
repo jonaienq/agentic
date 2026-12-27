@@ -1,27 +1,400 @@
 #include "cyq.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__AVX2__) || defined(__SSE2__)
+#elif defined(__x86_64__)
 #include <immintrin.h>
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+#define CYQ_X86_STATIC_AVX512 1
+#define CYQ_TARGET_AVX512
+#elif defined(__AVX2__)
+#define CYQ_X86_STATIC_AVX2 1
+#define CYQ_TARGET_AVX2
+#else
+#define CYQ_X86_DISPATCH 1
+#define CYQ_TARGET_AVX2 __attribute__((target("avx2,popcnt"), noinline))
+#define CYQ_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,popcnt"), noinline))
+
+enum : uint32_t {
+    CYQ_X86_INIT = 1u << 0,
+    CYQ_X86_AVX2 = 1u << 1,
+    CYQ_X86_AVX512BW = 1u << 2,
+};
+
+static _Atomic uint32_t g_cyq_x86_caps = 0;
+
+static inline void cyq_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                             uint32_t *ecx, uint32_t *edx) {
+    __asm__ volatile("cpuid"
+                     : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                     : "a"(leaf), "c"(subleaf));
+}
+
+static inline uint64_t cyq_xgetbv0(void) {
+    uint32_t eax = 0;
+    uint32_t edx = 0;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0u));
+    return ((uint64_t)edx << 32) | eax;
+}
+
+static uint32_t cyq_x86_detect_caps(void) {
+    uint32_t c = atomic_load_explicit(&g_cyq_x86_caps, memory_order_relaxed);
+    if (AG_LIKELY(c != 0)) {
+        return c;
+    }
+    uint32_t caps = CYQ_X86_INIT;
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    cyq_cpuid(0, 0, &eax, &ebx, &ecx, &edx);
+    if (eax >= 7) {
+        cyq_cpuid(1, 0, &eax, &ebx, &ecx, &edx);
+        bool popcnt = (ecx & (1u << 23)) != 0;
+        bool osxsave = (ecx & (1u << 27)) != 0;
+        bool avx = (ecx & (1u << 28)) != 0;
+        if (popcnt && osxsave && avx) {
+            uint64_t xcr0 = cyq_xgetbv0();
+            bool ymm_ok = (xcr0 & 0x6ULL) == 0x6ULL;
+            bool zmm_ok = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            cyq_cpuid(7, 0, &eax, &ebx, &ecx, &edx);
+            if (ymm_ok && (ebx & (1u << 5))) {
+                caps |= CYQ_X86_AVX2;
+            }
+            if (zmm_ok && (ebx & (1u << 16)) && (ebx & (1u << 30))) {
+                caps |= CYQ_X86_AVX512BW;
+            }
+        }
+    }
+    atomic_store_explicit(&g_cyq_x86_caps, caps, memory_order_relaxed);
+    return caps;
+}
+#endif
 #endif
 
 // ============================================================================
-// SIMD Line & Indentation Scanners (NEON / AVX2 / SSE2 / Portable Scalar)
+// SIMD Line & Indentation Scanners (NEON / AVX-512BW / AVX2 / SSE2 / Scalar)
 // ============================================================================
+
+AG_INLINE bool fp_is_ws_eol(const char *p, const char *end) {
+    if (p >= end) return true;
+    char c = *p;
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+AG_INLINE bool fp_at_marker_col0(const char *p, const char *end, const char m[3]) {
+    return (p + 3 <= end) && p[0] == m[0] && p[1] == m[1] && p[2] == m[2] &&
+           fp_is_ws_eol(p + 3, end);
+}
+
+#if defined(__x86_64__)
+
+#if defined(CYQ_X86_DISPATCH)
+static const char *fp_find_nl_sse2(const char *p, const char *end) {
+    const __m128i v_nl = _mm_set1_epi8('\n');
+    while (p + 16 <= end) {
+        uint32_t m = (uint32_t)_mm_movemask_epi8(
+            _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)p), v_nl));
+        if (m != 0) {
+            return p + (unsigned)__builtin_ctz(m);
+        }
+        p += 16;
+    }
+    while (p < end && *p != '\n') p++;
+    return p;
+}
+
+static const char *fp_skip_indented_col0_sse2(const char *p, const char *end) {
+    const __m128i v_nl = _mm_set1_epi8('\n');
+    const __m128i v_sp = _mm_set1_epi8(' ');
+    const __m128i v_cr = _mm_set1_epi8('\r');
+    const __m128i v_hash = _mm_set1_epi8('#');
+    while (p + 17 <= end) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
+        __m128i is_nl = _mm_cmpeq_epi8(v0, v_nl);
+        __m128i skip = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v1, v_sp),
+                                                 _mm_cmpeq_epi8(v1, v_nl)),
+                                    _mm_or_si128(_mm_cmpeq_epi8(v1, v_cr),
+                                                 _mm_cmpeq_epi8(v1, v_hash)));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_andnot_si128(skip, is_nl));
+        if (AG_UNLIKELY(mask != 0)) {
+            return p + (unsigned)__builtin_ctz(mask) + 1;
+        }
+        p += 16;
+    }
+    while (p < end) {
+        const char *nl = fp_find_nl_sse2(p, end);
+        if (nl >= end) return end;
+        p = nl + 1;
+        if (p >= end) return end;
+        char c = *p;
+        if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
+            return p;
+        }
+    }
+    return end;
+}
+
+static const char *fp_find_next_doc_marker_sse2(const char *p, const char *end) {
+    const __m128i v_nl = _mm_set1_epi8('\n');
+    const __m128i v_dash = _mm_set1_epi8('-');
+    const __m128i v_dot = _mm_set1_epi8('.');
+    while (p + 17 <= end) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)p);
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 1));
+        __m128i is_nl = _mm_cmpeq_epi8(v0, v_nl);
+        __m128i is_mk = _mm_or_si128(_mm_cmpeq_epi8(v1, v_dash), _mm_cmpeq_epi8(v1, v_dot));
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_and_si128(is_nl, is_mk));
+        while (AG_UNLIKELY(mask != 0)) {
+            unsigned idx = (unsigned)__builtin_ctz(mask);
+            const char *cand = p + idx + 1;
+            if (cand + 3 <= end) {
+                char c = *cand;
+                if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
+                    (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
+                    return cand;
+                }
+            }
+            mask &= mask - 1u;
+        }
+        p += 16;
+    }
+    while (p < end) {
+        const char *nl = fp_find_nl_sse2(p, end);
+        if (nl >= end) return end;
+        p = nl + 1;
+        if (p + 3 <= end) {
+            char c = *p;
+            if ((c == '-' && fp_at_marker_col0(p, end, "---")) ||
+                (c == '.' && fp_at_marker_col0(p, end, "..."))) {
+                return p;
+            }
+        }
+    }
+    return end;
+}
+#endif
+
+#if defined(CYQ_X86_DISPATCH) || defined(CYQ_X86_STATIC_AVX2)
+CYQ_TARGET_AVX2 static const char *fp_find_nl_avx2(const char *p, const char *end) {
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    while (p + 32 <= end) {
+        uint32_t m = (uint32_t)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)p), v_nl));
+        if (m != 0) {
+            return p + (unsigned)__builtin_ctz(m);
+        }
+        p += 32;
+    }
+    while (p < end && *p != '\n') p++;
+    return p;
+}
+
+CYQ_TARGET_AVX2 static const char *fp_skip_indented_col0_avx2(const char *p, const char *end) {
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    const __m256i v_sp = _mm256_set1_epi8(' ');
+    const __m256i v_cr = _mm256_set1_epi8('\r');
+    const __m256i v_hash = _mm256_set1_epi8('#');
+    while (p + 33 <= end) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + 1));
+        __m256i is_nl = _mm256_cmpeq_epi8(v0, v_nl);
+        __m256i skip = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v1, v_sp),
+                                                       _mm256_cmpeq_epi8(v1, v_nl)),
+                                       _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_cr),
+                                                       _mm256_cmpeq_epi8(v1, v_hash)));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_andnot_si256(skip, is_nl));
+        if (AG_UNLIKELY(mask != 0)) {
+            return p + (unsigned)__builtin_ctz(mask) + 1;
+        }
+        p += 32;
+    }
+    while (p < end) {
+        while (p < end && *p != '\n') p++;
+        if (p >= end) return end;
+        p++;
+        if (p >= end) return end;
+        char c = *p;
+        if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
+            return p;
+        }
+    }
+    return end;
+}
+
+CYQ_TARGET_AVX2 static const char *fp_find_next_doc_marker_avx2(const char *p, const char *end) {
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    const __m256i v_dash = _mm256_set1_epi8('-');
+    const __m256i v_dot = _mm256_set1_epi8('.');
+    while (p + 33 <= end) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + 1));
+        __m256i is_nl = _mm256_cmpeq_epi8(v0, v_nl);
+        __m256i is_mk = _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_dash),
+                                        _mm256_cmpeq_epi8(v1, v_dot));
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(is_nl, is_mk));
+        while (AG_UNLIKELY(mask != 0)) {
+            unsigned idx = (unsigned)__builtin_ctz(mask);
+            const char *cand = p + idx + 1;
+            if (cand + 3 <= end) {
+                char c = *cand;
+                if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
+                    (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
+                    return cand;
+                }
+            }
+            mask &= mask - 1u;
+        }
+        p += 32;
+    }
+    while (p < end) {
+        while (p < end && *p != '\n') p++;
+        if (p >= end) return end;
+        p++;
+        if (p + 3 <= end) {
+            char c = *p;
+            if ((c == '-' && fp_at_marker_col0(p, end, "---")) ||
+                (c == '.' && fp_at_marker_col0(p, end, "..."))) {
+                return p;
+            }
+        }
+    }
+    return end;
+}
+#endif
+
+#if defined(CYQ_X86_DISPATCH) || defined(CYQ_X86_STATIC_AVX512)
+CYQ_TARGET_AVX512 static const char *fp_find_nl_avx512(const char *p, const char *end) {
+    const __m512i v_nl = _mm512_set1_epi8('\n');
+    while (p + 64 <= end) {
+        uint64_t m = (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)p), v_nl);
+        if (m != 0ULL) {
+            return p + (unsigned)__builtin_ctzll(m);
+        }
+        p += 64;
+    }
+    while (p < end && *p != '\n') p++;
+    return p;
+}
+
+CYQ_TARGET_AVX512 static const char *fp_skip_indented_col0_avx512(const char *p, const char *end) {
+    const __m512i v_nl = _mm512_set1_epi8('\n');
+    const __m512i v_sp = _mm512_set1_epi8(' ');
+    const __m512i v_cr = _mm512_set1_epi8('\r');
+    const __m512i v_hash = _mm512_set1_epi8('#');
+    while (p + 65 <= end) {
+        __m512i v0 = _mm512_loadu_si512((const void *)p);
+        __m512i v1 = _mm512_loadu_si512((const void *)(p + 1));
+        uint64_t is_nl = (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_nl);
+        if (is_nl != 0ULL) {
+            uint64_t skip = (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_sp) |
+                            (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_nl) |
+                            (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_cr) |
+                            (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_hash);
+            uint64_t hit = is_nl & ~skip;
+            if (AG_UNLIKELY(hit != 0ULL)) {
+                return p + (unsigned)__builtin_ctzll(hit) + 1;
+            }
+        }
+        p += 64;
+    }
+    while (p < end) {
+        while (p < end && *p != '\n') p++;
+        if (p >= end) return end;
+        p++;
+        if (p >= end) return end;
+        char c = *p;
+        if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
+            return p;
+        }
+    }
+    return end;
+}
+
+CYQ_TARGET_AVX512 static const char *fp_find_next_doc_marker_avx512(const char *p,
+                                                                    const char *end) {
+    const __m512i v_nl = _mm512_set1_epi8('\n');
+    const __m512i v_dash = _mm512_set1_epi8('-');
+    const __m512i v_dot = _mm512_set1_epi8('.');
+    while (p + 65 <= end) {
+        __m512i v0 = _mm512_loadu_si512((const void *)p);
+        __m512i v1 = _mm512_loadu_si512((const void *)(p + 1));
+        uint64_t is_nl = (uint64_t)_mm512_cmpeq_epi8_mask(v0, v_nl);
+        if (is_nl != 0ULL) {
+            uint64_t is_mk = (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_dash) |
+                             (uint64_t)_mm512_cmpeq_epi8_mask(v1, v_dot);
+            uint64_t mask = is_nl & is_mk;
+            while (AG_UNLIKELY(mask != 0ULL)) {
+                unsigned idx = (unsigned)__builtin_ctzll(mask);
+                const char *cand = p + idx + 1;
+                if (cand + 3 <= end) {
+                    char c = *cand;
+                    if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
+                        (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
+                        return cand;
+                    }
+                }
+                mask &= mask - 1ULL;
+            }
+        }
+        p += 64;
+    }
+    while (p < end) {
+        while (p < end && *p != '\n') p++;
+        if (p >= end) return end;
+        p++;
+        if (p + 3 <= end) {
+            char c = *p;
+            if ((c == '-' && fp_at_marker_col0(p, end, "---")) ||
+                (c == '.' && fp_at_marker_col0(p, end, "..."))) {
+                return p;
+            }
+        }
+    }
+    return end;
+}
+#endif
+
+#endif // defined(__x86_64__)
 
 AG_INLINE const char *fp_find_nl(const char *p, const char *end) {
     if (p >= end) return end;
+#if defined(__x86_64__)
+#if defined(CYQ_X86_STATIC_AVX512)
+    return fp_find_nl_avx512(p, end);
+#elif defined(CYQ_X86_STATIC_AVX2)
+    return fp_find_nl_avx2(p, end);
+#else
+    size_t rem = (size_t)(end - p);
+    if (rem >= 32) {
+        uint32_t caps = cyq_x86_detect_caps();
+        if (rem >= 64 && (caps & CYQ_X86_AVX512BW)) {
+            return fp_find_nl_avx512(p, end);
+        }
+        if (caps & CYQ_X86_AVX2) {
+            return fp_find_nl_avx2(p, end);
+        }
+    }
+    return fp_find_nl_sse2(p, end);
+#endif
+#else
     const char *nl = ag_simd_memchr(p, (uint8_t)'\n', (size_t)(end - p));
     return nl != nullptr ? nl : end;
+#endif
 }
 
 // Fast-skip from current position (at or inside a skipped line) to the start of
 // the next column-0 line whose first byte is NOT ' ', '\n', '\r', or '#'.
-// Uses NEON / AVX2 / SSE2 to scan 16–32 bytes at a time for '\n'.
+// Uses branchless NEON / AVX-512BW / AVX2 / SSE2 next-byte filtering so indented
+// blocks skip at full SIMD memory bandwidth without per-newline branches.
 static const char *fp_skip_indented_col0(const char *p, const char *end) {
     if (p >= end) return end;
     // First advance to the end of the current line if not already right after '\n'
@@ -38,57 +411,63 @@ static const char *fp_skip_indented_col0(const char *p, const char *end) {
 
 #if defined(__aarch64__)
     const uint8x16_t v_nl = vdupq_n_u8((uint8_t)'\n');
-    while (p + 16 <= end) {
-        uint8x16_t v = vld1q_u8((const uint8_t *)p);
-        uint8x16_t eq = vceqq_u8(v, v_nl);
-        uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
-        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0) & 0x8888888888888888ULL;
-        while (mask != 0) {
-            unsigned idx = (unsigned)__builtin_ctzll(mask) >> 2;
-            const char *cand = p + idx + 1;
-            if (cand >= end) return end;
-            char c = *cand;
-            if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
-                return cand;
+    const uint8x16_t v_sp = vdupq_n_u8((uint8_t)' ');
+    const uint8x16_t v_cr = vdupq_n_u8((uint8_t)'\r');
+    const uint8x16_t v_hash = vdupq_n_u8((uint8_t)'#');
+    while (p + 33 <= end) {
+        uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
+        uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
+        uint8x16_t b0 = vld1q_u8((const uint8_t *)(p + 16));
+        uint8x16_t b1 = vld1q_u8((const uint8_t *)(p + 17));
+        uint8x16_t nl_a = vceqq_u8(a0, v_nl);
+        uint8x16_t nl_b = vceqq_u8(b0, v_nl);
+        uint8x16_t skip_a = vorrq_u8(vorrq_u8(vceqq_u8(a1, v_sp), vceqq_u8(a1, v_nl)),
+                                     vorrq_u8(vceqq_u8(a1, v_cr), vceqq_u8(a1, v_hash)));
+        uint8x16_t skip_b = vorrq_u8(vorrq_u8(vceqq_u8(b1, v_sp), vceqq_u8(b1, v_nl)),
+                                     vorrq_u8(vceqq_u8(b1, v_cr), vceqq_u8(b1, v_hash)));
+        uint8x16_t hit_a = vbicq_u8(nl_a, skip_a);
+        uint8x16_t hit_b = vbicq_u8(nl_b, skip_b);
+        if (AG_UNLIKELY(vmaxvq_u8(vorrq_u8(hit_a, hit_b)) != 0)) {
+            uint8x8_t na = vshrn_n_u16(vreinterpretq_u16_u8(hit_a), 4);
+            uint64_t ma = vget_lane_u64(vreinterpret_u64_u8(na), 0);
+            if (ma != 0) {
+                return p + ((unsigned)__builtin_ctzll(ma) >> 2) + 1;
             }
-            mask &= mask - 1;
-        }
-        p += 16;
-    }
-#elif defined(__AVX2__)
-    const __m256i v_nl = _mm256_set1_epi8('\n');
-    while (p + 32 <= end) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)p);
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl));
-        while (mask != 0) {
-            unsigned idx = (unsigned)__builtin_ctz(mask);
-            const char *cand = p + idx + 1;
-            if (cand >= end) return end;
-            char c = *cand;
-            if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
-                return cand;
-            }
-            mask &= mask - 1;
+            uint8x8_t nb = vshrn_n_u16(vreinterpretq_u16_u8(hit_b), 4);
+            uint64_t mb = vget_lane_u64(vreinterpret_u64_u8(nb), 0);
+            return p + 16 + ((unsigned)__builtin_ctzll(mb) >> 2) + 1;
         }
         p += 32;
     }
-#elif defined(__SSE2__)
-    const __m128i v_nl = _mm_set1_epi8('\n');
-    while (p + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)p);
-        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_nl));
-        while (mask != 0) {
-            unsigned idx = (unsigned)__builtin_ctz(mask);
-            const char *cand = p + idx + 1;
-            if (cand >= end) return end;
-            char c = *cand;
-            if (c != ' ' && c != '\n' && c != '\r' && c != '#') {
-                return cand;
-            }
-            mask &= mask - 1;
+    while (p + 17 <= end) {
+        uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
+        uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
+        uint8x16_t nl_a = vceqq_u8(a0, v_nl);
+        uint8x16_t skip_a = vorrq_u8(vorrq_u8(vceqq_u8(a1, v_sp), vceqq_u8(a1, v_nl)),
+                                     vorrq_u8(vceqq_u8(a1, v_cr), vceqq_u8(a1, v_hash)));
+        uint8x16_t hit_a = vbicq_u8(nl_a, skip_a);
+        uint8x8_t na = vshrn_n_u16(vreinterpretq_u16_u8(hit_a), 4);
+        uint64_t ma = vget_lane_u64(vreinterpret_u64_u8(na), 0);
+        if (AG_UNLIKELY(ma != 0)) {
+            return p + ((unsigned)__builtin_ctzll(ma) >> 2) + 1;
         }
         p += 16;
     }
+#elif defined(__x86_64__)
+#if defined(CYQ_X86_STATIC_AVX512)
+    return fp_skip_indented_col0_avx512(p, end);
+#elif defined(CYQ_X86_STATIC_AVX2)
+    return fp_skip_indented_col0_avx2(p, end);
+#else
+    uint32_t caps = cyq_x86_detect_caps();
+    if ((size_t)(end - p) >= 65 && (caps & CYQ_X86_AVX512BW)) {
+        return fp_skip_indented_col0_avx512(p, end);
+    }
+    if ((size_t)(end - p) >= 33 && (caps & CYQ_X86_AVX2)) {
+        return fp_skip_indented_col0_avx2(p, end);
+    }
+    return fp_skip_indented_col0_sse2(p, end);
+#endif
 #endif
 
     while (p < end) {
@@ -104,17 +483,6 @@ static const char *fp_skip_indented_col0(const char *p, const char *end) {
     return end;
 }
 
-AG_INLINE bool fp_is_ws_eol(const char *p, const char *end) {
-    if (p >= end) return true;
-    char c = *p;
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-}
-
-AG_INLINE bool fp_at_marker_col0(const char *p, const char *end, const char m[3]) {
-    return (p + 3 <= end) && p[0] == m[0] && p[1] == m[1] && p[2] == m[2] &&
-           fp_is_ws_eol(p + 3, end);
-}
-
 // Find the next column-0 "---" or "..." marker starting strictly at or after `p`
 // (caller ensures `p` is at start of a line).
 static const char *fp_find_next_doc_marker(const char *p, const char *end) {
@@ -126,51 +494,58 @@ static const char *fp_find_next_doc_marker(const char *p, const char *end) {
 
 #if defined(__aarch64__)
     const uint8x16_t v_nl = vdupq_n_u8((uint8_t)'\n');
-    while (p + 16 <= end) {
-        uint8x16_t v = vld1q_u8((const uint8_t *)p);
-        uint8x16_t eq = vceqq_u8(v, v_nl);
-        uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
-        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0) & 0x8888888888888888ULL;
-        while (mask != 0) {
-            unsigned idx = (unsigned)__builtin_ctzll(mask) >> 2;
-            const char *cand = p + idx + 1;
-            if (cand + 3 <= end) {
-                char c = *cand;
-                if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
-                    (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
-                    return cand;
+    const uint8x16_t v_dash = vdupq_n_u8((uint8_t)'-');
+    const uint8x16_t v_dot = vdupq_n_u8((uint8_t)'.');
+    while (p + 33 <= end) {
+        uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
+        uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
+        uint8x16_t b0 = vld1q_u8((const uint8_t *)(p + 16));
+        uint8x16_t b1 = vld1q_u8((const uint8_t *)(p + 17));
+        uint8x16_t hit_a = vandq_u8(vceqq_u8(a0, v_nl),
+                                    vorrq_u8(vceqq_u8(a1, v_dash), vceqq_u8(a1, v_dot)));
+        uint8x16_t hit_b = vandq_u8(vceqq_u8(b0, v_nl),
+                                    vorrq_u8(vceqq_u8(b1, v_dash), vceqq_u8(b1, v_dot)));
+        if (AG_UNLIKELY(vmaxvq_u8(vorrq_u8(hit_a, hit_b)) != 0)) {
+            uint8x8_t na = vshrn_n_u16(vreinterpretq_u16_u8(hit_a), 4);
+            uint64_t ma = vget_lane_u64(vreinterpret_u64_u8(na), 0) & 0x8888888888888888ULL;
+            while (ma != 0) {
+                unsigned idx = (unsigned)__builtin_ctzll(ma) >> 2;
+                const char *cand = p + idx + 1;
+                if (cand + 3 <= end) {
+                    char c = *cand;
+                    if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
+                        (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
+                        return cand;
+                    }
                 }
+                ma &= ma - 1ULL;
             }
-            mask &= mask - 1;
-        }
-        p += 16;
-    }
-#elif defined(__AVX2__)
-    const __m256i v_nl = _mm256_set1_epi8('\n');
-    while (p + 32 <= end) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)p);
-        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl));
-        while (mask != 0) {
-            unsigned idx = (unsigned)__builtin_ctz(mask);
-            const char *cand = p + idx + 1;
-            if (cand + 3 <= end) {
-                char c = *cand;
-                if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
-                    (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
-                    return cand;
+            uint8x8_t nb = vshrn_n_u16(vreinterpretq_u16_u8(hit_b), 4);
+            uint64_t mb = vget_lane_u64(vreinterpret_u64_u8(nb), 0) & 0x8888888888888888ULL;
+            while (mb != 0) {
+                unsigned idx = (unsigned)__builtin_ctzll(mb) >> 2;
+                const char *cand = p + 16 + idx + 1;
+                if (cand + 3 <= end) {
+                    char c = *cand;
+                    if ((c == '-' && fp_at_marker_col0(cand, end, "---")) ||
+                        (c == '.' && fp_at_marker_col0(cand, end, "..."))) {
+                        return cand;
+                    }
                 }
+                mb &= mb - 1ULL;
             }
-            mask &= mask - 1;
         }
         p += 32;
     }
-#elif defined(__SSE2__)
-    const __m128i v_nl = _mm_set1_epi8('\n');
-    while (p + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)p);
-        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_nl));
-        while (mask != 0) {
-            unsigned idx = (unsigned)__builtin_ctz(mask);
+    while (p + 17 <= end) {
+        uint8x16_t a0 = vld1q_u8((const uint8_t *)p);
+        uint8x16_t a1 = vld1q_u8((const uint8_t *)(p + 1));
+        uint8x16_t hit_a = vandq_u8(vceqq_u8(a0, v_nl),
+                                    vorrq_u8(vceqq_u8(a1, v_dash), vceqq_u8(a1, v_dot)));
+        uint8x8_t na = vshrn_n_u16(vreinterpretq_u16_u8(hit_a), 4);
+        uint64_t ma = vget_lane_u64(vreinterpret_u64_u8(na), 0) & 0x8888888888888888ULL;
+        while (AG_UNLIKELY(ma != 0)) {
+            unsigned idx = (unsigned)__builtin_ctzll(ma) >> 2;
             const char *cand = p + idx + 1;
             if (cand + 3 <= end) {
                 char c = *cand;
@@ -179,10 +554,25 @@ static const char *fp_find_next_doc_marker(const char *p, const char *end) {
                     return cand;
                 }
             }
-            mask &= mask - 1;
+            ma &= ma - 1ULL;
         }
         p += 16;
     }
+#elif defined(__x86_64__)
+#if defined(CYQ_X86_STATIC_AVX512)
+    return fp_find_next_doc_marker_avx512(p, end);
+#elif defined(CYQ_X86_STATIC_AVX2)
+    return fp_find_next_doc_marker_avx2(p, end);
+#else
+    uint32_t caps = cyq_x86_detect_caps();
+    if ((size_t)(end - p) >= 65 && (caps & CYQ_X86_AVX512BW)) {
+        return fp_find_next_doc_marker_avx512(p, end);
+    }
+    if ((size_t)(end - p) >= 33 && (caps & CYQ_X86_AVX2)) {
+        return fp_find_next_doc_marker_avx2(p, end);
+    }
+    return fp_find_next_doc_marker_sse2(p, end);
+#endif
 #endif
 
     while (p < end) {
@@ -713,6 +1103,396 @@ static bool fp_eval_doc_dom_fallback(ag_arena_t *scratch, const char *raw_start,
     return true;
 }
 
+enum : uint32_t {
+    CYQ_PAR_MAX_THREADS = 8,
+};
+
+static constexpr size_t CYQ_PAR_MIN_SIZE = 2ULL * 1024ULL * 1024ULL;
+
+static uint32_t fp_choose_threads(size_t len) {
+    if (len < CYQ_PAR_MIN_SIZE) {
+        return 1u;
+    }
+    const char *env_t = getenv("CYQ_THREADS");
+    if (env_t != nullptr && env_t[0] != '\0') {
+        long v = strtol(env_t, nullptr, 10);
+        if (v <= 1) {
+            return 1u;
+        }
+        if (v > (long)CYQ_PAR_MAX_THREADS) {
+            v = (long)CYQ_PAR_MAX_THREADS;
+        }
+        return (uint32_t)v;
+    }
+
+    uint32_t max_t = 1u;
+#if defined(__APPLE__)
+    int pcores = 0;
+    size_t sz = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
+        max_t = (uint32_t)pcores;
+    } else
+#endif
+    {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu > 1) {
+            max_t = (uint32_t)ncpu;
+        }
+    }
+    if (max_t > CYQ_PAR_MAX_THREADS) {
+        max_t = CYQ_PAR_MAX_THREADS;
+    }
+    size_t by_size = len / (512ULL * 1024ULL);
+    if (by_size < 1u) {
+        by_size = 1u;
+    }
+    return (by_size < (size_t)max_t) ? (uint32_t)by_size : max_t;
+}
+
+static void fp_set_worker_qos(void) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+}
+
+AG_INLINE bool fp_val_sep_eligible(const cyq_val_t *v, const cyq_emit_opts_t *eo) {
+    return (eo->format == CYQ_FMT_YAML || eo->format == CYQ_FMT_AUTO) &&
+           !(eo->raw_output && (v->type == CYQ_STR || v->type == CYQ_DATETIME));
+}
+
+typedef struct {
+    alignas(AG_CACHE_LINE) const char *start;
+    const char *end;
+    const cyq_path_seg_t *segs;
+    size_t nsegs;
+    const cyq_emit_opts_t *eo;
+    _Atomic bool *abort_par;
+
+    ag_buf_t out;
+    cyq_err_t err;
+    uint64_t doc_count;
+    bool emitted_any;
+    bool first_doc_sep_eligible;
+    bool last_truthy;
+    cyq_fp_status_t status;
+} cyq_par_worker_t;
+
+static void *fp_yaml_worker_main(void *arg) {
+    cyq_par_worker_t *w = (cyq_par_worker_t *)arg;
+    fp_set_worker_qos();
+
+    const char *p = w->start;
+    const char *end = w->end;
+    const cyq_path_seg_t *segs = w->segs;
+    size_t nsegs = w->nsegs;
+    const cyq_emit_opts_t *eo = w->eo;
+
+    size_t chunk_len = (size_t)(end - p);
+    if (chunk_len >= 65536) {
+        size_t est = chunk_len / 8;
+        if (est > 262144) est = 262144;
+        (void)ag_buf_reserve(&w->out, est);
+    }
+
+    uint64_t di = 0;
+    bool emitted_any_doc = false;
+
+    for (;;) {
+        if ((di & 31ULL) == 0 && atomic_load_explicit(w->abort_par, memory_order_relaxed)) {
+            w->status = CYQ_FP_FALLBACK;
+            return nullptr;
+        }
+
+        for (;;) {
+            p = fp_skip_blank_comment_lines(p, end);
+            if (p >= end) break;
+            if (*p == '%') {
+                if (p + 4 <= end && memcmp(p, "%TAG", 4) == 0) {
+                    atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                    w->status = CYQ_FP_FALLBACK;
+                    return nullptr;
+                }
+                p = fp_find_nl(p, end);
+                if (p < end) p++;
+                continue;
+            }
+            if (*p == '.' && fp_at_marker_col0(p, end, "...")) {
+                p = fp_find_nl(p, end);
+                if (p < end) p++;
+                continue;
+            }
+            break;
+        }
+        if (p >= end) break;
+
+        bool explicit_start = false;
+        const char *body_start = p;
+
+        if (*p == '-' && fp_at_marker_col0(p, end, "---")) {
+            explicit_start = true;
+            const char *q = p + 3;
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+            if (q < end && *q != '#' && *q != '\r' && *q != '\n') {
+                // Inline document start (e.g. "--- foo" or "--- {a: 1}") -> full DOM fallback
+                atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                w->status = CYQ_FP_FALLBACK;
+                return nullptr;
+            }
+            const char *nl = fp_find_nl(q, end);
+            body_start = nl < end ? nl + 1 : end;
+        }
+
+        const char *scan_start = fp_skip_blank_comment_lines(body_start, end);
+        if (scan_start >= end ||
+            (*scan_start == '-' && fp_at_marker_col0(scan_start, end, "---")) ||
+            (*scan_start == '.' && fp_at_marker_col0(scan_start, end, "..."))) {
+            if (explicit_start) {
+                cyq_val_t nv = {.type = CYQ_NULL};
+                if (!emitted_any_doc) {
+                    w->first_doc_sep_eligible = fp_val_sep_eligible(&nv, eo);
+                }
+                if (!fp_emit_scalar_fast(&nv, eo, emitted_any_doc, &w->out, &w->err)) {
+                    atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+                    w->status = CYQ_FP_ERROR;
+                    return nullptr;
+                }
+                emitted_any_doc = true;
+                w->emitted_any = true;
+                w->last_truthy = false;
+                di++;
+            }
+            p = scan_start;
+            if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
+                p = fp_find_nl(p, end);
+                if (p < end) p++;
+            }
+            continue;
+        }
+
+        cyq_val_t val;
+        const char *doc_end = end;
+        if (fp_yaml_extract_doc_single_pass(scan_start, end, segs, nsegs, &val, &doc_end) !=
+            FP_DOC_OK) {
+            atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+            w->status = CYQ_FP_FALLBACK;
+            return nullptr;
+        }
+
+        if (!emitted_any_doc) {
+            w->first_doc_sep_eligible = fp_val_sep_eligible(&val, eo);
+        }
+        if (!fp_emit_scalar_fast(&val, eo, emitted_any_doc, &w->out, &w->err)) {
+            atomic_store_explicit(w->abort_par, true, memory_order_seq_cst);
+            w->status = CYQ_FP_ERROR;
+            return nullptr;
+        }
+        emitted_any_doc = true;
+        w->emitted_any = true;
+        w->last_truthy = cyq_val_truthy(&val);
+
+        p = doc_end;
+        if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
+            p = fp_find_nl(p, end);
+            if (p < end) p++;
+        }
+        di++;
+    }
+
+    w->doc_count = di;
+    w->status = CYQ_FP_HANDLED;
+    return nullptr;
+}
+
+static cyq_fp_status_t fp_yaml_parallel(const char *p_start, const char *end,
+                                        const cyq_path_seg_t *segs, size_t nsegs,
+                                        const cyq_emit_opts_t *eo, ag_buf_t *out,
+                                        bool *any_emitted, bool *last_truthy, cyq_err_t *err,
+                                        bool *used_parallel) {
+    *used_parallel = false;
+    size_t len = (size_t)(end - p_start);
+    uint32_t nthreads = fp_choose_threads(len);
+    if (nthreads <= 1u) {
+        return CYQ_FP_HANDLED;
+    }
+
+    // Compute strictly column-0 "\n---" document-aligned cut points in O(nthreads)
+    const char *raw_splits[CYQ_PAR_MAX_THREADS + 1];
+    raw_splits[0] = p_start;
+    raw_splits[nthreads] = end;
+
+    for (uint32_t t = 1u; t < nthreads; ++t) {
+        const char *cand = p_start + (len * (size_t)t) / (size_t)nthreads;
+        if (cand < raw_splits[t - 1u]) {
+            cand = raw_splits[t - 1u];
+        }
+        // Advance to start of next line (column 0)
+        const char *nl = fp_find_nl(cand, end);
+        cand = nl < end ? nl + 1 : end;
+        // Find next column-0 "---" document start marker
+        while (cand < end) {
+            cand = fp_find_next_doc_marker(cand, end);
+            if (cand >= end) break;
+            if (*cand == '-' && fp_at_marker_col0(cand, end, "---")) {
+                break;
+            }
+            // Hit "...", advance past it and keep searching for "---"
+            const char *mnl = fp_find_nl(cand, end);
+            cand = mnl < end ? mnl + 1 : end;
+        }
+        raw_splits[t] = cand;
+    }
+
+    // Deduplicate empty chunks (e.g., huge single-doc YAML without "---")
+    const char *chunk_starts[CYQ_PAR_MAX_THREADS];
+    const char *chunk_ends[CYQ_PAR_MAX_THREADS];
+    uint32_t nchunks = 0;
+    for (uint32_t t = 0; t < nthreads; ++t) {
+        if (raw_splits[t] < raw_splits[t + 1u]) {
+            chunk_starts[nchunks] = raw_splits[t];
+            chunk_ends[nchunks] = raw_splits[t + 1u];
+            nchunks++;
+        }
+    }
+    if (nchunks <= 1u) {
+        return CYQ_FP_HANDLED;
+    }
+
+    void *wraw = nullptr;
+    if (posix_memalign(&wraw, AG_CACHE_LINE, (size_t)nchunks * sizeof(cyq_par_worker_t)) != 0 ||
+        wraw == nullptr) {
+        return CYQ_FP_HANDLED; // OOM -> gracefully fall back to single-threaded
+    }
+    cyq_par_worker_t *workers = (cyq_par_worker_t *)wraw;
+    memset(workers, 0, (size_t)nchunks * sizeof(cyq_par_worker_t));
+
+    _Atomic bool abort_par = false;
+    for (uint32_t t = 0; t < nchunks; ++t) {
+        workers[t].start = chunk_starts[t];
+        workers[t].end = chunk_ends[t];
+        workers[t].segs = segs;
+        workers[t].nsegs = nsegs;
+        workers[t].eo = eo;
+        workers[t].abort_par = &abort_par;
+        ag_buf_init(&workers[t].out);
+        workers[t].status = CYQ_FP_FALLBACK;
+    }
+
+    pthread_t tids[CYQ_PAR_MAX_THREADS];
+    uint32_t spawned = 0;
+    bool spawn_failed = false;
+    for (uint32_t t = 1u; t < nchunks; ++t) {
+        if (pthread_create(&tids[t], nullptr, fp_yaml_worker_main, &workers[t]) != 0) {
+            spawn_failed = true;
+            atomic_store_explicit(&abort_par, true, memory_order_seq_cst);
+            break;
+        }
+        spawned++;
+    }
+
+    if (!spawn_failed && !atomic_load_explicit(&abort_par, memory_order_relaxed)) {
+        (void)fp_yaml_worker_main(&workers[0]);
+    }
+
+    for (uint32_t t = 1u; t <= spawned; ++t) {
+        (void)pthread_join(tids[t], nullptr);
+    }
+
+    if (spawn_failed) {
+        for (uint32_t t = 0; t < nchunks; ++t) {
+            ag_buf_destroy(&workers[t].out);
+        }
+        free(workers);
+        return CYQ_FP_HANDLED; // Let single-threaded path run
+    }
+
+    *used_parallel = true;
+
+    for (uint32_t t = 0; t < nchunks; ++t) {
+        if (workers[t].status == CYQ_FP_ERROR) {
+            if (err != nullptr) {
+                *err = workers[t].err;
+            }
+            for (uint32_t u = 0; u < nchunks; ++u) {
+                ag_buf_destroy(&workers[u].out);
+            }
+            free(workers);
+            return CYQ_FP_ERROR;
+        }
+    }
+    if (atomic_load_explicit(&abort_par, memory_order_seq_cst)) {
+        for (uint32_t t = 0; t < nchunks; ++t) {
+            ag_buf_destroy(&workers[t].out);
+        }
+        free(workers);
+        return CYQ_FP_FALLBACK;
+    }
+    for (uint32_t t = 0; t < nchunks; ++t) {
+        if (workers[t].status != CYQ_FP_HANDLED) {
+            for (uint32_t u = 0; u < nchunks; ++u) {
+                ag_buf_destroy(&workers[u].out);
+            }
+            free(workers);
+            return CYQ_FP_FALLBACK;
+        }
+    }
+
+    // Reserve exact total output size once and concatenate worker buffers in document order
+    size_t total_extra = 0;
+    uint64_t total_docs = 0;
+    for (uint32_t t = 0; t < nchunks; ++t) {
+        total_extra += workers[t].out.len + 4;
+        total_docs += workers[t].doc_count;
+    }
+    if (total_extra > 0 && !ag_buf_reserve(out, total_extra)) {
+        for (uint32_t t = 0; t < nchunks; ++t) {
+            ag_buf_destroy(&workers[t].out);
+        }
+        free(workers);
+        cyq_err_set(err, 0, 0, "out of memory");
+        return CYQ_FP_ERROR;
+    }
+
+    bool emitted_any_doc = false;
+    for (uint32_t t = 0; t < nchunks; ++t) {
+        if (workers[t].emitted_any) {
+            if (emitted_any_doc && workers[t].first_doc_sep_eligible) {
+                if (!ag_buf_append(out, "---\n", 4)) {
+                    for (uint32_t u = 0; u < nchunks; ++u) {
+                        ag_buf_destroy(&workers[u].out);
+                    }
+                    free(workers);
+                    cyq_err_set(err, 0, 0, "out of memory");
+                    return CYQ_FP_ERROR;
+                }
+            }
+            if (workers[t].out.len > 0 && !ag_buf_append(out, workers[t].out.data, workers[t].out.len)) {
+                for (uint32_t u = 0; u < nchunks; ++u) {
+                    ag_buf_destroy(&workers[u].out);
+                }
+                free(workers);
+                cyq_err_set(err, 0, 0, "out of memory");
+                return CYQ_FP_ERROR;
+            }
+            emitted_any_doc = true;
+            *any_emitted = true;
+            *last_truthy = workers[t].last_truthy;
+        }
+        ag_buf_destroy(&workers[t].out);
+    }
+    free(workers);
+
+    if (total_docs == 0) {
+        cyq_val_t nv = {.type = CYQ_NULL};
+        if (!fp_emit_scalar_fast(&nv, eo, emitted_any_doc, out, err)) {
+            return CYQ_FP_ERROR;
+        }
+        *any_emitted = true;
+        *last_truthy = false;
+    }
+
+    return CYQ_FP_HANDLED;
+}
+
 cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t *expr,
                                    const cyq_path_seg_t *segs, size_t nsegs, int64_t doc_idx,
                                    const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
@@ -726,6 +1506,16 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
     if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
         (unsigned char)src[2] == 0xBF) {
         p += 3;
+    }
+
+    // Parallel multi-doc YAML fast path for >= 2 MiB streams querying all documents
+    if (doc_idx < 0 && (size_t)(end - p) >= CYQ_PAR_MIN_SIZE) {
+        bool used_parallel = false;
+        cyq_fp_status_t pst = fp_yaml_parallel(p, end, segs, nsegs, eo, out, any_emitted,
+                                               last_truthy, err, &used_parallel);
+        if (used_parallel) {
+            return pst;
+        }
     }
 
     // Pre-reserve output buffer to avoid repeated realloc/memcpy on multi-doc streams
@@ -874,63 +1664,121 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
 // Streaming Doc-by-Doc Full-DOM YAML Evaluator (keeps RSS < 3 MiB on 4k docs)
 // ============================================================================
 
+typedef struct {
+    ag_arena_t *arena;
+    const cyq_expr_t *expr;
+    const cyq_emit_opts_t *eo;
+    ag_buf_t *out;
+    bool *any_emitted;
+    bool *last_truthy;
+    bool emitted_any_doc;
+    cyq_err_t *err;
+} stream_yaml_ctx_t;
+
+static bool stream_yaml_doc_cb(cyq_val_t *doc, int64_t doc_idx, void *vctx) {
+    (void)doc_idx;
+    stream_yaml_ctx_t *ctx = (stream_yaml_ctx_t *)vctx;
+    cyq_val_list_t results;
+    cyq_list_init(&results);
+    if (!cyq_query_eval(ctx->arena, ctx->expr, doc, &results, ctx->err)) {
+        cyq_list_destroy(&results);
+        return false;
+    }
+    for (size_t i = 0; i < results.len; ++i) {
+        cyq_val_t *rv = results.items[i];
+        if (ctx->emitted_any_doc &&
+            (ctx->eo->format == CYQ_FMT_YAML || ctx->eo->format == CYQ_FMT_AUTO) &&
+            !(ctx->eo->raw_output && rv != nullptr &&
+              (rv->type == CYQ_STR || rv->type == CYQ_DATETIME))) {
+            if (!ag_buf_append(ctx->out, "---\n", 4)) {
+                cyq_list_destroy(&results);
+                return false;
+            }
+        }
+        if (!cyq_emit_val(rv, ctx->eo, ctx->out, ctx->err)) {
+            cyq_list_destroy(&results);
+            return false;
+        }
+        ctx->emitted_any_doc = true;
+        *ctx->any_emitted = true;
+        *ctx->last_truthy = cyq_val_truthy(rv);
+    }
+    cyq_list_destroy(&results);
+    return true;
+}
+
 bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, int64_t doc_idx,
                           const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
                           bool *last_truthy, cyq_err_t *err) {
-    const char *p = src;
-    const char *end = src + len;
-    if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
-        (unsigned char)src[2] == 0xBF) {
-        p += 3;
-    }
-
-    ag_arena_t doc_arena;
-    ag_arena_init(&doc_arena, 65536);
-
-    int64_t di = 0;
-    bool emitted_any_doc = false;
-    fp_yaml_doc_t doc;
-
-    while (fp_next_yaml_doc(&p, end, &doc)) {
-        if (doc_idx >= 0 && di != doc_idx) {
-            di++;
-            if (di > doc_idx) break;
-            continue;
+    // When targeting a specific doc_idx > 0, use SIMD marker skipping to jump past 0..doc_idx-1
+    if (doc_idx > 0) {
+        const char *p = src;
+        const char *end = src + len;
+        if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
+            (unsigned char)src[2] == 0xBF) {
+            p += 3;
         }
-        if (!fp_eval_doc_dom_fallback(&doc_arena, doc.raw_start, doc.raw_end, expr, eo,
-                                      &emitted_any_doc, out, any_emitted, last_truthy, err)) {
-            ag_arena_destroy(&doc_arena);
-            return false;
-        }
-        di++;
-        if (doc_idx >= 0 && di > doc_idx) {
-            break;
-        }
-    }
-
-    if (di == 0 && doc_idx <= 0) {
-        cyq_arena_reset(&doc_arena);
-        cyq_val_list_t results;
-        cyq_list_init(&results);
-        if (!cyq_query_eval(&doc_arena, expr, cyq_val_null(&doc_arena), &results, err)) {
-            cyq_list_destroy(&results);
-            ag_arena_destroy(&doc_arena);
-            return false;
-        }
-        for (size_t i = 0; i < results.len; ++i) {
-            if (!cyq_emit_val(results.items[i], eo, out, err)) {
-                cyq_list_destroy(&results);
+        ag_arena_t doc_arena;
+        ag_arena_init(&doc_arena, 65536);
+        int64_t di = 0;
+        bool emitted_any_doc = false;
+        fp_yaml_doc_t doc;
+        while (fp_next_yaml_doc(&p, end, &doc)) {
+            if (di != doc_idx) {
+                di++;
+                if (di > doc_idx) break;
+                continue;
+            }
+            size_t doc_len = (size_t)(doc.raw_end - doc.raw_start);
+            if (doc_len >= 131072) {
+                size_t bsz = doc_len / 2;
+                if (bsz > 2u * 1024u * 1024u) bsz = 2u * 1024u * 1024u;
+                if (bsz > doc_arena.default_block_size) doc_arena.default_block_size = bsz;
+            }
+            if (!fp_eval_doc_dom_fallback(&doc_arena, doc.raw_start, doc.raw_end, expr, eo,
+                                          &emitted_any_doc, out, any_emitted, last_truthy, err)) {
                 ag_arena_destroy(&doc_arena);
                 return false;
             }
-            *any_emitted = true;
-            *last_truthy = cyq_val_truthy(results.items[i]);
+            break;
         }
-        cyq_list_destroy(&results);
+        ag_arena_destroy(&doc_arena);
+        return true;
     }
 
+    // Single-pass streaming parse (zero pre-scan over the input file!)
+    // Use moderate initial block size (64 KiB) so multi-doc streams stay low-RSS, while large
+    // single-doc files scale up smoothly via arena block growth.
+    size_t init_bsz = 65536;
+    if (len >= 512u * 1024u) {
+        // Check first 4 KiB for multi-doc marker: if none, this is likely a large single-doc YAML
+        const char *probe_end = src + (len < 4096 ? len : 4096);
+        const char *p0 = src;
+        if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
+            (unsigned char)src[2] == 0xBF) {
+            p0 += 3;
+        }
+        const char *mk = fp_find_next_doc_marker(p0, probe_end);
+        if (mk >= probe_end) {
+            init_bsz = 2u * 1024u * 1024u;
+        }
+    }
+
+    ag_arena_t doc_arena;
+    ag_arena_init(&doc_arena, init_bsz);
+    stream_yaml_ctx_t ctx = {
+        .arena = &doc_arena,
+        .expr = expr,
+        .eo = eo,
+        .out = out,
+        .any_emitted = any_emitted,
+        .last_truthy = last_truthy,
+        .emitted_any_doc = false,
+        .err = err,
+    };
+    bool ok = cyq_parse_yaml_stream(&doc_arena, src, len, doc_idx, stream_yaml_doc_cb, &ctx, err);
     ag_arena_destroy(&doc_arena);
-    return true;
+    return ok;
 }
 
 // ============================================================================

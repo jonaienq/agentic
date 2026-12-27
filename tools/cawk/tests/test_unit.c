@@ -127,8 +127,26 @@ static void test_simd_primitives(void) {
     CHECK(next2 == next && (size_t)(fe - fs) == 9 && memcmp(fs, "svc_alpha", 9) == 0 &&
               (size_t)(me - ms) == 5 && memcmp(ms, "12.34", 5) == 0,
           "char_fields_2 finds $1 and $6");
+    next2 = cawk_simd_char_fields_2(tsv_buf, tsv_end, '\t', 2, 4, &fs, &fe, &ms, &me);
+    CHECK(next2 == next && (size_t)(fe - fs) == 9 && memcmp(fs, "us-east-1", 9) == 0 &&
+              (size_t)(me - ms) == 4 && memcmp(ms, "8192", 4) == 0,
+          "char_fields_2 finds $2 and $4 single-pass");
+    next2 = cawk_simd_char_fields_2(tsv_buf, tsv_end, '\t', 5, 2, &fs, &fe, &ms, &me);
+    CHECK(next2 == next && (size_t)(fe - fs) == 3 && memcmp(fs, "500", 3) == 0 &&
+              (size_t)(me - ms) == 9 && memcmp(ms, "us-east-1", 9) == 0,
+          "char_fields_2 handles k > m ($5 and $2)");
+    next2 = cawk_simd_char_fields_2(tsv_buf, tsv_end, '\t', 2, 9, &fs, &fe, &ms, &me);
+    CHECK(next2 == next && (size_t)(fe - fs) == 9 && memcmp(fs, "us-east-1", 9) == 0 && ms == me,
+          "char_fields_2 handles m > NF");
     next = cawk_simd_char_field_range(next, tsv_end, '\t', 1, &fs, &fe);
     CHECK(fs == fe && *next == 'a', "char_field_range empty line");
+    next2 = cawk_simd_char_fields_2(next, tsv_end, '\t', 2, 3, &fs, &fe, &ms, &me);
+    CHECK(fs == fe && (size_t)(me - ms) == 1 && *ms == 'c' && *next2 == 'x',
+          "char_fields_2 handles empty middle field and adjacent $2/$3");
+    next2 = cawk_simd_char_fields_2(next2, tsv_end, '\t', 1, 2, &fs, &fe, &ms, &me);
+    CHECK((size_t)(fe - fs) == 1 && *fs == 'x' && (size_t)(me - ms) == 1 && *ms == 'y' &&
+              next2 == tsv_end,
+          "char_fields_2 scalar tail finds $1='x' and $2='y'");
     next = cawk_simd_char_field_range(next, tsv_end, '\t', 2, &fs, &fe);
     CHECK(fs == fe && *next == 'x', "char_field_range empty middle field");
     next = cawk_simd_char_field_range(next, tsv_end, '\t', 2, &fs, &fe);

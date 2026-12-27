@@ -585,18 +585,47 @@ def suite_fast_paths_parallel_soundness(binary, tmp):
         ("par_sum_nf_csv", ["-F,", "{ w += NF } END { print NR, w }", str(csv)], f"{rows} {rows * 4}\n"),
         ("par_pred_agg_ws", ["$3 >= 500 { n++; s += $3 } END { print n, s }", str(tsv)], f"{exp_tsv_ge500_n} {exp_tsv_ge500_s}\n"),
         ("par_pred_agg_tab_nr", ["-F", "\t", "NR > 1 && $3 >= 500 { n++ } END { print n }", str(tsv)], f"{exp_tsv_nr1_ge500_n}\n"),
+        ("par_pred_agg_lit_pos", ["-F", "\t", "/ERROR/ { n++; s += $3 } END { print n, s, NR }", str(tsv)], f"{exp_tsv_err_cnt} {exp_tsv_err_col3} {rows}\n"),
+        ("par_pred_agg_lit_neg", ["-F", "\t", "!/ERROR/ { n++; s += $3 } END { print n, s, NR }", str(tsv)], f"{rows - exp_tsv_err_cnt} {exp_tsv_col3 - exp_tsv_err_col3} {rows}\n"),
+        ("par_pred_agg_lit_flt", ["-F", "\t", '/ERROR/ { s += $4 } END { printf "%.2f\\n", s }', str(tsv)],
+         f"{sum((i % 97) * 1.25 for i in range(rows) if i % 11 == 0):.2f}\n"),
     ]
     for name, args, expected in par_workloads:
         rc1, o1, e1 = run_cmd(binary, args)
         assert rc1 == 0, f"{name}: rc={rc1}, err={e1!r}"
         assert o1 == expected, f"{name}: got={o1[:80]!r}, expected={expected[:80]!r}"
         # Optional live differential cross-check when awk/bawk exist on PATH
-        if AWK and name in ("par_nr_only", "par_sum_col3_tsv", "par_count_k_tsv", "par_sum_col3_csv", "par_lit_count"):
+        if AWK and name in ("par_nr_only", "par_sum_col3_tsv", "par_count_k_tsv", "par_sum_col3_csv", "par_lit_count", "par_pred_agg_lit_pos", "par_pred_agg_lit_neg"):
             rc2, o2, e2 = run_cmd(AWK, args)
             assert rc2 == 0 and o1 == o2, f"{name} vs awk mismatch! got={o1[:80]!r} awk={o2[:80]!r} err={e2!r}"
         if BAWK and name in ("par_nr_only", "par_sum_col3_tsv", "par_lit_count"):
             rc3, o3, e3 = run_cmd(BAWK, args)
             assert rc3 == 0 and o1 == o3, f"{name} vs bawk mismatch! got={o1[:80]!r} bawk={o3[:80]!r} err={e3!r}"
+        count += 1
+
+    # Parallel bounded-ring literal filter (/pat/ and !/pat/ default print) exact order & NR parity
+    tsv_lines = tsv.read_text().splitlines(keepends=True)
+    exp_err_lines = "".join(ln for ln in tsv_lines if "ERROR" in ln)
+    exp_non_err_lines = "".join(ln for ln in tsv_lines if "ERROR" not in ln)
+
+    # Also test a >4 MiB file WITHOUT a trailing newline on the final line
+    tsv_no_nl = work / "big_nonl.tsv"
+    tsv_no_nl.write_bytes(tsv.read_bytes().rstrip(b"\n"))
+
+    filter_cases = [
+        ("par_lit_filter_pos_default", ["/ERROR/", str(tsv)], exp_err_lines),
+        ("par_lit_filter_pos_print", ["/ERROR/ { print $0 } END { print NR, FNR }", str(tsv)], f"{exp_err_lines}{rows} {rows}\n"),
+        ("par_lit_filter_neg_default", ["!/ERROR/", str(tsv)], exp_non_err_lines),
+        ("par_lit_filter_neg_print", ["!/ERROR/ { print } END { print NR }", str(tsv)], f"{exp_non_err_lines}{rows}\n"),
+        ("par_lit_filter_pos_nonl", ["/ERROR/", str(tsv_no_nl)], exp_err_lines),
+        ("par_lit_filter_neg_nonl", ["!/ERROR/", str(tsv_no_nl)], exp_non_err_lines),
+        ("par_lit_filter_custom_ors", [r'BEGIN { ORS="|\n" } /ERROR/ { print }', str(tsv)],
+         "".join(ln[:-1] + "|\n" for ln in tsv_lines if "ERROR" in ln)),
+    ]
+    for name, args, expected in filter_cases:
+        rc1, o1, e1 = run_cmd(binary, args)
+        assert rc1 == 0, f"{name}: rc={rc1}, err={e1!r}"
+        assert o1 == expected, f"{name}: len got={len(o1)} exp={len(expected)}"
         count += 1
 
     return count

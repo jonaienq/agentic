@@ -101,6 +101,10 @@ struct csort_pool {
     void *args_base;
     size_t arg_stride;
     size_t active_count;
+    size_t worker_offset; // 0 = caller runs task 0; 1 = worker id runs task (id - 1)
+
+    void *scratch;
+    size_t scratch_cap;
 
     alignas(AG_CACHE_LINE) atomic_uint_fast64_t gen;
     alignas(AG_CACHE_LINE) atomic_size_t remaining;
@@ -149,8 +153,9 @@ static void *pool_worker_main(void *arg) {
         }
         my_gen = g;
 
-        if (id < pool->active_count) {
-            pool->fn((char *)pool->args_base + id * pool->arg_stride);
+        size_t task_idx = id - pool->worker_offset;
+        if (task_idx < pool->active_count) {
+            pool->fn((char *)pool->args_base + task_idx * pool->arg_stride);
         }
 
         if (atomic_fetch_sub_explicit(&pool->remaining, 1u, memory_order_seq_cst) == 1u) {
@@ -228,10 +233,71 @@ void csort_pool_destroy(csort_pool_t *pool) {
     for (size_t t = 1u; t < pool->nthreads; ++t) {
         pthread_join(pool->tids[t], nullptr);
     }
+    free(pool->scratch);
     pthread_cond_destroy(&pool->cv_done);
     pthread_cond_destroy(&pool->cv_work);
     pthread_mutex_destroy(&pool->mu);
     free(pool);
+}
+
+size_t csort_pool_worker_count(const csort_pool_t *pool) {
+    if (pool == nullptr || pool->nthreads <= 1u) return 0u;
+    return pool->nthreads - 1u;
+}
+
+void *csort_pool_scratch(csort_pool_t *pool, size_t min_bytes) {
+    if (pool == nullptr || min_bytes == 0u) return nullptr;
+    if (pool->scratch_cap >= min_bytes) return pool->scratch;
+    size_t ncap = (min_bytes + AG_PAGE_SIZE - 1u) & ~(size_t)(AG_PAGE_SIZE - 1u);
+    void *nb = nullptr;
+    if (posix_memalign(&nb, AG_PAGE_SIZE, ncap) != 0 || nb == nullptr) {
+        return nullptr;
+    }
+    free(pool->scratch);
+    pool->scratch = nb;
+    pool->scratch_cap = ncap;
+    return pool->scratch;
+}
+
+void csort_pool_wait(csort_pool_t *pool) {
+    if (pool == nullptr) return;
+    if (atomic_load_explicit(&pool->remaining, memory_order_acquire) > 0u) {
+        for (int spin = 0; spin < 512; ++spin) {
+            cpu_relax();
+            if (atomic_load_explicit(&pool->remaining, memory_order_acquire) == 0u) {
+                return;
+            }
+        }
+        pthread_mutex_lock(&pool->mu);
+        atomic_store_explicit(&pool->main_sleeping, true, memory_order_seq_cst);
+        while (atomic_load_explicit(&pool->remaining, memory_order_seq_cst) > 0u) {
+            pthread_cond_wait(&pool->cv_done, &pool->mu);
+        }
+        atomic_store_explicit(&pool->main_sleeping, false, memory_order_relaxed);
+        pthread_mutex_unlock(&pool->mu);
+    }
+}
+
+void csort_pool_start_workers(csort_pool_t *pool, csort_task_fn fn, void *args_base,
+                              size_t arg_stride, size_t count) {
+    if (pool == nullptr || count == 0u || pool->nthreads <= 1u) return;
+    size_t nworkers = pool->nthreads - 1u;
+    size_t batch = (count < nworkers) ? count : nworkers;
+
+    pool->fn = fn;
+    pool->args_base = args_base;
+    pool->arg_stride = arg_stride;
+    pool->active_count = batch;
+    pool->worker_offset = 1u;
+    atomic_store_explicit(&pool->remaining, nworkers, memory_order_release);
+
+    uint64_t next_gen = atomic_load_explicit(&pool->gen, memory_order_relaxed) + 1u;
+    atomic_store_explicit(&pool->gen, next_gen, memory_order_seq_cst);
+    if (atomic_load_explicit(&pool->sleepers, memory_order_seq_cst) > 0u) {
+        pthread_mutex_lock(&pool->mu);
+        pthread_cond_broadcast(&pool->cv_work);
+        pthread_mutex_unlock(&pool->mu);
+    }
 }
 
 void csort_pool_run(csort_pool_t *pool, csort_task_fn fn, void *args_base, size_t arg_stride,
@@ -251,6 +317,7 @@ void csort_pool_run(csort_pool_t *pool, csort_task_fn fn, void *args_base, size_
     pool->args_base = args_base;
     pool->arg_stride = arg_stride;
     pool->active_count = batch;
+    pool->worker_offset = 0u;
     atomic_store_explicit(&pool->remaining, nworkers, memory_order_release);
 
     uint64_t next_gen = atomic_load_explicit(&pool->gen, memory_order_relaxed) + 1u;
@@ -267,22 +334,7 @@ void csort_pool_run(csort_pool_t *pool, csort_task_fn fn, void *args_base, size_
         fn((char *)args_base + t * arg_stride);
     }
 
-    // Wait for all workers to finish
-    if (atomic_load_explicit(&pool->remaining, memory_order_acquire) > 0u) {
-        for (int spin = 0; spin < 512; ++spin) {
-            cpu_relax();
-            if (atomic_load_explicit(&pool->remaining, memory_order_acquire) == 0u) {
-                return;
-            }
-        }
-        pthread_mutex_lock(&pool->mu);
-        atomic_store_explicit(&pool->main_sleeping, true, memory_order_seq_cst);
-        while (atomic_load_explicit(&pool->remaining, memory_order_seq_cst) > 0u) {
-            pthread_cond_wait(&pool->cv_done, &pool->mu);
-        }
-        atomic_store_explicit(&pool->main_sleeping, false, memory_order_relaxed);
-        pthread_mutex_unlock(&pool->mu);
-    }
+    csort_pool_wait(pool);
 }
 
 // ---- SIMD Delimiter Counter ----
@@ -485,6 +537,8 @@ size_t csort_simd_count_delim(const char *buf, size_t len, unsigned char delim) 
 }
 
 // ---- Record Comparator Context ----
+#define CSORT_KEY_LAST_RESORT SIZE_MAX
+
 typedef struct {
     const csort_plan_t *plan;
     const char *base;
@@ -492,11 +546,18 @@ typedef struct {
     size_t key_idx;
     bool use_key_prefix;
     bool cur_key_exact;
+    bool last_resort_only;
 } cmp_ctx_t;
 
 AG_INLINE bool rec32_lt(csort_rec32_t a, csort_rec32_t b, const cmp_ctx_t *ctx) {
     if (ctx->use_key_prefix && a.key != b.key) {
         return a.key < b.key;
+    }
+    if (ctx->last_resort_only) {
+        int c = csort_cmp_last_resort_at(ctx->plan, ctx->base + a.off, a.len, ctx->base + b.off,
+                                         b.len, ctx->depth);
+        if (c != 0) return c < 0;
+        return a.off < b.off;
     }
     int c = csort_cmp_lines_tie(ctx->plan, ctx->base + a.off, a.len, ctx->base + b.off, b.len,
                                 ctx->depth, ctx->key_idx, ctx->cur_key_exact);
@@ -515,6 +576,30 @@ AG_INLINE bool rec64_lt(csort_rec64_t a, csort_rec64_t b, const cmp_ctx_t *ctx) 
 }
 
 // ---- Inline Introsort (32-bit offsets) ----
+static void insertion_sort32_key_only(csort_rec32_t *a, size_t n) {
+    for (size_t i = 1u; i < n; ++i) {
+        csort_rec32_t v = a[i];
+        size_t j = i;
+        while (j > 0u && v.key < a[j - 1u].key) {
+            a[j] = a[j - 1u];
+            j--;
+        }
+        a[j] = v;
+    }
+}
+
+static void insertion_sort32_off_only(csort_rec32_t *a, size_t n) {
+    for (size_t i = 1u; i < n; ++i) {
+        csort_rec32_t v = a[i];
+        size_t j = i;
+        while (j > 0u && v.off < a[j - 1u].off) {
+            a[j] = a[j - 1u];
+            j--;
+        }
+        a[j] = v;
+    }
+}
+
 static void insertion_sort32(csort_rec32_t *a, size_t n, const cmp_ctx_t *ctx) {
     for (size_t i = 1u; i < n; ++i) {
         csort_rec32_t v = a[i];
@@ -699,17 +784,23 @@ static void merge32_parallel(csort_pool_t *pool, const csort_rec32_t *a, size_t 
     csort_pool_run(pool, merge32_worker, tasks, sizeof(tasks[0]), nthreads);
 }
 
-static void parallel_chunk_sort32(csort_pool_t *pool, csort_rec32_t *dst, csort_rec32_t *tmp,
-                                  size_t n, bool in_tmp, size_t nthreads, const cmp_ctx_t *ctx) {
-    csort_rec32_t *src = in_tmp ? tmp : dst;
+static void parallel_chunk_sort32(csort_pool_t *pool, csort_rec32_t *dst, size_t n,
+                                  size_t nthreads, const cmp_ctx_t *ctx) {
     if (pool == nullptr || nthreads <= 1u || n < 8192u) {
-        if (in_tmp) {
-            memcpy(dst, tmp, n * sizeof(csort_rec32_t));
-        }
         introsort32(dst, n, ctx);
         return;
     }
     if (nthreads > 64u) nthreads = 64u;
+
+    size_t tmp_bytes = 0;
+    csort_rec32_t *tmp = nullptr;
+    if (!ckd_mul(&tmp_bytes, n, sizeof(csort_rec32_t))) {
+        tmp = (csort_rec32_t *)malloc(tmp_bytes);
+    }
+    if (tmp == nullptr) {
+        introsort32(dst, n, ctx);
+        return;
+    }
 
     size_t bounds[65];
     chunk_sort32_task_t tasks[64];
@@ -718,14 +809,14 @@ static void parallel_chunk_sort32(csort_pool_t *pool, csort_rec32_t *dst, csort_
         bounds[t] = (n * t) / nthreads;
     }
     for (size_t t = 0; t < nthreads; ++t) {
-        tasks[t].data = src + bounds[t];
+        tasks[t].data = dst + bounds[t];
         tasks[t].count = bounds[t + 1u] - bounds[t];
         tasks[t].ctx = ctx;
     }
     csort_pool_run(pool, chunk_sort32_worker, tasks, sizeof(tasks[0]), nthreads);
 
-    csort_rec32_t *cur = src;
-    csort_rec32_t *other = in_tmp ? dst : tmp;
+    csort_rec32_t *cur = dst;
+    csort_rec32_t *other = tmp;
     size_t runs = nthreads;
 
     while (runs > 1u) {
@@ -774,6 +865,7 @@ static void parallel_chunk_sort32(csort_pool_t *pool, csort_rec32_t *dst, csort_
     if (cur != dst) {
         memcpy(dst, cur, n * sizeof(csort_rec32_t));
     }
+    free(tmp);
 }
 
 // ---- Helper: Advance shift in O(1) using bit-difference mask ----
@@ -804,25 +896,197 @@ static bool bucket_all_equal_key(const csort_plan_t *plan, const char *base,
     return true;
 }
 
-// ---- Serial Recursive Ping-Pong MSD 8-bit Radix Sort ----
-static void msd_sort32_serial(csort_rec32_t *dst, csort_rec32_t *tmp, size_t n, int shift,
-                              size_t depth, size_t key_idx, bool in_tmp, bool cur_exact,
-                              uint64_t diff_mask, const csort_plan_t *plan, const char *base) {
-    csort_rec32_t *src = in_tmp ? tmp : dst;
-
-    if (n <= 48u) {
-        if (in_tmp) {
-            memcpy(dst, tmp, n * sizeof(csort_rec32_t));
+// ---- Small-Bucket Key-Only Insertion Sort + Last-Resort Tie Packing ----
+static void resolve_last_resort_small(csort_rec32_t *a, size_t n, const csort_plan_t *plan,
+                                      const char *base, size_t lr_prefix) {
+    if (n <= 1u) return;
+    if (plan->no_last_resort) {
+        insertion_sort32_off_only(a, n);
+        return;
+    }
+    if (n == 2u) {
+        int c = csort_cmp_last_resort_at(plan, base + a[0].off, a[0].len, base + a[1].off,
+                                         a[1].len, lr_prefix);
+        if (c > 0 || (c == 0 && a[0].off > a[1].off)) {
+            csort_rec32_t t = a[0];
+            a[0] = a[1];
+            a[1] = t;
         }
-        cmp_ctx_t ctx = {
+        return;
+    }
+
+    // 1 DRAM touch per record instead of O(n^2) memcmp calls in insertion sort
+    bool lr_rev = (plan->cfg.global_opts & CSORT_OPT_REVERSE) != 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (i + 8u < n) {
+            __builtin_prefetch(base + a[i + 8u].off, 0, 0);
+        }
+        a[i].key = csort_pack_whole_lex_at(base + a[i].off, a[i].len, lr_prefix, lr_rev);
+    }
+    insertion_sort32_key_only(a, n);
+
+    cmp_ctx_t lr_ctx = {
+        .plan = plan,
+        .base = base,
+        .depth = lr_prefix + 8u,
+        .key_idx = CSORT_KEY_LAST_RESORT,
+        .use_key_prefix = false,
+        .cur_key_exact = false,
+        .last_resort_only = true,
+    };
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i + 1u;
+        while (j < n && a[j].key == a[i].key) j++;
+        if (j - i > 1u) {
+            insertion_sort32(a + i, j - i, &lr_ctx);
+        }
+        i = j;
+    }
+}
+
+static void resolve_small_bucket32(csort_rec32_t *a, size_t n, int shift, size_t depth,
+                                   size_t key_idx, bool cur_exact, const csort_plan_t *plan,
+                                   const char *base, size_t lr_prefix) {
+    if (n <= 1u) return;
+
+    if (key_idx == CSORT_KEY_LAST_RESORT) {
+        cmp_ctx_t lr_ctx = {
             .plan = plan,
             .base = base,
-            .depth = depth,
-            .key_idx = key_idx,
-            .use_key_prefix = (shift >= 0),
-            .cur_key_exact = cur_exact,
+            .depth = depth + 8u,
+            .key_idx = CSORT_KEY_LAST_RESORT,
+            .use_key_prefix = false,
+            .cur_key_exact = false,
+            .last_resort_only = true,
         };
-        insertion_sort32(dst, n, &ctx);
+        if (shift >= 0) {
+            insertion_sort32_key_only(a, n);
+            size_t i = 0;
+            while (i < n) {
+                size_t j = i + 1u;
+                while (j < n && a[j].key == a[i].key) j++;
+                if (j - i > 1u) {
+                    insertion_sort32(a + i, j - i, &lr_ctx);
+                }
+                i = j;
+            }
+        } else {
+            insertion_sort32(a, n, &lr_ctx);
+        }
+        return;
+    }
+
+    bool all_keys_done =
+        cur_exact && (plan->cfg.key_count == 0u || key_idx + 1u >= plan->cfg.key_count);
+    cmp_ctx_t tie_ctx = {
+        .plan = plan,
+        .base = base,
+        .depth = depth + 8u,
+        .key_idx = key_idx,
+        .use_key_prefix = false,
+        .cur_key_exact = cur_exact,
+        .last_resort_only = false,
+    };
+
+    if (shift >= 0) {
+        insertion_sort32_key_only(a, n);
+        size_t i = 0;
+        while (i < n) {
+            size_t j = i + 1u;
+            while (j < n && a[j].key == a[i].key) j++;
+            if (j - i > 1u) {
+                if (all_keys_done) {
+                    resolve_last_resort_small(a + i, j - i, plan, base, lr_prefix);
+                } else {
+                    insertion_sort32(a + i, j - i, &tie_ctx);
+                }
+            }
+            i = j;
+        }
+        return;
+    }
+
+    if (all_keys_done) {
+        resolve_last_resort_small(a, n, plan, base, lr_prefix);
+    } else {
+        insertion_sort32(a, n, &tie_ctx);
+    }
+}
+
+// ---- In-Place Serial American Flag Scatter ----
+static void serial_american_flag_scatter32(csort_rec32_t *a, int shift, const size_t hist[256],
+                                           size_t b_start[256], unsigned active[256],
+                                           size_t *nactive_out) {
+    size_t b_cur[256];
+    size_t b_end[256];
+    size_t nactive = 0;
+    size_t sum = 0;
+    for (size_t b = 0; b < 256u; ++b) {
+        if (hist[b] > 0u) {
+            active[nactive++] = (unsigned)b;
+            b_start[b] = sum;
+            b_cur[b] = sum;
+            sum += hist[b];
+            b_end[b] = sum;
+        }
+    }
+
+    for (size_t ai = 0; ai < nactive; ++ai) {
+        unsigned b = active[ai];
+        size_t lim = b_end[b];
+        while (b_cur[b] < lim) {
+            size_t p = b_cur[b];
+            csort_rec32_t elem = a[p];
+            unsigned dst_b = (unsigned)((elem.key >> shift) & 0xFFULL);
+            if (dst_b == b) {
+                b_cur[b] = p + 1u;
+                continue;
+            }
+            do {
+                size_t dp = b_cur[dst_b]++;
+                csort_rec32_t next = a[dp];
+                a[dp] = elem;
+                elem = next;
+                dst_b = (unsigned)((elem.key >> shift) & 0xFFULL);
+            } while (dst_b != b);
+            a[p] = elem;
+            b_cur[b] = p + 1u;
+        }
+    }
+    *nactive_out = nactive;
+}
+
+// Non-recursive leaf helper so the 32 KiB stack buffer never nests across recursion levels.
+__attribute__((noinline)) static void stack_scatter32(csort_rec32_t *a, size_t n, int shift,
+                                                      const size_t hist[256], size_t b_start[256],
+                                                      unsigned active[256], size_t *nactive_out) {
+    csort_rec32_t stk[2048];
+    size_t pos[256];
+    size_t nactive = 0;
+    size_t sum = 0;
+    for (size_t b = 0; b < 256u; ++b) {
+        if (hist[b] > 0u) {
+            active[nactive++] = (unsigned)b;
+            b_start[b] = sum;
+            pos[b] = sum;
+            sum += hist[b];
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        unsigned b = (unsigned)((a[i].key >> shift) & 0xFFULL);
+        stk[pos[b]++] = a[i];
+    }
+    memcpy(a, stk, n * sizeof(csort_rec32_t));
+    *nactive_out = nactive;
+}
+
+// ---- Serial Recursive In-Place MSD 8-bit Radix Sort (Zero tmp Allocation!) ----
+static void msd_sort32_serial(csort_rec32_t *a, size_t n, int shift, size_t depth, size_t key_idx,
+                              bool cur_exact, uint64_t diff_mask, const csort_plan_t *plan,
+                              const char *base, size_t lr_prefix) {
+    if (n <= 48u) {
+        resolve_small_bucket32(a, n, shift, depth, key_idx, cur_exact, plan, base, lr_prefix);
         return;
     }
 
@@ -836,59 +1100,85 @@ static void msd_sort32_serial(csort_rec32_t *dst, csort_rec32_t *tmp, size_t n, 
         uint64_t k_or = 0ULL;
         uint64_t k_and = ~0ULL;
         for (size_t i = 0; i < n; ++i) {
-            uint64_t k = src[i].key;
+            uint64_t k = a[i].key;
             k_or |= k;
             k_and &= k;
             hist[(unsigned)((k >> shift) & 0xFFULL)]++;
         }
         uint64_t actual_diff = k_or ^ k_and;
-        unsigned first_b = (unsigned)((src[0].key >> shift) & 0xFFULL);
+        unsigned first_b = (unsigned)((a[0].key >> shift) & 0xFFULL);
         if (hist[first_b] == n) {
             shift = advance_shift_by_diff(shift - 8, actual_diff);
             diff_mask = actual_diff;
             continue;
         }
 
-        size_t pos[256];
-        size_t sum = 0;
-        for (size_t b = 0; b < 256u; ++b) {
-            pos[b] = sum;
-            sum += hist[b];
+        size_t b_start[256];
+        unsigned active[256];
+        size_t nactive = 0;
+        if (n <= 2048u) {
+            stack_scatter32(a, n, shift, hist, b_start, active, &nactive);
+        } else {
+            serial_american_flag_scatter32(a, shift, hist, b_start, active, &nactive);
         }
 
-        csort_rec32_t *other = in_tmp ? dst : tmp;
-        for (size_t i = 0; i < n; ++i) {
-            unsigned b = (unsigned)((src[i].key >> shift) & 0xFFULL);
-            other[pos[b]++] = src[i];
-        }
-
-        size_t off = 0;
-        for (size_t b = 0; b < 256u; ++b) {
+        for (size_t ai = 0; ai < nactive; ++ai) {
+            unsigned b = active[ai];
             size_t cnt = hist[b];
-            if (cnt == 1u) {
-                if (!in_tmp) {
-                    dst[off] = tmp[off];
-                }
-            } else if (cnt > 1u) {
-                msd_sort32_serial(dst + off, tmp + off, cnt, shift - 8, depth, key_idx, !in_tmp,
-                                  cur_exact, actual_diff, plan, base);
+            if (cnt > 1u) {
+                msd_sort32_serial(a + b_start[b], cnt, shift - 8, depth, key_idx, cur_exact,
+                                  actual_diff, plan, base, lr_prefix);
             }
-            off += cnt;
         }
         return;
     }
 
     // All 8 bytes of current key are identical across [0..n)
+    if (key_idx == CSORT_KEY_LAST_RESORT) {
+        if (depth < 64u && n >= 64u) {
+            size_t next_depth = depth + 8u;
+            bool lr_rev = (plan->cfg.global_opts & CSORT_OPT_REVERSE) != 0;
+            bool has_more = false;
+            uint64_t k_or = 0ULL;
+            uint64_t k_and = ~0ULL;
+            for (size_t i = 0; i < n; ++i) {
+                if (i + 16u < n) {
+                    __builtin_prefetch(base + a[i + 16u].off, 0, 0);
+                }
+                if (a[i].len > next_depth) has_more = true;
+                uint64_t k = csort_pack_whole_lex_at(base + a[i].off, a[i].len, next_depth, lr_rev);
+                a[i].key = k;
+                k_or |= k;
+                k_and &= k;
+            }
+            if (has_more) {
+                msd_sort32_serial(a, n, 56, next_depth, CSORT_KEY_LAST_RESORT, false,
+                                  k_or ^ k_and, plan, base, lr_prefix);
+                return;
+            }
+        }
+        cmp_ctx_t lr_ctx = {
+            .plan = plan,
+            .base = base,
+            .depth = depth + 8u,
+            .key_idx = CSORT_KEY_LAST_RESORT,
+            .use_key_prefix = false,
+            .cur_key_exact = false,
+            .last_resort_only = true,
+        };
+        introsort32(a, n, &lr_ctx);
+        return;
+    }
+
     csort_fast_mode_t cur_mode = csort_key_fast_mode(plan, key_idx);
 
-    // Fast 1-pass multi-key cascade for short LEX keys (e.g. -k2,2 -k4,4nr where k2 len <= 8):
-    // verifies cur_key equality and packs key_idx+1 in a single prefetched cache-line touch!
+    // Fast 1-pass multi-key cascade for short LEX keys (verifies cur_key equality and packs key+1)
     if (cur_mode == CSORT_FAST_LEX && key_idx + 1u < plan->cfg.key_count && n >= 64u) {
         csort_fast_mode_t next_mode = csort_key_fast_mode(plan, key_idx + 1u);
         if (next_mode != CSORT_FAST_NONE) {
             const char *ref_p = nullptr;
             size_t ref_len = 0;
-            csort_extract_key(&plan->cfg, &plan->cfg.keys[key_idx], base + src[0].off, src[0].len,
+            csort_extract_key(&plan->cfg, &plan->cfg.keys[key_idx], base + a[0].off, a[0].len,
                               &ref_p, &ref_len);
             if (ref_len <= depth + 8u) {
                 bool all_ok = true;
@@ -897,28 +1187,24 @@ static void msd_sort32_serial(csort_rec32_t *dst, csort_rec32_t *tmp, size_t n, 
                 uint64_t k_and = ~0ULL;
                 for (size_t i = 0; i < n; ++i) {
                     if (i + 16u < n) {
-                        __builtin_prefetch(base + src[i + 16u].off, 0, 0);
+                        __builtin_prefetch(base + a[i + 16u].off, 0, 0);
                     }
                     uint64_t nk = 0;
                     bool ex = false;
                     if (AG_UNLIKELY(!csort_check_lex_and_pack_next(
-                            plan, key_idx, ref_len, base + src[i].off, src[i].len, &nk, &ex))) {
+                            plan, key_idx, ref_len, base + a[i].off, a[i].len, &nk, &ex))) {
                         all_ok = false;
                         break;
                     }
-                    src[i].key = nk;
+                    a[i].key = nk;
                     k_or |= nk;
                     k_and &= nk;
                     next_exact = next_exact && ex;
                 }
                 if (AG_LIKELY(all_ok)) {
-                    msd_sort32_serial(dst, tmp, n, 56, 0u, key_idx + 1u, in_tmp, next_exact,
-                                      k_or ^ k_and, plan, base);
+                    msd_sort32_serial(a, n, 56, 0u, key_idx + 1u, next_exact, k_or ^ k_and, plan,
+                                      base, lr_prefix);
                     return;
-                }
-                // Embedded NUL edge case: src[].key partially overwritten -> fall back cleanly
-                if (in_tmp) {
-                    memcpy(dst, tmp, n * sizeof(csort_rec32_t));
                 }
                 cmp_ctx_t ctx = {
                     .plan = plan,
@@ -927,8 +1213,9 @@ static void msd_sort32_serial(csort_rec32_t *dst, csort_rec32_t *tmp, size_t n, 
                     .key_idx = key_idx,
                     .use_key_prefix = false,
                     .cur_key_exact = false,
+                    .last_resort_only = false,
                 };
-                introsort32(dst, n, &ctx);
+                introsort32(a, n, &ctx);
                 return;
             }
         }
@@ -944,62 +1231,90 @@ static void msd_sort32_serial(csort_rec32_t *dst, csort_rec32_t *tmp, size_t n, 
             bool rev = plan->key0_reverse;
             for (size_t i = 0; i < n; ++i) {
                 if (i + 16u < n) {
-                    __builtin_prefetch(base + src[i + 16u].off, 0, 0);
+                    __builtin_prefetch(base + a[i + 16u].off, 0, 0);
                 }
-                if (src[i].len > next_depth) has_more = true;
-                uint64_t k = csort_pack_whole_lex_at(base + src[i].off, src[i].len, next_depth, rev);
-                src[i].key = k;
+                if (a[i].len > next_depth) has_more = true;
+                uint64_t k = csort_pack_whole_lex_at(base + a[i].off, a[i].len, next_depth, rev);
+                a[i].key = k;
                 k_or |= k;
                 k_and &= k;
             }
         } else {
             for (size_t i = 0; i < n; ++i) {
                 if (i + 16u < n) {
-                    __builtin_prefetch(base + src[i + 16u].off, 0, 0);
+                    __builtin_prefetch(base + a[i + 16u].off, 0, 0);
                 }
-                uint64_t k = csort_pack_lex_at(plan, key_idx, base + src[i].off, src[i].len,
+                uint64_t k = csort_pack_lex_at(plan, key_idx, base + a[i].off, a[i].len,
                                                next_depth, &has_more);
-                src[i].key = k;
+                a[i].key = k;
                 k_or |= k;
                 k_and &= k;
             }
         }
         if (has_more) {
-            msd_sort32_serial(dst, tmp, n, 56, next_depth, key_idx, in_tmp, false, k_or ^ k_and,
-                              plan, base);
+            msd_sort32_serial(a, n, 56, next_depth, key_idx, false, k_or ^ k_and, plan, base,
+                              lr_prefix);
             return;
         }
     }
 
-    // General multi-key radix cascade (e.g. from -n / -g / -h / -d or long -k to next key)
+    // General multi-key radix cascade (from -n / -g / -h / -d or long -k to next key)
     if (key_idx + 1u < plan->cfg.key_count && n >= 64u) {
         csort_fast_mode_t next_mode = csort_key_fast_mode(plan, key_idx + 1u);
         if (next_mode != CSORT_FAST_NONE &&
-            (cur_exact || bucket_all_equal_key(plan, base, src, n, key_idx))) {
+            (cur_exact || bucket_all_equal_key(plan, base, a, n, key_idx))) {
             size_t nk = key_idx + 1u;
             bool next_exact = true;
             uint64_t k_or = 0ULL;
             uint64_t k_and = ~0ULL;
             for (size_t i = 0; i < n; ++i) {
                 if (i + 16u < n) {
-                    __builtin_prefetch(base + src[i + 16u].off, 0, 0);
+                    __builtin_prefetch(base + a[i + 16u].off, 0, 0);
                 }
                 bool ex = false;
-                uint64_t k = csort_pack_key_n_ex(plan, nk, base + src[i].off, src[i].len, &ex);
-                src[i].key = k;
+                uint64_t k = csort_pack_key_n_ex(plan, nk, base + a[i].off, a[i].len, &ex);
+                a[i].key = k;
                 k_or |= k;
                 k_and &= k;
                 next_exact = next_exact && ex;
             }
-            msd_sort32_serial(dst, tmp, n, 56, 0u, nk, in_tmp, next_exact, k_or ^ k_and, plan,
-                              base);
+            msd_sort32_serial(a, n, 56, 0u, nk, next_exact, k_or ^ k_and, plan, base, lr_prefix);
             return;
         }
     }
 
-    if (in_tmp) {
-        memcpy(dst, tmp, n * sizeof(csort_rec32_t));
+    // All configured keys exhausted & proven equal -> cascade into last-resort radix or off-only
+    if (cur_exact && (plan->cfg.key_count == 0u || key_idx + 1u >= plan->cfg.key_count)) {
+        if (plan->no_last_resort) {
+            cmp_ctx_t ctx = {
+                .plan = plan,
+                .base = base,
+                .depth = depth + 8u,
+                .key_idx = key_idx,
+                .use_key_prefix = false,
+                .cur_key_exact = true,
+                .last_resort_only = false,
+            };
+            introsort32(a, n, &ctx);
+            return;
+        }
+        bool lr_rev = (plan->cfg.global_opts & CSORT_OPT_REVERSE) != 0;
+        uint64_t k_or = 0ULL;
+        uint64_t k_and = ~0ULL;
+        for (size_t i = 0; i < n; ++i) {
+            if (i + 16u < n) {
+                __builtin_prefetch(base + a[i + 16u].off, 0, 0);
+            }
+            uint64_t k = csort_pack_whole_lex_at(base + a[i].off, a[i].len, lr_prefix, lr_rev);
+            a[i].key = k;
+            k_or |= k;
+            k_and &= k;
+        }
+        msd_sort32_serial(a, n, 56, lr_prefix, CSORT_KEY_LAST_RESORT, false, k_or ^ k_and, plan,
+                          base, lr_prefix);
+        return;
     }
+
     cmp_ctx_t ctx = {
         .plan = plan,
         .base = base,
@@ -1007,16 +1322,476 @@ static void msd_sort32_serial(csort_rec32_t *dst, csort_rec32_t *tmp, size_t n, 
         .key_idx = key_idx,
         .use_key_prefix = false,
         .cur_key_exact = cur_exact,
+        .last_resort_only = false,
     };
-    introsort32(dst, n, &ctx);
+    introsort32(a, n, &ctx);
 }
 
-// ---- Parallel BFS-Large + LPT-Leaf MSD 8-bit Radix Sort ----
+// ---- Parallel In-Place Block Radix Partition (IPS4o-Style, Zero 16 MiB tmp!) ----
+#define CSORT_BLK_EMPTY 0xFFFFu
+
+typedef struct {
+    alignas(AG_CACHE_LINE) atomic_size_t v;
+} padded_atomic_size_t;
+
+typedef struct {
+    csort_rec32_t *a;
+    uint16_t *blk_tag;
+    const uint32_t *gap_blks;
+    size_t gap_cnt;
+    size_t B;
+    size_t K;
+    size_t pnt;
+    int shift;
+    uint8_t byte_to_bkt[256];
+    size_t dst_beg[256];
+    size_t dst_end[256];
+    alignas(AG_CACHE_LINE) atomic_size_t gap_idx;
+    padded_atomic_size_t write_pos[256];
+} par_part_shared_t;
+
+typedef struct {
+    alignas(AG_CACHE_LINE) par_part_shared_t *st;
+    size_t tid;
+    size_t s_blk;
+    size_t e_blk;
+    csort_rec32_t *local_buf; // K * B records inside shared scratch
+    uint16_t cnt[256];
+    bool has_hole;
+    bool has_leftover;
+    uint16_t hole_bkt;
+    uint16_t leftover_bkt;
+    size_t hole_blk;
+    csort_rec32_t leftover_blk[128];
+} par_part_worker_t;
+
+// Reusable scratch allocations across all BFS splits in one msd_sort32_parallel call
+typedef struct {
+    par_part_shared_t *st;
+    par_part_worker_t *pworkers;
+    size_t pworkers_cap;
+    uint16_t *blk_tag;
+    uint32_t *gap_blks;
+    size_t max_blocks;
+} par_part_reuse_t;
+
+static void par_part_reuse_destroy(par_part_reuse_t *r) {
+    free(r->st);
+    free(r->pworkers);
+    free(r->blk_tag);
+    free(r->gap_blks);
+    memset(r, 0, sizeof(*r));
+}
+
+static bool par_part_reuse_ensure(par_part_reuse_t *r, size_t pnt, size_t M) {
+    if (r->st == nullptr) {
+        void *st_raw = nullptr;
+        if (posix_memalign(&st_raw, AG_CACHE_LINE, sizeof(par_part_shared_t)) != 0 ||
+            st_raw == nullptr) {
+            return false;
+        }
+        r->st = (par_part_shared_t *)st_raw;
+    }
+    if (pnt > r->pworkers_cap) {
+        size_t pw_bytes = 0;
+        void *pw_raw = nullptr;
+        if (ckd_mul(&pw_bytes, pnt, sizeof(par_part_worker_t)) ||
+            posix_memalign(&pw_raw, AG_CACHE_LINE, pw_bytes) != 0 || pw_raw == nullptr) {
+            return false;
+        }
+        free(r->pworkers);
+        r->pworkers = (par_part_worker_t *)pw_raw;
+        r->pworkers_cap = pnt;
+    }
+    if (M > r->max_blocks) {
+        uint16_t *nt = (uint16_t *)malloc(M * sizeof(uint16_t));
+        uint32_t *ng = (uint32_t *)malloc(M * sizeof(uint32_t));
+        if (nt == nullptr || ng == nullptr) {
+            free(nt);
+            free(ng);
+            return false;
+        }
+        free(r->blk_tag);
+        free(r->gap_blks);
+        r->blk_tag = nt;
+        r->gap_blks = ng;
+        r->max_blocks = M;
+    }
+    return true;
+}
+
+static void par_part_classify_fn(void *arg) {
+    par_part_worker_t *w = (par_part_worker_t *)arg;
+    par_part_shared_t *st = w->st;
+    csort_rec32_t *a = st->a;
+    uint16_t *blk_tag = st->blk_tag;
+    const uint8_t *b2k = st->byte_to_bkt;
+    size_t B = st->B;
+    int shift = st->shift;
+    csort_rec32_t *lbuf = w->local_buf;
+    uint16_t *cnt = w->cnt;
+    memset(cnt, 0, st->K * sizeof(uint16_t));
+
+    csort_rec32_t cur[128];
+    size_t blk_bytes = B * sizeof(csort_rec32_t);
+    size_t wp = w->s_blk;
+
+    for (size_t r = w->s_blk; r < w->e_blk; ++r) {
+        memcpy(cur, a + r * B, blk_bytes);
+        for (size_t i = 0; i < B; ++i) {
+            unsigned k = b2k[(unsigned)((cur[i].key >> shift) & 0xFFULL)];
+            csort_rec32_t *db = lbuf + (size_t)k * B;
+            size_t c = cnt[k];
+            db[c++] = cur[i];
+            if (c == B) {
+                memcpy(a + wp * B, db, blk_bytes);
+                blk_tag[wp] = (uint16_t)k;
+                wp++;
+                c = 0;
+            }
+            cnt[k] = (uint16_t)c;
+        }
+    }
+    for (size_t q = wp; q < w->e_blk; ++q) {
+        blk_tag[q] = CSORT_BLK_EMPTY;
+    }
+}
+
+static void par_part_gap_fn(void *arg) {
+    par_part_worker_t *w = (par_part_worker_t *)arg;
+    par_part_shared_t *st = w->st;
+    csort_rec32_t *a = st->a;
+    uint16_t *blk_tag = st->blk_tag;
+    size_t B = st->B;
+    size_t blk_bytes = B * sizeof(csort_rec32_t);
+    csort_rec32_t blk_x[128];
+    csort_rec32_t blk_y[128];
+
+    for (;;) {
+        size_t gi = atomic_fetch_add_explicit(&st->gap_idx, 1u, memory_order_relaxed);
+        if (gi >= st->gap_cnt) break;
+        size_t q = st->gap_blks[gi];
+        unsigned d = blk_tag[q];
+        memcpy(blk_x, a + q * B, blk_bytes);
+        blk_tag[q] = CSORT_BLK_EMPTY;
+        for (;;) {
+            size_t s = atomic_fetch_add_explicit(&st->write_pos[d].v, 1u, memory_order_relaxed);
+            unsigned cur_tag = blk_tag[s];
+            if (cur_tag == d) continue;
+            if (cur_tag == CSORT_BLK_EMPTY) {
+                memcpy(a + s * B, blk_x, blk_bytes);
+                blk_tag[s] = (uint16_t)d;
+                break;
+            }
+            memcpy(blk_y, a + s * B, blk_bytes);
+            memcpy(a + s * B, blk_x, blk_bytes);
+            blk_tag[s] = (uint16_t)d;
+            memcpy(blk_x, blk_y, blk_bytes);
+            d = cur_tag;
+        }
+    }
+}
+
+static void par_part_cycle_fn(void *arg) {
+    par_part_worker_t *w = (par_part_worker_t *)arg;
+    par_part_shared_t *st = w->st;
+    csort_rec32_t *a = st->a;
+    uint16_t *blk_tag = st->blk_tag;
+    size_t B = st->B;
+    size_t K = st->K;
+    size_t blk_bytes = B * sizeof(csort_rec32_t);
+    csort_rec32_t blk_x[128];
+    csort_rec32_t blk_y[128];
+
+    size_t start_k = (w->tid * K) / st->pnt;
+    for (size_t step = 0; step < K; ++step) {
+        unsigned k = (unsigned)((start_k + step) % K);
+        size_t kend = st->dst_end[k];
+        for (;;) {
+            size_t s = atomic_fetch_add_explicit(&st->write_pos[k].v, 1u, memory_order_relaxed);
+            if (s >= kend) break;
+            unsigned cur_tag = blk_tag[s];
+            if (cur_tag == k) continue;
+
+            memcpy(blk_x, a + s * B, blk_bytes);
+            unsigned d = cur_tag;
+            for (;;) {
+                size_t ns =
+                    atomic_fetch_add_explicit(&st->write_pos[d].v, 1u, memory_order_relaxed);
+                if (ns >= st->dst_end[d]) {
+                    if (d == k) {
+                        memcpy(a + s * B, blk_x, blk_bytes);
+                        blk_tag[s] = (uint16_t)k;
+                        break;
+                    }
+                    w->has_hole = true;
+                    w->hole_bkt = (uint16_t)k;
+                    w->hole_blk = s;
+                    w->has_leftover = true;
+                    w->leftover_bkt = (uint16_t)d;
+                    memcpy(w->leftover_blk, blk_x, blk_bytes);
+                    return;
+                }
+                unsigned nt_tag = blk_tag[ns];
+                if (nt_tag == d) continue;
+                memcpy(blk_y, a + ns * B, blk_bytes);
+                memcpy(a + ns * B, blk_x, blk_bytes);
+                blk_tag[ns] = (uint16_t)d;
+                memcpy(blk_x, blk_y, blk_bytes);
+                d = nt_tag;
+            }
+        }
+    }
+}
+
+static void par_inplace_partition32(csort_pool_t *pool, par_part_reuse_t *reuse, csort_rec32_t *a,
+                                    size_t n, int shift, const size_t global_hist[256], size_t nt,
+                                    size_t b_off_out[256]) {
+    uint8_t byte_to_bkt[256];
+    size_t bkt_hist[256];
+    size_t K = 0;
+    size_t sum = 0;
+    for (size_t b = 0; b < 256u; ++b) {
+        b_off_out[b] = sum;
+        if (global_hist[b] > 0u) {
+            byte_to_bkt[b] = (uint8_t)K;
+            bkt_hist[K] = global_hist[b];
+            K++;
+            sum += global_hist[b];
+        }
+    }
+    if (K <= 1u) return;
+
+    // Keep staging buffers <= 2.25 MiB (exact match for 2 x 1.125 MiB double-buffered output slabs!)
+    constexpr size_t k_scratch_budget = 2304u * 1024u;
+    size_t B = (K <= 32u) ? 128u : 64u;
+    size_t per_thread_bytes = K * B * sizeof(csort_rec32_t);
+    size_t max_pnt = k_scratch_budget / per_thread_bytes;
+    size_t pnt = (nt < max_pnt) ? nt : max_pnt;
+    size_t M = n / B;
+
+    if (pool == nullptr || pnt <= 1u || M < pnt * 4u) {
+        size_t b_start[256];
+        unsigned active[256];
+        size_t nactive = 0;
+        serial_american_flag_scatter32(a, shift, global_hist, b_start, active, &nactive);
+        return;
+    }
+
+    size_t scratch_need = pnt * per_thread_bytes;
+    csort_rec32_t *scratch = (csort_rec32_t *)csort_pool_scratch(pool, scratch_need);
+    if (scratch == nullptr || !par_part_reuse_ensure(reuse, pnt, M)) {
+        size_t b_start[256];
+        unsigned active[256];
+        size_t nactive = 0;
+        serial_american_flag_scatter32(a, shift, global_hist, b_start, active, &nactive);
+        return;
+    }
+
+    par_part_shared_t *st = reuse->st;
+    par_part_worker_t *pworkers = reuse->pworkers;
+    uint16_t *blk_tag = reuse->blk_tag;
+    uint32_t *gap_blks = reuse->gap_blks;
+
+    st->a = a;
+    st->blk_tag = blk_tag;
+    st->gap_blks = gap_blks;
+    st->B = B;
+    st->K = K;
+    st->pnt = pnt;
+    st->shift = shift;
+    memcpy(st->byte_to_bkt, byte_to_bkt, sizeof(byte_to_bkt));
+
+    for (size_t t = 0; t < pnt; ++t) {
+        pworkers[t].st = st;
+        pworkers[t].tid = t;
+        pworkers[t].s_blk = (M * t) / pnt;
+        pworkers[t].e_blk = (M * (t + 1u)) / pnt;
+        pworkers[t].local_buf = scratch + t * K * B;
+        pworkers[t].has_hole = false;
+        pworkers[t].has_leftover = false;
+    }
+
+    // Save < B tail elements on stack so all M aligned blocks classify without overflow
+    size_t tail_n = n - M * B;
+    csort_rec32_t tail_save[128];
+    uint8_t tail_bkt[128];
+    for (size_t i = 0; i < tail_n; ++i) {
+        tail_save[i] = a[M * B + i];
+        tail_bkt[i] = byte_to_bkt[(unsigned)((tail_save[i].key >> shift) & 0xFFULL)];
+    }
+
+    // Phase 1: Parallel local block classification
+    csort_pool_run(pool, par_part_classify_fn, pworkers, sizeof(pworkers[0]), pnt);
+
+    // Compute exact bucket element ranges and aligned block ownership
+    size_t bkt_start[256];
+    size_t bkt_end[256];
+    size_t blk_begin[256];
+    size_t blk_end[256];
+    size_t full_blks[256];
+    memset(full_blks, 0, K * sizeof(size_t));
+    for (size_t q = 0; q < M; ++q) {
+        uint16_t tag = blk_tag[q];
+        if (tag != CSORT_BLK_EMPTY) {
+            full_blks[tag]++;
+        }
+    }
+
+    size_t acc = 0;
+    for (size_t k = 0; k < K; ++k) {
+        bkt_start[k] = acc;
+        acc += bkt_hist[k];
+        bkt_end[k] = acc;
+        blk_begin[k] = bkt_start[k] / B;
+        blk_end[k] = bkt_end[k] / B;
+        st->dst_beg[k] = blk_begin[k];
+        st->dst_end[k] = blk_begin[k] + full_blks[k];
+        atomic_init(&st->write_pos[k].v, st->dst_beg[k]);
+    }
+
+    // Collect overflow-gap blocks (outside all [dst_beg, dst_end))
+    size_t gap_cnt = 0;
+    for (size_t k = 0; k < K; ++k) {
+        for (size_t q = st->dst_end[k]; q < blk_end[k]; ++q) {
+            if (blk_tag[q] != CSORT_BLK_EMPTY) {
+                gap_blks[gap_cnt++] = (uint32_t)q;
+            }
+        }
+    }
+
+    size_t blk_bytes = B * sizeof(csort_rec32_t);
+    if (M <= 4096u) {
+        // L2-resident serial block permutation: avoids 2 thread-pool barriers on sub-512K buckets!
+        csort_rec32_t blk_x[128];
+        csort_rec32_t blk_y[128];
+        size_t wp[256];
+        for (size_t k = 0; k < K; ++k) {
+            wp[k] = st->dst_beg[k];
+        }
+        // Drain overflow gaps into CSORT_BLK_EMPTY slots
+        for (size_t gi = 0; gi < gap_cnt; ++gi) {
+            size_t q = gap_blks[gi];
+            unsigned d = blk_tag[q];
+            memcpy(blk_x, a + q * B, blk_bytes);
+            blk_tag[q] = CSORT_BLK_EMPTY;
+            for (;;) {
+                size_t s = wp[d]++;
+                unsigned ct = blk_tag[s];
+                if (ct == d) continue;
+                if (ct == CSORT_BLK_EMPTY) {
+                    memcpy(a + s * B, blk_x, blk_bytes);
+                    blk_tag[s] = (uint16_t)d;
+                    break;
+                }
+                memcpy(blk_y, a + s * B, blk_bytes);
+                memcpy(a + s * B, blk_x, blk_bytes);
+                blk_tag[s] = (uint16_t)d;
+                memcpy(blk_x, blk_y, blk_bytes);
+                d = ct;
+            }
+        }
+        // Permute pure cycles
+        for (size_t k = 0; k < K; ++k) {
+            size_t kend = st->dst_end[k];
+            while (wp[k] < kend) {
+                size_t s = wp[k]++;
+                unsigned ct = blk_tag[s];
+                if (ct == (unsigned)k) continue;
+                memcpy(blk_x, a + s * B, blk_bytes);
+                unsigned d = ct;
+                for (;;) {
+                    if (d == (unsigned)k) {
+                        memcpy(a + s * B, blk_x, blk_bytes);
+                        blk_tag[s] = (uint16_t)k;
+                        break;
+                    }
+                    size_t ns = wp[d]++;
+                    unsigned nt_tag = blk_tag[ns];
+                    if (nt_tag == d) continue;
+                    memcpy(blk_y, a + ns * B, blk_bytes);
+                    memcpy(a + ns * B, blk_x, blk_bytes);
+                    blk_tag[ns] = (uint16_t)d;
+                    memcpy(blk_x, blk_y, blk_bytes);
+                    d = nt_tag;
+                }
+            }
+        }
+    } else {
+        st->gap_cnt = gap_cnt;
+        atomic_init(&st->gap_idx, 0u);
+
+        // Phase 2a: Parallel drain of overflow-gap blocks into empty slots
+        if (gap_cnt > 0u) {
+            size_t gnt = (gap_cnt < pnt) ? gap_cnt : pnt;
+            csort_pool_run(pool, par_part_gap_fn, pworkers, sizeof(pworkers[0]), gnt);
+        }
+
+        // Phase 2b: Parallel cycle permutation across all full-block target ranges
+        for (;;) {
+            bool any_rem = false;
+            for (size_t k = 0; k < K; ++k) {
+                if (atomic_load_explicit(&st->write_pos[k].v, memory_order_relaxed) <
+                    st->dst_end[k]) {
+                    any_rem = true;
+                    break;
+                }
+            }
+            if (!any_rem) break;
+
+            for (size_t t = 0; t < pnt; ++t) {
+                pworkers[t].has_hole = false;
+                pworkers[t].has_leftover = false;
+            }
+            csort_pool_run(pool, par_part_cycle_fn, pworkers, sizeof(pworkers[0]), pnt);
+
+            // Close any cross-thread holes (at most pnt blocks)
+            for (size_t t = 0; t < pnt; ++t) {
+                if (!pworkers[t].has_leftover) continue;
+                uint16_t d = pworkers[t].leftover_bkt;
+                for (size_t h = 0; h < pnt; ++h) {
+                    if (pworkers[h].has_hole && pworkers[h].hole_bkt == d) {
+                        size_t hs = pworkers[h].hole_blk;
+                        memcpy(a + hs * B, pworkers[t].leftover_blk, blk_bytes);
+                        blk_tag[hs] = d;
+                        pworkers[h].has_hole = false;
+                        pworkers[t].has_leftover = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 3: Reverse-order exact boundary & partial-buffer placement (zero extra memory!)
+    for (size_t k = K; k > 0u; --k) {
+        size_t bk = k - 1u;
+        size_t rem_start = bkt_start[bk] - blk_begin[bk] * B;
+        size_t full_elems = full_blks[bk] * B;
+        if (full_elems > 0u && rem_start > 0u) {
+            memcpy(a + (blk_begin[bk] + full_blks[bk]) * B, a + blk_begin[bk] * B,
+                   rem_start * sizeof(csort_rec32_t));
+        }
+        size_t wp = bkt_start[bk] + full_elems;
+        for (size_t t = 0; t < pnt; ++t) {
+            size_t c = pworkers[t].cnt[bk];
+            if (c > 0u) {
+                memcpy(a + wp, pworkers[t].local_buf + bk * B, c * sizeof(csort_rec32_t));
+                wp += c;
+            }
+        }
+        for (size_t ti = 0; ti < tail_n; ++ti) {
+            if (tail_bkt[ti] == (uint8_t)bk) {
+                a[wp++] = tail_save[ti];
+            }
+        }
+    }
+}
+
+// ---- Parallel BFS-Large + LPT-Leaf In-Place MSD 8-bit Radix Sort ----
 typedef struct {
     alignas(AG_CACHE_LINE) size_t hist[256];
-    size_t write_off[256];
-    const csort_rec32_t *src;
-    csort_rec32_t *other;
+    csort_rec32_t *recs;
     size_t start;
     size_t end;
     int shift;
@@ -1036,7 +1811,7 @@ static void par_hist_fn(void *arg) {
     par_radix_worker_t *w = (par_radix_worker_t *)arg;
     memset(w->hist, 0, sizeof(w->hist));
     int shift = w->shift;
-    const csort_rec32_t *src = w->src;
+    const csort_rec32_t *src = w->recs;
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
     for (size_t i = w->start; i < w->end; ++i) {
@@ -1049,28 +1824,28 @@ static void par_hist_fn(void *arg) {
     w->key_and = k_and;
 }
 
-static void par_scatter_fn(void *arg) {
-    par_radix_worker_t *w = (par_radix_worker_t *)arg;
-    int shift = w->shift;
-    const csort_rec32_t *src = w->src;
-    csort_rec32_t *other = w->other;
-    size_t *wo = w->write_off;
-    for (size_t i = w->start; i < w->end; ++i) {
-        unsigned b = (unsigned)((src[i].key >> shift) & 0xFFULL);
-        other[wo[b]++] = src[i];
-    }
-}
-
 static void par_repack_fn(void *arg) {
     par_radix_worker_t *w = (par_radix_worker_t *)arg;
-    csort_rec32_t *src = w->other;
+    csort_rec32_t *src = w->recs;
     const char *base = w->base;
     const csort_plan_t *plan = w->plan;
     size_t nd = w->next_depth;
     bool any = false;
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
-    if (plan->whole_line_lex && w->key_idx == 0u) {
+    if (w->key_idx == CSORT_KEY_LAST_RESORT) {
+        bool lr_rev = (plan->cfg.global_opts & CSORT_OPT_REVERSE) != 0;
+        for (size_t i = w->start; i < w->end; ++i) {
+            if (i + 16u < w->end) {
+                __builtin_prefetch(base + src[i + 16u].off, 0, 0);
+            }
+            if (src[i].len > nd) any = true;
+            uint64_t k = csort_pack_whole_lex_at(base + src[i].off, src[i].len, nd, lr_rev);
+            src[i].key = k;
+            k_or |= k;
+            k_and &= k;
+        }
+    } else if (plan->whole_line_lex && w->key_idx == 0u) {
         bool rev = plan->key0_reverse;
         for (size_t i = w->start; i < w->end; ++i) {
             if (i + 16u < w->end) {
@@ -1101,7 +1876,7 @@ static void par_repack_fn(void *arg) {
 
 static void par_pack_key_fn(void *arg) {
     par_radix_worker_t *w = (par_radix_worker_t *)arg;
-    csort_rec32_t *src = w->other;
+    csort_rec32_t *src = w->recs;
     const char *base = w->base;
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
@@ -1124,7 +1899,7 @@ static void par_pack_key_fn(void *arg) {
 
 static void par_check_and_pack_next_fn(void *arg) {
     par_radix_worker_t *w = (par_radix_worker_t *)arg;
-    csort_rec32_t *src = w->other;
+    csort_rec32_t *src = w->recs;
     const char *base = w->base;
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
@@ -1158,7 +1933,6 @@ typedef struct {
     int shift;
     size_t depth;
     size_t key_idx;
-    bool in_tmp;
     bool cur_exact;
     uint64_t diff_mask;
 } radix_job_t;
@@ -1181,7 +1955,6 @@ static bool job_vec_push(job_vec_t *v, radix_job_t j) {
     return true;
 }
 
-// Sort leaf jobs descending by cnt (LPT scheduling: biggest buckets start first)
 static void sort_jobs_desc(radix_job_t *a, size_t n) {
     for (size_t i = 1u; i < n; ++i) {
         radix_job_t v = a[i];
@@ -1196,11 +1969,11 @@ static void sort_jobs_desc(radix_job_t *a, size_t n) {
 
 typedef struct {
     csort_rec32_t *dst;
-    csort_rec32_t *tmp;
     const radix_job_t *jobs;
     size_t job_count;
     const csort_plan_t *plan;
     const char *base;
+    size_t lr_prefix;
     alignas(AG_CACHE_LINE) atomic_size_t next_job;
 } leaf_pool_t;
 
@@ -1214,19 +1987,19 @@ static void leaf_pool_worker(void *arg) {
         size_t idx = atomic_fetch_add_explicit(&lp->next_job, 1u, memory_order_relaxed);
         if (idx >= lp->job_count) break;
         radix_job_t j = lp->jobs[idx];
-        msd_sort32_serial(lp->dst + j.off, lp->tmp + j.off, j.cnt, j.shift, j.depth, j.key_idx,
-                          j.in_tmp, j.cur_exact, j.diff_mask, lp->plan, lp->base);
+        msd_sort32_serial(lp->dst + j.off, j.cnt, j.shift, j.depth, j.key_idx, j.cur_exact,
+                          j.diff_mask, lp->plan, lp->base, lp->lr_prefix);
     }
 }
 
-static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_rec32_t *tmp,
-                                size_t n, int init_shift, size_t init_depth, bool init_exact,
+static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, size_t n, int init_shift,
+                                size_t init_depth, size_t init_key_idx, bool init_exact,
                                 uint64_t init_diff, size_t nthreads, const csort_plan_t *plan,
-                                const char *base, const size_t *precomp_local_hist,
-                                const size_t *precomp_bounds, size_t precomp_nt) {
+                                const char *base, size_t lr_prefix,
+                                const size_t *precomp_global_hist) {
     if (pool == nullptr || nthreads <= 1u || n < 16384u) {
-        msd_sort32_serial(dst, tmp, n, init_shift, init_depth, 0u, false, init_exact, init_diff,
-                          plan, base);
+        msd_sort32_serial(dst, n, init_shift, init_depth, init_key_idx, init_exact, init_diff,
+                          plan, base, lr_prefix);
         return;
     }
     if (nthreads > 64u) nthreads = 64u;
@@ -1236,17 +2009,18 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
     if (ckd_mul(&workers_bytes, nthreads, sizeof(par_radix_worker_t)) ||
         posix_memalign(&workers_raw, AG_CACHE_LINE, workers_bytes) != 0 ||
         workers_raw == nullptr) {
-        msd_sort32_serial(dst, tmp, n, init_shift, init_depth, 0u, false, init_exact, init_diff,
-                          plan, base);
+        msd_sort32_serial(dst, n, init_shift, init_depth, init_key_idx, init_exact, init_diff,
+                          plan, base, lr_prefix);
         return;
     }
     memset(workers_raw, 0, workers_bytes);
     par_radix_worker_t *workers = (par_radix_worker_t *)workers_raw;
 
-    // Threshold separating BFS parallel-split jobs from L2-resident serial leaf jobs
-    size_t par_thresh = (n * 3u) / (nthreads * 2u);
-    if (par_thresh < 32768u) par_thresh = 32768u;
+    // Keep buckets <= n/nthreads (min 48K) in L2-resident LPT leaf wave instead of serial BFS!
+    size_t par_thresh = n / nthreads;
+    if (par_thresh < 49152u) par_thresh = 49152u;
 
+    par_part_reuse_t part_reuse = {0};
     job_vec_t large_q = {0};
     job_vec_t leaf_q = {0};
 
@@ -1255,27 +2029,23 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
         .cnt = n,
         .shift = init_shift,
         .depth = init_depth,
-        .key_idx = 0u,
-        .in_tmp = false,
+        .key_idx = init_key_idx,
         .cur_exact = init_exact,
         .diff_mask = init_diff,
     };
     if (!job_vec_push(&large_q, root)) {
         free(workers);
-        msd_sort32_serial(dst, tmp, n, init_shift, init_depth, 0u, false, init_exact, init_diff,
-                          plan, base);
+        msd_sort32_serial(dst, n, init_shift, init_depth, init_key_idx, init_exact, init_diff,
+                          plan, base, lr_prefix);
         return;
     }
 
-    bool can_use_precomp = (precomp_local_hist != nullptr && precomp_bounds != nullptr &&
-                            precomp_nt == nthreads && init_shift == 56);
+    bool can_use_precomp = (precomp_global_hist != nullptr && init_shift == 56);
     size_t q_head = 0;
 
     while (q_head < large_q.len) {
         radix_job_t j = large_q.items[q_head++];
-        csort_rec32_t *j_dst = dst + j.off;
-        csort_rec32_t *j_tmp = tmp + j.off;
-        csort_rec32_t *src = j.in_tmp ? j_tmp : j_dst;
+        csort_rec32_t *src = dst + j.off;
         size_t cnt = j.cnt;
         int shift = j.shift;
 
@@ -1287,14 +2057,9 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
         }
 
         for (size_t t = 0; t < nthreads; ++t) {
-            if (use_precomp) {
-                workers[t].start = precomp_bounds[t];
-                workers[t].end = precomp_bounds[t + 1u];
-            } else {
-                workers[t].start = (cnt * t) / nthreads;
-                workers[t].end = (cnt * (t + 1u)) / nthreads;
-            }
-            workers[t].src = src;
+            workers[t].start = (cnt * t) / nthreads;
+            workers[t].end = (cnt * (t + 1u)) / nthreads;
+            workers[t].recs = src;
             workers[t].plan = plan;
             workers[t].base = base;
             workers[t].key_idx = j.key_idx;
@@ -1306,9 +2071,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
         while (shift >= 0) {
             uint64_t actual_diff = j.diff_mask;
             if (use_precomp) {
-                for (size_t t = 0; t < nthreads; ++t) {
-                    memcpy(workers[t].hist, precomp_local_hist + t * 256u, 256u * sizeof(size_t));
-                }
+                memcpy(global_hist, precomp_global_hist, sizeof(global_hist));
                 use_precomp = false;
             } else {
                 for (size_t t = 0; t < nthreads; ++t) {
@@ -1317,20 +2080,17 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
                 csort_pool_run(pool, par_hist_fn, workers, sizeof(workers[0]), nthreads);
                 uint64_t k_or = 0ULL;
                 uint64_t k_and = ~0ULL;
+                memset(global_hist, 0, sizeof(global_hist));
                 for (size_t t = 0; t < nthreads; ++t) {
                     if (workers[t].start < workers[t].end) {
                         k_or |= workers[t].key_or;
                         k_and &= workers[t].key_and;
                     }
+                    for (size_t b = 0; b < 256u; ++b) {
+                        global_hist[b] += workers[t].hist[b];
+                    }
                 }
                 actual_diff = k_or ^ k_and;
-            }
-
-            memset(global_hist, 0, sizeof(global_hist));
-            for (size_t t = 0; t < nthreads; ++t) {
-                for (size_t b = 0; b < 256u; ++b) {
-                    global_hist[b] += workers[t].hist[b];
-                }
             }
 
             unsigned first_b = (unsigned)((src[0].key >> shift) & 0xFFULL);
@@ -1341,56 +2101,31 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
             }
 
             size_t b_off[256];
-            size_t sum = 0;
-            for (size_t b = 0; b < 256u; ++b) {
-                b_off[b] = sum;
-                size_t cur_off = sum;
-                for (size_t t = 0; t < nthreads; ++t) {
-                    workers[t].write_off[b] = cur_off;
-                    cur_off += workers[t].hist[b];
-                }
-                sum += global_hist[b];
-            }
+            par_inplace_partition32(pool, &part_reuse, src, cnt, shift, global_hist, nthreads,
+                                    b_off);
 
-            csort_rec32_t *other = j.in_tmp ? j_dst : j_tmp;
-            for (size_t t = 0; t < nthreads; ++t) {
-                workers[t].shift = shift;
-                workers[t].other = other;
-            }
-            csort_pool_run(pool, par_scatter_fn, workers, sizeof(workers[0]), nthreads);
-
-            bool child_in_tmp = !j.in_tmp;
             for (size_t b = 0; b < 256u; ++b) {
                 size_t bc = global_hist[b];
-                if (bc == 0u) continue;
+                if (bc <= 1u) continue;
                 size_t bo = j.off + b_off[b];
-                if (bc == 1u) {
-                    if (child_in_tmp) {
-                        dst[bo] = tmp[bo];
+                radix_job_t child = {
+                    .off = bo,
+                    .cnt = bc,
+                    .shift = shift - 8,
+                    .depth = j.depth,
+                    .key_idx = j.key_idx,
+                    .cur_exact = j.cur_exact,
+                    .diff_mask = actual_diff,
+                };
+                if (bc >= par_thresh) {
+                    if (!job_vec_push(&large_q, child)) {
+                        msd_sort32_serial(dst + bo, bc, child.shift, child.depth, child.key_idx,
+                                          child.cur_exact, child.diff_mask, plan, base, lr_prefix);
                     }
                 } else {
-                    radix_job_t child = {
-                        .off = bo,
-                        .cnt = bc,
-                        .shift = shift - 8,
-                        .depth = j.depth,
-                        .key_idx = j.key_idx,
-                        .in_tmp = child_in_tmp,
-                        .cur_exact = j.cur_exact,
-                        .diff_mask = actual_diff,
-                    };
-                    if (bc >= par_thresh) {
-                        if (!job_vec_push(&large_q, child)) {
-                            msd_sort32_serial(dst + bo, tmp + bo, bc, child.shift, child.depth,
-                                              child.key_idx, child.in_tmp, child.cur_exact,
-                                              child.diff_mask, plan, base);
-                        }
-                    } else {
-                        if (!job_vec_push(&leaf_q, child)) {
-                            msd_sort32_serial(dst + bo, tmp + bo, bc, child.shift, child.depth,
-                                              child.key_idx, child.in_tmp, child.cur_exact,
-                                              child.diff_mask, plan, base);
-                        }
+                    if (!job_vec_push(&leaf_q, child)) {
+                        msd_sort32_serial(dst + bo, bc, child.shift, child.depth, child.key_idx,
+                                          child.cur_exact, child.diff_mask, plan, base, lr_prefix);
                     }
                 }
             }
@@ -1401,6 +2136,53 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
         if (split_done) continue;
 
         // All 8 bytes of current key are identical across this entire large bucket!
+        if (j.key_idx == CSORT_KEY_LAST_RESORT) {
+            if (j.depth < 64u) {
+                size_t next_depth = j.depth + 8u;
+                for (size_t t = 0; t < nthreads; ++t) {
+                    workers[t].recs = src;
+                    workers[t].next_depth = next_depth;
+                    workers[t].key_idx = CSORT_KEY_LAST_RESORT;
+                    workers[t].has_more = false;
+                }
+                csort_pool_run(pool, par_repack_fn, workers, sizeof(workers[0]), nthreads);
+                bool any_more = false;
+                uint64_t k_or = 0ULL;
+                uint64_t k_and = ~0ULL;
+                for (size_t t = 0; t < nthreads; ++t) {
+                    if (workers[t].has_more) any_more = true;
+                    if (workers[t].start < workers[t].end) {
+                        k_or |= workers[t].key_or;
+                        k_and &= workers[t].key_and;
+                    }
+                }
+                if (any_more) {
+                    radix_job_t next_j = {
+                        .off = j.off,
+                        .cnt = cnt,
+                        .shift = 56,
+                        .depth = next_depth,
+                        .key_idx = CSORT_KEY_LAST_RESORT,
+                        .cur_exact = false,
+                        .diff_mask = k_or ^ k_and,
+                    };
+                    (void)job_vec_push(&large_q, next_j);
+                    continue;
+                }
+            }
+            cmp_ctx_t lr_ctx = {
+                .plan = plan,
+                .base = base,
+                .depth = j.depth + 8u,
+                .key_idx = CSORT_KEY_LAST_RESORT,
+                .use_key_prefix = false,
+                .cur_key_exact = false,
+                .last_resort_only = true,
+            };
+            parallel_chunk_sort32(pool, src, cnt, nthreads, &lr_ctx);
+            continue;
+        }
+
         csort_fast_mode_t cur_mode = csort_key_fast_mode(plan, j.key_idx);
         bool cascaded = false;
 
@@ -1414,7 +2196,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
                                   src[0].len, &ref_p, &ref_len);
                 if (ref_len <= j.depth + 8u) {
                     for (size_t t = 0; t < nthreads; ++t) {
-                        workers[t].other = src;
+                        workers[t].recs = src;
                         workers[t].key_idx = j.key_idx;
                         workers[t].ref_len = ref_len;
                         workers[t].all_ok = true;
@@ -1441,7 +2223,6 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
                             .shift = 56,
                             .depth = 0u,
                             .key_idx = j.key_idx + 1u,
-                            .in_tmp = j.in_tmp,
                             .cur_exact = next_exact,
                             .diff_mask = k_or ^ k_and,
                         };
@@ -1455,8 +2236,9 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
                             .key_idx = j.key_idx,
                             .use_key_prefix = false,
                             .cur_key_exact = false,
+                            .last_resort_only = false,
                         };
-                        parallel_chunk_sort32(pool, j_dst, j_tmp, cnt, j.in_tmp, nthreads, &ctx);
+                        parallel_chunk_sort32(pool, src, cnt, nthreads, &ctx);
                         cascaded = true;
                     }
                 }
@@ -1468,7 +2250,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
         if (cur_mode == CSORT_FAST_LEX && j.depth < 64u) {
             size_t next_depth = j.depth + 8u;
             for (size_t t = 0; t < nthreads; ++t) {
-                workers[t].other = src;
+                workers[t].recs = src;
                 workers[t].next_depth = next_depth;
                 workers[t].key_idx = j.key_idx;
                 workers[t].has_more = false;
@@ -1491,7 +2273,6 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
                     .shift = 56,
                     .depth = next_depth,
                     .key_idx = j.key_idx,
-                    .in_tmp = j.in_tmp,
                     .cur_exact = false,
                     .diff_mask = k_or ^ k_and,
                 };
@@ -1507,7 +2288,7 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
                 (j.cur_exact || bucket_all_equal_key(plan, base, src, cnt, j.key_idx))) {
                 size_t nk = j.key_idx + 1u;
                 for (size_t t = 0; t < nthreads; ++t) {
-                    workers[t].other = src;
+                    workers[t].recs = src;
                     workers[t].key_idx = nk;
                     workers[t].all_exact = true;
                 }
@@ -1528,13 +2309,44 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
                     .shift = 56,
                     .depth = 0u,
                     .key_idx = nk,
-                    .in_tmp = j.in_tmp,
                     .cur_exact = next_exact,
                     .diff_mask = k_or ^ k_and,
                 };
                 (void)job_vec_push(&large_q, next_j);
                 continue;
             }
+        }
+
+        // Parallel last-resort cascade when all configured keys are proven equal
+        if (j.cur_exact &&
+            (plan->cfg.key_count == 0u || j.key_idx + 1u >= plan->cfg.key_count) &&
+            !plan->no_last_resort) {
+            for (size_t t = 0; t < nthreads; ++t) {
+                workers[t].recs = src;
+                workers[t].next_depth = lr_prefix;
+                workers[t].key_idx = CSORT_KEY_LAST_RESORT;
+                workers[t].has_more = false;
+            }
+            csort_pool_run(pool, par_repack_fn, workers, sizeof(workers[0]), nthreads);
+            uint64_t k_or = 0ULL;
+            uint64_t k_and = ~0ULL;
+            for (size_t t = 0; t < nthreads; ++t) {
+                if (workers[t].start < workers[t].end) {
+                    k_or |= workers[t].key_or;
+                    k_and &= workers[t].key_and;
+                }
+            }
+            radix_job_t next_j = {
+                .off = j.off,
+                .cnt = cnt,
+                .shift = 56,
+                .depth = lr_prefix,
+                .key_idx = CSORT_KEY_LAST_RESORT,
+                .cur_exact = false,
+                .diff_mask = k_or ^ k_and,
+            };
+            (void)job_vec_push(&large_q, next_j);
+            continue;
         }
 
         cmp_ctx_t ctx = {
@@ -1544,10 +2356,12 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
             .key_idx = j.key_idx,
             .use_key_prefix = false,
             .cur_key_exact = j.cur_exact,
+            .last_resort_only = false,
         };
-        parallel_chunk_sort32(pool, j_dst, j_tmp, cnt, j.in_tmp, nthreads, &ctx);
+        parallel_chunk_sort32(pool, src, cnt, nthreads, &ctx);
     }
 
+    par_part_reuse_destroy(&part_reuse);
     free(workers);
     free(large_q.items);
 
@@ -1558,11 +2372,11 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
         }
         leaf_pool_t lp = {
             .dst = dst,
-            .tmp = tmp,
             .jobs = leaf_q.items,
             .job_count = leaf_q.len,
             .plan = plan,
             .base = base,
+            .lr_prefix = lr_prefix,
         };
         atomic_init(&lp.next_job, 0u);
 
@@ -1576,33 +2390,138 @@ static void msd_sort32_parallel(csort_pool_t *pool, csort_rec32_t *dst, csort_re
     free(leaf_q.items);
 }
 
-// ---- Common Prefix Sampling for Whole-Line Lex ----
-static size_t sample_common_prefix(const char *buf, size_t len, unsigned char delim,
-                                   const char **ref_out) {
+// ---- Common Prefix & Compound 2-Key Sampling ----
+typedef struct {
+    const char *k0_ref;
+    size_t k0_prefix;
+    const char *lr_ref;
+    size_t lr_prefix;
+    csort_compound_t compound;
+} sample_info_t;
+
+static void sample_prefixes_and_compound(const csort_plan_t *plan, const char *buf, size_t len,
+                                         sample_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    unsigned char delim = plan->cfg.delim;
+    const char *lines[64];
+    size_t lens[64];
+    size_t nsamples = 0;
+
     // First line
     const char *nl0 = (const char *)memchr(buf, (int)delim, len);
-    size_t l0 = (nl0 != nullptr) ? (size_t)(nl0 - buf) : len;
-    if (l0 == 0u) return 0u;
-    size_t pfx = (l0 > 128u) ? 128u : l0;
-    *ref_out = buf;
+    lines[0] = buf;
+    lens[0] = (nl0 != nullptr) ? (size_t)(nl0 - buf) : len;
+    nsamples = 1u;
 
     constexpr size_t k_samples = 64u;
-    for (size_t s = 1u; s < k_samples && pfx > 0u; ++s) {
+    for (size_t s = 1u; s < k_samples; ++s) {
         size_t probe = (len * s) / k_samples;
         const char *hit = (const char *)memchr(buf + probe, (int)delim, len - probe);
         if (hit == nullptr) break;
         size_t ls = (size_t)(hit - buf) + 1u;
         if (ls >= len) break;
         const char *nl = (const char *)memchr(buf + ls, (int)delim, len - ls);
-        size_t llen = (nl != nullptr) ? (size_t)(nl - (buf + ls)) : (len - ls);
-        if (llen < pfx) pfx = llen;
-        size_t k = 0;
-        while (k < pfx && buf[k] == buf[ls + k]) {
-            k++;
-        }
-        pfx = k;
+        lines[nsamples] = buf + ls;
+        lens[nsamples] = (nl != nullptr) ? (size_t)(nl - (buf + ls)) : (len - ls);
+        nsamples++;
     }
-    return pfx;
+    if (nsamples < 2u) return;
+
+    // Whole-line common prefix (used for whole_line_lex AND last-resort tie skip)
+    if (plan->whole_line_lex || !plan->no_last_resort) {
+        size_t pfx = (lens[0] > 128u) ? 128u : lens[0];
+        for (size_t s = 1u; s < nsamples && pfx > 0u; ++s) {
+            if (lens[s] < pfx) pfx = lens[s];
+            size_t k = 0;
+            while (k < pfx && lines[0][k] == lines[s][k]) k++;
+            pfx = k;
+        }
+        info->lr_ref = lines[0];
+        info->lr_prefix = pfx;
+    }
+
+    // Key0 common prefix + compound 2-key eligibility for LEX primary key (non-folded)
+    if (plan->fast_mode == CSORT_FAST_LEX && !plan->key0_fold) {
+        if (plan->whole_line_lex) {
+            info->k0_ref = info->lr_ref;
+            info->k0_prefix = info->lr_prefix;
+            return;
+        }
+
+        const char *kp0 = nullptr;
+        size_t kl0 = 0;
+        if (!plan->whole_line_fast) {
+            csort_extract_key(&plan->cfg, &plan->cfg.keys[0], lines[0], lens[0], &kp0, &kl0);
+        } else {
+            kp0 = lines[0];
+            kl0 = lens[0];
+            if (plan->key0_blanks) {
+                while (kl0 > 0u && (*kp0 == ' ' || *kp0 == '\t')) {
+                    kp0++;
+                    kl0--;
+                }
+            }
+        }
+        size_t kpfx = (kl0 > 128u) ? 128u : kl0;
+        size_t kmax = kl0;
+        bool has_nul = (kl0 > 0u && memchr(kp0, '\0', kl0) != nullptr);
+
+        for (size_t s = 1u; s < nsamples; ++s) {
+            const char *kp = nullptr;
+            size_t kl = 0;
+            if (!plan->whole_line_fast) {
+                csort_extract_key(&plan->cfg, &plan->cfg.keys[0], lines[s], lens[s], &kp, &kl);
+            } else {
+                kp = lines[s];
+                kl = lens[s];
+                if (plan->key0_blanks) {
+                    while (kl > 0u && (*kp == ' ' || *kp == '\t')) {
+                        kp++;
+                        kl--;
+                    }
+                }
+            }
+            if (kl > kmax) kmax = kl;
+            if (kl < kpfx) kpfx = kl;
+            size_t k = 0;
+            while (k < kpfx && kp0[k] == kp[k]) k++;
+            kpfx = k;
+            if (!has_nul && kl > 0u && memchr(kp, '\0', kl) != nullptr) {
+                has_nul = true;
+            }
+        }
+
+        info->k0_ref = kp0;
+        info->k0_prefix = kpfx;
+
+        // Compound 2-key pack when key0 suffix fits in 1..4 NUL-free bytes and key1 is NUM or LEX
+        if (plan->cfg.key_count >= 2u && !has_nul && kmax >= kpfx) {
+            size_t rem_max = kmax - kpfx;
+            if (rem_max == 0u) rem_max = 1u;
+            if (rem_max <= 4u) {
+                csort_fast_mode_t k1_mode = csort_key_fast_mode(plan, 1u);
+                if (k1_mode == CSORT_FAST_NUM || k1_mode == CSORT_FAST_LEX) {
+                    const csort_cfg_t *cfg = &plan->cfg;
+                    const csort_key_t *k0 = &cfg->keys[0];
+                    const csort_key_t *k1 = &cfg->keys[1];
+                    info->compound.active = true;
+                    info->compound.k0_ref = kp0;
+                    info->compound.k0_prefix = kpfx;
+                    info->compound.k0_bytes = rem_max;
+                    info->compound.k1_bits = (8u - rem_max) * 8u;
+                    info->compound.k1_mode = k1_mode;
+                    info->compound.k0_rev = plan->key0_reverse;
+                    info->compound.k1_rev = (k1->opts & CSORT_OPT_REVERSE) != 0;
+                    info->compound.k1_fold = (k1->opts & CSORT_OPT_FOLD) != 0;
+                    info->compound.fast_sep_pair =
+                        (cfg->has_sep && k0->end_field == k0->start_field && k0->end_char == 0u &&
+                         k0->start_char == 1u && !k0->skip_blanks_start &&
+                         k1->start_field > k0->end_field && k1->end_field == k1->start_field &&
+                         k1->end_char == 0u && k1->start_char == 1u && !k1->skip_blanks_start);
+                }
+            }
+        }
+    }
 }
 
 // ---- SIMD Parallel Line Indexer (32-bit offsets) ----
@@ -1619,9 +2538,13 @@ typedef struct {
     size_t *local_hist; // optional 256-entry top-byte histogram
     const char *ref_prefix;
     size_t prefix_len;
+    const char *lr_ref;
+    size_t lr_prefix;
+    const csort_compound_t *compound;
     uint64_t key_or;
     uint64_t key_and;
     bool prefix_ok;
+    bool lr_prefix_ok;
     bool all_exact;
 } idx32_worker_t;
 
@@ -1639,20 +2562,36 @@ static void idx32_count_fn(void *arg) {
 static inline void emit_rec32(csort_rec32_t *out, size_t *idx, const csort_plan_t *plan,
                               const char *base, size_t line_start, size_t line_len,
                               size_t *local_hist, const char *ref_prefix, size_t prefix_len,
-                              uint64_t *k_or, uint64_t *k_and, bool *prefix_ok, bool *all_exact) {
+                              const char *lr_ref, size_t lr_prefix,
+                              const csort_compound_t *compound, uint64_t *k_or, uint64_t *k_and,
+                              bool *prefix_ok, bool *lr_prefix_ok, bool *all_exact) {
+    const char *lp = base + line_start;
+    if (lr_prefix > 0u && *lr_prefix_ok) {
+        if (AG_UNLIKELY(line_len < lr_prefix || memcmp(lp, lr_ref, lr_prefix) != 0)) {
+            *lr_prefix_ok = false;
+        }
+    }
+
     uint64_t k = 0ULL;
-    if (prefix_len > 0u) {
-        const char *lp = base + line_start;
-        if (AG_LIKELY(*prefix_ok && line_len >= prefix_len &&
-                      memcmp(lp, ref_prefix, prefix_len) == 0)) {
-            k = csort_pack_whole_lex_at(lp, line_len, prefix_len, plan->key0_reverse);
+    if (compound != nullptr) {
+        bool ex = false;
+        k = csort_pack_compound(plan, compound, lp, line_len, prefix_ok, &ex);
+        if (!ex) *all_exact = false;
+    } else if (prefix_len > 0u) {
+        if (plan->whole_line_lex) {
+            if (AG_LIKELY(*prefix_ok && line_len >= prefix_len &&
+                          memcmp(lp, ref_prefix, prefix_len) == 0)) {
+                k = csort_pack_whole_lex_at(lp, line_len, prefix_len, plan->key0_reverse);
+            } else {
+                *prefix_ok = false;
+                k = 0ULL;
+            }
         } else {
-            *prefix_ok = false;
-            k = 0ULL;
+            k = csort_pack_key0_prefix(plan, lp, line_len, ref_prefix, prefix_len, prefix_ok);
         }
     } else if (plan->fast_mode != CSORT_FAST_NONE) {
         bool ex = false;
-        k = csort_pack_key0_ex(plan, base + line_start, line_len, &ex);
+        k = csort_pack_key0_ex(plan, lp, line_len, &ex);
         if (!ex) *all_exact = false;
     }
     out[*idx].key = k;
@@ -1679,6 +2618,9 @@ static void idx32_fill_sse2(idx32_worker_t *w) {
     size_t *hist = w->local_hist;
     const char *ref_prefix = w->ref_prefix;
     size_t prefix_len = w->prefix_len;
+    const char *lr_ref = w->lr_ref;
+    size_t lr_prefix = w->lr_prefix;
+    const csort_compound_t *compound = w->compound;
     if (hist != nullptr) {
         memset(hist, 0, 256u * sizeof(size_t));
     }
@@ -1686,7 +2628,11 @@ static void idx32_fill_sse2(idx32_worker_t *w) {
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
     bool prefix_ok = true;
-    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    bool lr_prefix_ok = (lr_prefix > 0u);
+    bool all_exact = (compound != nullptr)
+                         ? (compound->k1_mode == CSORT_FAST_NUM)
+                         : (plan->fast_mode == CSORT_FAST_NUM ||
+                            plan->fast_mode == CSORT_FAST_GNUM);
     size_t line_start = pos;
 
     __m128i vd = _mm_set1_epi8((char)delim);
@@ -1697,7 +2643,8 @@ static void idx32_fill_sse2(idx32_worker_t *w) {
             unsigned bit = (unsigned)__builtin_ctz(mask);
             size_t dpos = pos + (size_t)bit;
             emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                       prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                       &lr_prefix_ok, &all_exact);
             line_start = dpos + 1u;
             mask &= mask - 1u;
         }
@@ -1706,23 +2653,24 @@ static void idx32_fill_sse2(idx32_worker_t *w) {
 
     while (pos < end) {
         const char *hit = (const char *)memchr(base + pos, (int)delim, end - pos);
-        if (hit == nullptr) {
-            break;
-        }
+        if (hit == nullptr) break;
         size_t dpos = (size_t)(hit - base);
         emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
         line_start = dpos + 1u;
         pos = line_start;
     }
 
     if (end == w->total_len && line_start < end) {
         emit_rec32(out, &idx, plan, base, line_start, end - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
     }
     w->key_or = k_or;
     w->key_and = k_and;
     w->prefix_ok = prefix_ok;
+    w->lr_prefix_ok = lr_prefix_ok;
     w->all_exact = all_exact;
 }
 #endif
@@ -1739,6 +2687,9 @@ CSORT_TARGET_AVX2 static void idx32_fill_avx2(idx32_worker_t *w) {
     size_t *hist = w->local_hist;
     const char *ref_prefix = w->ref_prefix;
     size_t prefix_len = w->prefix_len;
+    const char *lr_ref = w->lr_ref;
+    size_t lr_prefix = w->lr_prefix;
+    const csort_compound_t *compound = w->compound;
     if (hist != nullptr) {
         memset(hist, 0, 256u * sizeof(size_t));
     }
@@ -1746,7 +2697,11 @@ CSORT_TARGET_AVX2 static void idx32_fill_avx2(idx32_worker_t *w) {
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
     bool prefix_ok = true;
-    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    bool lr_prefix_ok = (lr_prefix > 0u);
+    bool all_exact = (compound != nullptr)
+                         ? (compound->k1_mode == CSORT_FAST_NUM)
+                         : (plan->fast_mode == CSORT_FAST_NUM ||
+                            plan->fast_mode == CSORT_FAST_GNUM);
     size_t line_start = pos;
 
     __m256i vd = _mm256_set1_epi8((char)delim);
@@ -1757,7 +2712,8 @@ CSORT_TARGET_AVX2 static void idx32_fill_avx2(idx32_worker_t *w) {
             unsigned bit = (unsigned)__builtin_ctz(mask);
             size_t dpos = pos + (size_t)bit;
             emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                       prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                       &lr_prefix_ok, &all_exact);
             line_start = dpos + 1u;
             mask &= mask - 1u;
         }
@@ -1766,23 +2722,24 @@ CSORT_TARGET_AVX2 static void idx32_fill_avx2(idx32_worker_t *w) {
 
     while (pos < end) {
         const char *hit = (const char *)memchr(base + pos, (int)delim, end - pos);
-        if (hit == nullptr) {
-            break;
-        }
+        if (hit == nullptr) break;
         size_t dpos = (size_t)(hit - base);
         emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
         line_start = dpos + 1u;
         pos = line_start;
     }
 
     if (end == w->total_len && line_start < end) {
         emit_rec32(out, &idx, plan, base, line_start, end - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
     }
     w->key_or = k_or;
     w->key_and = k_and;
     w->prefix_ok = prefix_ok;
+    w->lr_prefix_ok = lr_prefix_ok;
     w->all_exact = all_exact;
 }
 #endif
@@ -1799,6 +2756,9 @@ CSORT_TARGET_AVX512 static void idx32_fill_avx512(idx32_worker_t *w) {
     size_t *hist = w->local_hist;
     const char *ref_prefix = w->ref_prefix;
     size_t prefix_len = w->prefix_len;
+    const char *lr_ref = w->lr_ref;
+    size_t lr_prefix = w->lr_prefix;
+    const csort_compound_t *compound = w->compound;
     if (hist != nullptr) {
         memset(hist, 0, 256u * sizeof(size_t));
     }
@@ -1806,7 +2766,11 @@ CSORT_TARGET_AVX512 static void idx32_fill_avx512(idx32_worker_t *w) {
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
     bool prefix_ok = true;
-    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    bool lr_prefix_ok = (lr_prefix > 0u);
+    bool all_exact = (compound != nullptr)
+                         ? (compound->k1_mode == CSORT_FAST_NUM)
+                         : (plan->fast_mode == CSORT_FAST_NUM ||
+                            plan->fast_mode == CSORT_FAST_GNUM);
     size_t line_start = pos;
 
     __m512i vd = _mm512_set1_epi8((char)delim);
@@ -1817,7 +2781,8 @@ CSORT_TARGET_AVX512 static void idx32_fill_avx512(idx32_worker_t *w) {
             unsigned bit = (unsigned)__builtin_ctzll(mask);
             size_t dpos = pos + (size_t)bit;
             emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                       prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                       &lr_prefix_ok, &all_exact);
             line_start = dpos + 1u;
             mask &= mask - 1ULL;
         }
@@ -1826,23 +2791,24 @@ CSORT_TARGET_AVX512 static void idx32_fill_avx512(idx32_worker_t *w) {
 
     while (pos < end) {
         const char *hit = (const char *)memchr(base + pos, (int)delim, end - pos);
-        if (hit == nullptr) {
-            break;
-        }
+        if (hit == nullptr) break;
         size_t dpos = (size_t)(hit - base);
         emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
         line_start = dpos + 1u;
         pos = line_start;
     }
 
     if (end == w->total_len && line_start < end) {
         emit_rec32(out, &idx, plan, base, line_start, end - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
     }
     w->key_or = k_or;
     w->key_and = k_and;
     w->prefix_ok = prefix_ok;
+    w->lr_prefix_ok = lr_prefix_ok;
     w->all_exact = all_exact;
 }
 #endif
@@ -1876,6 +2842,9 @@ static void idx32_fill_fn(void *arg) {
     size_t *hist = w->local_hist;
     const char *ref_prefix = w->ref_prefix;
     size_t prefix_len = w->prefix_len;
+    const char *lr_ref = w->lr_ref;
+    size_t lr_prefix = w->lr_prefix;
+    const csort_compound_t *compound = w->compound;
     if (hist != nullptr) {
         memset(hist, 0, 256u * sizeof(size_t));
     }
@@ -1883,7 +2852,11 @@ static void idx32_fill_fn(void *arg) {
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
     bool prefix_ok = true;
-    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    bool lr_prefix_ok = (lr_prefix > 0u);
+    bool all_exact = (compound != nullptr)
+                         ? (compound->k1_mode == CSORT_FAST_NUM)
+                         : (plan->fast_mode == CSORT_FAST_NUM ||
+                            plan->fast_mode == CSORT_FAST_GNUM);
     size_t line_start = pos;
 
 #if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -1897,7 +2870,8 @@ static void idx32_fill_fn(void *arg) {
             unsigned bit = (unsigned)__builtin_ctzll(mask) >> 2;
             size_t dpos = pos + (size_t)bit;
             emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                       prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                       prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                       &lr_prefix_ok, &all_exact);
             line_start = dpos + 1u;
             mask &= ~(0xFULL << (bit << 2));
         }
@@ -1907,23 +2881,24 @@ static void idx32_fill_fn(void *arg) {
 
     while (pos < end) {
         const char *hit = (const char *)memchr(base + pos, (int)delim, end - pos);
-        if (hit == nullptr) {
-            break;
-        }
+        if (hit == nullptr) break;
         size_t dpos = (size_t)(hit - base);
         emit_rec32(out, &idx, plan, base, line_start, dpos - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
         line_start = dpos + 1u;
         pos = line_start;
     }
 
     if (end == w->total_len && line_start < end) {
         emit_rec32(out, &idx, plan, base, line_start, end - line_start, hist, ref_prefix,
-                   prefix_len, &k_or, &k_and, &prefix_ok, &all_exact);
+                   prefix_len, lr_ref, lr_prefix, compound, &k_or, &k_and, &prefix_ok,
+                   &lr_prefix_ok, &all_exact);
     }
     w->key_or = k_or;
     w->key_and = k_and;
     w->prefix_ok = prefix_ok;
+    w->lr_prefix_ok = lr_prefix_ok;
     w->all_exact = all_exact;
 #endif
 }
@@ -1991,12 +2966,17 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
         return false;
     }
 
-    // Sample common prefix for whole-line lex (skips identical timestamp/header prefixes in O(1)!)
-    const char *ref_prefix = nullptr;
-    size_t cand_prefix = 0;
-    if (plan->whole_line_lex && total_lines >= 1024u) {
-        cand_prefix = sample_common_prefix(buf, len, plan->cfg.delim, &ref_prefix);
+    // Sample common prefix (whole-line & key0) + compound 2-key eligibility
+    sample_info_t sinfo = {0};
+    if (total_lines >= 1024u) {
+        sample_prefixes_and_compound(plan, buf, len, &sinfo);
     }
+
+    const csort_compound_t *active_compound = sinfo.compound.active ? &sinfo.compound : nullptr;
+    size_t cand_prefix = active_compound ? 0u : sinfo.k0_prefix;
+    const char *ref_prefix = active_compound ? nullptr : sinfo.k0_ref;
+    size_t cand_lr_prefix = plan->whole_line_lex ? 0u : sinfo.lr_prefix;
+    const char *cand_lr_ref = plan->whole_line_lex ? nullptr : sinfo.lr_ref;
 
     bool want_precomp = (plan->fast_mode != CSORT_FAST_NONE && actual_nt > 1u &&
                          total_lines >= 16384u);
@@ -2005,12 +2985,15 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
         precomp_hists = (size_t *)calloc(actual_nt * 256u, sizeof(size_t));
     }
 
-    // Pass 2: Parallel SIMD line indexing + inline 8-byte key packing + prefix verification
+    // Pass 2: Parallel SIMD line indexing + inline 8-byte / compound key packing
     for (size_t t = 0; t < actual_nt; ++t) {
         workers[t].out_recs = recs;
         workers[t].local_hist = (precomp_hists != nullptr) ? (precomp_hists + t * 256u) : nullptr;
         workers[t].ref_prefix = ref_prefix;
         workers[t].prefix_len = cand_prefix;
+        workers[t].lr_ref = cand_lr_ref;
+        workers[t].lr_prefix = cand_lr_prefix;
+        workers[t].compound = active_compound;
     }
     csort_pool_run(pool, idx32_fill_fn, workers, sizeof(workers[0]), actual_nt);
 
@@ -2022,11 +3005,16 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
     }
 
     bool all_prefix_ok = true;
-    bool all_exact = (plan->fast_mode == CSORT_FAST_NUM || plan->fast_mode == CSORT_FAST_GNUM);
+    bool all_lr_ok = (cand_lr_prefix > 0u);
+    bool all_exact = (active_compound != nullptr)
+                         ? (active_compound->k1_mode == CSORT_FAST_NUM)
+                         : (plan->fast_mode == CSORT_FAST_NUM ||
+                            plan->fast_mode == CSORT_FAST_GNUM);
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
     for (size_t t = 0; t < actual_nt; ++t) {
         if (!workers[t].prefix_ok) all_prefix_ok = false;
+        if (!workers[t].lr_prefix_ok) all_lr_ok = false;
         if (!workers[t].all_exact) all_exact = false;
         if (workers[t].line_count > 0u) {
             k_or |= workers[t].key_or;
@@ -2034,18 +3022,55 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
         }
     }
 
+    size_t lr_prefix = all_lr_ok ? cand_lr_prefix : 0u;
+    size_t init_key_idx = 0u;
     size_t init_depth = cand_prefix;
     uint64_t init_diff = k_or ^ k_and;
 
-    // Rare fallback: a non-sampled line differed before cand_prefix -> repack from depth 0 in parallel
-    if (cand_prefix > 0u && !all_prefix_ok) {
+    if (active_compound != nullptr) {
+        if (all_prefix_ok) {
+            init_key_idx = 1u;
+            init_depth = (active_compound->k1_mode == CSORT_FAST_LEX)
+                             ? (8u - active_compound->k0_bytes)
+                             : 0u;
+        } else {
+            // Unsampled outlier violated compound assumptions -> repack key 0 from depth 0
+            free(precomp_hists);
+            precomp_hists = nullptr;
+            init_key_idx = 0u;
+            init_depth = 0u;
+            all_exact = false;
+            par_radix_worker_t rw[64];
+            for (size_t t = 0; t < actual_nt; ++t) {
+                memset(&rw[t], 0, sizeof(rw[t]));
+                rw[t].recs = recs;
+                rw[t].start = line_bounds[t];
+                rw[t].end = line_bounds[t + 1u];
+                rw[t].plan = plan;
+                rw[t].base = buf;
+                rw[t].next_depth = 0u;
+                rw[t].key_idx = 0u;
+            }
+            csort_pool_run(pool, par_repack_fn, rw, sizeof(rw[0]), actual_nt);
+            k_or = 0ULL;
+            k_and = ~0ULL;
+            for (size_t t = 0; t < actual_nt; ++t) {
+                if (rw[t].start < rw[t].end) {
+                    k_or |= rw[t].key_or;
+                    k_and &= rw[t].key_and;
+                }
+            }
+            init_diff = k_or ^ k_and;
+        }
+    } else if (cand_prefix > 0u && !all_prefix_ok) {
+        // Rare fallback: a non-sampled line differed before cand_prefix -> repack from depth 0
         free(precomp_hists);
         precomp_hists = nullptr;
         init_depth = 0u;
         par_radix_worker_t rw[64];
         for (size_t t = 0; t < actual_nt; ++t) {
             memset(&rw[t], 0, sizeof(rw[t]));
-            rw[t].other = recs;
+            rw[t].recs = recs;
             rw[t].start = line_bounds[t];
             rw[t].end = line_bounds[t + 1u];
             rw[t].plan = plan;
@@ -2074,36 +3099,29 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
     } else if (total_lines < 32768u && sort_nt > 4u) {
         sort_nt = 4u;
     }
-    if (precomp_hists != nullptr && (sort_nt != actual_nt || init_shift != 56)) {
-        free(precomp_hists);
-        precomp_hists = nullptr;
-    }
 
-    csort_rec32_t *tmp = (csort_rec32_t *)malloc(rec_bytes);
-    if (tmp == nullptr) {
-        free(precomp_hists);
-        cmp_ctx_t ctx = {
-            .plan = plan,
-            .base = buf,
-            .depth = init_depth,
-            .key_idx = 0u,
-            .use_key_prefix = (plan->fast_mode != CSORT_FAST_NONE),
-            .cur_key_exact = all_exact,
-        };
-        introsort32(recs, total_lines, &ctx);
-        *recs_out = recs;
-        *count_out = total_lines;
-        return true;
+    size_t precomp_global[256];
+    const size_t *precomp_ptr = nullptr;
+    if (precomp_hists != nullptr && init_shift == 56) {
+        memset(precomp_global, 0, sizeof(precomp_global));
+        for (size_t t = 0; t < actual_nt; ++t) {
+            const size_t *lh = precomp_hists + t * 256u;
+            for (size_t b = 0; b < 256u; ++b) {
+                precomp_global[b] += lh[b];
+            }
+        }
+        precomp_ptr = precomp_global;
     }
+    free(precomp_hists);
+    precomp_hists = nullptr;
 
     if (plan->fast_mode != CSORT_FAST_NONE) {
         if (sort_nt > 1u && total_lines >= 16384u) {
-            msd_sort32_parallel(pool, recs, tmp, total_lines, init_shift, init_depth, all_exact,
-                                init_diff, sort_nt, plan, buf, precomp_hists, line_bounds,
-                                actual_nt);
+            msd_sort32_parallel(pool, recs, total_lines, init_shift, init_depth, init_key_idx,
+                                all_exact, init_diff, sort_nt, plan, buf, lr_prefix, precomp_ptr);
         } else {
-            msd_sort32_serial(recs, tmp, total_lines, init_shift, init_depth, 0u, false, all_exact,
-                              init_diff, plan, buf);
+            msd_sort32_serial(recs, total_lines, init_shift, init_depth, init_key_idx, all_exact,
+                              init_diff, plan, buf, lr_prefix);
         }
     } else {
         cmp_ctx_t ctx = {
@@ -2113,12 +3131,11 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
             .key_idx = 0u,
             .use_key_prefix = false,
             .cur_key_exact = false,
+            .last_resort_only = false,
         };
-        parallel_chunk_sort32(pool, recs, tmp, total_lines, false, sort_nt, &ctx);
+        parallel_chunk_sort32(pool, recs, total_lines, sort_nt, &ctx);
     }
 
-    free(tmp);
-    free(precomp_hists);
     *recs_out = recs;
     *count_out = total_lines;
     return true;

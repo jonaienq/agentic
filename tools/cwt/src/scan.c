@@ -11,6 +11,7 @@
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #include <sys/attr.h>
+#include <sys/sysctl.h>
 #include <sys/vnode.h>
 #elif defined(__linux__)
 #include <sys/syscall.h>
@@ -174,8 +175,10 @@ static bool has_dot_git(const char *dir_path) {
     return stat(git_path, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode));
 }
 
-static bool add_worktree_candidate(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
-                                   const cwt_config_t *cfg, bool apply_glob) {
+static bool add_worktree_candidate_hint(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
+                                        const cwt_config_t *cfg, bool apply_glob,
+                                        const char *hint_git_dir, const char *hint_common_dir,
+                                        bool hint_is_linked) {
     char norm[CWT_MAX_PATH];
     if (!cwt_path_normalize(raw_path, norm, sizeof(norm))) {
         return false;
@@ -206,14 +209,28 @@ static bool add_worktree_candidate(cwt_list_t *out, dev_ino_set_t *seen, const c
         return false;
     }
 
+    const char *stored_git = nullptr;
+    if (hint_git_dir != nullptr) {
+        stored_git = ag_arena_strndup(&out->arena, hint_git_dir, strlen(hint_git_dir));
+    }
+
     cwt_entry_t *e = &out->items[out->count++];
     memset(e, 0, sizeof(*e));
     e->path = stored;
+    e->hint_git_dir = stored_git;
+    e->hint_common_dir = hint_common_dir;
+    e->hint_is_linked = hint_is_linked;
     return true;
 }
 
-static bool read_gitdir_file(const char *file_path, char *out, size_t out_cap) {
-    int fd = open(file_path, O_RDONLY | O_CLOEXEC);
+static bool add_worktree_candidate(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
+                                   const cwt_config_t *cfg, bool apply_glob) {
+    return add_worktree_candidate_hint(out, seen, raw_path, cfg, apply_glob, nullptr, nullptr,
+                                       false);
+}
+
+static bool read_gitdir_file_at(int dir_fd, const char *rel_path, char *out, size_t out_cap) {
+    int fd = openat(dir_fd, rel_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
@@ -254,8 +271,11 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
 
     bool apply_glob = (cfg->glob_pattern != nullptr);
 
-    // Add the main worktree first if common_dir ends with "/.git"
+    // Share one arena-allocated common_dir string across all discovered worktrees of this repo!
     size_t clen = strlen(common_dir);
+    const char *stored_common = ag_arena_strndup(&out->arena, common_dir, clen);
+
+    // Add the main worktree first if common_dir ends with "/.git"
     if (clen > 5 && memcmp(common_dir + clen - 5, "/.git", 5) == 0) {
         char main_wt[CWT_MAX_PATH];
         size_t mlen = clen - 5;
@@ -269,14 +289,16 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
             main_wt[0] = '\0';
         }
         if (main_wt[0] != '\0') {
-            if (!add_worktree_candidate(out, seen, main_wt, cfg, apply_glob)) {
+            if (!add_worktree_candidate_hint(out, seen, main_wt, cfg, apply_glob, common_dir,
+                                             stored_common, false)) {
                 return false;
             }
         }
     }
 
     // Ensure repo_path itself is included (in case of unusual layout)
-    if (!add_worktree_candidate(out, seen, repo_path, cfg, apply_glob)) {
+    if (!add_worktree_candidate_hint(out, seen, repo_path, cfg, apply_glob, git_dir, stored_common,
+                                     is_linked)) {
         return false;
     }
 
@@ -286,8 +308,13 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
         return true;
     }
 
-    DIR *dp = opendir(wt_root);
+    int wt_root_fd = open(wt_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (wt_root_fd < 0) {
+        return true;
+    }
+    DIR *dp = fdopendir(wt_root_fd);
     if (dp == nullptr) {
+        close(wt_root_fd);
         return true;
     }
 
@@ -298,16 +325,20 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
             continue;
         }
         char entry_dir[CWT_MAX_PATH];
-        char gitdir_file[CWT_MAX_PATH];
         if (!cwt_path_join_normalize(wt_root, dname, entry_dir, sizeof(entry_dir))) {
             continue;
         }
-        if (!cwt_path_join_normalize(entry_dir, "gitdir", gitdir_file, sizeof(gitdir_file))) {
+
+        char rel_gitdir[CWT_MAX_NAME + 16];
+        size_t dlen = strlen(dname);
+        if (dlen + 8 >= sizeof(rel_gitdir)) {
             continue;
         }
+        memcpy(rel_gitdir, dname, dlen);
+        memcpy(rel_gitdir + dlen, "/gitdir", 8);
 
         char raw_target[CWT_MAX_PATH];
-        if (!read_gitdir_file(gitdir_file, raw_target, sizeof(raw_target))) {
+        if (!read_gitdir_file_at(dirfd(dp), rel_gitdir, raw_target, sizeof(raw_target))) {
             continue;
         }
 
@@ -322,7 +353,8 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
         if (rlen > 5 && memcmp(resolved_gitfile + rlen - 5, "/.git", 5) == 0) {
             resolved_gitfile[rlen - 5] = '\0';
         }
-        if (!add_worktree_candidate(out, seen, resolved_gitfile, cfg, apply_glob)) {
+        if (!add_worktree_candidate_hint(out, seen, resolved_gitfile, cfg, apply_glob, entry_dir,
+                                         stored_common, true)) {
             closedir(dp);
             return false;
         }
@@ -837,7 +869,22 @@ typedef struct {
     alignas(AG_CACHE_LINE) const cwt_config_t *cfg;
     cwt_entry_t *entries;
     size_t count;
+    cwt_common_cache_t *common_cache;
+    int intra_threads;
 } cwt_pool_t;
+
+static void arena_reset_reuse(ag_arena_t *a) {
+    if (a->head == nullptr) return;
+    // Keep the oldest/bottom block for reuse; free any overflow blocks.
+    ag_arena_block_t *blk = a->head;
+    while (blk->prev != nullptr) {
+        ag_arena_block_t *prev = blk->prev;
+        free(blk);
+        blk = prev;
+    }
+    blk->used = 0;
+    a->head = blk;
+}
 
 static void *scan_worker_fn(void *arg) {
 #if defined(__APPLE__)
@@ -847,7 +894,7 @@ static void *scan_worker_fn(void *arg) {
     const cwt_config_t *cfg = pool->cfg;
 
     ag_arena_t scratch;
-    ag_arena_init(&scratch, 65536);
+    ag_arena_init(&scratch, 131072);
 
     for (;;) {
         size_t idx = atomic_fetch_add_explicit(&pool->next_idx, 1, memory_order_relaxed);
@@ -855,7 +902,8 @@ static void *scan_worker_fn(void *arg) {
             break;
         }
         cwt_entry_t *e = &pool->entries[idx];
-        if (cwt_git_inspect(e->path, cfg, e, &scratch)) {
+        if (cwt_git_inspect_ext(e->path, cfg, e, &scratch, pool->common_cache,
+                                pool->intra_threads)) {
             if (cfg->calc_full_size) {
                 e->size_bytes = cwt_dir_disk_usage(e->path, &e->target_bytes, "target");
             } else if (cfg->calc_target_size) {
@@ -865,11 +913,7 @@ static void *scan_worker_fn(void *arg) {
                 }
             }
         }
-        // Reset per-worktree scratch memory if any blocks were allocated (e.g. --untracked)
-        if (scratch.head != nullptr) {
-            ag_arena_destroy(&scratch);
-            ag_arena_init(&scratch, 65536);
-        }
+        arena_reset_reuse(&scratch);
     }
 
     ag_arena_destroy(&scratch);
@@ -881,8 +925,22 @@ void cwt_scan_all(cwt_list_t *list, const cwt_config_t *cfg) {
         return;
     }
 
-    int nt = cfg->threads;
-    if (nt <= 0) {
+    int max_threads = cfg->threads;
+    if (max_threads <= 0) {
+#if defined(__APPLE__)
+        // On Apple Silicon, match P-core count (capped at 8) to avoid APFS VFS lock contention
+        // and pthread spawn overhead across E-cores.
+        int pcores = 0;
+        size_t plen = sizeof(pcores);
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &plen, nullptr, 0) == 0 &&
+            pcores > 0) {
+            max_threads = pcores;
+        } else {
+            long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+            max_threads = (cpus > 0) ? (int)cpus : 1;
+        }
+        if (max_threads > 8) max_threads = 8;
+#else
         long cpus = sysconf(_SC_NPROCESSORS_ONLN);
         if (cpus < 1) {
             cpus = 1;
@@ -890,24 +948,39 @@ void cwt_scan_all(cwt_list_t *list, const cwt_config_t *cfg) {
         if (cpus > 16) {
             cpus = 16;
         }
-        nt = (int)cpus;
+        max_threads = (int)cpus;
+#endif
     }
+    if (max_threads > 64) {
+        max_threads = 64;
+    }
+
+    int nt = max_threads;
     if ((size_t)nt > list->count) {
         nt = (int)list->count;
     }
-    if (nt > 64) {
-        nt = 64;
+
+    int intra_threads = 1;
+    if (max_threads > 1 && (size_t)max_threads > list->count) {
+        intra_threads = max_threads / (int)list->count;
+        if (intra_threads < 1) intra_threads = 1;
+        if (intra_threads > 6) intra_threads = 6;
     }
+
+    cwt_common_cache_t *common_cache = cwt_common_cache_create();
 
     cwt_pool_t pool = {
         .next_idx = 0,
         .cfg = cfg,
         .entries = list->items,
         .count = list->count,
+        .common_cache = common_cache,
+        .intra_threads = intra_threads,
     };
 
     if (nt <= 1) {
         (void)scan_worker_fn(&pool);
+        cwt_common_cache_destroy(common_cache);
         return;
     }
 
@@ -936,6 +1009,7 @@ void cwt_scan_all(cwt_list_t *list, const cwt_config_t *cfg) {
     for (int i = 0; i < spawned; ++i) {
         (void)pthread_join(tids[i], nullptr);
     }
+    cwt_common_cache_destroy(common_cache);
 }
 
 // --- Sorting ---

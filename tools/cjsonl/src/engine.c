@@ -9,11 +9,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>
+#include <sys/sysctl.h>
 #endif
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
+AG_INLINE void cjsonl_cpu_pause(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    _mm_pause();
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Configuration Lifecycle & Thread Count Detection
@@ -37,6 +51,17 @@ size_t cjsonl_default_threads(void) {
     size_t nt = (size_t)n;
     if (nt > 16u) nt = 16u;
     return nt;
+}
+
+static size_t cjsonl_perf_cores(void) {
+#if defined(__APPLE__)
+    int32_t pcores = 0;
+    size_t sz = sizeof(pcores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, nullptr, 0) == 0 && pcores > 0) {
+        return (size_t)pcores;
+    }
+#endif
+    return cjsonl_default_threads();
 }
 
 static size_t effective_threads(const cjsonl_cfg_t *cfg) {
@@ -143,23 +168,48 @@ static bool format_projected_line_cached(const cjsonl_cfg_t *cfg, const proj_cac
                                          const cjsonl_row_t *row, const char *raw_line,
                                          size_t raw_len, ag_buf_t *out) {
     if (cfg->field_count == 0) {
-        return ag_buf_append(out, raw_line, raw_len) && ag_buf_append_ch(out, '\n');
+        size_t need = raw_len + 1u;
+        if (AG_UNLIKELY(out->cap - out->len < need)) {
+            if (!ag_buf_reserve(out, need)) return false;
+        }
+        memcpy(out->data + out->len, raw_line, raw_len);
+        out->data[out->len + raw_len] = '\n';
+        out->len += need;
+        return true;
     }
 
     if (cfg->out_fmt == CJSONL_OUT_JSONL) {
         if (AG_LIKELY(pc != nullptr && pc->valid)) {
-            for (size_t i = 0; i < cfg->field_count; ++i) {
-                if (!ag_buf_append(out, pc->storage.data + pc->pfx_off[i], pc->pfx_len[i])) {
-                    return false;
-                }
+            size_t nfields = cfg->field_count;
+            size_t need = 2u;  // "}\n"
+            for (size_t i = 0; i < nfields; ++i) {
                 const cjsonl_val_t *v = &row->vals[cfg->field_slots[i]];
-                if (v->kind == CJSONL_VAL_MISSING) {
-                    if (!ag_buf_append(out, "null", 4u)) return false;
+                need += pc->pfx_len[i] +
+                        ((v->kind == CJSONL_VAL_MISSING) ? 4u : (size_t)v->raw_len);
+            }
+            if (AG_UNLIKELY(out->cap - out->len < need)) {
+                if (!ag_buf_reserve(out, need)) return false;
+            }
+            char *dst = out->data + out->len;
+            const char *pfx_base = pc->storage.data;
+            for (size_t i = 0; i < nfields; ++i) {
+                size_t plen = pc->pfx_len[i];
+                memcpy(dst, pfx_base + pc->pfx_off[i], plen);
+                dst += plen;
+                const cjsonl_val_t *v = &row->vals[cfg->field_slots[i]];
+                if (AG_UNLIKELY(v->kind == CJSONL_VAL_MISSING)) {
+                    memcpy(dst, "null", 4u);
+                    dst += 4u;
                 } else {
-                    if (!ag_buf_append(out, v->raw, v->raw_len)) return false;
+                    size_t vlen = v->raw_len;
+                    memcpy(dst, v->raw, vlen);
+                    dst += vlen;
                 }
             }
-            return ag_buf_append(out, "}\n", 2u);
+            dst[0] = '}';
+            dst[1] = '\n';
+            out->len += need;
+            return true;
         }
         if (!ag_buf_append_ch(out, '{')) return false;
         for (size_t i = 0; i < cfg->field_count; ++i) {
@@ -342,7 +392,20 @@ static bool process_line_agg(const cjsonl_cfg_t *cfg, agg_state_t *agg, const ch
         return true;
     }
 
-    if (cfg->pred_count > 0 && !cjsonl_line_prefilter(cfg, line, len)) {
+    // Fast path: ungrouped --stats FIELD with no filters (1-pass SIMD key + inline double parse)
+    if (cfg->mode == CJSONL_MODE_STATS && !agg->has_ht && cfg->pred_count == 0 &&
+        !cfg->has_since && !cfg->has_until) {
+        double dv = 0.0;
+        if (!cjsonl_extract_single_number(cfg, cfg->stats_slot, line, len, &dv)) return true;
+        if (!cjsonl_dvec_push(&agg->samples, dv)) return false;
+        agg->count++;
+        agg->sum += dv;
+        if (dv < agg->min_v) agg->min_v = dv;
+        if (dv > agg->max_v) agg->max_v = dv;
+        return true;
+    }
+
+    if (cfg->has_prefilter && !cjsonl_line_prefilter(cfg, line, len)) {
         return true;
     }
 
@@ -394,7 +457,7 @@ static bool process_line_slice_to_buf(const cjsonl_cfg_t *cfg, const proj_cache_
                                       uint64_t *match_count) {
     if (!trim_and_check_line(line, &len)) return true;
 
-    if (cfg->pred_count > 0 && !cjsonl_line_prefilter(cfg, line, len)) {
+    if (cfg->has_prefilter && !cjsonl_line_prefilter(cfg, line, len)) {
         return true;
     }
 
@@ -410,8 +473,138 @@ static bool process_line_slice_to_buf(const cjsonl_cfg_t *cfg, const proj_cache_
 }
 
 // ---------------------------------------------------------------------------
-// Slice Emitter (handles direct flush, --head N, and --tail N)
+// Page-Aligned 256 KiB writev() Output Writer & Slice Emitter
 // ---------------------------------------------------------------------------
+
+typedef struct {
+    int fd;
+    char *buf;
+    size_t pos;
+    size_t cap;
+    bool io_err;
+    bool epipe;
+} slice_out_t;
+
+static bool slice_out_init(slice_out_t *o, int fd) {
+    o->fd = fd;
+    o->pos = 0;
+    o->cap = CJSONL_STREAM_BUF_SIZE;
+    o->io_err = false;
+    o->epipe = false;
+    void *raw = nullptr;
+    if (posix_memalign(&raw, AG_PAGE_SIZE, o->cap) != 0 || raw == nullptr) {
+        o->buf = nullptr;
+        o->cap = 0;
+        return false;
+    }
+    o->buf = (char *)raw;
+    return true;
+}
+
+static void slice_out_destroy(slice_out_t *o) {
+    free(o->buf);
+    o->buf = nullptr;
+    o->pos = 0;
+    o->cap = 0;
+}
+
+static bool writev_pair_all(int fd, const char *a, size_t alen, const char *b, size_t blen) {
+    struct iovec iov[2];
+    iov[0].iov_base = (void *)(uintptr_t)a;
+    iov[0].iov_len = alen;
+    iov[1].iov_base = (void *)(uintptr_t)b;
+    iov[1].iov_len = blen;
+    int idx = 0;
+    while (idx < 2) {
+        ssize_t n = 0;
+        do {
+            n = writev(fd, &iov[idx], 2 - idx);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) return false;
+        if (n == 0) {
+            errno = EIO;
+            return false;
+        }
+        size_t rem = (size_t)n;
+        while (idx < 2 && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < 2 && rem > 0u) {
+            iov[idx].iov_base = (char *)iov[idx].iov_base + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
+    return true;
+}
+
+static bool slice_out_write_bytes(slice_out_t *o, const char *data, size_t len) {
+    if (len == 0u) return true;
+    if (AG_UNLIKELY(o->io_err)) return false;
+
+    size_t space = o->cap - o->pos;
+    if (AG_LIKELY(len < space)) {
+        memcpy(o->buf + o->pos, data, len);
+        o->pos += len;
+        return true;
+    }
+
+    if (o->pos > 0u) {
+        size_t extra_blocks = (len - space) & ~(o->cap - 1u);
+        size_t take = space + extra_blocks;
+        if (take >= 32u * 1024u) {
+            if (!writev_pair_all(o->fd, o->buf, o->pos, data, take)) {
+                if (errno == EPIPE) o->epipe = true;
+                o->io_err = true;
+                o->pos = 0;
+                return false;
+            }
+            o->pos = 0;
+            data += take;
+            len -= take;
+        } else {
+            memcpy(o->buf + o->pos, data, space);
+            if (!ag_write_all_fd(o->fd, o->buf, o->cap)) {
+                if (errno == EPIPE) o->epipe = true;
+                o->io_err = true;
+                o->pos = 0;
+                return false;
+            }
+            o->pos = 0;
+            data += space;
+            len -= space;
+        }
+    }
+
+    if (len >= o->cap) {
+        size_t aligned_len = len & ~(o->cap - 1u);
+        if (!ag_write_all_fd(o->fd, data, aligned_len)) {
+            if (errno == EPIPE) o->epipe = true;
+            o->io_err = true;
+            return false;
+        }
+        data += aligned_len;
+        len -= aligned_len;
+    }
+
+    if (len > 0u) {
+        memcpy(o->buf, data, len);
+        o->pos = len;
+    }
+    return true;
+}
+
+static bool slice_out_flush(slice_out_t *o) {
+    if (o->pos == 0u) return !o->io_err;
+    if (!ag_write_all_fd(o->fd, o->buf, o->pos)) {
+        if (errno == EPIPE) o->epipe = true;
+        o->io_err = true;
+        o->pos = 0;
+        return false;
+    }
+    o->pos = 0;
+    return true;
+}
 
 typedef struct {
     int out_fd;
@@ -421,7 +614,7 @@ typedef struct {
     uint64_t seen;
     bool stopped;
     bool io_err;
-    ag_buf_t out_buf;
+    slice_out_t writer;
     ag_buf_t line_tmp;
     tail_ring_t ring;
 } slice_sink_t;
@@ -433,16 +626,17 @@ static bool slice_sink_init(slice_sink_t *s, const cjsonl_cfg_t *cfg, int out_fd
     s->has_tail = cfg->has_tail;
     s->head_n = cfg->head_n;
     s->stopped = (cfg->has_head && cfg->head_n == 0);
-    ag_buf_init(&s->out_buf);
     ag_buf_init(&s->line_tmp);
-    if (cfg->has_tail) {
+    if (!cfg->has_tail) {
+        if (!slice_out_init(&s->writer, out_fd)) return false;
+    } else {
         if (!tail_ring_init(&s->ring, (size_t)cfg->tail_n)) return false;
     }
     return true;
 }
 
 static void slice_sink_destroy(slice_sink_t *s) {
-    ag_buf_destroy(&s->out_buf);
+    slice_out_destroy(&s->writer);
     ag_buf_destroy(&s->line_tmp);
     tail_ring_destroy(&s->ring);
 }
@@ -462,14 +656,10 @@ static bool slice_sink_emit_formatted_line(slice_sink_t *s, const char *data, si
         return tail_ring_push(&s->ring, data, len);
     }
 
-    if (!ag_buf_append(&s->out_buf, data, len)) return false;
-    if (s->out_buf.len >= CJSONL_STREAM_BUF_SIZE) {
-        if (!ag_write_all_fd(s->out_fd, s->out_buf.data, s->out_buf.len)) {
-            s->io_err = true;
-            s->stopped = true;
-            return false;
-        }
-        s->out_buf.len = 0;
+    if (!slice_out_write_bytes(&s->writer, data, len)) {
+        s->io_err = true;
+        s->stopped = true;
+        return false;
     }
     return true;
 }
@@ -477,15 +667,7 @@ static bool slice_sink_emit_formatted_line(slice_sink_t *s, const char *data, si
 static bool slice_sink_emit_chunk_buf(slice_sink_t *s, const char *data, size_t len) {
     if (len == 0 || s->stopped) return true;
     if (!s->has_head && !s->has_tail) {
-        if (s->out_buf.len > 0) {
-            if (!ag_write_all_fd(s->out_fd, s->out_buf.data, s->out_buf.len)) {
-                s->io_err = true;
-                s->stopped = true;
-                return false;
-            }
-            s->out_buf.len = 0;
-        }
-        if (!ag_write_all_fd(s->out_fd, data, len)) {
+        if (!slice_out_write_bytes(&s->writer, data, len)) {
             s->io_err = true;
             s->stopped = true;
             return false;
@@ -510,12 +692,9 @@ static bool slice_sink_finish(slice_sink_t *s) {
     if (s->has_tail) {
         return tail_ring_flush(&s->ring, s->out_fd);
     }
-    if (s->out_buf.len > 0) {
-        if (!ag_write_all_fd(s->out_fd, s->out_buf.data, s->out_buf.len)) {
-            s->io_err = true;
-            return false;
-        }
-        s->out_buf.len = 0;
+    if (!slice_out_flush(&s->writer)) {
+        s->io_err = true;
+        return false;
     }
     return true;
 }
@@ -531,6 +710,11 @@ static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
 
     size_t carry = 0;
     bool ok = true;
+
+    const bool fast_count_num =
+        (cfg->mode == CJSONL_MODE_COUNT && cjsonl_can_fast_flat_count_num(cfg));
+    const bool fast_stats = cjsonl_can_fast_flat_stats(cfg);
+    const bool fast_groupby_stats = cjsonl_can_fast_flat_groupby_stats(cfg);
 
     for (;;) {
         if (carry == cap) {
@@ -558,16 +742,42 @@ static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
         size_t total = carry + (size_t)n;
         const char *p = buf;
         const char *end = buf + total;
-        while (p < end) {
-            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
-            if (nl == nullptr) break;
-            if (!process_line_agg(cfg, agg, p, (size_t)(nl - p))) {
-                ok = false;
-                break;
+
+        if (fast_count_num || fast_stats || fast_groupby_stats) {
+            // Find last newline in buffer so we feed complete lines in one pass
+            const char *last_nl = end;
+            while (last_nl > p && last_nl[-1] != '\n') last_nl--;
+            size_t full_len = (size_t)(last_nl - p);
+            if (full_len > 0u) {
+                if (fast_count_num) {
+                    agg->count += cjsonl_scan_buf_count_flat_num(cfg, p, full_len);
+                } else if (fast_stats) {
+                    if (!cjsonl_scan_buf_stats_flat(cfg, p, full_len, &agg->samples, &agg->count,
+                                                    &agg->sum, &agg->min_v, &agg->max_v)) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    if (!cjsonl_scan_buf_groupby_stats_flat(cfg, p, full_len, &agg->ht,
+                                                            &agg->count)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                p = last_nl;
             }
-            p = nl + 1;
+        } else {
+            while (p < end) {
+                const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
+                if (nl == nullptr) break;
+                if (!process_line_agg(cfg, agg, p, (size_t)(nl - p))) {
+                    ok = false;
+                    break;
+                }
+                p = nl + 1;
+            }
+            if (!ok) break;
         }
-        if (!ok) break;
 
         carry = (size_t)(end - p);
         if (carry > 0 && p != buf) {
@@ -662,111 +872,222 @@ static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t 
 }
 
 // ---------------------------------------------------------------------------
-// Parallel pread() Boundary Alignment Helper
+// Parallel Dynamic Work-Stealing pread() Aggregation Engine (--count, --stats, --group-by)
 // ---------------------------------------------------------------------------
 
-// Finds byte offset immediately after the first '\n' at or after `from`, or `fsize` if none.
-static off_t find_next_line_start(int fd, off_t from, off_t fsize) {
-    if (from <= 0) return 0;
-    if (from >= fsize) return fsize;
+constexpr size_t CJSONL_AGG_SLICE_SIZE = 256u * 1024u;
+constexpr size_t CJSONL_SLICE_LOOKAHEAD = 4096u;
 
-    char probe[4096];
-    off_t off = from;
-    while (off < fsize) {
-        size_t want = sizeof(probe);
-        if ((off_t)want > fsize - off) want = (size_t)(fsize - off);
-        ssize_t n = pread(fd, probe, want, off);
+static bool pread_exact(int fd, char *dst, size_t want, off_t off, size_t *got_out, int *err_out) {
+    size_t got = 0;
+    while (got < want) {
+        ssize_t n = pread(fd, dst + got, want - got, off + (off_t)got);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return fsize;
+            *err_out = errno;
+            return false;
         }
-        if (n == 0) return fsize;
-        const char *nl = cjsonl_find_byte(probe, (size_t)n, '\n');
-        if (nl != nullptr) {
-            return off + (off_t)(nl - probe) + 1;
-        }
-        off += n;
+        if (n == 0) break;
+        got += (size_t)n;
     }
-    return fsize;
+    *got_out = got;
+    return true;
 }
 
-// ---------------------------------------------------------------------------
-// Parallel pread() Aggregation Engine (--count, --stats, --group-by)
-// ---------------------------------------------------------------------------
+static bool buf_ensure_cap(char **buf_io, size_t *cap_io, size_t need, size_t min_cap) {
+    if (AG_LIKELY(need <= *cap_io)) return true;
+    size_t ncap = (*cap_io == 0u) ? min_cap : *cap_io;
+    while (ncap < need) {
+        size_t doubled = 0;
+        if (ckd_mul(&doubled, ncap, 2u)) {
+            ncap = need;
+            break;
+        }
+        ncap = doubled;
+    }
+    char *nb = (char *)realloc(*buf_io, ncap);
+    if (AG_UNLIKELY(nb == nullptr)) return false;
+    *buf_io = nb;
+    *cap_io = ncap;
+    return true;
+}
+
+// Reads newline-aligned slice `idx` of `slice_size` bytes into *buf_io (growing if needed).
+// Sets *start_off_out and *end_off_out to the exact byte range of lines starting in [r_start, r_end).
+// Returns false on OOM (*oom_out=true) or I/O error (*io_err_out=true, *err_no_out=errno).
+static bool pread_aligned_slice(int fd, off_t fsize, size_t idx, size_t slice_size, char **buf_io,
+                                size_t *cap_io, size_t *start_off_out, size_t *end_off_out,
+                                bool *oom_out, bool *io_err_out, int *err_no_out) {
+    *start_off_out = 0;
+    *end_off_out = 0;
+
+    off_t r_start = (off_t)(idx * slice_size);
+    off_t r_end =
+        ((fsize - r_start) > (off_t)slice_size) ? (r_start + (off_t)slice_size) : fsize;
+    if (r_start >= r_end) return true;
+
+    off_t read_off = (idx > 0u) ? (r_start - 1) : 0;
+    size_t lead = (idx > 0u) ? 1u : 0u;
+    size_t core_len = (size_t)(r_end - r_start);
+    off_t max_avail = fsize - read_off;
+    size_t init_want = lead + core_len;
+    if (r_end < fsize) {
+        size_t extra = CJSONL_SLICE_LOOKAHEAD;
+        if ((off_t)(init_want + extra) > max_avail) {
+            extra = (size_t)(max_avail - (off_t)init_want);
+        }
+        init_want += extra;
+    }
+
+    if (!buf_ensure_cap(buf_io, cap_io, init_want, slice_size + CJSONL_SLICE_LOOKAHEAD + 64u)) {
+        *oom_out = true;
+        return false;
+    }
+
+    char *buf = *buf_io;
+    size_t got = 0;
+    if (!pread_exact(fd, buf, init_want, read_off, &got, err_no_out)) {
+        *io_err_out = true;
+        return false;
+    }
+    if (got <= lead) return true;
+
+    size_t core_end_off = lead + core_len;
+    if (core_end_off > got) core_end_off = got;
+    size_t start_off = lead;
+    if (idx > 0u && buf[0] != '\n') {
+        const char *nl = cjsonl_find_byte(buf + lead, core_end_off - lead, '\n');
+        if (nl == nullptr) {
+            return true;  // Entire slice falls inside a giant line owned by an earlier slice
+        }
+        start_off = (size_t)(nl - buf) + 1u;
+        if (start_off >= core_end_off) {
+            return true;  // First newline was the very last byte of [r_start, r_end)
+        }
+    }
+
+    size_t end_off = core_end_off;
+    if (r_end < fsize && buf[core_end_off - 1u] != '\n') {
+        const char *nl = (got > core_end_off)
+                             ? cjsonl_find_byte(buf + core_end_off, got - core_end_off, '\n')
+                             : nullptr;
+        if (nl != nullptr) {
+            end_off = (size_t)(nl - buf) + 1u;
+        } else {
+            size_t scan_from = got;
+            off_t file_pos = read_off + (off_t)got;
+            while (file_pos < fsize) {
+                size_t chunk = 65536u;
+                if ((off_t)chunk > fsize - file_pos) chunk = (size_t)(fsize - file_pos);
+                if (!buf_ensure_cap(buf_io, cap_io, got + chunk,
+                                    slice_size + CJSONL_SLICE_LOOKAHEAD + 64u)) {
+                    *oom_out = true;
+                    return false;
+                }
+                buf = *buf_io;
+                size_t got2 = 0;
+                if (!pread_exact(fd, buf + got, chunk, file_pos, &got2, err_no_out)) {
+                    *io_err_out = true;
+                    return false;
+                }
+                if (got2 == 0u) break;
+                got += got2;
+                file_pos += (off_t)got2;
+                nl = cjsonl_find_byte(buf + scan_from, got - scan_from, '\n');
+                if (nl != nullptr) {
+                    end_off = (size_t)(nl - buf) + 1u;
+                    break;
+                }
+                scan_from = got;
+            }
+            if (nl == nullptr) {
+                end_off = got;
+            }
+        }
+    }
+
+    *start_off_out = start_off;
+    *end_off_out = end_off;
+    return true;
+}
+
+typedef struct agg_pool agg_pool_t;
 
 typedef struct {
-    alignas(AG_CACHE_LINE) int fd;
-    off_t start;
-    off_t end;
-    const cjsonl_cfg_t *cfg;
+    alignas(AG_CACHE_LINE) agg_pool_t *pool;
     agg_state_t agg;
     bool ok;
 } agg_worker_t;
 
-static void run_agg_range(agg_worker_t *w) {
+struct agg_pool {
+    alignas(AG_CACHE_LINE) _Atomic size_t next_slice;
+    alignas(AG_CACHE_LINE) int fd;
+    off_t fsize;
+    size_t total_slices;
+    const cjsonl_cfg_t *cfg;
+};
+
+static void run_agg_worker(agg_worker_t *w) {
+    agg_pool_t *pool = w->pool;
+    const cjsonl_cfg_t *cfg = pool->cfg;
     w->ok = true;
-    if (w->start >= w->end) return;
 
-    size_t cap = CJSONL_STREAM_BUF_SIZE;
-    char *buf = (char *)malloc(cap);
-    if (buf == nullptr) {
-        w->ok = false;
-        return;
-    }
+    const bool fast_count_num =
+        (cfg->mode == CJSONL_MODE_COUNT && cjsonl_can_fast_flat_count_num(cfg));
+    const bool fast_stats = cjsonl_can_fast_flat_stats(cfg);
+    const bool fast_groupby_stats = cjsonl_can_fast_flat_groupby_stats(cfg);
 
-    off_t pos = w->start;
-    size_t carry = 0;
+    char *buf = nullptr;
+    size_t cap = 0;
 
-    while (pos < w->end) {
-        if (carry == cap) {
-            size_t ncap = 0;
-            if (ckd_mul(&ncap, cap, 2u)) {
-                w->ok = false;
-                break;
-            }
-            char *nb = (char *)realloc(buf, ncap);
-            if (nb == nullptr) {
-                w->ok = false;
-                break;
-            }
-            buf = nb;
-            cap = ncap;
-        }
-        size_t want = cap - carry;
-        off_t rem = w->end - pos;
-        if ((off_t)want > rem) want = (size_t)rem;
+    for (;;) {
+        size_t idx = atomic_fetch_add_explicit(&pool->next_slice, 1u, memory_order_relaxed);
+        if (idx >= pool->total_slices) break;
 
-        ssize_t n = pread(w->fd, buf + carry, want, pos);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        size_t start_off = 0, end_off = 0;
+        bool oom = false, io_err = false;
+        int err_no = 0;
+        if (!pread_aligned_slice(pool->fd, pool->fsize, idx, CJSONL_AGG_SLICE_SIZE, &buf, &cap,
+                                 &start_off, &end_off, &oom, &io_err, &err_no)) {
             w->ok = false;
             break;
         }
-        if (n == 0) break;
-        pos += n;
+        if (start_off >= end_off) continue;
 
-        size_t total = carry + (size_t)n;
-        const char *p = buf;
-        const char *end = buf + total;
-        while (p < end) {
-            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
-            if (nl == nullptr) break;
-            if (!process_line_agg(w->cfg, &w->agg, p, (size_t)(nl - p))) {
+        const char *p = buf + start_off;
+        size_t slen = end_off - start_off;
+        if (fast_count_num) {
+            w->agg.count += cjsonl_scan_buf_count_flat_num(cfg, p, slen);
+        } else if (fast_stats) {
+            if (!cjsonl_scan_buf_stats_flat(cfg, p, slen, &w->agg.samples, &w->agg.count,
+                                            &w->agg.sum, &w->agg.min_v, &w->agg.max_v)) {
                 w->ok = false;
                 break;
             }
-            p = nl + 1;
+        } else if (fast_groupby_stats) {
+            if (!cjsonl_scan_buf_groupby_stats_flat(cfg, p, slen, &w->agg.ht, &w->agg.count)) {
+                w->ok = false;
+                break;
+            }
+        } else {
+            const char *end = buf + end_off;
+            while (p < end) {
+                const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
+                size_t llen = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
+                if (!process_line_agg(cfg, &w->agg, p, llen)) {
+                    w->ok = false;
+                    break;
+                }
+                p = (nl != nullptr) ? (nl + 1) : end;
+            }
+            if (!w->ok) break;
         }
-        if (!w->ok) break;
 
-        carry = (size_t)(end - p);
-        if (carry > 0 && p != buf) {
-            memmove(buf, p, carry);
+        if (cap > 2u * 1024u * 1024u) {
+            free(buf);
+            buf = nullptr;
+            cap = 0;
         }
-    }
-
-    if (w->ok && carry > 0) {
-        w->ok = process_line_agg(w->cfg, &w->agg, buf, carry);
     }
 
     free(buf);
@@ -776,38 +1097,44 @@ static void *agg_worker_thread(void *arg) {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-    run_agg_range((agg_worker_t *)arg);
+    run_agg_worker((agg_worker_t *)arg);
     return nullptr;
 }
 
 static bool parallel_fd_agg(int fd, off_t fsize, const cjsonl_cfg_t *cfg, agg_state_t *global_agg,
                             size_t nt) {
-    size_t max_chunks = (size_t)(fsize / (off_t)(1024 * 1024));
-    if (max_chunks < 2u) return stream_fd_agg(fd, cfg, global_agg);
-    if (nt > max_chunks) nt = max_chunks;
+    size_t total_slices =
+        ((size_t)fsize + CJSONL_AGG_SLICE_SIZE - 1u) / CJSONL_AGG_SLICE_SIZE;
+    if (total_slices < 2u) return stream_fd_agg(fd, cfg, global_agg);
+    if (nt > total_slices) nt = total_slices;
     if (nt > CJSONL_MAX_THREADS) nt = CJSONL_MAX_THREADS;
 
-    agg_worker_t *workers = (agg_worker_t *)aligned_alloc(
-        AG_CACHE_LINE, ((nt * sizeof(agg_worker_t) + AG_CACHE_LINE - 1u) / AG_CACHE_LINE) *
-                           AG_CACHE_LINE);
-    if (workers == nullptr) return stream_fd_agg(fd, cfg, global_agg);
+    void *pool_raw = nullptr;
+    if (posix_memalign(&pool_raw, AG_CACHE_LINE, sizeof(agg_pool_t)) != 0 ||
+        pool_raw == nullptr) {
+        return stream_fd_agg(fd, cfg, global_agg);
+    }
+    agg_pool_t *pool = (agg_pool_t *)pool_raw;
+    memset(pool, 0, sizeof(*pool));
+    atomic_init(&pool->next_slice, 0u);
+    pool->fd = fd;
+    pool->fsize = fsize;
+    pool->total_slices = total_slices;
+    pool->cfg = cfg;
 
-    // Compute exact newline-aligned byte ranges
-    off_t prev_end = 0;
+    size_t wbytes =
+        ((nt * sizeof(agg_worker_t) + AG_CACHE_LINE - 1u) / AG_CACHE_LINE) * AG_CACHE_LINE;
+    void *workers_raw = nullptr;
+    if (posix_memalign(&workers_raw, AG_CACHE_LINE, wbytes) != 0 || workers_raw == nullptr) {
+        free(pool);
+        return stream_fd_agg(fd, cfg, global_agg);
+    }
+    agg_worker_t *workers = (agg_worker_t *)workers_raw;
+
     for (size_t t = 0; t < nt; ++t) {
-        workers[t].fd = fd;
-        workers[t].cfg = cfg;
+        workers[t].pool = pool;
         workers[t].ok = true;
         agg_init(&workers[t].agg, cfg);
-        workers[t].start = prev_end;
-        if (t + 1u == nt) {
-            workers[t].end = fsize;
-        } else {
-            off_t approx = (off_t)(((uint64_t)fsize * (uint64_t)(t + 1u)) / (uint64_t)nt);
-            off_t aligned = (approx > prev_end) ? find_next_line_start(fd, approx, fsize) : prev_end;
-            workers[t].end = aligned;
-            prev_end = aligned;
-        }
     }
 
     pthread_attr_t attr;
@@ -824,9 +1151,6 @@ static bool parallel_fd_agg(int fd, off_t fsize, const cjsonl_cfg_t *cfg, agg_st
         if (pthread_create(&tids[t], has_attr ? &attr : nullptr, agg_worker_thread, &workers[t]) ==
             0) {
             thread_started[t] = true;
-        } else {
-            // Fallback: run on main thread if pthread_create fails
-            run_agg_range(&workers[t]);
         }
     }
     if (has_attr) {
@@ -834,7 +1158,7 @@ static bool parallel_fd_agg(int fd, off_t fsize, const cjsonl_cfg_t *cfg, agg_st
     }
 
     // Worker 0 executes on main thread
-    run_agg_range(&workers[0]);
+    run_agg_worker(&workers[0]);
 
     for (size_t t = 1u; t < nt; ++t) {
         if (thread_started[t]) {
@@ -853,7 +1177,31 @@ static bool parallel_fd_agg(int fd, off_t fsize, const cjsonl_cfg_t *cfg, agg_st
     }
 
     if (ok && cfg->mode == CJSONL_MODE_STATS && !global_agg->has_ht && total_new_samples > 0) {
-        ok = cjsonl_dvec_reserve(&global_agg->samples, total_new_samples);
+        // Zero-copy takeover of the largest worker's samples buffer if global_agg is empty
+        if (global_agg->samples.len == 0u) {
+            size_t best_t = 0;
+            for (size_t t = 1u; t < nt; ++t) {
+                if (workers[t].agg.samples.len > workers[best_t].agg.samples.len) {
+                    best_t = t;
+                }
+            }
+            if (workers[best_t].agg.samples.len > 0u) {
+                cjsonl_dvec_destroy(&global_agg->samples);
+                global_agg->samples = workers[best_t].agg.samples;
+                workers[best_t].agg.samples = (cjsonl_dvec_t){nullptr, 0, 0};
+                global_agg->sum += workers[best_t].agg.sum;
+                if (workers[best_t].agg.min_v < global_agg->min_v) {
+                    global_agg->min_v = workers[best_t].agg.min_v;
+                }
+                if (workers[best_t].agg.max_v > global_agg->max_v) {
+                    global_agg->max_v = workers[best_t].agg.max_v;
+                }
+                total_new_samples -= global_agg->samples.len;
+            }
+        }
+        if (total_new_samples > 0u) {
+            ok = cjsonl_dvec_reserve_exact(&global_agg->samples, total_new_samples);
+        }
     }
     if (ok && global_agg->has_ht && total_ht_keys > 0 && global_agg->ht.len > 0) {
         ok = cjsonl_ht_reserve(&global_agg->ht, global_agg->ht.len + total_ht_keys);
@@ -866,16 +1214,17 @@ static bool parallel_fd_agg(int fd, off_t fsize, const cjsonl_cfg_t *cfg, agg_st
             bool was_empty = (global_agg->ht.len == 0);
             ok = cjsonl_ht_merge(&global_agg->ht, &wa->ht);
             if (ok && was_empty && nt > 1u && total_ht_keys > global_agg->ht.len) {
-                // Pre-size merged table once after zero-copy takeover of first worker
                 size_t est = total_ht_keys;
-                // For low-cardinality groups (like service names), cap reserve to avoid over-alloc
                 if (global_agg->ht.len <= 1024u && est > global_agg->ht.len * 4u) {
                     est = global_agg->ht.len * 4u;
                 }
                 ok = cjsonl_ht_reserve(&global_agg->ht, est);
             }
+            cjsonl_ht_destroy(&wa->ht);
+            wa->has_ht = false;
         } else if (cfg->mode == CJSONL_MODE_STATS && wa->samples.len > 0) {
             ok = cjsonl_dvec_append(&global_agg->samples, &wa->samples);
+            cjsonl_dvec_destroy(&wa->samples);
             global_agg->sum += wa->sum;
             if (wa->min_v < global_agg->min_v) global_agg->min_v = wa->min_v;
             if (wa->max_v > global_agg->max_v) global_agg->max_v = wa->max_v;
@@ -886,140 +1235,284 @@ static bool parallel_fd_agg(int fd, off_t fsize, const cjsonl_cfg_t *cfg, agg_st
         agg_destroy(&workers[t].agg);
     }
     free(workers);
+    free(pool);
     return ok;
 }
 
 // ---------------------------------------------------------------------------
-// Parallel Order-Preserving Wave pread() Engine (Slice / Project)
+// Parallel Overlapping 8-Slot Lock-Free 256 KiB pread() Ring (Slice / Project)
 // ---------------------------------------------------------------------------
 
-typedef struct {
-    alignas(AG_CACHE_LINE) off_t start;
-    off_t end;
-    ag_buf_t out;
-    char *read_buf;
-    size_t read_cap;
-    uint64_t match_count;
-    bool ok;
-} slice_worker_t;
+constexpr size_t CJSONL_RING_SLOTS = 8u;
+constexpr size_t CJSONL_RING_MASK = CJSONL_RING_SLOTS - 1u;
+constexpr size_t CJSONL_RING_SLICE_SIZE = 256u * 1024u;
+constexpr size_t CJSONL_RING_SHRINK_LIMIT = 1024u * 1024u;
+constexpr uint32_t CJSONL_RING_SPIN_ITERS = 4096u;
 
 typedef struct {
+    const char *ptr;
+    size_t len;
+} cjsonl_zc_span_t;
+
+typedef struct {
+    alignas(AG_CACHE_LINE) _Atomic size_t ready_idx;
+    alignas(AG_CACHE_LINE) _Atomic size_t free_idx;
+    alignas(AG_CACHE_LINE) _Atomic uint32_t space_waiters;
+    pthread_cond_t cv_space;
+
+    alignas(AG_CACHE_LINE) char *in_buf;
+    size_t in_cap;
+    ag_buf_t out;
+    cjsonl_zc_span_t *spans;
+    size_t span_len;
+    size_t span_cap;
+    size_t span_bytes;
+    bool use_spans;
+    bool oom;
+    bool io_err;
+    int err_no;
+} cjsonl_ring_slot_t;
+
+typedef struct {
+    alignas(AG_CACHE_LINE) _Atomic size_t next_idx;
+    alignas(AG_CACHE_LINE) _Atomic bool abort_flag;
+    alignas(AG_CACHE_LINE) _Atomic bool ready_waiter;
+    alignas(AG_CACHE_LINE) pthread_mutex_t wait_mu;
+    pthread_cond_t cv_ready;
+
     int fd;
+    off_t fsize;
+    size_t total_slices;
     const cjsonl_cfg_t *cfg;
     const proj_cache_t *pc;
-    slice_worker_t *workers;
-    size_t nt;
+    cjsonl_ring_slot_t slots[CJSONL_RING_SLOTS];
+} cjsonl_ring_ctx_t;
 
-    pthread_mutex_t mu;
-    pthread_cond_t start_cv;
-    pthread_cond_t done_cv;
-    uint64_t wave_gen;
-    size_t active_chunks;
-    size_t workers_done;
-    bool shutdown;
-} wave_pool_t;
+static bool slot_materialize_spans(cjsonl_ring_slot_t *slot) {
+    if (slot->span_bytes > 0u && !ag_buf_reserve(&slot->out, slot->span_bytes)) {
+        return false;
+    }
+    char *dst = slot->out.data + slot->out.len;
+    for (size_t i = 0; i < slot->span_len; ++i) {
+        size_t slen = slot->spans[i].len;
+        memcpy(dst, slot->spans[i].ptr, slen);
+        dst += slen;
+    }
+    slot->out.len += slot->span_bytes;
+    slot->span_len = 0;
+    slot->span_bytes = 0;
+    slot->use_spans = false;
+    return true;
+}
 
-static void run_slice_range(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t *pc,
-                            slice_worker_t *w) {
-    w->out.len = 0;
-    w->match_count = 0;
-    w->ok = true;
-    if (w->start >= w->end) return;
-
-    off_t pos = w->start;
-    size_t carry = 0;
-
-    while (pos < w->end) {
-        if (carry == w->read_cap) {
-            size_t ncap = 0;
-            if (ckd_mul(&ncap, w->read_cap, 2u)) {
-                w->ok = false;
-                break;
-            }
-            char *nb = (char *)realloc(w->read_buf, ncap);
-            if (nb == nullptr) {
-                w->ok = false;
-                break;
-            }
-            w->read_buf = nb;
-            w->read_cap = ncap;
-        }
-        size_t want = w->read_cap - carry;
-        off_t rem = w->end - pos;
-        if ((off_t)want > rem) want = (size_t)rem;
-
-        ssize_t n = pread(fd, w->read_buf + carry, want, pos);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            w->ok = false;
-            break;
-        }
-        if (n == 0) break;
-        pos += n;
-
-        size_t total = carry + (size_t)n;
-        const char *p = w->read_buf;
-        const char *end = w->read_buf + total;
-        while (p < end) {
-            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
-            if (nl == nullptr) break;
-            if (!process_line_slice_to_buf(cfg, pc, p, (size_t)(nl - p), &w->out,
-                                           &w->match_count)) {
-                w->ok = false;
-                break;
-            }
-            p = nl + 1;
-        }
-        if (!w->ok) break;
-
-        carry = (size_t)(end - p);
-        if (carry > 0 && p != w->read_buf) {
-            memmove(w->read_buf, p, carry);
+static bool slot_record_zc_span(cjsonl_ring_slot_t *slot, const char *ptr, size_t len) {
+    if (len == 0u) return true;
+    if (slot->span_len > 0u) {
+        cjsonl_zc_span_t *prev = &slot->spans[slot->span_len - 1u];
+        if (prev->ptr + prev->len == ptr) {
+            prev->len += len;
+            slot->span_bytes += len;
+            return true;
         }
     }
+    // If matches are highly scattered (many tiny spans, avg < 1 KiB), pack in parallel
+    // inside this worker's slot->out so the single consumer writes 1 contiguous writev()!
+    if (AG_UNLIKELY(slot->span_len >= 64u && slot->span_bytes < slot->span_len * 1024u)) {
+        if (!slot_materialize_spans(slot)) return false;
+        if (AG_UNLIKELY(slot->out.cap - slot->out.len < len)) {
+            if (!ag_buf_reserve(&slot->out, len)) return false;
+        }
+        memcpy(slot->out.data + slot->out.len, ptr, len);
+        slot->out.len += len;
+        return true;
+    }
+    if (AG_UNLIKELY(slot->span_len == slot->span_cap)) {
+        size_t ncap = (slot->span_cap == 0u) ? 128u : (slot->span_cap * 2u);
+        size_t bytes = 0;
+        if (ckd_mul(&bytes, ncap, sizeof(cjsonl_zc_span_t))) return false;
+        cjsonl_zc_span_t *ns = (cjsonl_zc_span_t *)realloc(slot->spans, bytes);
+        if (AG_UNLIKELY(ns == nullptr)) return false;
+        slot->spans = ns;
+        slot->span_cap = ncap;
+    }
+    slot->spans[slot->span_len++] = (cjsonl_zc_span_t){.ptr = ptr, .len = len};
+    slot->span_bytes += len;
+    return true;
+}
 
-    if (w->ok && carry > 0) {
-        w->ok = process_line_slice_to_buf(cfg, pc, w->read_buf, carry, &w->out, &w->match_count);
+static void process_ring_slice(const cjsonl_ring_ctx_t *ctx, cjsonl_ring_slot_t *slot, size_t idx) {
+    slot->out.len = 0;
+    slot->span_len = 0;
+    slot->span_bytes = 0;
+    slot->use_spans = (ctx->cfg->field_count == 0u);
+    slot->oom = false;
+    slot->io_err = false;
+    slot->err_no = 0;
+
+    size_t start_off = 0, end_off = 0;
+    if (!pread_aligned_slice(ctx->fd, ctx->fsize, idx, CJSONL_RING_SLICE_SIZE, &slot->in_buf,
+                             &slot->in_cap, &start_off, &end_off, &slot->oom, &slot->io_err,
+                             &slot->err_no)) {
+        return;
+    }
+    if (start_off >= end_off) return;
+
+    const cjsonl_cfg_t *cfg = ctx->cfg;
+    const proj_cache_t *pc = ctx->pc;
+    const bool need_extract =
+        (cfg->pred_count > 0u || cfg->has_since || cfg->has_until || cfg->field_count > 0u);
+    const bool has_prefilter = cfg->has_prefilter;
+
+    const char *p = slot->in_buf + start_off;
+    const char *end = slot->in_buf + end_off;
+
+    // Fast single-pass raw filter slice for 1-pred flat numeric filter (e.g. -w 'status>=500')
+    if (cfg->field_count == 0u && cjsonl_can_fast_flat_count_num(cfg)) {
+        while (p < end) {
+            const char *nl = nullptr;
+            bool match = cjsonl_filter_flat_num_line_in_buf(cfg, p, end, &nl);
+            bool has_nl = (nl != nullptr);
+            const char *next_p = has_nl ? (nl + 1) : end;
+            if (match) {
+                size_t raw_len = has_nl ? (size_t)(nl - p) : (size_t)(end - p);
+                bool had_cr = (raw_len > 0u && p[raw_len - 1u] == '\r');
+                if (slot->use_spans && AG_LIKELY(has_nl && !had_cr)) {
+                    if (!slot_record_zc_span(slot, p, raw_len + 1u)) {
+                        slot->oom = true;
+                        return;
+                    }
+                } else {
+                    size_t trim_len = raw_len;
+                    while (trim_len > 0u && p[trim_len - 1u] == '\r') trim_len--;
+                    if (slot->use_spans && !slot_materialize_spans(slot)) {
+                        slot->oom = true;
+                        return;
+                    }
+                    if (!format_projected_line_cached(cfg, pc, nullptr, p, trim_len, &slot->out)) {
+                        slot->oom = true;
+                        return;
+                    }
+                }
+            }
+            p = next_p;
+        }
+        return;
+    }
+
+    // Fast single-pass filter + project for 1-pred flat numeric filter (e.g. -w 'ms>=40' -f service,ms)
+    if (cjsonl_can_fast_flat_filter_proj(cfg)) {
+        while (p < end) {
+            const char *nl = nullptr;
+            cjsonl_row_t row;
+            bool match = cjsonl_filter_flat_proj_line_in_buf(cfg, p, end, &row, &nl);
+            const char *next_p = (nl != nullptr) ? (nl + 1) : end;
+            if (match) {
+                if (!format_projected_line_cached(cfg, pc, &row, p, 0u, &slot->out)) {
+                    slot->oom = true;
+                    return;
+                }
+            }
+            p = next_p;
+        }
+        return;
+    }
+
+    while (p < end) {
+        const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
+        bool has_nl = (nl != nullptr);
+        size_t raw_len = has_nl ? (size_t)(nl - p) : (size_t)(end - p);
+        const char *next_p = has_nl ? (nl + 1) : end;
+
+        size_t trim_len = raw_len;
+        bool had_cr = (trim_len > 0u && p[trim_len - 1u] == '\r');
+        if (!trim_and_check_line(p, &trim_len)) {
+            p = next_p;
+            continue;
+        }
+
+        if (has_prefilter && !cjsonl_line_prefilter(cfg, p, trim_len)) {
+            p = next_p;
+            continue;
+        }
+
+        cjsonl_row_t row;
+        if (need_extract && !cjsonl_extract_and_filter(cfg, p, trim_len, &row)) {
+            p = next_p;
+            continue;
+        }
+
+        if (slot->use_spans) {
+            if (AG_LIKELY(has_nl && !had_cr)) {
+                if (!slot_record_zc_span(slot, p, raw_len + 1u)) {
+                    slot->oom = true;
+                    return;
+                }
+            } else {
+                if (!slot_materialize_spans(slot) ||
+                    !format_projected_line_cached(cfg, pc, &row, p, trim_len, &slot->out)) {
+                    slot->oom = true;
+                    return;
+                }
+            }
+        } else {
+            if (!format_projected_line_cached(cfg, pc, &row, p, trim_len, &slot->out)) {
+                slot->oom = true;
+                return;
+            }
+        }
+        p = next_p;
     }
 }
 
-typedef struct {
-    wave_pool_t *pool;
-    size_t tid;
-} wave_arg_t;
-
-static void *wave_worker_fn(void *arg) {
+static void *slice_ring_worker(void *arg) {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-    wave_arg_t *wa = (wave_arg_t *)arg;
-    wave_pool_t *pool = wa->pool;
-    size_t tid = wa->tid;
-    uint64_t my_gen = 0;
+    cjsonl_ring_ctx_t *ctx = (cjsonl_ring_ctx_t *)arg;
 
     for (;;) {
-        pthread_mutex_lock(&pool->mu);
-        while (!pool->shutdown && pool->wave_gen == my_gen) {
-            pthread_cond_wait(&pool->start_cv, &pool->mu);
-        }
-        if (pool->shutdown) {
-            pthread_mutex_unlock(&pool->mu);
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
             break;
         }
-        my_gen = pool->wave_gen;
-        size_t active = pool->active_chunks;
-        pthread_mutex_unlock(&pool->mu);
-
-        if (tid < active) {
-            run_slice_range(pool->fd, pool->cfg, pool->pc, &pool->workers[tid]);
+        size_t idx = atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
+        if (idx >= ctx->total_slices) {
+            break;
         }
 
-        pthread_mutex_lock(&pool->mu);
-        pool->workers_done++;
-        if (pool->workers_done == pool->nt - 1u) {
-            pthread_cond_signal(&pool->done_cv);
+        cjsonl_ring_slot_t *slot = &ctx->slots[idx & CJSONL_RING_MASK];
+        bool slot_free = false;
+        for (uint32_t s = 0u; s < CJSONL_RING_SPIN_ITERS; ++s) {
+            if (atomic_load_explicit(&slot->free_idx, memory_order_acquire) >= idx) {
+                slot_free = true;
+                break;
+            }
+            if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+                return nullptr;
+            }
+            cjsonl_cpu_pause();
         }
-        pthread_mutex_unlock(&pool->mu);
+        if (!slot_free) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            atomic_fetch_add_explicit(&slot->space_waiters, 1u, memory_order_seq_cst);
+            while (atomic_load_explicit(&slot->free_idx, memory_order_seq_cst) < idx &&
+                   !atomic_load_explicit(&ctx->abort_flag, memory_order_seq_cst)) {
+                (void)pthread_cond_wait(&slot->cv_space, &ctx->wait_mu);
+            }
+            atomic_fetch_sub_explicit(&slot->space_waiters, 1u, memory_order_release);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
+        }
+        if (atomic_load_explicit(&ctx->abort_flag, memory_order_acquire)) {
+            break;
+        }
+
+        process_ring_slice(ctx, slot, idx);
+
+        atomic_store_explicit(&slot->ready_idx, idx + 1u, memory_order_seq_cst);
+        if (AG_UNLIKELY(atomic_load_explicit(&ctx->ready_waiter, memory_order_seq_cst))) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            (void)pthread_cond_signal(&ctx->cv_ready);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
+        }
     }
     return nullptr;
 }
@@ -1033,43 +1526,45 @@ static bool parallel_fd_slice(int fd, off_t fsize, const cjsonl_cfg_t *cfg, cons
         return stream_fd_slice(fd, cfg, pc, sink);
     }
 
-    if (nt > CJSONL_MAX_THREADS) nt = CJSONL_MAX_THREADS;
-    if (nt < 2u) return stream_fd_slice(fd, cfg, pc, sink);
-
-    slice_worker_t *workers = (slice_worker_t *)aligned_alloc(
-        AG_CACHE_LINE, ((nt * sizeof(slice_worker_t) + AG_CACHE_LINE - 1u) / AG_CACHE_LINE) *
-                           AG_CACHE_LINE);
-    if (workers == nullptr) return stream_fd_slice(fd, cfg, pc, sink);
-
-    bool init_ok = true;
-    for (size_t t = 0; t < nt; ++t) {
-        memset(&workers[t], 0, sizeof(workers[t]));
-        ag_buf_init(&workers[t].out);
-        workers[t].read_cap = CJSONL_STREAM_BUF_SIZE;
-        workers[t].read_buf = (char *)malloc(workers[t].read_cap);
-        if (workers[t].read_buf == nullptr) {
-            init_ok = false;
-        }
-    }
-    if (!init_ok) {
-        for (size_t t = 0; t < nt; ++t) {
-            free(workers[t].read_buf);
-            ag_buf_destroy(&workers[t].out);
-        }
-        free(workers);
+    size_t total_slices =
+        ((size_t)fsize + CJSONL_RING_SLICE_SIZE - 1u) / CJSONL_RING_SLICE_SIZE;
+    if (nt < 2u || total_slices < 2u) {
         return stream_fd_slice(fd, cfg, pc, sink);
     }
 
-    wave_pool_t pool;
-    memset(&pool, 0, sizeof(pool));
-    pool.fd = fd;
-    pool.cfg = cfg;
-    pool.pc = pc;
-    pool.workers = workers;
-    pool.nt = nt;
-    pthread_mutex_init(&pool.mu, nullptr);
-    pthread_cond_init(&pool.start_cv, nullptr);
-    pthread_cond_init(&pool.done_cv, nullptr);
+    size_t want_workers = (cfg->threads == 0u) ? cjsonl_perf_cores() : nt;
+    if (cfg->threads == 0u && want_workers > 6u) want_workers = 6u;
+    if (want_workers > CJSONL_RING_SLOTS) want_workers = CJSONL_RING_SLOTS;
+    if (want_workers > total_slices) want_workers = total_slices;
+    if (want_workers < 2u) want_workers = 2u;
+
+    void *ctx_raw = nullptr;
+    if (posix_memalign(&ctx_raw, AG_CACHE_LINE, sizeof(cjsonl_ring_ctx_t)) != 0 ||
+        ctx_raw == nullptr) {
+        return stream_fd_slice(fd, cfg, pc, sink);
+    }
+    cjsonl_ring_ctx_t *ctx = (cjsonl_ring_ctx_t *)ctx_raw;
+    memset(ctx, 0, sizeof(*ctx));
+
+    atomic_init(&ctx->next_idx, 0u);
+    atomic_init(&ctx->abort_flag, false);
+    atomic_init(&ctx->ready_waiter, false);
+    (void)pthread_mutex_init(&ctx->wait_mu, nullptr);
+    (void)pthread_cond_init(&ctx->cv_ready, nullptr);
+    ctx->fd = fd;
+    ctx->fsize = fsize;
+    ctx->total_slices = total_slices;
+    ctx->cfg = cfg;
+    ctx->pc = pc;
+
+    for (size_t s = 0; s < CJSONL_RING_SLOTS; ++s) {
+        cjsonl_ring_slot_t *slot = &ctx->slots[s];
+        atomic_init(&slot->ready_idx, 0u);
+        atomic_init(&slot->free_idx, s);
+        atomic_init(&slot->space_waiters, 0u);
+        (void)pthread_cond_init(&slot->cv_space, nullptr);
+        ag_buf_init(&slot->out);
+    }
 
     pthread_attr_t attr;
     bool has_attr = (pthread_attr_init(&attr) == 0);
@@ -1079,12 +1574,10 @@ static bool parallel_fd_slice(int fd, off_t fsize, const cjsonl_cfg_t *cfg, cons
     }
 #endif
 
-    pthread_t tids[CJSONL_MAX_THREADS];
-    wave_arg_t wargs[CJSONL_MAX_THREADS];
+    pthread_t tids[CJSONL_RING_SLOTS];
     size_t spawned = 0;
-    for (size_t t = 1u; t < nt; ++t) {
-        wargs[t] = (wave_arg_t){.pool = &pool, .tid = t};
-        if (pthread_create(&tids[t], has_attr ? &attr : nullptr, wave_worker_fn, &wargs[t]) == 0) {
+    for (size_t k = 0; k < want_workers; ++k) {
+        if (pthread_create(&tids[k], has_attr ? &attr : nullptr, slice_ring_worker, ctx) == 0) {
             spawned++;
         } else {
             break;
@@ -1093,107 +1586,108 @@ static bool parallel_fd_slice(int fd, off_t fsize, const cjsonl_cfg_t *cfg, cons
     if (has_attr) {
         pthread_attr_destroy(&attr);
     }
-    if (spawned < nt - 1u) {
-        // Cleanly shut down partial pool and fall back to streaming
-        pthread_mutex_lock(&pool.mu);
-        pool.shutdown = true;
-        pthread_cond_broadcast(&pool.start_cv);
-        pthread_mutex_unlock(&pool.mu);
-        for (size_t t = 1u; t <= spawned; ++t) {
-            pthread_join(tids[t], nullptr);
+
+    if (spawned == 0u) {
+        for (size_t s = 0; s < CJSONL_RING_SLOTS; ++s) {
+            (void)pthread_cond_destroy(&ctx->slots[s].cv_space);
         }
-        pthread_cond_destroy(&pool.done_cv);
-        pthread_cond_destroy(&pool.start_cv);
-        pthread_mutex_destroy(&pool.mu);
-        for (size_t t = 0; t < nt; ++t) {
-            free(workers[t].read_buf);
-            ag_buf_destroy(&workers[t].out);
-        }
-        free(workers);
+        (void)pthread_cond_destroy(&ctx->cv_ready);
+        (void)pthread_mutex_destroy(&ctx->wait_mu);
+        free(ctx);
         return stream_fd_slice(fd, cfg, pc, sink);
     }
 
-    // Choose wave chunk size: larger chunks reduce barrier stalls when not early-stopping via --head
-    off_t wave_chunk = (off_t)CJSONL_WAVE_CHUNK_SIZE;
-    if (!cfg->has_head && (cfg->pred_count > 0 || cfg->has_since || cfg->has_until)) {
-        off_t per_worker = (fsize + (off_t)nt - 1) / (off_t)nt;
-        if (per_worker > wave_chunk) {
-            wave_chunk = (per_worker <= (off_t)(8u * 1024u * 1024u))
-                             ? per_worker
-                             : (off_t)(8u * 1024u * 1024u);
-        }
-    }
-
-    off_t cursor = 0;
     bool ok = true;
+    for (size_t idx = 0; idx < total_slices && !sink->stopped && ok; ++idx) {
+        cjsonl_ring_slot_t *slot = &ctx->slots[idx & CJSONL_RING_MASK];
 
-    while (cursor < fsize && !sink->stopped && ok) {
-        size_t active = 0;
-        for (size_t t = 0; t < nt && cursor < fsize; ++t) {
-            off_t start = cursor;
-            off_t approx_end = start + wave_chunk;
-            off_t end =
-                (approx_end >= fsize) ? fsize : find_next_line_start(fd, approx_end, fsize);
-            workers[t].start = start;
-            workers[t].end = end;
-            cursor = end;
-            active++;
-        }
-
-        // Dispatch wave to worker threads 1..nt-1
-        pthread_mutex_lock(&pool.mu);
-        pool.active_chunks = active;
-        pool.workers_done = 0;
-        pool.wave_gen++;
-        pthread_cond_broadcast(&pool.start_cv);
-        pthread_mutex_unlock(&pool.mu);
-
-        // Main thread processes chunk 0
-        if (active > 0) {
-            run_slice_range(fd, cfg, pc, &workers[0]);
-        }
-
-        // Wait for all worker threads to finish this wave
-        pthread_mutex_lock(&pool.mu);
-        while (pool.workers_done < nt - 1u) {
-            pthread_cond_wait(&pool.done_cv, &pool.mu);
-        }
-        pthread_mutex_unlock(&pool.mu);
-
-        // Emit results in strict sequential order 0..active-1
-        for (size_t t = 0; t < active; ++t) {
-            if (!workers[t].ok) {
-                ok = false;
+        bool slot_ready = false;
+        for (uint32_t s = 0u; s < CJSONL_RING_SPIN_ITERS; ++s) {
+            if (atomic_load_explicit(&slot->ready_idx, memory_order_acquire) >= idx + 1u) {
+                slot_ready = true;
                 break;
             }
-            if (workers[t].out.len > 0) {
-                if (!slice_sink_emit_chunk_buf(sink, workers[t].out.data, workers[t].out.len)) {
+            cjsonl_cpu_pause();
+        }
+        if (!slot_ready) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            atomic_store_explicit(&ctx->ready_waiter, true, memory_order_seq_cst);
+            while (atomic_load_explicit(&slot->ready_idx, memory_order_seq_cst) < idx + 1u) {
+                (void)pthread_cond_wait(&ctx->cv_ready, &ctx->wait_mu);
+            }
+            atomic_store_explicit(&ctx->ready_waiter, false, memory_order_release);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
+        }
+
+        if (slot->oom) {
+            errno = ENOMEM;
+            ok = false;
+            break;
+        }
+        if (slot->io_err) {
+            errno = slot->err_no;
+            ok = false;
+            break;
+        }
+
+        if (slot->use_spans) {
+            for (size_t i = 0; i < slot->span_len && !sink->stopped; ++i) {
+                if (!slice_sink_emit_chunk_buf(sink, slot->spans[i].ptr, slot->spans[i].len)) {
                     ok = false;
                     break;
                 }
             }
-            if (sink->stopped) break;
+        } else if (slot->out.len > 0u) {
+            if (!slice_sink_emit_chunk_buf(sink, slot->out.data, slot->out.len)) {
+                ok = false;
+            }
+        }
+
+        if (!ok || sink->stopped) {
+            break;
+        }
+
+        // Release oversized transient buffers after giant >1 MiB lines
+        if (slot->in_cap > CJSONL_RING_SHRINK_LIMIT) {
+            free(slot->in_buf);
+            slot->in_buf = nullptr;
+            slot->in_cap = 0;
+        }
+        if (slot->out.cap > CJSONL_RING_SHRINK_LIMIT) {
+            ag_buf_destroy(&slot->out);
+        }
+
+        // Release ring slot for slice (idx + CJSONL_RING_SLOTS)
+        atomic_store_explicit(&slot->free_idx, idx + CJSONL_RING_SLOTS, memory_order_seq_cst);
+        if (AG_UNLIKELY(atomic_load_explicit(&slot->space_waiters, memory_order_seq_cst) > 0u)) {
+            (void)pthread_mutex_lock(&ctx->wait_mu);
+            (void)pthread_cond_broadcast(&slot->cv_space);
+            (void)pthread_mutex_unlock(&ctx->wait_mu);
         }
     }
 
-    // Shutdown worker pool cleanly
-    pthread_mutex_lock(&pool.mu);
-    pool.shutdown = true;
-    pthread_cond_broadcast(&pool.start_cv);
-    pthread_mutex_unlock(&pool.mu);
-
-    for (size_t t = 1u; t < nt; ++t) {
-        pthread_join(tids[t], nullptr);
+    if (!ok || sink->stopped) {
+        atomic_store_explicit(&ctx->abort_flag, true, memory_order_seq_cst);
+        (void)pthread_mutex_lock(&ctx->wait_mu);
+        for (size_t s = 0; s < CJSONL_RING_SLOTS; ++s) {
+            (void)pthread_cond_broadcast(&ctx->slots[s].cv_space);
+        }
+        (void)pthread_mutex_unlock(&ctx->wait_mu);
     }
 
-    pthread_cond_destroy(&pool.done_cv);
-    pthread_cond_destroy(&pool.start_cv);
-    pthread_mutex_destroy(&pool.mu);
-    for (size_t t = 0; t < nt; ++t) {
-        free(workers[t].read_buf);
-        ag_buf_destroy(&workers[t].out);
+    for (size_t k = 0; k < spawned; ++k) {
+        (void)pthread_join(tids[k], nullptr);
     }
-    free(workers);
+
+    for (size_t s = 0; s < CJSONL_RING_SLOTS; ++s) {
+        free(ctx->slots[s].in_buf);
+        ag_buf_destroy(&ctx->slots[s].out);
+        free(ctx->slots[s].spans);
+        (void)pthread_cond_destroy(&ctx->slots[s].cv_space);
+    }
+    (void)pthread_cond_destroy(&ctx->cv_ready);
+    (void)pthread_mutex_destroy(&ctx->wait_mu);
+    free(ctx);
     return ok;
 }
 

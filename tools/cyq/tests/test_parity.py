@@ -665,11 +665,57 @@ opt-level = 3
               f"cyq_rc={rc_bad.returncode} yq_rc={ry_bad.returncode}")
 
 
+def test_yaml_parallel_multidoc():
+    """Verify multi-threaded (>=2 MiB) YAML fast path matches CYQ_THREADS=1 & DOM fallback."""
+    with tempfile.TemporaryDirectory(prefix="cyq_par_") as tmpdir:
+        tmp = Path(tmpdir)
+        big_yaml = tmp / "big_k8s.yaml"
+        pad = "x" * 380
+        lines = []
+        for i in range(5200):
+            if i % 500 == 0:
+                lines.append("---\n# empty doc\n")
+            else:
+                lines.append(
+                    f"---\n"
+                    f"apiVersion: apps/v1\n"
+                    f"kind: Deployment\n"
+                    f"metadata:\n"
+                    f"  name: svc-{i:05d}\n"
+                    f"  namespace: ns-{i % 16}\n"
+                    f"spec:\n"
+                    f"  replicas: {(i % 5) + 1}\n"
+                    f"  note: {pad}\n"
+                )
+        big_yaml.write_text("".join(lines))
+        assert big_yaml.stat().st_size >= 2 * 1024 * 1024
+
+        env_st = os.environ.copy()
+        env_st["CYQ_THREADS"] = "1"
+        for label, extra in [
+            ("par_yaml_default", []),
+            ("par_yaml_raw", ["-r"]),
+            ("par_yaml_json", ["-o", "json", "-c"]),
+        ]:
+            r_par = subprocess.run([CYQ] + extra + [".metadata.name", str(big_yaml)], capture_output=True, text=True)
+            r_st = subprocess.run([CYQ] + extra + [".metadata.name", str(big_yaml)], capture_output=True, text=True, env=env_st)
+            check_eq(label, (r_par.returncode, r_par.stdout), (r_st.returncode, r_st.stdout))
+
+        # Anchor in late doc must cleanly fall back to full DOM with exact parity
+        anchor_yaml = tmp / "big_k8s_anchor.yaml"
+        anchor_yaml.write_text("".join(lines) + "---\nmetadata:\n  name: &a late-anchor\n  alias: *a\n")
+        r_par = subprocess.run([CYQ, ".metadata.name", str(anchor_yaml)], capture_output=True, text=True)
+        r_st = subprocess.run([CYQ, ".metadata.name", str(anchor_yaml)], capture_output=True, text=True, env=env_st)
+        check("par_yaml_anchor_fallback", r_par.returncode == 0 and r_par.stdout == r_st.stdout and r_par.stdout.endswith("---\nlate-anchor\n"),
+              f"rc={r_par.returncode} tail={r_par.stdout[-40:]!r}")
+
+
 if __name__ == "__main__":
     test_toml_valid()
     test_toml_invalid()
     test_yaml_spec()
     test_json_multidoc()
+    test_yaml_parallel_multidoc()
     test_yq_differential()
     print(f"cyq_parity_tests: {PASS} passed, {FAIL} failed, {SKIP} skipped")
     sys.exit(1 if FAIL > 0 else 0)

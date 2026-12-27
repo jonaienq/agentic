@@ -1170,7 +1170,7 @@ static cyq_val_t *eval_add_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
     if (a->type == CYQ_MAP && b->type == CYQ_MAP) {
         cyq_val_t *res = cyq_val_clone(ev->arena, a);
         if (res == nullptr) return nullptr;
-        for (size_t i = 0; i < b->u.map.len; ++i) {
+        for (size_t i = 0; i < b->map_len; ++i) {
             const cyq_kv_t *kv = &b->u.map.entries[i];
             cyq_val_t *v = cyq_val_clone(ev->arena, kv->val);
             if (v == nullptr || !cyq_map_set(ev->arena, res, kv->key, kv->key_len, v)) {
@@ -1249,7 +1249,7 @@ static cyq_val_t *eval_mul_vals(q_eval_t *ev, const cyq_val_t *a, const cyq_val_
         // Recursive object merge
         cyq_val_t *res = cyq_val_clone(ev->arena, a);
         if (res == nullptr) return nullptr;
-        for (size_t i = 0; i < b->u.map.len; ++i) {
+        for (size_t i = 0; i < b->map_len; ++i) {
             const cyq_kv_t *kv = &b->u.map.entries[i];
             cyq_val_t *existing = cyq_map_get(res, kv->key, kv->key_len);
             cyq_val_t *merged = nullptr;
@@ -1609,7 +1609,7 @@ static bool mutate_at_steps(q_eval_t *ev, cyq_val_t *root, cyq_val_t **slot, con
         }
         if ((*slot)->type == CYQ_MAP) {
             cyq_val_t *map = *slot;
-            for (size_t i = 0; i < map->u.map.len;) {
+            for (size_t i = 0; i < map->map_len;) {
                 cyq_val_t *child = map->u.map.entries[i].val;
                 bool child_del = false;
                 if (!mutate_at_steps(ev, root, &child, steps, nsteps, idx + 1, is_del, op, rhs,
@@ -1637,6 +1637,19 @@ static int qsort_val_cmp(const void *a, const void *b) {
     const cyq_val_t *va = *(const cyq_val_t *const *)a;
     const cyq_val_t *vb = *(const cyq_val_t *const *)b;
     return cyq_val_compare(va, vb);
+}
+
+static int qsort_str_val_cmp(const void *a, const void *b) {
+    const cyq_val_t *va = *(const cyq_val_t *const *)a;
+    const cyq_val_t *vb = *(const cyq_val_t *const *)b;
+    size_t la = va->u.s.len;
+    size_t lb = vb->u.s.len;
+    size_t ml = la < lb ? la : lb;
+    if (ml > 0) {
+        int c = memcmp(va->u.s.ptr, vb->u.s.ptr, ml);
+        if (c != 0) return c;
+    }
+    return la < lb ? -1 : (la > lb ? 1 : 0);
 }
 
 typedef struct {
@@ -1699,7 +1712,7 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
             return cyq_list_push(out, cyq_val_int(ev->arena, (int64_t)in->u.arr.len));
         }
         if (in->type == CYQ_MAP) {
-            return cyq_list_push(out, cyq_val_int(ev->arena, (int64_t)in->u.map.len));
+            return cyq_list_push(out, cyq_val_int(ev->arena, (int64_t)in->map_len));
         }
         if (in->type == CYQ_INT) {
             if (in->u.i == INT64_MIN) {
@@ -1719,13 +1732,23 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
         cyq_val_t *arr = cyq_val_array(ev->arena);
         if (arr == nullptr) return false;
         if (in != nullptr && in->type == CYQ_MAP) {
-            for (size_t i = 0; i < in->u.map.len; ++i) {
-                cyq_val_t *k = cyq_val_str(ev->arena, in->u.map.entries[i].key,
-                                           in->u.map.entries[i].key_len);
-                if (k == nullptr || !cyq_arr_push(ev->arena, arr, k)) return false;
-            }
-            if (do_sort && arr->u.arr.len > 1) {
-                qsort(arr->u.arr.items, arr->u.arr.len, sizeof(cyq_val_t *), qsort_val_cmp);
+            uint32_t n = in->map_len;
+            if (n > 0) {
+                cyq_val_t **items = (cyq_val_t **)ag_arena_alloc_aligned(
+                    ev->arena, (size_t)n * sizeof(cyq_val_t *), alignof(cyq_val_t *));
+                if (items == nullptr) return false;
+                for (uint32_t i = 0; i < n; ++i) {
+                    cyq_val_t *k = cyq_val_str_owned(ev->arena, in->u.map.entries[i].key,
+                                                     in->u.map.entries[i].key_len);
+                    if (k == nullptr) return false;
+                    items[i] = k;
+                }
+                arr->u.arr.items = items;
+                arr->u.arr.len = n;
+                arr->u.arr.cap = n;
+                if (do_sort && n > 1) {
+                    qsort(arr->u.arr.items, n, sizeof(cyq_val_t *), qsort_str_val_cmp);
+                }
             }
             return cyq_list_push(out, arr);
         }
@@ -1746,7 +1769,7 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
         if (in->type == CYQ_MAP) {
             cyq_val_t *arr = cyq_val_array(ev->arena);
             if (arr == nullptr) return false;
-            for (size_t i = 0; i < in->u.map.len; ++i) {
+            for (size_t i = 0; i < in->map_len; ++i) {
                 if (!cyq_arr_push(ev->arena, arr, in->u.map.entries[i].val)) return false;
             }
             return cyq_list_push(out, arr);
@@ -1829,14 +1852,45 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
                 }
             }
         }
+        char pat_stack[256];
+        char *pat_heap = nullptr;
+        const char *pat_cstr = pat_stack;
+        if (pat->u.s.len < sizeof(pat_stack)) {
+            if (pat->u.s.len > 0) memcpy(pat_stack, pat->u.s.ptr, pat->u.s.len);
+            pat_stack[pat->u.s.len] = '\0';
+        } else {
+            pat_heap = (char *)malloc(pat->u.s.len + 1);
+            if (pat_heap == nullptr) return false;
+            memcpy(pat_heap, pat->u.s.ptr, pat->u.s.len);
+            pat_heap[pat->u.s.len] = '\0';
+            pat_cstr = pat_heap;
+        }
         regex_t re;
-        int rc = regcomp(&re, pat->u.s.ptr, cflags);
+        int rc = regcomp(&re, pat_cstr, cflags);
+        free(pat_heap);
         if (rc != 0) {
             // Fallback to glob/literal check if pattern isn't valid ERE
             bool gm = ag_glob_match(pat->u.s.ptr, pat->u.s.len, in->u.s.ptr, in->u.s.len);
             return cyq_list_push(out, cyq_val_bool(ev->arena, gm));
         }
-        bool matched = (regexec(&re, in->u.s.ptr, 0, nullptr, 0) == 0);
+        char in_stack[256];
+        char *in_heap = nullptr;
+        const char *in_cstr = in_stack;
+        if (in->u.s.len < sizeof(in_stack)) {
+            if (in->u.s.len > 0) memcpy(in_stack, in->u.s.ptr, in->u.s.len);
+            in_stack[in->u.s.len] = '\0';
+        } else {
+            in_heap = (char *)malloc(in->u.s.len + 1);
+            if (in_heap == nullptr) {
+                regfree(&re);
+                return false;
+            }
+            memcpy(in_heap, in->u.s.ptr, in->u.s.len);
+            in_heap[in->u.s.len] = '\0';
+            in_cstr = in_heap;
+        }
+        bool matched = (regexec(&re, in_cstr, 0, nullptr, 0) == 0);
+        free(in_heap);
         regfree(&re);
         return cyq_list_push(out, cyq_val_bool(ev->arena, matched));
     }
@@ -1860,7 +1914,7 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
                 }
             }
         } else {
-            for (size_t i = 0; ok && i < in->u.map.len; ++i) {
+            for (size_t i = 0; ok && i < in->map_len; ++i) {
                 tmp.len = 0;
                 ok = eval_expr(ev, e->u.call.args[0], in->u.map.entries[i].val, &tmp, depth + 1);
                 for (size_t j = 0; ok && j < tmp.len; ++j) {
@@ -2027,16 +2081,19 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
     }
     if (eq_name(nm, nl, "tonumber") && na == 0) {
         if (is_num(in)) return cyq_list_push(out, in);
-        if (is_str_like(in)) {
+        if (is_str_like(in) && in->u.s.len > 0 && in->u.s.len < 256) {
+            char tmp[256];
+            memcpy(tmp, in->u.s.ptr, in->u.s.len);
+            tmp[in->u.s.len] = '\0';
             char *ep = nullptr;
             errno = 0;
-            long long iv = strtoll(in->u.s.ptr, &ep, 10);
-            if (errno == 0 && ep == in->u.s.ptr + in->u.s.len && in->u.s.len > 0) {
+            long long iv = strtoll(tmp, &ep, 10);
+            if (errno == 0 && ep == tmp + in->u.s.len) {
                 return cyq_list_push(out, cyq_val_int(ev->arena, (int64_t)iv));
             }
             errno = 0;
-            double dv = strtod(in->u.s.ptr, &ep);
-            if (errno == 0 && ep == in->u.s.ptr + in->u.s.len && in->u.s.len > 0) {
+            double dv = strtod(tmp, &ep);
+            if (errno == 0 && ep == tmp + in->u.s.len) {
                 return cyq_list_push(out, cyq_val_float(ev->arena, dv));
             }
         }
@@ -2047,13 +2104,13 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
         cyq_val_t *arr = cyq_val_array(ev->arena);
         if (arr == nullptr) return false;
         if (in != nullptr && in->type == CYQ_MAP) {
-            for (size_t i = 0; i < in->u.map.len; ++i) {
+            for (size_t i = 0; i < in->map_len; ++i) {
                 const cyq_kv_t *kv = &in->u.map.entries[i];
                 cyq_val_t *entry = cyq_val_map(ev->arena);
                 if (entry == nullptr) return false;
-                if (!cyq_map_set(ev->arena, entry, "key", 3,
-                                 cyq_val_str(ev->arena, kv->key, kv->key_len)) ||
-                    !cyq_map_set(ev->arena, entry, "value", 5, kv->val) ||
+                if (!cyq_map_set_owned(ev->arena, entry, "key", 3,
+                                       cyq_val_str_owned(ev->arena, kv->key, kv->key_len)) ||
+                    !cyq_map_set_owned(ev->arena, entry, "value", 5, kv->val) ||
                     !cyq_arr_push(ev->arena, arr, entry)) {
                     return false;
                 }
@@ -2110,7 +2167,21 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
         if (is_empty || arg == nullptr || !is_str_like(arg)) {
             return cyq_list_push(out, cyq_val_null(ev->arena));
         }
-        const char *val = getenv(arg->u.s.ptr);
+        char env_stack[256];
+        char *env_heap = nullptr;
+        const char *env_name = env_stack;
+        if (arg->u.s.len < sizeof(env_stack)) {
+            if (arg->u.s.len > 0) memcpy(env_stack, arg->u.s.ptr, arg->u.s.len);
+            env_stack[arg->u.s.len] = '\0';
+        } else {
+            env_heap = (char *)malloc(arg->u.s.len + 1);
+            if (env_heap == nullptr) return false;
+            memcpy(env_heap, arg->u.s.ptr, arg->u.s.len);
+            env_heap[arg->u.s.len] = '\0';
+            env_name = env_heap;
+        }
+        const char *val = getenv(env_name);
+        free(env_heap);
         if (val == nullptr) {
             return cyq_list_push(out, cyq_val_null(ev->arena));
         }
@@ -2325,7 +2396,7 @@ static bool eval_expr(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_val_
                     ok = cyq_list_push(out, b->u.arr.items[j]);
                 }
             } else if (b != nullptr && b->type == CYQ_MAP) {
-                for (size_t j = 0; ok && j < b->u.map.len; ++j) {
+                for (size_t j = 0; ok && j < b->map_len; ++j) {
                     ok = cyq_list_push(out, b->u.map.entries[j].val);
                 }
             } else if (e->optional) {

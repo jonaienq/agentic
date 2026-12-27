@@ -4,6 +4,7 @@
 
 #include "cache.h"
 
+#include "deque.h"
 #include "ignore.h"
 #include "search.h"
 #include "simd.h"
@@ -13,6 +14,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,8 +25,24 @@
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #include <sys/attr.h>
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
+constexpr uint32_t CRG_CACHE_UL_COMPARE_AND_WAIT = 1u;
+constexpr uint32_t CRG_CACHE_ULF_WAKE_ALL = 0x00000100u;
+constexpr uint32_t CRG_CACHE_ULF_NO_ERRNO = 0x01000000u;
+extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t timeout);
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+struct crg_cache_linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[];
+};
 #endif
 
 extern crg_ign_decision_t crg_ignore_eval(const crg_ignore_ctx_t *ictx,
@@ -167,6 +185,80 @@ static uint32_t cache_thread_count(const crg_config_t *cfg) {
         return CRG_IDX_MAX_WORKERS;
     }
     return (uint32_t)ncpu;
+}
+
+static uint32_t cache_vfs_thread_count(const crg_config_t *cfg) {
+    if (cfg->threads > 0) {
+        return (cfg->threads > CRG_IDX_MAX_WORKERS) ? CRG_IDX_MAX_WORKERS : cfg->threads;
+    }
+#if defined(__APPLE__)
+    // On Apple Silicon APFS, metadata walks & verify_worker scale best on P-cores (minimal XNU
+    // vnode lock contention vs flooding E-cores).
+    int32_t perf0 = 0;
+    size_t sz = sizeof(perf0);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &perf0, &sz, nullptr, 0) == 0 && perf0 > 0) {
+        uint32_t t = (uint32_t)perf0;
+        if (t > CRG_IDX_MAX_WORKERS) {
+            t = CRG_IDX_MAX_WORKERS;
+        }
+        return t;
+    }
+#endif
+    return cache_thread_count(cfg);
+}
+
+CRG_INLINE void cache_cpu_relax(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+#if defined(__linux__)
+CRG_INLINE void cache_futex_wait(_Atomic uint32_t *addr, uint32_t expected) {
+    (void)syscall(SYS_futex, (void *)addr, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+}
+
+CRG_INLINE void cache_futex_wake_one(_Atomic uint32_t *addr) {
+    (void)syscall(SYS_futex, (void *)addr, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+
+CRG_INLINE void cache_futex_wake_all(_Atomic uint32_t *addr) {
+    (void)syscall(SYS_futex, (void *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+#elif defined(__APPLE__)
+CRG_INLINE void cache_futex_wait(_Atomic uint32_t *addr, uint32_t expected) {
+    (void)__ulock_wait(CRG_CACHE_UL_COMPARE_AND_WAIT | CRG_CACHE_ULF_NO_ERRNO, (void *)addr,
+                       (uint64_t)expected, 0);
+}
+
+CRG_INLINE void cache_futex_wake_one(_Atomic uint32_t *addr) {
+    (void)__ulock_wake(CRG_CACHE_UL_COMPARE_AND_WAIT | CRG_CACHE_ULF_NO_ERRNO, (void *)addr, 0);
+}
+
+CRG_INLINE void cache_futex_wake_all(_Atomic uint32_t *addr) {
+    (void)__ulock_wake(CRG_CACHE_UL_COMPARE_AND_WAIT | CRG_CACHE_ULF_WAKE_ALL |
+                           CRG_CACHE_ULF_NO_ERRNO,
+                       (void *)addr, 0);
+}
+#else
+CRG_INLINE void cache_futex_wait(_Atomic uint32_t *addr, uint32_t expected) {
+    (void)addr;
+    (void)expected;
+    sched_yield();
+}
+CRG_INLINE void cache_futex_wake_one(_Atomic uint32_t *addr) { (void)addr; }
+CRG_INLINE void cache_futex_wake_all(_Atomic uint32_t *addr) { (void)addr; }
+#endif
+
+CRG_INLINE uint32_t cache_xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
 }
 
 static inline void stat_extract_mtime(const struct stat *st, int64_t *sec_out, int64_t *nsec_out) {
@@ -527,27 +619,23 @@ typedef struct {
     snap_ign_t *igns;
     size_t ign_count;
     size_t ign_cap;
+    crg_arena_t arenas[CRG_IDX_MAX_WORKERS];
+    uint32_t num_arenas;
 } tree_snap_t;
 
 static void tree_snap_destroy(tree_snap_t *s) {
-    for (size_t i = 0; i < s->file_count; ++i) {
-        free(s->files[i].rel_path);
-    }
     free(s->files);
-    for (size_t i = 0; i < s->dir_count; ++i) {
-        free(s->dirs[i].rel_path);
-    }
     free(s->dirs);
-    for (size_t i = 0; i < s->ign_count; ++i) {
-        free(s->igns[i].rel_path);
-    }
     free(s->igns);
+    for (uint32_t i = 0; i < s->num_arenas; ++i) {
+        crg_arena_destroy(&s->arenas[i]);
+    }
     memset(s, 0, sizeof(*s));
 }
 
 static bool snap_push_file(tree_snap_t *s, const char *rel, uint32_t rel_len, uint32_t name_off,
                            uint64_t size, int64_t m_sec, int64_t m_nsec, uint64_t ino) {
-    if (s->file_count >= s->file_cap) {
+    if (CRG_UNLIKELY(s->file_count >= s->file_cap)) {
         size_t ncap = (s->file_cap == 0) ? 256u : (s->file_cap * 2u);
         snap_file_t *nf = (snap_file_t *)realloc(s->files, ncap * sizeof(snap_file_t));
         if (nf == nullptr) {
@@ -556,14 +644,10 @@ static bool snap_push_file(tree_snap_t *s, const char *rel, uint32_t rel_len, ui
         s->files = nf;
         s->file_cap = ncap;
     }
-    char *copy = (char *)malloc((size_t)rel_len + 1u);
-    if (copy == nullptr) {
+    char *copy = crg_arena_strndup(&s->arenas[0], rel, rel_len);
+    if (CRG_UNLIKELY(copy == nullptr)) {
         return false;
     }
-    if (rel_len > 0) {
-        memcpy(copy, rel, rel_len);
-    }
-    copy[rel_len] = '\0';
     s->files[s->file_count++] = (snap_file_t){
         .rel_path = copy,
         .path_len = rel_len,
@@ -578,7 +662,7 @@ static bool snap_push_file(tree_snap_t *s, const char *rel, uint32_t rel_len, ui
 
 static bool snap_push_dir(tree_snap_t *s, const char *rel, uint32_t rel_len, int64_t m_sec,
                           int64_t m_nsec, uint64_t ino) {
-    if (s->dir_count >= s->dir_cap) {
+    if (CRG_UNLIKELY(s->dir_count >= s->dir_cap)) {
         size_t ncap = (s->dir_cap == 0) ? 64u : (s->dir_cap * 2u);
         snap_dir_t *nd = (snap_dir_t *)realloc(s->dirs, ncap * sizeof(snap_dir_t));
         if (nd == nullptr) {
@@ -587,14 +671,10 @@ static bool snap_push_dir(tree_snap_t *s, const char *rel, uint32_t rel_len, int
         s->dirs = nd;
         s->dir_cap = ncap;
     }
-    char *copy = (char *)malloc((size_t)rel_len + 1u);
-    if (copy == nullptr) {
+    char *copy = crg_arena_strndup(&s->arenas[0], rel, rel_len);
+    if (CRG_UNLIKELY(copy == nullptr)) {
         return false;
     }
-    if (rel_len > 0) {
-        memcpy(copy, rel, rel_len);
-    }
-    copy[rel_len] = '\0';
     s->dirs[s->dir_count++] = (snap_dir_t){
         .rel_path = copy,
         .path_len = rel_len,
@@ -609,7 +689,7 @@ static bool snap_push_dir(tree_snap_t *s, const char *rel, uint32_t rel_len, int
 
 static bool snap_push_ign(tree_snap_t *s, const char *rel, uint32_t rel_len, uint64_t size,
                           int64_t m_sec, int64_t m_nsec, uint64_t ino) {
-    if (s->ign_count >= s->ign_cap) {
+    if (CRG_UNLIKELY(s->ign_count >= s->ign_cap)) {
         size_t ncap = (s->ign_cap == 0) ? 16u : (s->ign_cap * 2u);
         snap_ign_t *ni = (snap_ign_t *)realloc(s->igns, ncap * sizeof(snap_ign_t));
         if (ni == nullptr) {
@@ -618,14 +698,10 @@ static bool snap_push_ign(tree_snap_t *s, const char *rel, uint32_t rel_len, uin
         s->igns = ni;
         s->ign_cap = ncap;
     }
-    char *copy = (char *)malloc((size_t)rel_len + 1u);
-    if (copy == nullptr) {
+    char *copy = crg_arena_strndup(&s->arenas[0], rel, rel_len);
+    if (CRG_UNLIKELY(copy == nullptr)) {
         return false;
     }
-    if (rel_len > 0) {
-        memcpy(copy, rel, rel_len);
-    }
-    copy[rel_len] = '\0';
     s->igns[s->ign_count++] = (snap_ign_t){
         .rel_path = copy,
         .path_len = rel_len,
@@ -669,575 +745,950 @@ typedef struct snap_anc {
 } snap_anc_t;
 
 typedef struct {
-    char *rel_path;
-    uint32_t rel_len;
     crg_ignore_frame_t *frame;
     snap_anc_t *anc;
+    uint32_t rel_len;
     uint32_t depth;
+    uint32_t expected_entries;
+    bool has_expected_entries;
+    bool is_apfs;
+    char rel_path[];
 } snap_job_t;
 
 typedef struct {
-    const crg_config_t *base_cfg;
-    crg_ignore_ctx_t *ictx;
-    int root_fd;
-    dev_t root_dev;
-    bool skip_ignore;
-
-    pthread_mutex_t q_mu;
-    pthread_cond_t q_cv;
-    snap_job_t *queue;
-    size_t q_len;
-    size_t q_cap;
-    uint32_t active_jobs;
-    bool stop;
-
-    uint32_t num_workers;
-    tree_snap_t worker_snaps[CRG_IDX_MAX_WORKERS];
-} snap_walk_ctx_t;
-
-static bool snap_q_push(snap_walk_ctx_t *wctx, snap_job_t job) {
-    pthread_mutex_lock(&wctx->q_mu);
-    if (wctx->q_len >= wctx->q_cap) {
-        size_t ncap = (wctx->q_cap == 0) ? 256u : (wctx->q_cap * 2u);
-        snap_job_t *nq = (snap_job_t *)realloc(wctx->queue, ncap * sizeof(snap_job_t));
-        if (nq == nullptr) {
-            pthread_mutex_unlock(&wctx->q_mu);
-            free(job.rel_path);
-            if (job.frame != nullptr) {
-                crg_ignore_frame_release(job.frame);
-            }
-            return false;
-        }
-        wctx->queue = nq;
-        wctx->q_cap = ncap;
-    }
-    wctx->queue[wctx->q_len++] = job;
-    wctx->active_jobs++;
-    pthread_cond_signal(&wctx->q_cv);
-    pthread_mutex_unlock(&wctx->q_mu);
-    return true;
-}
-
-static bool snap_is_dot_or_dotdot(const char *name, size_t len) {
-    return (len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.');
-}
-
-typedef struct {
-    char *name;
+    uint32_t name_off;
     uint32_t nlen;
     uint8_t kind; // 1=reg, 2=dir, 3=lnk, 0=unknown
     bool has_meta;
+    bool has_dir_count;
+    bool is_mountpoint;
+    uint32_t dir_entry_count;
     uint64_t size;
     int64_t mtime_sec;
     int64_t mtime_nsec;
     uint64_t ino;
 } snap_dirent_t;
 
-static void snap_process_dir(snap_walk_ctx_t *wctx, tree_snap_t *ws, snap_job_t job) {
-    const crg_config_t *cfg = wctx->base_cfg;
-    int dirfd = (job.rel_len == 0)
-                    ? openat(wctx->root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-                    : openat(wctx->root_fd, job.rel_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dirfd < 0) {
-        goto cleanup;
+typedef struct {
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t expected_entries;
+    bool has_expected_entries;
+    bool is_apfs;
+} snap_sub_t;
+
+struct snap_walk_ctx;
+
+typedef struct {
+    alignas(CRG_CACHE_LINE) struct snap_walk_ctx *wctx;
+    uint32_t id;
+    uint32_t rng_state;
+
+    crg_deque_t deque;
+    tree_snap_t snap;
+
+    // Reusable per-worker scratch buffers (zero per-entry/per-dir mallocs)
+    char *dir_buf;
+    size_t dir_buf_cap;
+    snap_dirent_t *ents;
+    size_t ents_cap;
+    char *ent_names;
+    size_t ent_names_cap;
+
+    snap_sub_t *subs;
+    size_t subs_cap;
+    char *sub_names;
+    size_t sub_names_cap;
+} snap_worker_t;
+
+typedef struct snap_walk_ctx {
+    const crg_config_t *base_cfg;
+    crg_ignore_ctx_t *ictx;
+    int root_fd;
+    dev_t root_dev;
+    bool skip_ignore;
+    bool root_is_apfs;
+    uint32_t num_workers;
+
+    alignas(CRG_CACHE_LINE) _Atomic int64_t active_jobs;
+    alignas(CRG_CACHE_LINE) _Atomic int done_flag;
+    alignas(CRG_CACHE_LINE) _Atomic uint32_t sleeping_count;
+    alignas(CRG_CACHE_LINE) _Atomic uint32_t park_seq;
+
+    snap_worker_t *workers;
+} snap_walk_ctx_t;
+
+static snap_job_t *snap_job_alloc(const char *rel, uint32_t rel_len, crg_ignore_frame_t *frame,
+                                  snap_anc_t *anc, uint32_t depth, bool has_expected_entries,
+                                  uint32_t expected_entries, bool is_apfs) {
+    snap_job_t *j = (snap_job_t *)malloc(sizeof(snap_job_t) + (size_t)rel_len + 1u);
+    if (CRG_UNLIKELY(j == nullptr)) {
+        return nullptr;
     }
-
-    struct stat dst;
-    if (fstat(dirfd, &dst) != 0) {
-        close(dirfd);
-        goto cleanup;
+    j->frame = frame;
+    j->anc = anc;
+    j->rel_len = rel_len;
+    j->depth = depth;
+    j->expected_entries = expected_entries;
+    j->has_expected_entries = has_expected_entries;
+    j->is_apfs = is_apfs;
+    if (rel_len > 0) {
+        memcpy(j->rel_path, rel, rel_len);
     }
-    if (cfg->one_file_system && dst.st_dev != wctx->root_dev) {
-        close(dirfd);
-        goto cleanup;
+    j->rel_path[rel_len] = '\0';
+    return j;
+}
+
+static void snap_wake_workers(snap_walk_ctx_t *wctx, size_t count) {
+    atomic_thread_fence(memory_order_seq_cst);
+    uint32_t sleeping = atomic_load_explicit(&wctx->sleeping_count, memory_order_relaxed);
+    if (CRG_LIKELY(sleeping == 0)) {
+        return;
     }
-
-    if (cfg->follow_symlinks) {
-        for (snap_anc_t *a = job.anc; a != nullptr; a = a->parent) {
-            if (a->dev == dst.st_dev && a->ino == dst.st_ino) {
-                close(dirfd);
-                goto cleanup;
-            }
-        }
-    }
-
-    int64_t d_msec = 0;
-    int64_t d_mnsec = 0;
-    stat_extract_mtime(&dst, &d_msec, &d_mnsec);
-    (void)snap_push_dir(ws, job.rel_path, job.rel_len, d_msec, d_mnsec, (uint64_t)dst.st_ino);
-
-    // Read all entries in this directory (APFS getattrlistbulk fast path on macOS, POSIX fallback)
-    snap_dirent_t *ents = nullptr;
-    size_t ent_count = 0;
-    size_t ent_cap = 0;
-    bool has_git = false;
-    bool has_gitignore = false;
-    bool has_ignore = false;
-    bool has_rgignore = false;
-
-    bool read_done = false;
-#if defined(__APPLE__)
-    {
-        struct attrlist alist;
-        memset(&alist, 0, sizeof(alist));
-        alist.bitmapcount = ATTR_BIT_MAP_COUNT;
-        alist.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE |
-                           ATTR_CMN_MODTIME | ATTR_CMN_FILEID;
-        alist.fileattr = ATTR_FILE_DATALENGTH;
-
-        char bulk_buf[32768];
-        bool bulk_ok = true;
-        for (;;) {
-            int cnt = getattrlistbulk(dirfd, &alist, bulk_buf, sizeof(bulk_buf), 0);
-            if (cnt < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                bulk_ok = false;
-                break;
-            }
-            if (cnt == 0) {
-                break;
-            }
-            size_t off = 0;
-            for (int i = 0; i < cnt; ++i) {
-                if (off + sizeof(uint32_t) > sizeof(bulk_buf)) {
-                    break;
-                }
-                uint32_t elen = 0;
-                memcpy(&elen, bulk_buf + off, sizeof(elen));
-                if (elen < sizeof(uint32_t) || off + elen > sizeof(bulk_buf)) {
-                    break;
-                }
-                const char *es = bulk_buf + off;
-                const char *ee = es + elen;
-                const char *p = es + sizeof(uint32_t);
-                off += elen;
-
-                if (p + sizeof(attribute_set_t) > ee) {
-                    continue;
-                }
-                attribute_set_t ret;
-                memcpy(&ret, p, sizeof(ret));
-                p += sizeof(ret);
-
-                const char *name = nullptr;
-                uint32_t nlen = 0;
-                if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
-                    if (p + sizeof(attrreference_t) > ee) {
-                        continue;
-                    }
-                    const char *rp = p;
-                    attrreference_t nr;
-                    memcpy(&nr, p, sizeof(nr));
-                    p += sizeof(nr);
-                    if (nr.attr_dataoffset >= 0 && nr.attr_length > 0) {
-                        const char *np = rp + nr.attr_dataoffset;
-                        if (np >= es && np + nr.attr_length <= ee) {
-                            name = np;
-                            nlen = nr.attr_length;
-                            if (nlen > 0 && name[nlen - 1] == '\0') {
-                                nlen--;
-                            }
-                        }
-                    }
-                }
-                if (name == nullptr || nlen == 0 || snap_is_dot_or_dotdot(name, nlen)) {
-                    continue;
-                }
-
-                uint8_t kind = 0;
-                if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0) {
-                    if (p + sizeof(fsobj_type_t) > ee) {
-                        continue;
-                    }
-                    fsobj_type_t ot = VNON;
-                    memcpy(&ot, p, sizeof(ot));
-                    p += sizeof(ot);
-                    if (ot == VREG) {
-                        kind = 1;
-                    } else if (ot == VDIR) {
-                        kind = 2;
-                    } else if (ot == VLNK) {
-                        kind = 3;
-                    } else {
-                        continue;
-                    }
-                }
-
-                struct timespec mt = {0, 0};
-                bool has_mt = false;
-                if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
-                    if (p + sizeof(mt) > ee) {
-                        continue;
-                    }
-                    memcpy(&mt, p, sizeof(mt));
-                    p += sizeof(mt);
-                    has_mt = true;
-                }
-
-                uint64_t fid_ino = 0;
-                bool has_ino = false;
-                if ((ret.commonattr & ATTR_CMN_FILEID) != 0) {
-                    if (p + sizeof(fid_ino) > ee) {
-                        continue;
-                    }
-                    memcpy(&fid_ino, p, sizeof(fid_ino));
-                    p += sizeof(fid_ino);
-                    has_ino = true;
-                }
-
-                uint64_t fsz = 0;
-                bool has_sz = false;
-                if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0) {
-                    if (p + sizeof(off_t) > ee) {
-                        continue;
-                    }
-                    off_t dl = 0;
-                    memcpy(&dl, p, sizeof(dl));
-                    p += sizeof(dl);
-                    if (dl >= 0) {
-                        fsz = (uint64_t)dl;
-                        has_sz = true;
-                    }
-                }
-
-                if (name[0] == '.') {
-                    if (nlen == 4 && memcmp(name, ".git", 4) == 0) {
-                        has_git = true;
-                    } else if (nlen == 10 && memcmp(name, ".gitignore", 10) == 0) {
-                        has_gitignore = true;
-                    } else if (nlen == 7 && memcmp(name, ".ignore", 7) == 0) {
-                        has_ignore = true;
-                    } else if (nlen == 9 && memcmp(name, ".rgignore", 9) == 0) {
-                        has_rgignore = true;
-                    }
-                }
-
-                if (ent_count >= ent_cap) {
-                    size_t ncap = (ent_cap == 0) ? 32u : (ent_cap * 2u);
-                    snap_dirent_t *ne =
-                        (snap_dirent_t *)realloc(ents, ncap * sizeof(snap_dirent_t));
-                    if (ne == nullptr) {
-                        continue;
-                    }
-                    ents = ne;
-                    ent_cap = ncap;
-                }
-                char *ncopy = (char *)malloc((size_t)nlen + 1u);
-                if (ncopy == nullptr) {
-                    continue;
-                }
-                memcpy(ncopy, name, nlen);
-                ncopy[nlen] = '\0';
-                ents[ent_count++] = (snap_dirent_t){
-                    .name = ncopy,
-                    .nlen = nlen,
-                    .kind = kind,
-                    .has_meta = (kind == 1 && has_mt && has_ino && has_sz),
-                    .size = fsz,
-                    .mtime_sec = (int64_t)mt.tv_sec,
-                    .mtime_nsec = (int64_t)mt.tv_nsec,
-                    .ino = fid_ino,
-                };
-            }
-        }
-        if (bulk_ok) {
-            read_done = true;
-        } else {
-            for (size_t i = 0; i < ent_count; ++i) {
-                free(ents[i].name);
-            }
-            ent_count = 0;
-            has_git = has_gitignore = has_ignore = has_rgignore = false;
-            (void)lseek(dirfd, 0, SEEK_SET);
-        }
-    }
-#endif
-
-    if (!read_done) {
-        int dup_fd = dup(dirfd);
-        if (dup_fd >= 0) {
-            DIR *d = fdopendir(dup_fd);
-            if (d == nullptr) {
-                close(dup_fd);
-            } else {
-                struct dirent *de;
-                while ((de = readdir(d)) != nullptr) {
-                    size_t nlen = strlen(de->d_name);
-                    if (nlen == 0 || snap_is_dot_or_dotdot(de->d_name, nlen)) {
-                        continue;
-                    }
-                    if (de->d_name[0] == '.') {
-                        if (nlen == 4 && memcmp(de->d_name, ".git", 4) == 0) {
-                            has_git = true;
-                        } else if (nlen == 10 && memcmp(de->d_name, ".gitignore", 10) == 0) {
-                            has_gitignore = true;
-                        } else if (nlen == 7 && memcmp(de->d_name, ".ignore", 7) == 0) {
-                            has_ignore = true;
-                        } else if (nlen == 9 && memcmp(de->d_name, ".rgignore", 9) == 0) {
-                            has_rgignore = true;
-                        }
-                    }
-                    uint8_t kind = 0;
-#ifdef DT_REG
-                    if (de->d_type == DT_REG) {
-                        kind = 1;
-                    } else if (de->d_type == DT_DIR) {
-                        kind = 2;
-                    } else if (de->d_type == DT_LNK) {
-                        kind = 3;
-                    }
-#endif
-                    if (ent_count >= ent_cap) {
-                        size_t ncap = (ent_cap == 0) ? 32u : (ent_cap * 2u);
-                        snap_dirent_t *ne =
-                            (snap_dirent_t *)realloc(ents, ncap * sizeof(snap_dirent_t));
-                        if (ne == nullptr) {
-                            continue;
-                        }
-                        ents = ne;
-                        ent_cap = ncap;
-                    }
-                    char *ncopy = (char *)malloc(nlen + 1u);
-                    if (ncopy == nullptr) {
-                        continue;
-                    }
-                    memcpy(ncopy, de->d_name, nlen + 1u);
-                    ents[ent_count++] = (snap_dirent_t){
-                        .name = ncopy,
-                        .nlen = (uint32_t)nlen,
-                        .kind = kind,
-                        .has_meta = false,
-                        .size = 0,
-                        .mtime_sec = 0,
-                        .mtime_nsec = 0,
-                        .ino = 0,
-                    };
-                }
-                closedir(d);
-            }
-        }
-    }
-
-    // Apply ignore frame for this directory & record any active ignore files for freshness tracking
-    crg_ignore_frame_t *frame = job.frame;
-    if (!wctx->skip_ignore && wctx->ictx != nullptr &&
-        (has_git || has_gitignore || has_ignore || has_rgignore)) {
-        int rg_fd = (has_rgignore && !cfg->no_ignore_dot)
-                        ? openat(dirfd, ".rgignore", O_RDONLY | O_CLOEXEC)
-                        : -1;
-        int ign_fd = (has_ignore && !cfg->no_ignore_dot)
-                         ? openat(dirfd, ".ignore", O_RDONLY | O_CLOEXEC)
-                         : -1;
-        int git_fd = (has_gitignore && !cfg->no_ignore_vcs)
-                         ? openat(dirfd, ".gitignore", O_RDONLY | O_CLOEXEC)
-                         : -1;
-
-        const char *ign_names[3] = {".rgignore", ".ignore", ".gitignore"};
-        int ign_fds[3] = {rg_fd, ign_fd, git_fd};
-        for (int k = 0; k < 3; ++k) {
-            if (ign_fds[k] >= 0) {
-                struct stat ist;
-                if (fstat(ign_fds[k], &ist) == 0) {
-                    char ipath[PATH_MAX];
-                    int ilen = (job.rel_len == 0)
-                                   ? snprintf(ipath, sizeof(ipath), "%s", ign_names[k])
-                                   : snprintf(ipath, sizeof(ipath), "%s/%s", job.rel_path,
-                                              ign_names[k]);
-                    if (ilen > 0 && (size_t)ilen < sizeof(ipath)) {
-                        int64_t ims = 0;
-                        int64_t imns = 0;
-                        stat_extract_mtime(&ist, &ims, &imns);
-                        (void)snap_push_ign(ws, ipath, (uint32_t)ilen,
-                                            ist.st_size >= 0 ? (uint64_t)ist.st_size : 0ULL, ims,
-                                            imns, (uint64_t)ist.st_ino);
-                    }
-                }
-            }
-        }
-
-        crg_ignore_frame_t *nf = crg_ignore_push_dir(wctx->ictx, frame, job.rel_path, job.rel_len,
-                                                     rg_fd, ign_fd, git_fd, has_git);
-        if (nf != nullptr && nf != frame) {
-            if (frame != nullptr) {
-                crg_ignore_frame_release(frame);
-            }
-            frame = nf;
-            job.frame = nf;
-        }
-    }
-
-    char path_buf[PATH_MAX];
-    for (size_t i = 0; i < ent_count; ++i) {
-        const snap_dirent_t *e = &ents[i];
-        bool is_hidden = (!cfg->hidden && e->name[0] == '.');
-        if (is_hidden &&
-            (wctx->skip_ignore || wctx->ictx == nullptr ||
-             !crg_ignore_can_whitelist(wctx->ictx, frame))) {
-            continue;
-        }
-
-        uint8_t kind = e->kind;
-        bool has_meta = e->has_meta;
-        uint64_t fsz = e->size;
-        int64_t msec = e->mtime_sec;
-        int64_t mnsec = e->mtime_nsec;
-        uint64_t fino = e->ino;
-
-        if (kind == 3) {
-            if (!cfg->follow_symlinks) {
-                continue;
-            }
-            struct stat st;
-            if (fstatat(dirfd, e->name, &st, 0) != 0) {
-                continue;
-            }
-            if (S_ISREG(st.st_mode)) {
-                kind = 1;
-                fsz = st.st_size >= 0 ? (uint64_t)st.st_size : 0ULL;
-                stat_extract_mtime(&st, &msec, &mnsec);
-                fino = (uint64_t)st.st_ino;
-                has_meta = true;
-            } else if (S_ISDIR(st.st_mode)) {
-                kind = 2;
-            } else {
-                continue;
-            }
-        } else if (kind == 0) {
-            int flag = cfg->follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
-            struct stat st;
-            if (fstatat(dirfd, e->name, &st, flag) != 0) {
-                continue;
-            }
-            if (S_ISREG(st.st_mode)) {
-                kind = 1;
-                fsz = st.st_size >= 0 ? (uint64_t)st.st_size : 0ULL;
-                stat_extract_mtime(&st, &msec, &mnsec);
-                fino = (uint64_t)st.st_ino;
-                has_meta = true;
-            } else if (S_ISDIR(st.st_mode)) {
-                kind = 2;
-            } else {
-                continue;
-            }
-        }
-
-        uint32_t rel_len = 0;
-        uint32_t name_off = 0;
-        if (job.rel_len == 0) {
-            if (e->nlen >= sizeof(path_buf)) {
-                continue;
-            }
-            memcpy(path_buf, e->name, e->nlen + 1u);
-            rel_len = e->nlen;
-            name_off = 0;
-        } else {
-            size_t tot = (size_t)job.rel_len + 1u + (size_t)e->nlen;
-            if (tot >= sizeof(path_buf)) {
-                continue;
-            }
-            memcpy(path_buf, job.rel_path, job.rel_len);
-            path_buf[job.rel_len] = '/';
-            memcpy(path_buf + job.rel_len + 1u, e->name, e->nlen + 1u);
-            rel_len = (uint32_t)tot;
-            name_off = job.rel_len + 1u;
-        }
-
-        bool is_dir = (kind == 2);
-        if (!wctx->skip_ignore && wctx->ictx != nullptr) {
-            crg_ign_decision_t dec =
-                crg_ignore_eval(wctx->ictx, frame, path_buf, rel_len, e->name, e->nlen, is_dir);
-            if (dec == CRG_IGN_IGNORED || (is_hidden && dec != CRG_IGN_WHITELISTED)) {
-                continue;
-            }
-        } else if (is_hidden) {
-            continue;
-        }
-
-        if (is_dir) {
-            if (job.depth + 1u >= CRG_MAX_DEPTH_HARD) {
-                continue;
-            }
-            char *sub_rel = (char *)malloc((size_t)rel_len + 1u);
-            if (sub_rel == nullptr) {
-                continue;
-            }
-            memcpy(sub_rel, path_buf, (size_t)rel_len + 1u);
-            if (frame != nullptr) {
-                crg_ignore_frame_retain(frame);
-            }
-            snap_job_t child = {
-                .rel_path = sub_rel,
-                .rel_len = rel_len,
-                .frame = frame,
-                .anc = nullptr,
-                .depth = job.depth + 1u,
-            };
-            (void)snap_q_push(wctx, child);
-        } else if (kind == 1) {
-            if (!has_meta) {
-                int flag = cfg->follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
-                struct stat st;
-                if (fstatat(dirfd, e->name, &st, flag) != 0) {
-                    continue;
-                }
-                fsz = st.st_size >= 0 ? (uint64_t)st.st_size : 0ULL;
-                stat_extract_mtime(&st, &msec, &mnsec);
-                fino = (uint64_t)st.st_ino;
-            }
-            (void)snap_push_file(ws, path_buf, rel_len, name_off, fsz, msec, mnsec, fino);
-        }
-    }
-
-    for (size_t i = 0; i < ent_count; ++i) {
-        free(ents[i].name);
-    }
-    free(ents);
-    close(dirfd);
-
-cleanup:
-    free(job.rel_path);
-    if (job.frame != nullptr) {
-        crg_ignore_frame_release(job.frame);
+    atomic_fetch_add_explicit(&wctx->park_seq, 1u, memory_order_release);
+    if (count > 1 && sleeping > 1) {
+        cache_futex_wake_all(&wctx->park_seq);
+    } else {
+        cache_futex_wake_one(&wctx->park_seq);
     }
 }
 
-typedef struct {
-    snap_walk_ctx_t *wctx;
-    uint32_t id;
-} snap_worker_arg_t;
+static void snap_finish_job(snap_walk_ctx_t *wctx) {
+    if (atomic_fetch_sub_explicit(&wctx->active_jobs, 1, memory_order_acq_rel) == 1) {
+        atomic_store_explicit(&wctx->done_flag, 1, memory_order_release);
+        atomic_fetch_add_explicit(&wctx->park_seq, 1u, memory_order_seq_cst);
+        if (atomic_load_explicit(&wctx->sleeping_count, memory_order_relaxed) > 0) {
+            cache_futex_wake_all(&wctx->park_seq);
+        }
+    }
+}
+
+static bool snap_is_dot_or_dotdot(const char *name, size_t len) {
+    return (len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.');
+}
+
+static bool snap_ensure_chars(char **buf, size_t *cap, size_t need) {
+    if (CRG_LIKELY(need <= *cap)) {
+        return true;
+    }
+    size_t ncap = (*cap == 0) ? 4096u : (*cap * 2u);
+    while (ncap < need) {
+        ncap *= 2u;
+    }
+    char *nb = (char *)realloc(*buf, ncap);
+    if (CRG_UNLIKELY(nb == nullptr)) {
+        return false;
+    }
+    *buf = nb;
+    *cap = ncap;
+    return true;
+}
+
+static bool snap_push_ent(snap_worker_t *w, size_t *ent_count, size_t *name_len_io,
+                          const char *name, uint32_t nlen, uint8_t kind, bool has_meta,
+                          uint64_t size, int64_t msec, int64_t mnsec, uint64_t ino,
+                          bool has_dir_count, uint32_t dir_entry_count, bool is_mountpoint) {
+    if (CRG_UNLIKELY(*ent_count >= w->ents_cap)) {
+        size_t ncap = (w->ents_cap == 0) ? 64u : (w->ents_cap * 2u);
+        snap_dirent_t *ne = (snap_dirent_t *)realloc(w->ents, ncap * sizeof(snap_dirent_t));
+        if (CRG_UNLIKELY(ne == nullptr)) {
+            return false;
+        }
+        w->ents = ne;
+        w->ents_cap = ncap;
+    }
+    size_t need = *name_len_io + (size_t)nlen + 1u;
+    if (CRG_UNLIKELY(!snap_ensure_chars(&w->ent_names, &w->ent_names_cap, need))) {
+        return false;
+    }
+    uint32_t off = (uint32_t)(*name_len_io);
+    memcpy(w->ent_names + off, name, nlen);
+    w->ent_names[off + nlen] = '\0';
+    *name_len_io = need;
+    w->ents[(*ent_count)++] = (snap_dirent_t){
+        .name_off = off,
+        .nlen = nlen,
+        .kind = kind,
+        .has_meta = has_meta,
+        .has_dir_count = has_dir_count,
+        .is_mountpoint = is_mountpoint,
+        .dir_entry_count = dir_entry_count,
+        .size = size,
+        .mtime_sec = msec,
+        .mtime_nsec = mnsec,
+        .ino = ino,
+    };
+    return true;
+}
+
+static bool snap_push_sub(snap_worker_t *w, size_t *sub_count, size_t *sname_len_io,
+                          const char *name, uint32_t nlen, bool has_expected,
+                          uint32_t expected_entries, bool is_apfs) {
+    if (CRG_UNLIKELY(*sub_count >= w->subs_cap)) {
+        size_t ncap = (w->subs_cap == 0) ? 32u : (w->subs_cap * 2u);
+        snap_sub_t *ns = (snap_sub_t *)realloc(w->subs, ncap * sizeof(snap_sub_t));
+        if (CRG_UNLIKELY(ns == nullptr)) {
+            return false;
+        }
+        w->subs = ns;
+        w->subs_cap = ncap;
+    }
+    size_t need = *sname_len_io + (size_t)nlen + 1u;
+    if (CRG_UNLIKELY(!snap_ensure_chars(&w->sub_names, &w->sub_names_cap, need))) {
+        return false;
+    }
+    uint32_t off = (uint32_t)(*sname_len_io);
+    memcpy(w->sub_names + off, name, nlen);
+    w->sub_names[off + nlen] = '\0';
+    *sname_len_io = need;
+    w->subs[(*sub_count)++] = (snap_sub_t){
+        .name_off = off,
+        .name_len = nlen,
+        .expected_entries = expected_entries,
+        .has_expected_entries = has_expected,
+        .is_apfs = is_apfs,
+    };
+    return true;
+}
+
+static void snap_process_job(snap_walk_ctx_t *wctx, snap_worker_t *w, snap_job_t *job) {
+    const crg_config_t *cfg = wctx->base_cfg;
+    tree_snap_t *ws = &w->snap;
+
+    char cur_rel[PATH_MAX];
+    uint32_t cur_rel_len = job->rel_len;
+    if (cur_rel_len >= sizeof(cur_rel)) {
+        if (job->frame != nullptr) {
+            crg_ignore_frame_release(job->frame);
+        }
+        free(job);
+        snap_finish_job(wctx);
+        return;
+    }
+    if (cur_rel_len > 0) {
+        memcpy(cur_rel, job->rel_path, cur_rel_len);
+    }
+    cur_rel[cur_rel_len] = '\0';
+
+    crg_ignore_frame_t *frame = job->frame;
+    snap_anc_t *anc = job->anc;
+    uint32_t depth = job->depth;
+    bool has_expected_entries = job->has_expected_entries;
+    uint32_t expected_entries = job->expected_entries;
+    bool is_apfs = job->is_apfs;
+    free(job);
+
+    int dirfd = (cur_rel_len == 0)
+                    ? openat(wctx->root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                    : openat(wctx->root_fd, cur_rel, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    for (;;) {
+        if (dirfd < 0) {
+            if (frame != nullptr) {
+                crg_ignore_frame_release(frame);
+            }
+            break;
+        }
+
+        struct stat dst;
+        if (fstat(dirfd, &dst) != 0) {
+            close(dirfd);
+            if (frame != nullptr) {
+                crg_ignore_frame_release(frame);
+            }
+            break;
+        }
+        if (cfg->one_file_system && dst.st_dev != wctx->root_dev) {
+            close(dirfd);
+            if (frame != nullptr) {
+                crg_ignore_frame_release(frame);
+            }
+            break;
+        }
+
+        if (cfg->follow_symlinks) {
+            bool loop = false;
+            for (snap_anc_t *a = anc; a != nullptr; a = a->parent) {
+                if (a->dev == dst.st_dev && a->ino == dst.st_ino) {
+                    loop = true;
+                    break;
+                }
+            }
+            if (loop) {
+                close(dirfd);
+                if (frame != nullptr) {
+                    crg_ignore_frame_release(frame);
+                }
+                break;
+            }
+        }
+
+        int64_t d_msec = 0;
+        int64_t d_mnsec = 0;
+        stat_extract_mtime(&dst, &d_msec, &d_mnsec);
+        (void)snap_push_dir(ws, cur_rel, cur_rel_len, d_msec, d_mnsec, (uint64_t)dst.st_ino);
+
+        size_t ent_count = 0;
+        size_t ent_names_len = 0;
+        bool has_git = false;
+        bool has_gitignore = false;
+        bool has_ignore = false;
+        bool has_rgignore = false;
+
+        bool read_done = false;
+#if defined(__APPLE__)
+        {
+            struct attrlist alist;
+            memset(&alist, 0, sizeof(alist));
+            alist.bitmapcount = ATTR_BIT_MAP_COUNT;
+            alist.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE |
+                               ATTR_CMN_MODTIME | ATTR_CMN_FILEID | ATTR_CMN_FLAGS;
+            alist.dirattr = ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS;
+            alist.fileattr = ATTR_FILE_DATALENGTH;
+
+            char *bulk_buf = w->dir_buf;
+            size_t bulk_cap = w->dir_buf_cap;
+            bool bulk_ok = (bulk_buf != nullptr);
+            uint64_t total_seen = 0;
+            while (bulk_ok) {
+                int cnt = getattrlistbulk(dirfd, &alist, bulk_buf, bulk_cap, 0);
+                if (cnt < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    bulk_ok = false;
+                    break;
+                }
+                if (cnt == 0) {
+                    break;
+                }
+                size_t off = 0;
+                for (int i = 0; i < cnt; ++i) {
+                    if (off + sizeof(uint32_t) > bulk_cap) {
+                        break;
+                    }
+                    uint32_t elen = 0;
+                    memcpy(&elen, bulk_buf + off, sizeof(elen));
+                    if (elen < sizeof(uint32_t) || off + elen > bulk_cap) {
+                        break;
+                    }
+                    const char *es = bulk_buf + off;
+                    const char *ee = es + elen;
+                    const char *p = es + sizeof(uint32_t);
+                    off += elen;
+
+                    if (p + sizeof(attribute_set_t) > ee) {
+                        continue;
+                    }
+                    attribute_set_t ret;
+                    memcpy(&ret, p, sizeof(ret));
+                    p += sizeof(ret);
+
+                    const char *name = nullptr;
+                    uint32_t nlen = 0;
+                    if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
+                        if (p + sizeof(attrreference_t) > ee) {
+                            continue;
+                        }
+                        const char *rp = p;
+                        attrreference_t nr;
+                        memcpy(&nr, p, sizeof(nr));
+                        p += sizeof(nr);
+                        if (nr.attr_dataoffset >= 0 && nr.attr_length > 0) {
+                            const char *np = rp + nr.attr_dataoffset;
+                            if (np >= es && np + nr.attr_length <= ee) {
+                                name = np;
+                                nlen = nr.attr_length;
+                                if (nlen > 0 && name[nlen - 1] == '\0') {
+                                    nlen--;
+                                }
+                            }
+                        }
+                    }
+                    if (name == nullptr || nlen == 0 || snap_is_dot_or_dotdot(name, nlen)) {
+                        continue;
+                    }
+
+                    uint8_t kind = 0;
+                    if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0) {
+                        if (p + sizeof(fsobj_type_t) > ee) {
+                            continue;
+                        }
+                        fsobj_type_t ot = VNON;
+                        memcpy(&ot, p, sizeof(ot));
+                        p += sizeof(ot);
+                        if (ot == VREG) {
+                            kind = 1;
+                        } else if (ot == VDIR) {
+                            kind = 2;
+                        } else if (ot == VLNK) {
+                            kind = 3;
+                        } else {
+                            continue;
+                        }
+                    }
+
+                    struct timespec mt = {0, 0};
+                    bool has_mt = false;
+                    if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
+                        if (p + sizeof(mt) > ee) {
+                            continue;
+                        }
+                        memcpy(&mt, p, sizeof(mt));
+                        p += sizeof(mt);
+                        has_mt = true;
+                    }
+
+                    uint32_t bsd_flags = 0;
+                    if ((ret.commonattr & ATTR_CMN_FLAGS) != 0) {
+                        if (p + sizeof(bsd_flags) > ee) {
+                            continue;
+                        }
+                        memcpy(&bsd_flags, p, sizeof(bsd_flags));
+                        p += sizeof(bsd_flags);
+                    }
+
+                    uint64_t fid_ino = 0;
+                    bool has_ino = false;
+                    if ((ret.commonattr & ATTR_CMN_FILEID) != 0) {
+                        if (p + sizeof(fid_ino) > ee) {
+                            continue;
+                        }
+                        memcpy(&fid_ino, p, sizeof(fid_ino));
+                        p += sizeof(fid_ino);
+                        has_ino = true;
+                    }
+
+                    bool raw_has_dc = false;
+                    uint32_t raw_dc = 0;
+                    if ((ret.dirattr & ATTR_DIR_ENTRYCOUNT) != 0) {
+                        if (p + sizeof(raw_dc) > ee) {
+                            continue;
+                        }
+                        memcpy(&raw_dc, p, sizeof(raw_dc));
+                        p += sizeof(raw_dc);
+                        raw_has_dc = true;
+                    }
+
+                    uint32_t mount_status = 0;
+                    if ((ret.dirattr & ATTR_DIR_MOUNTSTATUS) != 0) {
+                        if (p + sizeof(mount_status) > ee) {
+                            continue;
+                        }
+                        memcpy(&mount_status, p, sizeof(mount_status));
+                        p += sizeof(mount_status);
+                    }
+
+                    uint64_t fsz = 0;
+                    bool has_sz = false;
+                    if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0) {
+                        if (p + sizeof(off_t) > ee) {
+                            continue;
+                        }
+                        off_t dl = 0;
+                        memcpy(&dl, p, sizeof(dl));
+                        p += sizeof(dl);
+                        if (dl >= 0) {
+                            fsz = (uint64_t)dl;
+                            has_sz = true;
+                        }
+                    }
+
+                    if (name[0] == '.') {
+                        if (nlen == 4 && memcmp(name, ".git", 4) == 0) {
+                            has_git = true;
+                        } else if (nlen == 10 && memcmp(name, ".gitignore", 10) == 0) {
+                            has_gitignore = true;
+                        } else if (nlen == 7 && memcmp(name, ".ignore", 7) == 0) {
+                            has_ignore = true;
+                        } else if (nlen == 9 && memcmp(name, ".rgignore", 9) == 0) {
+                            has_rgignore = true;
+                        }
+                    }
+
+                    bool is_firmlink = false;
+#ifdef SF_FIRMLINK
+                    is_firmlink = ((bsd_flags & SF_FIRMLINK) != 0);
+#endif
+                    bool dc_ok = raw_has_dc && (mount_status == 0) && !is_firmlink;
+                    (void)snap_push_ent(w, &ent_count, &ent_names_len, name, nlen, kind,
+                                        (kind == 1 && has_mt && has_ino && has_sz), fsz,
+                                        (int64_t)mt.tv_sec, (int64_t)mt.tv_nsec, fid_ino, dc_ok,
+                                        raw_dc, mount_status != 0);
+                }
+                total_seen += (uint64_t)cnt;
+                if (has_expected_entries && total_seen >= (uint64_t)expected_entries) {
+                    break;
+                }
+            }
+            if (bulk_ok) {
+                read_done = true;
+            } else {
+                ent_count = 0;
+                ent_names_len = 0;
+                has_git = has_gitignore = has_ignore = has_rgignore = false;
+                (void)lseek(dirfd, 0, SEEK_SET);
+            }
+        }
+#elif defined(__linux__)
+        (void)has_expected_entries;
+        (void)expected_entries;
+        {
+            char *dbuf = w->dir_buf;
+            size_t dcap = w->dir_buf_cap;
+            if (dbuf != nullptr) {
+                bool dents_ok = true;
+                for (;;) {
+                    long n = syscall(SYS_getdents64, dirfd, dbuf, dcap);
+                    if (n < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        dents_ok = false;
+                        break;
+                    }
+                    if (n == 0) {
+                        break;
+                    }
+                    size_t off = 0;
+                    while (off + offsetof(struct crg_cache_linux_dirent64, d_name) <= (size_t)n) {
+                        struct crg_cache_linux_dirent64 de;
+                        memcpy(&de, dbuf + off, offsetof(struct crg_cache_linux_dirent64, d_name));
+                        if (CRG_UNLIKELY(de.d_reclen == 0 || off + de.d_reclen > (size_t)n)) {
+                            break;
+                        }
+                        const char *name =
+                            dbuf + off + offsetof(struct crg_cache_linux_dirent64, d_name);
+                        off += de.d_reclen;
+                        size_t nlen = strlen(name);
+                        if (nlen == 0 || snap_is_dot_or_dotdot(name, nlen)) {
+                            continue;
+                        }
+                        if (name[0] == '.') {
+                            if (nlen == 4 && memcmp(name, ".git", 4) == 0) {
+                                has_git = true;
+                            } else if (nlen == 10 && memcmp(name, ".gitignore", 10) == 0) {
+                                has_gitignore = true;
+                            } else if (nlen == 7 && memcmp(name, ".ignore", 7) == 0) {
+                                has_ignore = true;
+                            } else if (nlen == 9 && memcmp(name, ".rgignore", 9) == 0) {
+                                has_rgignore = true;
+                            }
+                        }
+                        uint8_t kind = 0;
+                        if (de.d_type == DT_REG) {
+                            kind = 1;
+                        } else if (de.d_type == DT_DIR) {
+                            kind = 2;
+                        } else if (de.d_type == DT_LNK) {
+                            kind = 3;
+                        }
+                        (void)snap_push_ent(w, &ent_count, &ent_names_len, name, (uint32_t)nlen,
+                                            kind, false, 0, 0, 0, 0, false, 0, false);
+                    }
+                }
+                if (dents_ok) {
+                    read_done = true;
+                } else {
+                    ent_count = 0;
+                    ent_names_len = 0;
+                    has_git = has_gitignore = has_ignore = has_rgignore = false;
+                    (void)lseek(dirfd, 0, SEEK_SET);
+                }
+            }
+        }
+#else
+        (void)has_expected_entries;
+        (void)expected_entries;
+#endif
+
+        if (!read_done) {
+            int dup_fd = dup(dirfd);
+            if (dup_fd >= 0) {
+                DIR *d = fdopendir(dup_fd);
+                if (d == nullptr) {
+                    close(dup_fd);
+                } else {
+                    struct dirent *de;
+                    while ((de = readdir(d)) != nullptr) {
+                        size_t nlen = strlen(de->d_name);
+                        if (nlen == 0 || snap_is_dot_or_dotdot(de->d_name, nlen)) {
+                            continue;
+                        }
+                        if (de->d_name[0] == '.') {
+                            if (nlen == 4 && memcmp(de->d_name, ".git", 4) == 0) {
+                                has_git = true;
+                            } else if (nlen == 10 && memcmp(de->d_name, ".gitignore", 10) == 0) {
+                                has_gitignore = true;
+                            } else if (nlen == 7 && memcmp(de->d_name, ".ignore", 7) == 0) {
+                                has_ignore = true;
+                            } else if (nlen == 9 && memcmp(de->d_name, ".rgignore", 9) == 0) {
+                                has_rgignore = true;
+                            }
+                        }
+                        uint8_t kind = 0;
+#ifdef DT_REG
+                        if (de->d_type == DT_REG) {
+                            kind = 1;
+                        } else if (de->d_type == DT_DIR) {
+                            kind = 2;
+                        } else if (de->d_type == DT_LNK) {
+                            kind = 3;
+                        }
+#endif
+                        (void)snap_push_ent(w, &ent_count, &ent_names_len, de->d_name,
+                                            (uint32_t)nlen, kind, false, 0, 0, 0, 0, false, 0,
+                                            false);
+                    }
+                    closedir(d);
+                }
+            }
+        }
+
+        // Apply ignore frame for this directory & record any active ignore files for freshness tracking
+        if (!wctx->skip_ignore && wctx->ictx != nullptr &&
+            (has_git || has_gitignore || has_ignore || has_rgignore)) {
+            int rg_fd = (has_rgignore && !cfg->no_ignore_dot)
+                            ? openat(dirfd, ".rgignore", O_RDONLY | O_CLOEXEC)
+                            : -1;
+            int ign_fd = (has_ignore && !cfg->no_ignore_dot)
+                             ? openat(dirfd, ".ignore", O_RDONLY | O_CLOEXEC)
+                             : -1;
+            int git_fd = (has_gitignore && !cfg->no_ignore_vcs)
+                             ? openat(dirfd, ".gitignore", O_RDONLY | O_CLOEXEC)
+                             : -1;
+
+            const char *ign_names[3] = {".rgignore", ".ignore", ".gitignore"};
+            int ign_fds[3] = {rg_fd, ign_fd, git_fd};
+            for (int k = 0; k < 3; ++k) {
+                if (ign_fds[k] >= 0) {
+                    struct stat ist;
+                    if (fstat(ign_fds[k], &ist) == 0) {
+                        char ipath[PATH_MAX];
+                        int ilen = (cur_rel_len == 0)
+                                       ? snprintf(ipath, sizeof(ipath), "%s", ign_names[k])
+                                       : snprintf(ipath, sizeof(ipath), "%s/%s", cur_rel,
+                                                  ign_names[k]);
+                        if (ilen > 0 && (size_t)ilen < sizeof(ipath)) {
+                            int64_t ims = 0;
+                            int64_t imns = 0;
+                            stat_extract_mtime(&ist, &ims, &imns);
+                            (void)snap_push_ign(ws, ipath, (uint32_t)ilen,
+                                                ist.st_size >= 0 ? (uint64_t)ist.st_size : 0ULL,
+                                                ims, imns, (uint64_t)ist.st_ino);
+                        }
+                    }
+                }
+            }
+
+            crg_ignore_frame_t *nf = crg_ignore_push_dir(wctx->ictx, frame, cur_rel, cur_rel_len,
+                                                         rg_fd, ign_fd, git_fd, has_git);
+            if (nf != nullptr && nf != frame) {
+                if (frame != nullptr) {
+                    crg_ignore_frame_release(frame);
+                }
+                frame = nf;
+            }
+        }
+
+        size_t num_subs = 0;
+        size_t sub_names_len = 0;
+        char path_buf[PATH_MAX];
+        for (size_t i = 0; i < ent_count; ++i) {
+            const snap_dirent_t *e = &w->ents[i];
+            const char *ename = w->ent_names + e->name_off;
+            bool is_hidden = (!cfg->hidden && ename[0] == '.');
+            if (is_hidden &&
+                (wctx->skip_ignore || wctx->ictx == nullptr ||
+                 !crg_ignore_can_whitelist(wctx->ictx, frame))) {
+                continue;
+            }
+
+            uint8_t kind = e->kind;
+            bool has_meta = e->has_meta;
+            uint64_t fsz = e->size;
+            int64_t msec = e->mtime_sec;
+            int64_t mnsec = e->mtime_nsec;
+            uint64_t fino = e->ino;
+            bool child_is_apfs = is_apfs && !e->is_mountpoint;
+            bool trust_dc = child_is_apfs && e->has_dir_count;
+            uint32_t child_dc = e->dir_entry_count;
+
+            if (kind == 3) {
+                if (!cfg->follow_symlinks) {
+                    continue;
+                }
+                struct stat st;
+                if (fstatat(dirfd, ename, &st, 0) != 0) {
+                    continue;
+                }
+                if (S_ISREG(st.st_mode)) {
+                    kind = 1;
+                    fsz = st.st_size >= 0 ? (uint64_t)st.st_size : 0ULL;
+                    stat_extract_mtime(&st, &msec, &mnsec);
+                    fino = (uint64_t)st.st_ino;
+                    has_meta = true;
+                } else if (S_ISDIR(st.st_mode)) {
+                    kind = 2;
+                    trust_dc = false;
+                    child_is_apfs = false;
+                } else {
+                    continue;
+                }
+            } else if (kind == 0) {
+                int flag = cfg->follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
+                struct stat st;
+                if (fstatat(dirfd, ename, &st, flag) != 0) {
+                    continue;
+                }
+                if (S_ISREG(st.st_mode)) {
+                    kind = 1;
+                    fsz = st.st_size >= 0 ? (uint64_t)st.st_size : 0ULL;
+                    stat_extract_mtime(&st, &msec, &mnsec);
+                    fino = (uint64_t)st.st_ino;
+                    has_meta = true;
+                } else if (S_ISDIR(st.st_mode)) {
+                    kind = 2;
+                    trust_dc = false;
+                } else {
+                    continue;
+                }
+            }
+
+            uint32_t rel_len = 0;
+            uint32_t name_off = 0;
+            if (cur_rel_len == 0) {
+                if (e->nlen >= sizeof(path_buf)) {
+                    continue;
+                }
+                memcpy(path_buf, ename, e->nlen + 1u);
+                rel_len = e->nlen;
+                name_off = 0;
+            } else {
+                size_t tot = (size_t)cur_rel_len + 1u + (size_t)e->nlen;
+                if (tot >= sizeof(path_buf)) {
+                    continue;
+                }
+                memcpy(path_buf, cur_rel, cur_rel_len);
+                path_buf[cur_rel_len] = '/';
+                memcpy(path_buf + cur_rel_len + 1u, ename, e->nlen + 1u);
+                rel_len = (uint32_t)tot;
+                name_off = cur_rel_len + 1u;
+            }
+
+            bool is_dir = (kind == 2);
+            if (!wctx->skip_ignore && wctx->ictx != nullptr) {
+                crg_ign_decision_t dec =
+                    crg_ignore_eval(wctx->ictx, frame, path_buf, rel_len, ename, e->nlen, is_dir);
+                if (dec == CRG_IGN_IGNORED || (is_hidden && dec != CRG_IGN_WHITELISTED)) {
+                    continue;
+                }
+            } else if (is_hidden) {
+                continue;
+            }
+
+            if (is_dir) {
+                if (depth + 1u >= CRG_MAX_DEPTH_HARD) {
+                    continue;
+                }
+                (void)snap_push_sub(w, &num_subs, &sub_names_len, ename, e->nlen, trust_dc,
+                                    child_dc, child_is_apfs);
+            } else if (kind == 1) {
+                if (!has_meta) {
+                    int flag = cfg->follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
+                    struct stat st;
+                    if (fstatat(dirfd, ename, &st, flag) != 0) {
+                        continue;
+                    }
+                    fsz = st.st_size >= 0 ? (uint64_t)st.st_size : 0ULL;
+                    stat_extract_mtime(&st, &msec, &mnsec);
+                    fino = (uint64_t)st.st_ino;
+                }
+                (void)snap_push_file(ws, path_buf, rel_len, name_off, fsz, msec, mnsec, fino);
+            }
+        }
+
+        if (num_subs == 0) {
+            close(dirfd);
+            if (frame != nullptr) {
+                crg_ignore_frame_release(frame);
+            }
+            break;
+        }
+
+        // Push sibling subdirs [1..num_subs-1] onto local Chase-Lev deque in one batched active_jobs bump
+        size_t num_siblings = num_subs - 1u;
+        if (num_siblings > 0) {
+            size_t pushed = 0;
+            size_t failed = 0;
+            atomic_fetch_add_explicit(&wctx->active_jobs, (int64_t)num_siblings,
+                                      memory_order_relaxed);
+            for (size_t i = num_subs; i > 1u; --i) {
+                const snap_sub_t *sub = &w->subs[i - 1u];
+                const char *sname = w->sub_names + sub->name_off;
+                uint32_t slen = sub->name_len;
+                uint32_t child_rel_len =
+                    (cur_rel_len == 0) ? slen : (cur_rel_len + 1u + slen);
+                if (child_rel_len >= sizeof(path_buf)) {
+                    failed++;
+                    continue;
+                }
+                if (cur_rel_len == 0) {
+                    memcpy(path_buf, sname, slen + 1u);
+                } else {
+                    memcpy(path_buf, cur_rel, cur_rel_len);
+                    path_buf[cur_rel_len] = '/';
+                    memcpy(path_buf + cur_rel_len + 1u, sname, slen + 1u);
+                }
+                if (frame != nullptr) {
+                    crg_ignore_frame_retain(frame);
+                }
+                snap_job_t *child =
+                    snap_job_alloc(path_buf, child_rel_len, frame, nullptr, depth + 1u,
+                                   sub->has_expected_entries, sub->expected_entries, sub->is_apfs);
+                if (CRG_LIKELY(child != nullptr && crg_deque_push(&w->deque, child))) {
+                    pushed++;
+                } else {
+                    failed++;
+                    free(child);
+                    if (frame != nullptr) {
+                        crg_ignore_frame_release(frame);
+                    }
+                }
+            }
+            if (CRG_UNLIKELY(failed > 0)) {
+                atomic_fetch_sub_explicit(&wctx->active_jobs, (int64_t)failed,
+                                          memory_order_relaxed);
+            }
+            if (CRG_LIKELY(pushed > 0)) {
+                snap_wake_workers(wctx, pushed);
+            }
+        }
+
+        // Inline DFS continuation into subs[0] directly via openat(dirfd, sub0_name)
+        const snap_sub_t *sub0 = &w->subs[0];
+        const char *sub0_name = w->sub_names + sub0->name_off;
+        uint32_t sub0_len = sub0->name_len;
+        uint32_t next_rel_len = (cur_rel_len == 0) ? sub0_len : (cur_rel_len + 1u + sub0_len);
+        if (next_rel_len >= sizeof(cur_rel)) {
+            close(dirfd);
+            if (frame != nullptr) {
+                crg_ignore_frame_release(frame);
+            }
+            break;
+        }
+        int next_fd = openat(dirfd, sub0_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        close(dirfd);
+        if (next_fd < 0) {
+            if (frame != nullptr) {
+                crg_ignore_frame_release(frame);
+            }
+            break;
+        }
+        if (cur_rel_len == 0) {
+            memcpy(cur_rel, sub0_name, sub0_len + 1u);
+        } else {
+            cur_rel[cur_rel_len] = '/';
+            memcpy(cur_rel + cur_rel_len + 1u, sub0_name, sub0_len + 1u);
+        }
+        cur_rel_len = next_rel_len;
+        depth++;
+        has_expected_entries = sub0->has_expected_entries;
+        expected_entries = sub0->expected_entries;
+        is_apfs = sub0->is_apfs;
+        dirfd = next_fd;
+    }
+
+    snap_finish_job(wctx);
+}
+
+static snap_job_t *snap_try_steal(snap_walk_ctx_t *wctx, snap_worker_t *w, bool *saw_abort) {
+    uint32_t n = wctx->num_workers;
+    *saw_abort = false;
+    if (n <= 1u) {
+        return nullptr;
+    }
+    uint32_t start = cache_xorshift32(&w->rng_state) % n;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t idx = (start + i) % n;
+        if (idx == w->id) {
+            continue;
+        }
+        void *item = nullptr;
+        crg_steal_res_t res = crg_deque_steal(&wctx->workers[idx].deque, &item);
+        if (res == CRG_STEAL_OK) {
+            return (snap_job_t *)item;
+        }
+        if (res == CRG_STEAL_ABORT) {
+            *saw_abort = true;
+        }
+    }
+    return nullptr;
+}
 
 static void *snap_worker_main(void *arg) {
-    snap_worker_arg_t *wa = (snap_worker_arg_t *)arg;
-    snap_walk_ctx_t *wctx = wa->wctx;
-    tree_snap_t *ws = &wctx->worker_snaps[wa->id];
+    snap_worker_t *w = (snap_worker_t *)arg;
+    snap_walk_ctx_t *wctx = w->wctx;
 
 #if defined(__APPLE__)
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 
     for (;;) {
-        pthread_mutex_lock(&wctx->q_mu);
-        while (wctx->q_len == 0 && !wctx->stop) {
-            pthread_cond_wait(&wctx->q_cv, &wctx->q_mu);
+        snap_job_t *job = (snap_job_t *)crg_deque_pop(&w->deque);
+        if (job != nullptr) {
+            snap_process_job(wctx, w, job);
+            continue;
         }
-        if (wctx->q_len == 0 && wctx->stop) {
-            pthread_mutex_unlock(&wctx->q_mu);
+
+        bool saw_abort = false;
+        for (int spin = 0; spin < 16; ++spin) {
+            job = snap_try_steal(wctx, w, &saw_abort);
+            if (job != nullptr) {
+                break;
+            }
+            if (atomic_load_explicit(&wctx->done_flag, memory_order_acquire) != 0) {
+                break;
+            }
+            if (!saw_abort) {
+                if (spin < 12) {
+                    cache_cpu_relax();
+                } else {
+                    sched_yield();
+                }
+            }
+        }
+        if (job != nullptr) {
+            snap_process_job(wctx, w, job);
+            continue;
+        }
+        if (atomic_load_explicit(&wctx->done_flag, memory_order_acquire) != 0) {
             break;
         }
-        snap_job_t job = wctx->queue[--wctx->q_len];
-        pthread_mutex_unlock(&wctx->q_mu);
 
-        snap_process_dir(wctx, ws, job);
-
-        pthread_mutex_lock(&wctx->q_mu);
-        wctx->active_jobs--;
-        if (wctx->active_jobs == 0 && wctx->q_len == 0) {
-            wctx->stop = true;
-            pthread_cond_broadcast(&wctx->q_cv);
+        uint32_t seq = atomic_load_explicit(&wctx->park_seq, memory_order_acquire);
+        atomic_fetch_add_explicit(&wctx->sleeping_count, 1u, memory_order_seq_cst);
+        if (atomic_load_explicit(&wctx->done_flag, memory_order_acquire) != 0) {
+            atomic_fetch_sub_explicit(&wctx->sleeping_count, 1u, memory_order_relaxed);
+            break;
         }
-        pthread_mutex_unlock(&wctx->q_mu);
+        snap_job_t *stolen = nullptr;
+        for (;;) {
+            bool ab = false;
+            stolen = snap_try_steal(wctx, w, &ab);
+            if (stolen != nullptr || !ab) {
+                break;
+            }
+        }
+        if (stolen != nullptr) {
+            atomic_fetch_sub_explicit(&wctx->sleeping_count, 1u, memory_order_relaxed);
+            snap_process_job(wctx, w, stolen);
+            continue;
+        }
+        if (atomic_load_explicit(&wctx->done_flag, memory_order_acquire) == 0) {
+            cache_futex_wait(&wctx->park_seq, seq);
+        }
+        atomic_fetch_sub_explicit(&wctx->sleeping_count, 1u, memory_order_relaxed);
     }
     return nullptr;
 }
@@ -1312,6 +1763,31 @@ static bool collect_tree_snapshot(const crg_config_t *cfg, int root_fd, const ch
         }
     }
 
+    bool root_is_apfs = false;
+#if defined(__APPLE__)
+    struct statfs sfs;
+    if (fstatfs(root_fd, &sfs) == 0 && strcmp(sfs.f_fstypename, "apfs") == 0) {
+        root_is_apfs = true;
+    }
+#endif
+
+    uint32_t nw = cache_vfs_thread_count(cfg);
+    if (nw < 1u) {
+        nw = 1u;
+    }
+
+    void *wmem = nullptr;
+    if (posix_memalign(&wmem, CRG_CACHE_LINE, (size_t)nw * sizeof(snap_worker_t)) != 0 ||
+        wmem == nullptr) {
+        if (root_frame != nullptr) {
+            crg_ignore_frame_release(root_frame);
+        }
+        crg_ignore_ctx_destroy(ictx);
+        return false;
+    }
+    snap_worker_t *workers = (snap_worker_t *)wmem;
+    memset(workers, 0, (size_t)nw * sizeof(snap_worker_t));
+
     snap_walk_ctx_t wctx;
     memset(&wctx, 0, sizeof(wctx));
     wctx.base_cfg = &base_cfg;
@@ -1319,135 +1795,154 @@ static bool collect_tree_snapshot(const crg_config_t *cfg, int root_fd, const ch
     wctx.root_fd = root_fd;
     wctx.root_dev = rst.st_dev;
     wctx.skip_ignore = skip_ignore;
-    wctx.num_workers = cache_thread_count(cfg);
-    if (wctx.num_workers < 1u) {
-        wctx.num_workers = 1u;
-    }
-    pthread_mutex_init(&wctx.q_mu, nullptr);
-    pthread_cond_init(&wctx.q_cv, nullptr);
+    wctx.root_is_apfs = root_is_apfs;
+    wctx.num_workers = nw;
+    wctx.workers = workers;
+    atomic_init(&wctx.active_jobs, 0);
+    atomic_init(&wctx.done_flag, 0);
+    atomic_init(&wctx.sleeping_count, 0);
+    atomic_init(&wctx.park_seq, 0);
 
-    char *root_rel = (char *)malloc(1);
-    if (root_rel == nullptr) {
-        if (root_frame != nullptr) {
+    bool init_ok = true;
+    for (uint32_t i = 0; i < nw; ++i) {
+        workers[i].wctx = &wctx;
+        workers[i].id = i;
+        workers[i].rng_state = (i + 1u) * 0x9e3779b9u + 0x85ebca6bu;
+        crg_arena_init(&workers[i].snap.arenas[0], 65536u);
+        workers[i].snap.num_arenas = 1u;
+        if (!crg_deque_init(&workers[i].deque, 256)) {
+            init_ok = false;
+            break;
+        }
+        void *dbuf = nullptr;
+        if (posix_memalign(&dbuf, CRG_PAGE_SIZE, 32768u) != 0 || dbuf == nullptr) {
+            init_ok = false;
+            break;
+        }
+        workers[i].dir_buf = (char *)dbuf;
+        workers[i].dir_buf_cap = 32768u;
+    }
+
+    snap_job_t *rjob = init_ok ? snap_job_alloc("", 0, root_frame, nullptr, 0, false, 0, root_is_apfs)
+                               : nullptr;
+    if (!init_ok || rjob == nullptr) {
+        if (rjob == nullptr && root_frame != nullptr) {
             crg_ignore_frame_release(root_frame);
         }
+        free(rjob);
+        for (uint32_t i = 0; i < nw; ++i) {
+            crg_deque_destroy(&workers[i].deque);
+            free(workers[i].dir_buf);
+            tree_snap_destroy(&workers[i].snap);
+        }
+        free(workers);
         crg_ignore_ctx_destroy(ictx);
-        pthread_cond_destroy(&wctx.q_cv);
-        pthread_mutex_destroy(&wctx.q_mu);
         return false;
     }
-    root_rel[0] = '\0';
-    snap_job_t rjob = {
-        .rel_path = root_rel,
-        .rel_len = 0,
-        .frame = root_frame,
-        .anc = nullptr,
-        .depth = 0,
-    };
-    (void)snap_q_push(&wctx, rjob);
+
+    atomic_store_explicit(&wctx.active_jobs, 1, memory_order_relaxed);
+    (void)crg_deque_push(&workers[0].deque, rjob);
 
     pthread_t tids[CRG_IDX_MAX_WORKERS];
-    snap_worker_arg_t wargs[CRG_IDX_MAX_WORKERS];
     uint32_t spawned = 0;
-    for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-        wargs[i].wctx = &wctx;
-        wargs[i].id = i;
-    }
-    for (uint32_t i = 1; i < wctx.num_workers; ++i) {
-        if (pthread_create(&tids[i], nullptr, snap_worker_main, &wargs[i]) != 0) {
+    for (uint32_t i = 1; i < nw; ++i) {
+        if (pthread_create(&tids[i], nullptr, snap_worker_main, &workers[i]) != 0) {
             break;
         }
         spawned++;
     }
-    (void)snap_worker_main(&wargs[0]);
+    (void)snap_worker_main(&workers[0]);
     for (uint32_t i = 1; i <= spawned; ++i) {
         pthread_join(tids[i], nullptr);
     }
 
-    free(wctx.queue);
-    pthread_cond_destroy(&wctx.q_cv);
-    pthread_mutex_destroy(&wctx.q_mu);
     crg_ignore_ctx_destroy(ictx);
 
-    // Merge worker snapshots
+    // Transfer worker string arenas into `out` and free worker scratch buffers
     size_t tot_files = 0;
     size_t tot_dirs = 0;
     size_t tot_igns = 0;
-    for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-        tot_files += wctx.worker_snaps[i].file_count;
-        tot_dirs += wctx.worker_snaps[i].dir_count;
-        tot_igns += wctx.worker_snaps[i].ign_count;
+    out->num_arenas = nw;
+    for (uint32_t i = 0; i < nw; ++i) {
+        tot_files += workers[i].snap.file_count;
+        tot_dirs += workers[i].snap.dir_count;
+        tot_igns += workers[i].snap.ign_count;
+        out->arenas[i] = workers[i].snap.arenas[0];
+        workers[i].snap.arenas[0].head = nullptr;
+        workers[i].snap.num_arenas = 0;
+        crg_deque_destroy(&workers[i].deque);
+        free(workers[i].dir_buf);
+        free(workers[i].ents);
+        free(workers[i].ent_names);
+        free(workers[i].subs);
+        free(workers[i].sub_names);
     }
 
+    bool merge_ok = true;
     if (tot_files > 0) {
         out->files = (snap_file_t *)malloc(tot_files * sizeof(snap_file_t));
         if (out->files == nullptr) {
-            for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-                tree_snap_destroy(&wctx.worker_snaps[i]);
+            merge_ok = false;
+        } else {
+            size_t k = 0;
+            for (uint32_t i = 0; i < nw; ++i) {
+                size_t n = workers[i].snap.file_count;
+                if (n > 0) {
+                    memcpy(out->files + k, workers[i].snap.files, n * sizeof(snap_file_t));
+                    k += n;
+                }
             }
-            return false;
+            out->file_count = tot_files;
+            out->file_cap = tot_files;
         }
-        size_t k = 0;
-        for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-            size_t n = wctx.worker_snaps[i].file_count;
-            if (n > 0) {
-                memcpy(out->files + k, wctx.worker_snaps[i].files, n * sizeof(snap_file_t));
-                k += n;
-            }
-            free(wctx.worker_snaps[i].files);
-            wctx.worker_snaps[i].files = nullptr;
-            wctx.worker_snaps[i].file_count = 0;
-        }
-        out->file_count = tot_files;
-        out->file_cap = tot_files;
     }
 
-    if (tot_dirs > 0) {
+    if (merge_ok && tot_dirs > 0) {
         out->dirs = (snap_dir_t *)malloc(tot_dirs * sizeof(snap_dir_t));
         if (out->dirs == nullptr) {
-            for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-                tree_snap_destroy(&wctx.worker_snaps[i]);
+            merge_ok = false;
+        } else {
+            size_t k = 0;
+            for (uint32_t i = 0; i < nw; ++i) {
+                size_t n = workers[i].snap.dir_count;
+                if (n > 0) {
+                    memcpy(out->dirs + k, workers[i].snap.dirs, n * sizeof(snap_dir_t));
+                    k += n;
+                }
             }
-            tree_snap_destroy(out);
-            return false;
+            out->dir_count = tot_dirs;
+            out->dir_cap = tot_dirs;
         }
-        size_t k = 0;
-        for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-            size_t n = wctx.worker_snaps[i].dir_count;
-            if (n > 0) {
-                memcpy(out->dirs + k, wctx.worker_snaps[i].dirs, n * sizeof(snap_dir_t));
-                k += n;
-            }
-            free(wctx.worker_snaps[i].dirs);
-            wctx.worker_snaps[i].dirs = nullptr;
-            wctx.worker_snaps[i].dir_count = 0;
-        }
-        out->dir_count = tot_dirs;
-        out->dir_cap = tot_dirs;
     }
 
-    if (tot_igns > 0) {
+    if (merge_ok && tot_igns > 0) {
         out->igns = (snap_ign_t *)malloc(tot_igns * sizeof(snap_ign_t));
         if (out->igns == nullptr) {
-            for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-                tree_snap_destroy(&wctx.worker_snaps[i]);
+            merge_ok = false;
+        } else {
+            size_t k = 0;
+            for (uint32_t i = 0; i < nw; ++i) {
+                size_t n = workers[i].snap.ign_count;
+                if (n > 0) {
+                    memcpy(out->igns + k, workers[i].snap.igns, n * sizeof(snap_ign_t));
+                    k += n;
+                }
             }
-            tree_snap_destroy(out);
-            return false;
+            out->ign_count = tot_igns;
+            out->ign_cap = tot_igns;
         }
-        size_t k = 0;
-        for (uint32_t i = 0; i < wctx.num_workers; ++i) {
-            size_t n = wctx.worker_snaps[i].ign_count;
-            if (n > 0) {
-                memcpy(out->igns + k, wctx.worker_snaps[i].igns, n * sizeof(snap_ign_t));
-                k += n;
-            }
-            free(wctx.worker_snaps[i].igns);
-            wctx.worker_snaps[i].igns = nullptr;
-            wctx.worker_snaps[i].ign_count = 0;
-        }
-        out->ign_count = tot_igns;
-        out->ign_cap = tot_igns;
+    }
+
+    for (uint32_t i = 0; i < nw; ++i) {
+        free(workers[i].snap.files);
+        free(workers[i].snap.dirs);
+        free(workers[i].snap.igns);
+    }
+    free(workers);
+
+    if (!merge_ok) {
+        tree_snap_destroy(out);
+        return false;
     }
 
     if (out->dir_count > 1) {
@@ -1528,7 +2023,7 @@ static void extract_worker_destroy(extract_worker_t *ew) {
 
 static bool shard_append_run(worker_shard_t *sh, uint32_t fid, const uint16_t *vals,
                              uint32_t count) {
-    if (sh->run_len >= sh->run_cap) {
+    if (CRG_UNLIKELY(sh->run_len >= sh->run_cap)) {
         size_t ncap = (sh->run_cap == 0) ? 64u : (sh->run_cap * 2u);
         shard_run_t *nr = (shard_run_t *)realloc(sh->runs, ncap * sizeof(shard_run_t));
         if (nr == nullptr) {
@@ -1537,7 +2032,7 @@ static bool shard_append_run(worker_shard_t *sh, uint32_t fid, const uint16_t *v
         sh->runs = nr;
         sh->run_cap = ncap;
     }
-    if (sh->lo_len + count > sh->lo_cap) {
+    if (CRG_UNLIKELY(sh->lo_len + count > sh->lo_cap)) {
         size_t ncap = (sh->lo_cap == 0) ? 512u : (sh->lo_cap * 2u);
         while (ncap < sh->lo_len + count) {
             ncap *= 2u;
@@ -1561,6 +2056,7 @@ typedef struct {
     const uint8_t *extract_mask; // nullptr = extract all files; else 1 = extract, 0 = reuse old
     uint32_t *file_flags;        // output flags per new_fid
     uint32_t num_workers;
+    alignas(CRG_CACHE_LINE) _Atomic uint32_t next_fid;
     extract_worker_t workers[CRG_IDX_MAX_WORKERS];
 } build_extract_ctx_t;
 
@@ -1601,13 +2097,11 @@ static void *build_extract_worker(void *arg) {
 #endif
 
     uint32_t total = (uint32_t)snap->file_count;
-    uint32_t start = (uint32_t)(((uint64_t)total * wid) / ectx->num_workers);
-    uint32_t end = (uint32_t)(((uint64_t)total * (wid + 1u)) / ectx->num_workers);
 
     // 2 MiB reusable sparse-cleared trigram bitset (cleared via touched list, zero full memset!)
     uint64_t *seen_bits = (uint64_t *)calloc(262144u, sizeof(uint64_t));
-    uint32_t *file_tris = (uint32_t *)malloc((CRG_IDX_MAX_FILE_TRIGRAMS + 1u) * sizeof(uint32_t));
-    uint16_t *scratch_lo = (uint16_t *)malloc((CRG_IDX_MAX_FILE_TRIGRAMS + 1u) * sizeof(uint16_t));
+    uint32_t *file_tris = (uint32_t *)malloc((CRG_IDX_MAX_FILE_TRIGRAMS + 4u) * sizeof(uint32_t));
+    uint16_t *scratch_lo = (uint16_t *)malloc((CRG_IDX_MAX_FILE_TRIGRAMS + 4u) * sizeof(uint16_t));
     size_t rbuf_cap = 131072u;
     uint8_t *rbuf = (uint8_t *)malloc(rbuf_cap);
 
@@ -1619,129 +2113,142 @@ static void *build_extract_worker(void *arg) {
         return nullptr;
     }
 
-    uint32_t b0_cnt[256];
+    uint32_t b0_cnt[256] = {0};
     uint32_t b0_off[256];
     uint8_t touched_b0[256];
 
-    for (uint32_t fid = start; fid < end; ++fid) {
-        if (ectx->extract_mask != nullptr && ectx->extract_mask[fid] == 0) {
-            continue;
+    // Dynamic 32-file batches: eliminates P-core/E-core straggler tails while keeping each
+    // worker's runs[] strictly sorted by ascending fid for O(W) k-way merge in shard_merge_worker!
+    for (;;) {
+        uint32_t start = atomic_fetch_add_explicit(&ectx->next_fid, 32u, memory_order_relaxed);
+        if (start >= total) {
+            break;
         }
-        const snap_file_t *f = &snap->files[fid];
-        if (f->size < 3) {
-            continue;
+        uint32_t end = start + 32u;
+        if (end > total) {
+            end = total;
         }
-        if (f->size > CRG_IDX_MAX_INDEX_FILE_SIZE) {
-            ectx->file_flags[fid] |= CRG_IDX_F_ALWAYS_SCAN;
-            continue;
-        }
-
-        int fd = openat(ectx->root_fd, f->rel_path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            ectx->file_flags[fid] |= CRG_IDX_F_ALWAYS_SCAN;
-            continue;
-        }
-
-        size_t want = (size_t)f->size;
-        if (want > rbuf_cap) {
-            size_t ncap = rbuf_cap;
-            while (ncap < want) {
-                ncap *= 2u;
+        for (uint32_t fid = start; fid < end; ++fid) {
+            if (ectx->extract_mask != nullptr && ectx->extract_mask[fid] == 0) {
+                continue;
             }
-            uint8_t *nb = (uint8_t *)realloc(rbuf, ncap);
-            if (nb == nullptr) {
-                close(fd);
+            const snap_file_t *f = &snap->files[fid];
+            if (f->size < 3) {
+                continue;
+            }
+            if (f->size > CRG_IDX_MAX_INDEX_FILE_SIZE) {
                 ectx->file_flags[fid] |= CRG_IDX_F_ALWAYS_SCAN;
                 continue;
             }
-            rbuf = nb;
-            rbuf_cap = ncap;
-        }
 
-        size_t got = 0;
-        while (got < want) {
-            ssize_t n = read(fd, rbuf + got, want - got);
-            if (n < 0) {
-                if (errno == EINTR) {
+            int fd = openat(ectx->root_fd, f->rel_path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                ectx->file_flags[fid] |= CRG_IDX_F_ALWAYS_SCAN;
+                continue;
+            }
+
+            size_t want = (size_t)f->size;
+            if (want > rbuf_cap) {
+                size_t ncap = rbuf_cap;
+                while (ncap < want) {
+                    ncap *= 2u;
+                }
+                uint8_t *nb = (uint8_t *)realloc(rbuf, ncap);
+                if (nb == nullptr) {
+                    close(fd);
+                    ectx->file_flags[fid] |= CRG_IDX_F_ALWAYS_SCAN;
                     continue;
                 }
-                got = 0;
-                break;
+                rbuf = nb;
+                rbuf_cap = ncap;
             }
-            if (n == 0) {
-                break;
-            }
-            got += (size_t)n;
-        }
-        close(fd);
 
-        if (got < 3) {
-            continue;
-        }
-
-        size_t bin_chk = (got < 8192u) ? got : 8192u;
-        if (crg_simd_memchr((const char *)rbuf, 0, bin_chk) != nullptr) {
-            ectx->file_flags[fid] |= CRG_IDX_F_BINARY;
-            continue;
-        }
-
-        uint32_t ntris = 0;
-        bool overflow = false;
-        uint32_t tri = ((uint32_t)k_lower_lut[rbuf[0]] << 8) | (uint32_t)k_lower_lut[rbuf[1]];
-        for (size_t i = 2; i < got; ++i) {
-            tri = ((tri & 0xFFFFu) << 8) | (uint32_t)k_lower_lut[rbuf[i]];
-            uint32_t word = tri >> 6;
-            uint64_t bit = 1ULL << (tri & 63u);
-            if ((seen_bits[word] & bit) == 0) {
-                seen_bits[word] |= bit;
-                if (CRG_UNLIKELY(ntris >= CRG_IDX_MAX_FILE_TRIGRAMS)) {
-                    overflow = true;
+            size_t got = 0;
+            while (got < want) {
+                ssize_t n = read(fd, rbuf + got, want - got);
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    got = 0;
                     break;
                 }
-                file_tris[ntris++] = tri;
+                if (n == 0) {
+                    break;
+                }
+                got += (size_t)n;
             }
-        }
+            close(fd);
 
-        // Sparse-clear seen_bits
-        for (uint32_t k = 0; k < ntris; ++k) {
-            seen_bits[file_tris[k] >> 6] = 0;
-        }
-
-        if (overflow) {
-            ectx->file_flags[fid] |= CRG_IDX_F_ALWAYS_SCAN;
-            continue;
-        }
-        if (ntris == 0) {
-            continue;
-        }
-
-        // Partition this file's trigrams into active b0 shards
-        uint32_t ntouched = 0;
-        memset(b0_cnt, 0, sizeof(b0_cnt));
-        for (uint32_t k = 0; k < ntris; ++k) {
-            uint8_t b0 = (uint8_t)(file_tris[k] >> 16);
-            if (b0_cnt[b0] == 0) {
-                touched_b0[ntouched++] = b0;
+            if (got < 3) {
+                continue;
             }
-            b0_cnt[b0]++;
-        }
-        uint32_t acc = 0;
-        for (uint32_t t = 0; t < ntouched; ++t) {
-            uint8_t b0 = touched_b0[t];
-            b0_off[b0] = acc;
-            acc += b0_cnt[b0];
-        }
-        for (uint32_t k = 0; k < ntris; ++k) {
-            uint32_t tr = file_tris[k];
-            uint8_t b0 = (uint8_t)(tr >> 16);
-            scratch_lo[b0_off[b0]++] = (uint16_t)(tr & 0xFFFFu);
-        }
-        acc = 0;
-        for (uint32_t t = 0; t < ntouched; ++t) {
-            uint8_t b0 = touched_b0[t];
-            uint32_t cnt = b0_cnt[b0];
-            (void)shard_append_run(&ew->shards[b0], fid, scratch_lo + acc, cnt);
-            acc += cnt;
+
+            size_t bin_chk = (got < 8192u) ? got : 8192u;
+            if (CRG_UNLIKELY(crg_simd_memchr((const char *)rbuf, 0, bin_chk) != nullptr)) {
+                ectx->file_flags[fid] |= CRG_IDX_F_BINARY;
+                continue;
+            }
+
+            // Single-pass read-only buffer scan (keeps rbuf clean in L1/L2, zero writebacks!)
+            uint32_t ntris = 0;
+            bool overflow = false;
+            uint32_t tri = ((uint32_t)k_lower_lut[rbuf[0]] << 8) | (uint32_t)k_lower_lut[rbuf[1]];
+            for (size_t i = 2; i < got; ++i) {
+                tri = ((tri & 0xFFFFu) << 8) | (uint32_t)k_lower_lut[rbuf[i]];
+                uint64_t *wp = &seen_bits[tri >> 6];
+                uint64_t bit = 1ULL << (tri & 63u);
+                if (CRG_UNLIKELY((*wp & bit) == 0)) {
+                    *wp |= bit;
+                    if (CRG_UNLIKELY(ntris >= CRG_IDX_MAX_FILE_TRIGRAMS)) {
+                        overflow = true;
+                        break;
+                    }
+                    file_tris[ntris++] = tri;
+                }
+            }
+
+            // Sparse-clear seen_bits
+            for (uint32_t k = 0; k < ntris; ++k) {
+                seen_bits[file_tris[k] >> 6] = 0;
+            }
+
+            if (overflow) {
+                ectx->file_flags[fid] |= CRG_IDX_F_ALWAYS_SCAN;
+                continue;
+            }
+            if (ntris == 0) {
+                continue;
+            }
+
+            // Partition this file's trigrams into active b0 shards (sparse-cleared b0_cnt)
+            uint32_t ntouched = 0;
+            for (uint32_t k = 0; k < ntris; ++k) {
+                uint8_t b0 = (uint8_t)(file_tris[k] >> 16);
+                if (b0_cnt[b0] == 0) {
+                    touched_b0[ntouched++] = b0;
+                }
+                b0_cnt[b0]++;
+            }
+            uint32_t acc = 0;
+            for (uint32_t t = 0; t < ntouched; ++t) {
+                uint8_t b0 = touched_b0[t];
+                b0_off[b0] = acc;
+                acc += b0_cnt[b0];
+            }
+            for (uint32_t k = 0; k < ntris; ++k) {
+                uint32_t tr = file_tris[k];
+                uint8_t b0 = (uint8_t)(tr >> 16);
+                scratch_lo[b0_off[b0]++] = (uint16_t)(tr & 0xFFFFu);
+            }
+            acc = 0;
+            for (uint32_t t = 0; t < ntouched; ++t) {
+                uint8_t b0 = touched_b0[t];
+                uint32_t cnt = b0_cnt[b0];
+                b0_cnt[b0] = 0;
+                (void)shard_append_run(&ew->shards[b0], fid, scratch_lo + acc, cnt);
+                acc += cnt;
+            }
         }
     }
 
@@ -1761,7 +2268,7 @@ typedef struct {
 } encoded_shard_t;
 
 typedef struct {
-    const build_extract_ctx_t *ectx;
+    build_extract_ctx_t *ectx;
     const crg_idx_view_t *old_view; // optional: non-null for incremental merge!
     const uint32_t *old_to_new;     // old_fid -> new_fid (or UINT32_MAX if deleted/dirty)
     uint32_t new_num_files;
@@ -1771,7 +2278,7 @@ typedef struct {
 
 static void *shard_merge_worker(void *arg) {
     shard_merge_ctx_t *mctx = (shard_merge_ctx_t *)arg;
-    const build_extract_ctx_t *ectx = mctx->ectx;
+    build_extract_ctx_t *ectx = mctx->ectx;
     const crg_idx_view_t *old_v = mctx->old_view;
     const uint32_t *old_to_new = mctx->old_to_new;
 
@@ -1822,17 +2329,50 @@ static void *shard_merge_worker(void *arg) {
             if (new_fids == nullptr) {
                 continue;
             }
-            // Scatter in ascending worker order -> strictly sorted by fid with ZERO sorting!
-            for (uint32_t w = 0; w < ectx->num_workers; ++w) {
-                const worker_shard_t *sh = &ectx->workers[w].shards[b0];
-                size_t lpos = 0;
-                for (size_t r = 0; r < sh->run_len; ++r) {
-                    uint32_t fid = sh->runs[r].fid;
-                    uint32_t rcnt = sh->runs[r].count;
-                    for (uint32_t j = 0; j < rcnt; ++j) {
-                        uint16_t lo16 = sh->lo16[lpos++];
-                        new_fids[off[lo16]++] = fid;
+            // K-way merge across workers' sorted runs[] -> strictly sorted by fid with ZERO sorting!
+            size_t r_pos[CRG_IDX_MAX_WORKERS] = {0};
+            size_t l_pos[CRG_IDX_MAX_WORKERS] = {0};
+            uint32_t nw = ectx->num_workers;
+            for (;;) {
+                uint32_t best_w = UINT32_MAX;
+                uint32_t best_fid = UINT32_MAX;
+                for (uint32_t w = 0; w < nw; ++w) {
+                    const worker_shard_t *sh = &ectx->workers[w].shards[b0];
+                    if (r_pos[w] < sh->run_len) {
+                        uint32_t f = sh->runs[r_pos[w]].fid;
+                        if (f < best_fid) {
+                            best_fid = f;
+                            best_w = w;
+                        }
                     }
+                }
+                if (best_w == UINT32_MAX) {
+                    break;
+                }
+                worker_shard_t *sh = &ectx->workers[best_w].shards[b0];
+                uint32_t rcnt = sh->runs[r_pos[best_w]++].count;
+                const uint16_t *lo = sh->lo16 + l_pos[best_w];
+                l_pos[best_w] += rcnt;
+                for (uint32_t j = 0; j < rcnt; ++j) {
+                    new_fids[off[lo[j]]++] = best_fid;
+                }
+                if (r_pos[best_w] == sh->run_len) {
+                    // Release raw shard memory immediately (cuts cold build peak RSS!)
+                    free(sh->runs);
+                    free(sh->lo16);
+                    sh->runs = nullptr;
+                    sh->lo16 = nullptr;
+                    sh->run_len = sh->run_cap = sh->lo_len = sh->lo_cap = 0;
+                }
+            }
+            for (uint32_t w = 0; w < nw; ++w) {
+                worker_shard_t *sh = &ectx->workers[w].shards[b0];
+                if (sh->runs != nullptr || sh->lo16 != nullptr) {
+                    free(sh->runs);
+                    free(sh->lo16);
+                    sh->runs = nullptr;
+                    sh->lo16 = nullptr;
+                    sh->run_len = sh->run_cap = sh->lo_len = sh->lo_cap = 0;
                 }
             }
             // Restore start offsets
@@ -1840,6 +2380,15 @@ static void *shard_merge_worker(void *arg) {
             for (uint32_t k = 0; k < 65536u; ++k) {
                 off[k] = acc;
                 acc += cnt[k];
+            }
+        } else {
+            for (uint32_t w = 0; w < ectx->num_workers; ++w) {
+                worker_shard_t *sh = &ectx->workers[w].shards[b0];
+                free(sh->runs);
+                free(sh->lo16);
+                sh->runs = nullptr;
+                sh->lo16 = nullptr;
+                sh->run_len = sh->run_cap = sh->lo_len = sh->lo_cap = 0;
             }
         }
 
@@ -2044,16 +2593,62 @@ static bool write_all_fd(int fd, const void *buf, size_t len) {
     return true;
 }
 
-static bool write_zero_pad(int fd, size_t count) {
-    static const uint8_t zeros[16] = {0};
-    while (count > 0) {
-        size_t chunk = (count > sizeof(zeros)) ? sizeof(zeros) : count;
-        if (!write_all_fd(fd, zeros, chunk)) {
-            return false;
-        }
-        count -= chunk;
+constexpr size_t IDX_WBUF_CAP = 256u * 1024u;
+
+typedef struct {
+    int fd;
+    uint8_t *buf;
+    size_t len;
+    uint64_t pos;
+    bool ok;
+} idx_writer_t;
+
+static void idx_w_flush(idx_writer_t *w) {
+    if (!w->ok || w->len == 0) {
+        w->len = 0;
+        return;
     }
-    return true;
+    if (!write_all_fd(w->fd, w->buf, w->len)) {
+        w->ok = false;
+    }
+    w->len = 0;
+}
+
+static void idx_w_write(idx_writer_t *w, const void *data, size_t len) {
+    if (!w->ok || len == 0) {
+        return;
+    }
+    w->pos += (uint64_t)len;
+    if (w->buf == nullptr) {
+        if (!write_all_fd(w->fd, data, len)) {
+            w->ok = false;
+        }
+        return;
+    }
+    if (len >= IDX_WBUF_CAP) {
+        idx_w_flush(w);
+        if (w->ok && !write_all_fd(w->fd, data, len)) {
+            w->ok = false;
+        }
+        return;
+    }
+    if (w->len + len > IDX_WBUF_CAP) {
+        idx_w_flush(w);
+        if (!w->ok) {
+            return;
+        }
+    }
+    memcpy(w->buf + w->len, data, len);
+    w->len += len;
+}
+
+static void idx_w_pad_to(idx_writer_t *w, uint64_t target) {
+    static const uint8_t zeros[16] = {0};
+    while (w->ok && w->pos < target) {
+        uint64_t rem = target - w->pos;
+        size_t chunk = (rem > sizeof(zeros)) ? sizeof(zeros) : (size_t)rem;
+        idx_w_write(w, zeros, chunk);
+    }
 }
 
 // Build (or incrementally update) and atomically persist the index file to `cache_file`.
@@ -2091,6 +2686,7 @@ static bool build_and_write_index(const crg_config_t *cfg, int root_fd, uint64_t
     if (ectx->num_workers < 1u) {
         ectx->num_workers = 1u;
     }
+    atomic_init(&ectx->next_fid, 0);
 
     pthread_t tids[CRG_IDX_MAX_WORKERS];
     build_extract_arg_t eargs[CRG_IDX_MAX_WORKERS];
@@ -2126,8 +2722,12 @@ static bool build_and_write_index(const crg_config_t *cfg, int root_fd, uint64_t
     mctx->new_num_files = nfiles;
     atomic_init(&mctx->next_b0, 0);
 
+    uint32_t merge_workers = cache_thread_count(cfg);
+    if (merge_workers < 1u) {
+        merge_workers = 1u;
+    }
     uint32_t m_spawned = 0;
-    for (uint32_t i = 1; i < ectx->num_workers; ++i) {
+    for (uint32_t i = 1; i < merge_workers; ++i) {
         if (pthread_create(&tids[i], nullptr, shard_merge_worker, mctx) != 0) {
             break;
         }
@@ -2306,7 +2906,7 @@ static bool build_and_write_index(const crg_config_t *cfg, int root_fd, uint64_t
             .check = hdr.header_checksum ^ hdr.file_size,
         };
 
-        // Atomic temp-file + rename() write
+        // Atomic temp-file + rename() write (256 KiB buffered to avoid 500+ tiny syscalls)
         char tmp_path[PATH_MAX];
         int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu", cache_file,
                           (long)getpid(), (unsigned long long)hdr.header_checksum);
@@ -2317,113 +2917,50 @@ static bool build_and_write_index(const crg_config_t *cfg, int root_fd, uint64_t
             if (fd < 0) {
                 ok = false;
             } else {
-                uint64_t wpos = 0;
-                ok = write_all_fd(fd, &hdr, sizeof(hdr));
-                wpos += sizeof(hdr);
+                uint8_t *wbuf = (uint8_t *)malloc(IDX_WBUF_CAP);
+                idx_writer_t wr = {.fd = fd, .buf = wbuf, .len = 0, .pos = 0, .ok = true};
 
-                if (ok && hdr.files_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.files_off - wpos));
-                    wpos = hdr.files_off;
+                idx_w_write(&wr, &hdr, sizeof(hdr));
+                idx_w_pad_to(&wr, hdr.files_off);
+                if (nfiles > 0) {
+                    idx_w_write(&wr, idx_files, (size_t)nfiles * sizeof(crg_idx_file_t));
                 }
-                if (ok && nfiles > 0) {
-                    size_t bytes = (size_t)nfiles * sizeof(crg_idx_file_t);
-                    ok = write_all_fd(fd, idx_files, bytes);
-                    wpos += bytes;
+                idx_w_pad_to(&wr, hdr.dirs_off);
+                if (ndirs > 0) {
+                    idx_w_write(&wr, idx_dirs, (size_t)ndirs * sizeof(crg_idx_dir_t));
                 }
-
-                if (ok && hdr.dirs_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.dirs_off - wpos));
-                    wpos = hdr.dirs_off;
+                idx_w_pad_to(&wr, hdr.ignore_files_off);
+                if (nigns > 0) {
+                    idx_w_write(&wr, idx_igns, (size_t)nigns * sizeof(crg_idx_ign_t));
                 }
-                if (ok && ndirs > 0) {
-                    size_t bytes = (size_t)ndirs * sizeof(crg_idx_dir_t);
-                    ok = write_all_fd(fd, idx_dirs, bytes);
-                    wpos += bytes;
+                idx_w_pad_to(&wr, hdr.paths_off);
+                if (paths_len > 0) {
+                    idx_w_write(&wr, paths_blob, paths_len);
                 }
-
-                if (ok && hdr.ignore_files_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.ignore_files_off - wpos));
-                    wpos = hdr.ignore_files_off;
-                }
-                if (ok && nigns > 0) {
-                    size_t bytes = (size_t)nigns * sizeof(crg_idx_ign_t);
-                    ok = write_all_fd(fd, idx_igns, bytes);
-                    wpos += bytes;
-                }
-
-                if (ok && hdr.paths_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.paths_off - wpos));
-                    wpos = hdr.paths_off;
-                }
-                if (ok && paths_len > 0) {
-                    ok = write_all_fd(fd, paths_blob, paths_len);
-                    wpos += paths_len;
-                }
-
-                if (ok && hdr.hash_tab_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.hash_tab_off - wpos));
-                    wpos = hdr.hash_tab_off;
-                }
-                if (ok) {
-                    size_t bytes = (size_t)hash_cap * sizeof(uint32_t);
-                    ok = write_all_fd(fd, hash_tab, bytes);
-                    wpos += bytes;
-                }
-
-                if (ok && hdr.prefix_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.prefix_off - wpos));
-                    wpos = hdr.prefix_off;
-                }
-                if (ok) {
-                    size_t bytes = 65537u * sizeof(uint32_t);
-                    ok = write_all_fd(fd, prefix, bytes);
-                    wpos += bytes;
-                }
-
-                if (ok && hdr.trigrams_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.trigrams_off - wpos));
-                    wpos = hdr.trigrams_off;
-                }
-                if (ok) {
-                    for (int b0 = 0; b0 < 256 && ok; ++b0) {
-                        if (mctx->out[b0].tri_count > 0) {
-                            size_t bytes = (size_t)mctx->out[b0].tri_count * sizeof(uint32_t);
-                            ok = write_all_fd(fd, mctx->out[b0].trigrams, bytes);
-                            wpos += bytes;
-                        }
+                idx_w_pad_to(&wr, hdr.hash_tab_off);
+                idx_w_write(&wr, hash_tab, (size_t)hash_cap * sizeof(uint32_t));
+                idx_w_pad_to(&wr, hdr.prefix_off);
+                idx_w_write(&wr, prefix, 65537u * sizeof(uint32_t));
+                idx_w_pad_to(&wr, hdr.trigrams_off);
+                for (int b0 = 0; b0 < 256 && wr.ok; ++b0) {
+                    if (mctx->out[b0].tri_count > 0) {
+                        idx_w_write(&wr, mctx->out[b0].trigrams,
+                                    (size_t)mctx->out[b0].tri_count * sizeof(uint32_t));
                     }
                 }
-
-                if (ok && hdr.post_offs_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.post_offs_off - wpos));
-                    wpos = hdr.post_offs_off;
-                }
-                if (ok) {
-                    size_t bytes = (size_t)(total_tris + 1ULL) * sizeof(uint64_t);
-                    ok = write_all_fd(fd, post_offs, bytes);
-                    wpos += bytes;
-                }
-
-                if (ok && hdr.postings_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(hdr.postings_off - wpos));
-                    wpos = hdr.postings_off;
-                }
-                if (ok) {
-                    for (int b0 = 0; b0 < 256 && ok; ++b0) {
-                        if (mctx->out[b0].post_len > 0) {
-                            ok = write_all_fd(fd, mctx->out[b0].postings, mctx->out[b0].post_len);
-                            wpos += mctx->out[b0].post_len;
-                        }
+                idx_w_pad_to(&wr, hdr.post_offs_off);
+                idx_w_write(&wr, post_offs, (size_t)(total_tris + 1ULL) * sizeof(uint64_t));
+                idx_w_pad_to(&wr, hdr.postings_off);
+                for (int b0 = 0; b0 < 256 && wr.ok; ++b0) {
+                    if (mctx->out[b0].post_len > 0) {
+                        idx_w_write(&wr, mctx->out[b0].postings, mctx->out[b0].post_len);
                     }
                 }
-
-                uint64_t trailer_off = hdr.file_size - sizeof(crg_idx_trailer_t);
-                if (ok && trailer_off > wpos) {
-                    ok = write_zero_pad(fd, (size_t)(trailer_off - wpos));
-                }
-                if (ok) {
-                    ok = write_all_fd(fd, &trailer, sizeof(trailer));
-                }
+                idx_w_pad_to(&wr, hdr.file_size - sizeof(crg_idx_trailer_t));
+                idx_w_write(&wr, &trailer, sizeof(trailer));
+                idx_w_flush(&wr);
+                free(wbuf);
+                ok = wr.ok;
 
                 if (close(fd) != 0) {
                     ok = false;
@@ -2771,13 +3308,9 @@ typedef struct {
     bool follow_symlinks;
     uint32_t num_workers;
 
-    uint8_t *modified; // [num_files]: 1 if existing file's (size/mtime/ino) changed
-    uint8_t *deleted;  // [num_files]: 1 if existing file disappeared
     alignas(CRG_CACHE_LINE) _Atomic uint32_t next_dir;
-    _Atomic uint8_t dir_changed;
+    alignas(CRG_CACHE_LINE) _Atomic uint8_t dirty;
     _Atomic uint8_t corrupt;
-    _Atomic uint32_t modified_count;
-    _Atomic uint32_t deleted_count;
 } verify_ctx_t;
 
 typedef struct {
@@ -2820,245 +3353,320 @@ static void *verify_worker(void *arg) {
     uint32_t ndirs = v->hdr->num_dirs;
 
 #if defined(__APPLE__)
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 
     int stat_flags = vctx->follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
 
 #if defined(__APPLE__)
-    uint8_t *seen_local = nullptr;
-    size_t seen_cap = 0;
+    uint8_t seen_stack[256];
+    uint8_t *seen_heap = nullptr;
+    size_t seen_heap_cap = 0;
     struct attrlist alist;
     memset(&alist, 0, sizeof(alist));
     alist.bitmapcount = ATTR_BIT_MAP_COUNT;
     alist.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE |
                        ATTR_CMN_MODTIME | ATTR_CMN_FILEID;
     alist.fileattr = ATTR_FILE_DATALENGTH;
-    constexpr size_t BULK_CAP = 65536;
-    char *bulk_buf = (char *)malloc(BULK_CAP);
+    constexpr size_t BULK_CAP = 32768;
+    void *bulk_raw = nullptr;
+    char *bulk_buf = (posix_memalign(&bulk_raw, CRG_PAGE_SIZE, BULK_CAP) == 0) ? (char *)bulk_raw
+                                                                                : nullptr;
 #endif
 
     for (;;) {
-        uint32_t d = atomic_fetch_add_explicit(&vctx->next_dir, 1u, memory_order_relaxed);
-        if (d >= ndirs) {
+        if (CRG_UNLIKELY(atomic_load_explicit(&vctx->dirty, memory_order_relaxed) != 0 ||
+                         atomic_load_explicit(&vctx->corrupt, memory_order_relaxed) != 0)) {
             break;
         }
-        const crg_idx_dir_t *di = &v->dirs[d];
-        if (((uint64_t)di->path_off + (uint64_t)di->path_len >= v->hdr->paths_len &&
-             v->hdr->paths_len > 0) ||
-            (uint64_t)di->first_file + (uint64_t)di->file_count > (uint64_t)v->hdr->num_files) {
-            atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
+        uint32_t d_start = atomic_fetch_add_explicit(&vctx->next_dir, 8u, memory_order_relaxed);
+        if (d_start >= ndirs) {
             break;
         }
-        const char *dpath = (di->path_len == 0) ? "." : (v->paths + di->path_off);
-        int dirfd = openat(vctx->root_fd, dpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dirfd < 0) {
-            atomic_store_explicit(&vctx->dir_changed, 1, memory_order_relaxed);
-            for (uint32_t k = 0; k < di->file_count; ++k) {
-                vctx->deleted[di->first_file + k] = 1;
+        uint32_t d_end = d_start + 8u;
+        if (d_end > ndirs) {
+            d_end = ndirs;
+        }
+
+        for (uint32_t d = d_start; d < d_end; ++d) {
+            if (CRG_UNLIKELY(atomic_load_explicit(&vctx->dirty, memory_order_relaxed) != 0 ||
+                             atomic_load_explicit(&vctx->corrupt, memory_order_relaxed) != 0)) {
+                break;
             }
-            if (di->file_count > 0) {
-                atomic_fetch_add_explicit(&vctx->deleted_count, di->file_count,
-                                          memory_order_relaxed);
+            const crg_idx_dir_t *di = &v->dirs[d];
+            if (((uint64_t)di->path_off + (uint64_t)di->path_len >= v->hdr->paths_len &&
+                 v->hdr->paths_len > 0) ||
+                (uint64_t)di->first_file + (uint64_t)di->file_count > (uint64_t)v->hdr->num_files) {
+                atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
+                break;
             }
-            continue;
-        }
+            const char *dpath = (di->path_len == 0) ? "." : (v->paths + di->path_off);
 
-        struct stat dst;
-        if (fstat(dirfd, &dst) != 0) {
-            atomic_store_explicit(&vctx->dir_changed, 1, memory_order_relaxed);
-            close(dirfd);
-            continue;
-        }
-        int64_t d_msec = 0;
-        int64_t d_mnsec = 0;
-        stat_extract_mtime(&dst, &d_msec, &d_mnsec);
-        if (d_msec != di->mtime_sec || d_mnsec != di->mtime_nsec ||
-            (uint64_t)dst.st_ino != di->ino) {
-            atomic_store_explicit(&vctx->dir_changed, 1, memory_order_relaxed);
-        }
-
-        if (di->file_count == 0) {
-            close(dirfd);
-            continue;
-        }
-
-        bool checked_via_bulk = false;
-#if defined(__APPLE__)
-        if (!vctx->follow_symlinks && bulk_buf != nullptr) {
-            if (di->file_count > seen_cap) {
-                uint8_t *ns = (uint8_t *)realloc(seen_local, di->file_count);
-                if (ns != nullptr) {
-                    seen_local = ns;
-                    seen_cap = di->file_count;
+            // Fast path for directories with <= 2 tracked files: direct fstatat() via root_fd
+            // eliminates openat() + close() (+ getattrlistbulk() on 2-file dirs) — ~42% of dirs!
+            if (di->file_count <= 2u) {
+                struct stat dst;
+                if (fstatat(vctx->root_fd, dpath, &dst, 0) != 0 || !S_ISDIR(dst.st_mode)) {
+                    atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                    break;
                 }
+                int64_t d_msec = 0;
+                int64_t d_mnsec = 0;
+                stat_extract_mtime(&dst, &d_msec, &d_mnsec);
+                if (d_msec != di->mtime_sec || d_mnsec != di->mtime_nsec ||
+                    (uint64_t)dst.st_ino != di->ino) {
+                    atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                    break;
+                }
+                bool dir_dirty = false;
+                for (uint32_t k = 0; k < di->file_count; ++k) {
+                    uint32_t fid = di->first_file + k;
+                    const crg_idx_file_t *fi = &v->files[fid];
+                    if ((uint64_t)fi->path_off + (uint64_t)fi->path_len >= v->hdr->paths_len ||
+                        fi->name_off > fi->path_len) {
+                        atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
+                        break;
+                    }
+                    const char *fpath = v->paths + fi->path_off;
+                    struct stat fst;
+                    if (fstatat(vctx->root_fd, fpath, &fst, stat_flags) != 0 ||
+                        !S_ISREG(fst.st_mode)) {
+                        dir_dirty = true;
+                        break;
+                    }
+                    int64_t msec = 0;
+                    int64_t mnsec = 0;
+                    stat_extract_mtime(&fst, &msec, &mnsec);
+                    uint64_t fsz = (fst.st_size >= 0) ? (uint64_t)fst.st_size : 0ULL;
+                    if (fsz != fi->size || msec != fi->mtime_sec || mnsec != fi->mtime_nsec ||
+                        (uint64_t)fst.st_ino != fi->ino) {
+                        dir_dirty = true;
+                        break;
+                    }
+                }
+                if (dir_dirty) {
+                    atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                    break;
+                }
+                continue;
             }
-            if (seen_local != nullptr) {
-                memset(seen_local, 0, di->file_count);
-                bool bulk_ok = true;
-                for (;;) {
-                    int cnt = getattrlistbulk(dirfd, &alist, bulk_buf, BULK_CAP, 0);
-                    if (cnt < 0) {
-                        if (errno == EINTR) {
-                            continue;
-                        }
-                        bulk_ok = false;
-                        break;
-                    }
-                    if (cnt == 0) {
-                        break;
-                    }
-                    size_t off = 0;
-                    for (int i = 0; i < cnt; ++i) {
-                        if (off + sizeof(uint32_t) > BULK_CAP) {
-                            break;
-                        }
-                        uint32_t elen = 0;
-                        memcpy(&elen, bulk_buf + off, sizeof(elen));
-                        if (elen < sizeof(uint32_t) || off + elen > BULK_CAP) {
-                            break;
-                        }
-                        const char *es = bulk_buf + off;
-                        const char *ee = es + elen;
-                        const char *p = es + sizeof(uint32_t);
-                        off += elen;
 
-                        if (p + sizeof(attribute_set_t) > ee) {
-                            continue;
-                        }
-                        attribute_set_t ret;
-                        memcpy(&ret, p, sizeof(ret));
-                        p += sizeof(ret);
+            int dirfd = openat(vctx->root_fd, dpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dirfd < 0) {
+                atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                break;
+            }
 
-                        const char *name = nullptr;
-                        uint32_t nlen = 0;
-                        if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
-                            if (p + sizeof(attrreference_t) > ee) {
+            struct stat dst;
+            if (fstat(dirfd, &dst) != 0) {
+                atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                close(dirfd);
+                break;
+            }
+            int64_t d_msec = 0;
+            int64_t d_mnsec = 0;
+            stat_extract_mtime(&dst, &d_msec, &d_mnsec);
+            if (d_msec != di->mtime_sec || d_mnsec != di->mtime_nsec ||
+                (uint64_t)dst.st_ino != di->ino) {
+                atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                close(dirfd);
+                break;
+            }
+
+            bool checked_via_bulk = false;
+#if defined(__APPLE__)
+            // For 1-file directories, a single fstatat(dirfd, bname) is lighter than getattrlistbulk
+            if (!vctx->follow_symlinks && di->file_count >= 2u && bulk_buf != nullptr) {
+                uint8_t *seen_local = seen_stack;
+                if (CRG_UNLIKELY(di->file_count > sizeof(seen_stack))) {
+                    if (di->file_count > seen_heap_cap) {
+                        uint8_t *ns = (uint8_t *)realloc(seen_heap, di->file_count);
+                        if (ns != nullptr) {
+                            seen_heap = ns;
+                            seen_heap_cap = di->file_count;
+                        }
+                    }
+                    seen_local = (di->file_count <= seen_heap_cap) ? seen_heap : nullptr;
+                }
+                if (seen_local != nullptr) {
+                    memset(seen_local, 0, di->file_count);
+                    uint32_t seen_matched = 0;
+                    bool bulk_ok = true;
+                    bool dir_dirty = false;
+                    for (;;) {
+                        int cnt = getattrlistbulk(dirfd, &alist, bulk_buf, BULK_CAP, 0);
+                        if (cnt < 0) {
+                            if (errno == EINTR) {
                                 continue;
                             }
-                            const char *rp = p;
-                            attrreference_t nr;
-                            memcpy(&nr, p, sizeof(nr));
-                            p += sizeof(nr);
-                            if (nr.attr_dataoffset >= 0 && nr.attr_length > 0) {
-                                const char *np = rp + nr.attr_dataoffset;
-                                if (np >= es && np + nr.attr_length <= ee) {
-                                    name = np;
-                                    nlen = nr.attr_length;
-                                    if (nlen > 0 && name[nlen - 1] == '\0') {
-                                        nlen--;
+                            bulk_ok = false;
+                            break;
+                        }
+                        if (cnt == 0) {
+                            break;
+                        }
+                        size_t off = 0;
+                        for (int i = 0; i < cnt; ++i) {
+                            if (off + sizeof(uint32_t) > BULK_CAP) {
+                                break;
+                            }
+                            uint32_t elen = 0;
+                            memcpy(&elen, bulk_buf + off, sizeof(elen));
+                            if (elen < sizeof(uint32_t) || off + elen > BULK_CAP) {
+                                break;
+                            }
+                            const char *es = bulk_buf + off;
+                            const char *ee = es + elen;
+                            const char *p = es + sizeof(uint32_t);
+                            off += elen;
+
+                            if (p + sizeof(attribute_set_t) > ee) {
+                                continue;
+                            }
+                            attribute_set_t ret;
+                            memcpy(&ret, p, sizeof(ret));
+                            p += sizeof(ret);
+
+                            const char *name = nullptr;
+                            uint32_t nlen = 0;
+                            if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
+                                if (p + sizeof(attrreference_t) > ee) {
+                                    continue;
+                                }
+                                const char *rp = p;
+                                attrreference_t nr;
+                                memcpy(&nr, p, sizeof(nr));
+                                p += sizeof(nr);
+                                if (nr.attr_dataoffset >= 0 && nr.attr_length > 0) {
+                                    const char *np = rp + nr.attr_dataoffset;
+                                    if (np >= es && np + nr.attr_length <= ee) {
+                                        name = np;
+                                        nlen = nr.attr_length;
+                                        if (nlen > 0 && name[nlen - 1] == '\0') {
+                                            nlen--;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if (name == nullptr || nlen == 0) {
-                            continue;
-                        }
-
-                        fsobj_type_t ot = VNON;
-                        if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0) {
-                            if (p + sizeof(ot) > ee) {
+                            if (name == nullptr || nlen == 0) {
                                 continue;
                             }
-                            memcpy(&ot, p, sizeof(ot));
-                            p += sizeof(ot);
-                        }
-                        if (ot != VREG) {
-                            continue;
-                        }
 
-                        struct timespec mt = {0, 0};
-                        if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
-                            if (p + sizeof(mt) > ee) {
+                            fsobj_type_t ot = VNON;
+                            if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0) {
+                                if (p + sizeof(ot) > ee) {
+                                    continue;
+                                }
+                                memcpy(&ot, p, sizeof(ot));
+                                p += sizeof(ot);
+                            }
+                            if (ot != VREG) {
                                 continue;
                             }
-                            memcpy(&mt, p, sizeof(mt));
-                            p += sizeof(mt);
-                        }
 
-                        uint64_t fino = 0;
-                        if ((ret.commonattr & ATTR_CMN_FILEID) != 0) {
-                            if (p + sizeof(fino) > ee) {
-                                continue;
+                            struct timespec mt = {0, 0};
+                            if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
+                                if (p + sizeof(mt) > ee) {
+                                    continue;
+                                }
+                                memcpy(&mt, p, sizeof(mt));
+                                p += sizeof(mt);
                             }
-                            memcpy(&fino, p, sizeof(fino));
-                            p += sizeof(fino);
-                        }
 
-                        uint64_t fsz = 0;
-                        if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0) {
-                            if (p + sizeof(off_t) > ee) {
-                                continue;
+                            uint64_t fino = 0;
+                            if ((ret.commonattr & ATTR_CMN_FILEID) != 0) {
+                                if (p + sizeof(fino) > ee) {
+                                    continue;
+                                }
+                                memcpy(&fino, p, sizeof(fino));
+                                p += sizeof(fino);
                             }
-                            off_t dl = 0;
-                            memcpy(&dl, p, sizeof(dl));
-                            p += sizeof(dl);
-                            if (dl >= 0) {
-                                fsz = (uint64_t)dl;
+
+                            uint64_t fsz = 0;
+                            if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0) {
+                                if (p + sizeof(off_t) > ee) {
+                                    continue;
+                                }
+                                off_t dl = 0;
+                                memcpy(&dl, p, sizeof(dl));
+                                p += sizeof(dl);
+                                if (dl >= 0) {
+                                    fsz = (uint64_t)dl;
+                                }
+                            }
+
+                            uint32_t fid = find_file_in_dir_slice(v, di, name, nlen);
+                            if (fid != UINT32_MAX) {
+                                uint32_t rel_i = fid - di->first_file;
+                                if (seen_local[rel_i] == 0) {
+                                    seen_local[rel_i] = 1;
+                                    seen_matched++;
+                                }
+                                const crg_idx_file_t *fi = &v->files[fid];
+                                if (fsz != fi->size || (int64_t)mt.tv_sec != fi->mtime_sec ||
+                                    (int64_t)mt.tv_nsec != fi->mtime_nsec || fino != fi->ino) {
+                                    dir_dirty = true;
+                                    break;
+                                }
                             }
                         }
-
-                        uint32_t fid = find_file_in_dir_slice(v, di, name, nlen);
-                        if (fid != UINT32_MAX) {
-                            seen_local[fid - di->first_file] = 1;
-                            const crg_idx_file_t *fi = &v->files[fid];
-                            if (fsz != fi->size || (int64_t)mt.tv_sec != fi->mtime_sec ||
-                                (int64_t)mt.tv_nsec != fi->mtime_nsec || fino != fi->ino) {
-                                vctx->modified[fid] = 1;
-                                atomic_fetch_add_explicit(&vctx->modified_count, 1u,
-                                                          memory_order_relaxed);
-                            }
+                        if (dir_dirty || seen_matched == di->file_count) {
+                            // All tracked files verified (or dirty found) -> skip 2nd EOF syscall!
+                            break;
                         }
                     }
-                }
-                if (bulk_ok) {
-                    checked_via_bulk = true;
-                    for (uint32_t k = 0; k < di->file_count; ++k) {
-                        if (seen_local[k] == 0) {
-                            vctx->deleted[di->first_file + k] = 1;
-                            atomic_fetch_add_explicit(&vctx->deleted_count, 1u,
-                                                      memory_order_relaxed);
+                    if (bulk_ok) {
+                        checked_via_bulk = true;
+                        if (dir_dirty || seen_matched < di->file_count) {
+                            atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                            close(dirfd);
+                            break;
                         }
                     }
                 }
             }
-        }
 #endif
 
-        if (!checked_via_bulk) {
-            for (uint32_t k = 0; k < di->file_count; ++k) {
-                uint32_t fid = di->first_file + k;
-                const crg_idx_file_t *fi = &v->files[fid];
-                if ((uint64_t)fi->path_off + (uint64_t)fi->path_len >= v->hdr->paths_len ||
-                    fi->name_off > fi->path_len) {
-                    atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
+            if (!checked_via_bulk) {
+                bool dir_dirty = false;
+                for (uint32_t k = 0; k < di->file_count; ++k) {
+                    uint32_t fid = di->first_file + k;
+                    const crg_idx_file_t *fi = &v->files[fid];
+                    if ((uint64_t)fi->path_off + (uint64_t)fi->path_len >= v->hdr->paths_len ||
+                        fi->name_off > fi->path_len) {
+                        atomic_store_explicit(&vctx->corrupt, 1, memory_order_relaxed);
+                        break;
+                    }
+                    const char *bname = v->paths + fi->path_off + fi->name_off;
+                    struct stat fst;
+                    if (fstatat(dirfd, bname, &fst, stat_flags) != 0 || !S_ISREG(fst.st_mode)) {
+                        dir_dirty = true;
+                        break;
+                    }
+                    int64_t msec = 0;
+                    int64_t mnsec = 0;
+                    stat_extract_mtime(&fst, &msec, &mnsec);
+                    uint64_t fsz = (fst.st_size >= 0) ? (uint64_t)fst.st_size : 0ULL;
+                    if (fsz != fi->size || msec != fi->mtime_sec || mnsec != fi->mtime_nsec ||
+                        (uint64_t)fst.st_ino != fi->ino) {
+                        dir_dirty = true;
+                        break;
+                    }
+                }
+                if (dir_dirty) {
+                    atomic_store_explicit(&vctx->dirty, 1, memory_order_relaxed);
+                    close(dirfd);
                     break;
                 }
-                const char *bname = v->paths + fi->path_off + fi->name_off;
-                struct stat fst;
-                if (fstatat(dirfd, bname, &fst, stat_flags) != 0 || !S_ISREG(fst.st_mode)) {
-                    vctx->deleted[fid] = 1;
-                    atomic_fetch_add_explicit(&vctx->deleted_count, 1u, memory_order_relaxed);
-                    continue;
-                }
-                int64_t msec = 0;
-                int64_t mnsec = 0;
-                stat_extract_mtime(&fst, &msec, &mnsec);
-                uint64_t fsz = (fst.st_size >= 0) ? (uint64_t)fst.st_size : 0ULL;
-                if (fsz != fi->size || msec != fi->mtime_sec || mnsec != fi->mtime_nsec ||
-                    (uint64_t)fst.st_ino != fi->ino) {
-                    vctx->modified[fid] = 1;
-                    atomic_fetch_add_explicit(&vctx->modified_count, 1u, memory_order_relaxed);
-                }
             }
-        }
 
-        close(dirfd);
+            close(dirfd);
+        }
     }
 
 #if defined(__APPLE__)
     free(bulk_buf);
-    free(seen_local);
+    free(seen_heap);
 #endif
     return nullptr;
 }
@@ -3485,36 +4093,18 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
     }
 
     uint32_t nfiles = view.hdr->num_files;
-    uint8_t *modified = (uint8_t *)calloc(nfiles > 0 ? nfiles : 1u, 1);
-    uint8_t *deleted = (uint8_t *)calloc(nfiles > 0 ? nfiles : 1u, 1);
-    if (modified == nullptr || deleted == nullptr) {
-        free(modified);
-        free(deleted);
-        free(cands);
-        munmap(mapped, map_size);
-        crg_ignore_ctx_destroy(filter_ictx);
-        close(root_fd);
-        return false;
-    }
-
-    bool any_dir_changed = ign_changed;
+    bool is_dirty = ign_changed;
     bool verify_corrupt = false;
-    uint32_t mod_cnt = 0;
-    uint32_t del_cnt = 0;
 
     if (!ign_changed && view.hdr->num_dirs > 0) {
         verify_ctx_t vctx = {
             .view = &view,
             .root_fd = root_fd,
             .follow_symlinks = cfg->follow_symlinks,
-            .num_workers = cache_thread_count(cfg),
-            .modified = modified,
-            .deleted = deleted,
+            .num_workers = cache_vfs_thread_count(cfg),
             .next_dir = 0,
-            .dir_changed = 0,
+            .dirty = 0,
             .corrupt = 0,
-            .modified_count = 0,
-            .deleted_count = 0,
         };
         if (vctx.num_workers > view.hdr->num_dirs) {
             vctx.num_workers = view.hdr->num_dirs;
@@ -3541,15 +4131,11 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
             pthread_join(tids[i], nullptr);
         }
 
-        any_dir_changed = (atomic_load_explicit(&vctx.dir_changed, memory_order_relaxed) != 0);
+        is_dirty = (atomic_load_explicit(&vctx.dirty, memory_order_relaxed) != 0);
         verify_corrupt = (atomic_load_explicit(&vctx.corrupt, memory_order_relaxed) != 0);
-        mod_cnt = atomic_load_explicit(&vctx.modified_count, memory_order_relaxed);
-        del_cnt = atomic_load_explicit(&vctx.deleted_count, memory_order_relaxed);
     }
 
     if (CRG_UNLIKELY(verify_corrupt)) {
-        free(modified);
-        free(deleted);
         free(cands);
         munmap(mapped, map_size);
         (void)unlink(cache_file);
@@ -3559,7 +4145,7 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
     }
 
     // Outcome 1 (Fastest path — 0 files added/modified/deleted, 0 dirs changed):
-    if (!any_dir_changed && mod_cnt == 0 && del_cnt == 0) {
+    if (!is_dirty) {
         search_target_t *targets =
             (cand_cnt > 0) ? (search_target_t *)malloc(cand_cnt * sizeof(search_target_t))
                            : nullptr;
@@ -3587,8 +4173,6 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
         return true;
 #else
         free(targets);
-        free(modified);
-        free(deleted);
         free(cands);
         munmap(mapped, map_size);
         crg_ignore_ctx_destroy(filter_ictx);
@@ -3602,8 +4186,6 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
     // search (unchanged_candidates U dirty_files) immediately, then refresh cache incrementally!
     tree_snap_t snap;
     if (!collect_tree_snapshot(cfg, root_fd, abs_root, &snap)) {
-        free(modified);
-        free(deleted);
         free(cands);
         munmap(mapped, map_size);
         crg_ignore_ctx_destroy(filter_ictx);
@@ -3624,8 +4206,6 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
         free(inherited_flags);
         free(cand_new_bitmap);
         tree_snap_destroy(&snap);
-        free(modified);
-        free(deleted);
         free(cands);
         munmap(mapped, map_size);
         crg_ignore_ctx_destroy(filter_ictx);
@@ -3707,8 +4287,6 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
     free(inherited_flags);
     free(cand_new_bitmap);
     tree_snap_destroy(&snap);
-    free(modified);
-    free(deleted);
     free(cands);
     munmap(mapped, map_size);
     crg_ignore_ctx_destroy(filter_ictx);

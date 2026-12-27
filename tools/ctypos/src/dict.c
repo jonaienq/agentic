@@ -2123,17 +2123,7 @@ const ct_dict_chunk_t *ct_builtin_dict_chunks(size_t *out_chunk_count, size_t *o
 }
 
 static inline void bloom_set(uint64_t bloom[CT_BLOOM_WORDS], uint64_t h) {
-    size_t b1 = (size_t)(h & CT_BLOOM_MASK);
-    size_t b2 = (size_t)((h >> 13) & CT_BLOOM_MASK);
-    bloom[b1 >> 6] |= (1ULL << (b1 & 63U));
-    bloom[b2 >> 6] |= (1ULL << (b2 & 63U));
-}
-
-static inline bool bloom_maybe_contains(const uint64_t bloom[CT_BLOOM_WORDS], uint64_t h) {
-    size_t b1 = (size_t)(h & CT_BLOOM_MASK);
-    size_t b2 = (size_t)((h >> 13) & CT_BLOOM_MASK);
-    return ((bloom[b1 >> 6] >> (b1 & 63U)) & 1ULL) != 0 &&
-           ((bloom[b2 >> 6] >> (b2 & 63U)) & 1ULL) != 0;
+    bloom[(h >> 18) & CT_BLOOM_WORD_MASK] |= ct_bloom_mask(h);
 }
 
 constexpr uint8_t CT_CTRL_EMPTY = 0x80U;
@@ -2252,7 +2242,15 @@ const ct_dict_slot_t *ct_htab_find(const ct_htab_t *t, const char *lower,
     if (AG_UNLIKELY(t->cap == 0)) {
         return nullptr;
     }
-    if (AG_LIKELY(!bloom_maybe_contains(t->bloom, hash))) {
+    if (AG_LIKELY(!ct_bloom_maybe_contains(t->bloom, hash))) {
+        return nullptr;
+    }
+    return ct_htab_find_probe(t, lower, len, hash);
+}
+
+const ct_dict_slot_t *ct_htab_find_probe(const ct_htab_t *t, const char *lower,
+                                         size_t len, uint64_t hash) {
+    if (AG_UNLIKELY(t->cap == 0)) {
         return nullptr;
     }
     uint8_t h2 = ct_h2(hash);

@@ -5681,24 +5681,99 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
             if (input.kind == CJQ_OBJ) {
                 uint32_t n = input.u.obj->len;
                 cjq_val_t out = cjq_arr_new(a, n);
-                for (uint32_t i = 0; i < n; ++i) {
-                    const cjq_kv_t *kv = &input.u.obj->pairs[i];
-                    cjq_val_t e = cjq_obj_new(a, 2);
-                    cjq_obj_set(a, e, "key", 3, cjq_str_copy(a, kv->key, kv->key_len));
-                    cjq_obj_set(a, e, "value", 5, kv->val);
-                    cjq_arr_push(a, out, e);
+                if (n == 0) {
+                    return emit(out, udata);
                 }
+                const cjq_kv_t *src = input.u.obj->pairs;
+                typedef struct {
+                    cjq_obj_t obj;
+                    cjq_kv_t pairs[2];
+                    cjq_str_t kstr;
+                } entry_block_t;
+                size_t bytes = 0;
+                if (CJQ_UNLIKELY(ckd_mul(&bytes, (size_t)n, sizeof(entry_block_t)))) {
+                    return raise_err(st, "out of memory");
+                }
+                entry_block_t *blks =
+                    (entry_block_t *)cjq_arena_alloc_aligned(a, bytes, alignof(entry_block_t));
+                if (CJQ_UNLIKELY(blks == nullptr)) {
+                    return raise_err(st, "out of memory");
+                }
+                cjq_val_t *items = out.u.arr->items;
+                for (uint32_t i = 0; i < n; ++i) {
+                    entry_block_t *eb = &blks[i];
+                    eb->kstr.ptr = src[i].key != nullptr ? src[i].key : "";
+                    eb->kstr.len = src[i].key_len;
+                    eb->kstr.hash = src[i].key_hash;
+                    eb->pairs[0] = (cjq_kv_t){
+                        .key = "key",
+                        .key_len = 3,
+                        .key_hash = 0,
+                        .val = (cjq_val_t){.kind = CJQ_STR, .u.str = &eb->kstr},
+                    };
+                    eb->pairs[1] = (cjq_kv_t){
+                        .key = "value",
+                        .key_len = 5,
+                        .key_hash = 0,
+                        .val = src[i].val,
+                    };
+                    eb->obj = (cjq_obj_t){
+                        .pairs = eb->pairs,
+                        .len = 2,
+                        .cap = 2,
+                        .index = nullptr,
+                        .index_mask = 0,
+                    };
+                    items[i] = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj};
+                }
+                out.u.arr->len = n;
                 return emit(out, udata);
             }
             if (input.kind == CJQ_ARR) {
                 uint32_t n = input.u.arr->len;
                 cjq_val_t out = cjq_arr_new(a, n);
-                for (uint32_t i = 0; i < n; ++i) {
-                    cjq_val_t e = cjq_obj_new(a, 2);
-                    cjq_obj_set(a, e, "key", 3, cjq_int((int64_t)i));
-                    cjq_obj_set(a, e, "value", 5, input.u.arr->items[i]);
-                    cjq_arr_push(a, out, e);
+                if (n == 0) {
+                    return emit(out, udata);
                 }
+                const cjq_val_t *src = input.u.arr->items;
+                typedef struct {
+                    cjq_obj_t obj;
+                    cjq_kv_t pairs[2];
+                } arr_entry_block_t;
+                size_t bytes = 0;
+                if (CJQ_UNLIKELY(ckd_mul(&bytes, (size_t)n, sizeof(arr_entry_block_t)))) {
+                    return raise_err(st, "out of memory");
+                }
+                arr_entry_block_t *blks = (arr_entry_block_t *)cjq_arena_alloc_aligned(
+                    a, bytes, alignof(arr_entry_block_t));
+                if (CJQ_UNLIKELY(blks == nullptr)) {
+                    return raise_err(st, "out of memory");
+                }
+                cjq_val_t *items = out.u.arr->items;
+                for (uint32_t i = 0; i < n; ++i) {
+                    arr_entry_block_t *eb = &blks[i];
+                    eb->pairs[0] = (cjq_kv_t){
+                        .key = "key",
+                        .key_len = 3,
+                        .key_hash = 0,
+                        .val = cjq_int((int64_t)i),
+                    };
+                    eb->pairs[1] = (cjq_kv_t){
+                        .key = "value",
+                        .key_len = 5,
+                        .key_hash = 0,
+                        .val = src[i],
+                    };
+                    eb->obj = (cjq_obj_t){
+                        .pairs = eb->pairs,
+                        .len = 2,
+                        .cap = 2,
+                        .index = nullptr,
+                        .index_mask = 0,
+                    };
+                    items[i] = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj};
+                }
+                out.u.arr->len = n;
                 return emit(out, udata);
             }
             return raise_err(st, "%s has no keys", cjq_val_type_name(input));
@@ -8173,6 +8248,1005 @@ static bool binop_rhs_cb(cjq_val_t rv, void *udata) {
     return eval_node(bc->st, bc->env, bc->lhs_ast, bc->orig_input, binop_lhs_cb, bc);
 }
 
+// ============================================================================
+// Hot-Path Evaluator Fusions:
+//   - `[expr] | length` and `map(f) | length` zero-allocation streaming count
+//   - Fused `to_entries[]` streaming (zero outer array, zero per-entry alloc on filter)
+//   - Monomorphic shape-cached field lookup & inline fast pipeline loop
+// ============================================================================
+
+CJQ_INLINE bool has_user_fn(const cjq_fn_bind_t *fns, const char *name, uint32_t nlen,
+                            uint32_t argc) {
+    if (CJQ_LIKELY(fns == nullptr)) {
+        return false;
+    }
+    for (const cjq_fn_bind_t *f = fns; f != nullptr; f = f->prev) {
+        if (f->name_len == nlen && f->param_count == argc && memcmp(f->name, name, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CJQ_INLINE bool is_builtin_call(const cjq_ast_t *node, const cjq_fn_bind_t *fns, const char *name,
+                                uint32_t nlen, uint32_t argc) {
+    return node != nullptr && node->kind == CJQ_AST_CALL && !node->optional &&
+           node->u.call.arg_count == argc && node->u.call.name_len == nlen &&
+           memcmp(node->u.call.name, name, nlen) == 0 && !has_user_fn(fns, name, nlen, argc);
+}
+
+static bool count_emit_cb(cjq_val_t v, void *udata) {
+    (void)v;
+    (*(uint64_t *)udata)++;
+    return true;
+}
+
+// Fast inline byte equality avoiding libc memcmp call overhead for short JSON keys.
+CJQ_INLINE bool cjq_key_eq_fast(const char *a, const char *b, uint32_t len) {
+    if (len == 0) return true;
+    if (len == 1) return a[0] == b[0];
+    if (len == 2) {
+        uint16_t x, y;
+        memcpy(&x, a, 2);
+        memcpy(&y, b, 2);
+        return x == y;
+    }
+    if (len == 3) {
+        uint16_t x, y;
+        memcpy(&x, a, 2);
+        memcpy(&y, b, 2);
+        return x == y && a[2] == b[2];
+    }
+    if (len <= 8) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, a, 4);
+        memcpy(&y0, b, 4);
+        memcpy(&x1, a + len - 4, 4);
+        memcpy(&y1, b + len - 4, 4);
+        return x0 == y0 && x1 == y1;
+    }
+    return memcmp(a, b, len) == 0;
+}
+
+// Monomorphic inline-cached object field lookup: checks last-seen pair index first.
+CJQ_INLINE bool obj_get_hinted(const cjq_obj_t *o, const char *key, uint32_t klen, uint32_t *hint,
+                               cjq_val_t *out) {
+    uint32_t len = o->len;
+    if (CJQ_UNLIKELY(len == 0)) {
+        *out = cjq_null();
+        return false;
+    }
+    uint32_t h = *hint;
+    if (CJQ_LIKELY(h < len)) {
+        const cjq_kv_t *kv = &o->pairs[h];
+        if (CJQ_LIKELY(kv->key_len == klen && cjq_key_eq_fast(kv->key, key, klen))) {
+            *out = kv->val;
+            return true;
+        }
+    }
+    if (o->index != nullptr) {
+        cjq_val_t obj_v = {.kind = CJQ_OBJ, .u.obj = (cjq_obj_t *)o};
+        if (cjq_obj_get(obj_v, key, klen, out)) {
+            return true;
+        }
+        *out = cjq_null();
+        return false;
+    }
+    for (uint32_t i = 0; i < len; ++i) {
+        const cjq_kv_t *kv = &o->pairs[i];
+        if (kv->key_len == klen && cjq_key_eq_fast(kv->key, key, klen)) {
+            *hint = i;
+            *out = kv->val;
+            return true;
+        }
+    }
+    *out = cjq_null();
+    return false;
+}
+
+// Returns true iff `ast` is a pure at-most-1-output expression eligible for direct inline eval.
+static bool is_fast_single_expr(const cjq_ast_t *ast, const cjq_fn_bind_t *fns, uint32_t depth) {
+    if (ast == nullptr || depth > 12) {
+        return false;
+    }
+    switch (ast->kind) {
+    case CJQ_AST_IDENTITY:
+    case CJQ_AST_LIT:
+        return !ast->optional;
+    case CJQ_AST_FIELD:
+        return ast->u.field.base == nullptr ||
+               is_fast_single_expr(ast->u.field.base, fns, depth + 1);
+    case CJQ_AST_INDEX:
+        if (ast->u.index.idx == nullptr || ast->u.index.idx->kind != CJQ_AST_LIT ||
+            ast->u.index.idx->optional) {
+            return false;
+        }
+        if (ast->u.index.idx->u.lit.kind != CJQ_INT && ast->u.index.idx->u.lit.kind != CJQ_STR) {
+            return false;
+        }
+        return ast->u.index.base == nullptr ||
+               is_fast_single_expr(ast->u.index.base, fns, depth + 1);
+    case CJQ_AST_BINOP:
+        return !ast->optional && is_fast_single_expr(ast->u.binop.lhs, fns, depth + 1) &&
+               is_fast_single_expr(ast->u.binop.rhs, fns, depth + 1);
+    case CJQ_AST_CALL:
+        return is_builtin_call(ast, fns, "not", 3, 0) ||
+               is_builtin_call(ast, fns, "length", 6, 0) ||
+               is_builtin_call(ast, fns, "type", 4, 0);
+    default:
+        return false;
+    }
+}
+
+// Inline single-value evaluator with per-stage shape hints.
+// Returns false on runtime error; sets `*emitted = false` if suppressed by `?`.
+static bool eval_fast_single(eval_state_t *st, const cjq_ast_t *ast, cjq_val_t input,
+                             uint32_t *hints, uint32_t slot, cjq_val_t *out, bool *emitted) {
+    switch (ast->kind) {
+    case CJQ_AST_IDENTITY:
+        *out = input;
+        *emitted = true;
+        return true;
+
+    case CJQ_AST_LIT:
+        *out = ast->u.lit;
+        *emitted = true;
+        return true;
+
+    case CJQ_AST_FIELD: {
+        cjq_val_t base = input;
+        if (ast->u.field.base != nullptr && ast->u.field.base->kind != CJQ_AST_IDENTITY) {
+            bool base_em = false;
+            if (!eval_fast_single(st, ast->u.field.base, input, hints, (slot + 1u) & 7u, &base,
+                                  &base_em)) {
+                return false;
+            }
+            if (CJQ_UNLIKELY(!base_em)) {
+                *emitted = false;
+                return true;
+            }
+        }
+        if (CJQ_LIKELY(base.kind == CJQ_OBJ)) {
+            (void)obj_get_hinted(base.u.obj, ast->u.field.name, ast->u.field.len, &hints[slot & 7u],
+                                 out);
+            *emitted = true;
+            return true;
+        }
+        if (base.kind == CJQ_NULL) {
+            *out = cjq_null();
+            *emitted = true;
+            return true;
+        }
+        if (ast->optional) {
+            *emitted = false;
+            return true;
+        }
+        return raise_err(st, "Cannot index %s with string (\"%.*s\")", cjq_val_type_name(base),
+                         (int)ast->u.field.len, ast->u.field.name);
+    }
+
+    case CJQ_AST_INDEX: {
+        cjq_val_t base = input;
+        if (ast->u.index.base != nullptr && ast->u.index.base->kind != CJQ_AST_IDENTITY) {
+            bool base_em = false;
+            if (!eval_fast_single(st, ast->u.index.base, input, hints, (slot + 1u) & 7u, &base,
+                                  &base_em)) {
+                return false;
+            }
+            if (CJQ_UNLIKELY(!base_em)) {
+                *emitted = false;
+                return true;
+            }
+        }
+        cjq_val_t iv = ast->u.index.idx->u.lit;
+        if (iv.kind == CJQ_INT) {
+            if (base.kind == CJQ_ARR) {
+                int64_t idx = iv.u.i64;
+                int64_t n = (int64_t)base.u.arr->len;
+                if (idx < 0) idx += n;
+                *out = (idx >= 0 && idx < n) ? base.u.arr->items[idx] : cjq_null();
+                *emitted = true;
+                return true;
+            }
+            if (base.kind == CJQ_NULL) {
+                *out = cjq_null();
+                *emitted = true;
+                return true;
+            }
+            if (ast->optional) {
+                *emitted = false;
+                return true;
+            }
+            return raise_err(st, "Cannot index %s with number", cjq_val_type_name(base));
+        }
+        // CJQ_STR index
+        if (base.kind == CJQ_OBJ) {
+            (void)obj_get_hinted(base.u.obj, iv.u.str->ptr, iv.u.str->len, &hints[slot & 7u], out);
+            *emitted = true;
+            return true;
+        }
+        if (base.kind == CJQ_NULL) {
+            *out = cjq_null();
+            *emitted = true;
+            return true;
+        }
+        if (ast->optional) {
+            *emitted = false;
+            return true;
+        }
+        return raise_err(st, "Cannot index %s with string (\"%.*s\")", cjq_val_type_name(base),
+                         (int)iv.u.str->len, iv.u.str->ptr);
+    }
+
+    case CJQ_AST_BINOP: {
+        cjq_binop_t op = ast->u.binop.op;
+        if (op == CJQ_OP_AND || op == CJQ_OP_OR) {
+            cjq_val_t lv = cjq_null();
+            bool lem = false;
+            if (!eval_fast_single(st, ast->u.binop.lhs, input, hints, slot, &lv, &lem)) {
+                return false;
+            }
+            if (CJQ_UNLIKELY(!lem)) {
+                *emitted = false;
+                return true;
+            }
+            bool lt = cjq_val_truthy(lv);
+            if ((op == CJQ_OP_AND && !lt) || (op == CJQ_OP_OR && lt)) {
+                *out = cjq_bool(lt);
+                *emitted = true;
+                return true;
+            }
+            cjq_val_t rv = cjq_null();
+            bool rem = false;
+            if (!eval_fast_single(st, ast->u.binop.rhs, input, hints, (slot + 4u) & 7u, &rv,
+                                  &rem)) {
+                return false;
+            }
+            if (CJQ_UNLIKELY(!rem)) {
+                *emitted = false;
+                return true;
+            }
+            *out = cjq_bool(cjq_val_truthy(rv));
+            *emitted = true;
+            return true;
+        }
+        if (op == CJQ_OP_ALT) {
+            cjq_val_t lv = cjq_null();
+            bool lem = false;
+            if (!eval_fast_single(st, ast->u.binop.lhs, input, hints, slot, &lv, &lem)) {
+                return false;
+            }
+            if (lem && cjq_val_truthy(lv)) {
+                *out = lv;
+                *emitted = true;
+                return true;
+            }
+            return eval_fast_single(st, ast->u.binop.rhs, input, hints, (slot + 4u) & 7u, out,
+                                    emitted);
+        }
+
+        // Standard binop: evaluate RHS first (matching jq), fast-pathing literal RHS
+        cjq_val_t rv = cjq_null();
+        if (CJQ_LIKELY(ast->u.binop.rhs->kind == CJQ_AST_LIT)) {
+            rv = ast->u.binop.rhs->u.lit;
+        } else {
+            bool rem = false;
+            if (!eval_fast_single(st, ast->u.binop.rhs, input, hints, (slot + 4u) & 7u, &rv,
+                                  &rem)) {
+                return false;
+            }
+            if (CJQ_UNLIKELY(!rem)) {
+                *emitted = false;
+                return true;
+            }
+        }
+
+        cjq_val_t lv = cjq_null();
+        bool lem = false;
+        if (!eval_fast_single(st, ast->u.binop.lhs, input, hints, slot, &lv, &lem)) {
+            return false;
+        }
+        if (CJQ_UNLIKELY(!lem)) {
+            *emitted = false;
+            return true;
+        }
+
+        // Ultra-hot inline comparisons for int64, bool, null, and string equality
+        if (CJQ_LIKELY(lv.kind == CJQ_INT && rv.kind == CJQ_INT)) {
+            int64_t a = lv.u.i64;
+            int64_t b = rv.u.i64;
+            switch (op) {
+            case CJQ_OP_GT: *out = cjq_bool(a > b); *emitted = true; return true;
+            case CJQ_OP_GE: *out = cjq_bool(a >= b); *emitted = true; return true;
+            case CJQ_OP_LT: *out = cjq_bool(a < b); *emitted = true; return true;
+            case CJQ_OP_LE: *out = cjq_bool(a <= b); *emitted = true; return true;
+            case CJQ_OP_EQ: *out = cjq_bool(a == b); *emitted = true; return true;
+            case CJQ_OP_NE: *out = cjq_bool(a != b); *emitted = true; return true;
+            default: break;
+            }
+        } else if (op == CJQ_OP_EQ || op == CJQ_OP_NE) {
+            bool eq = false;
+            if (lv.kind == rv.kind) {
+                if (lv.kind == CJQ_TRUE || lv.kind == CJQ_FALSE || lv.kind == CJQ_NULL) {
+                    eq = true;
+                    *out = cjq_bool(op == CJQ_OP_EQ ? eq : !eq);
+                    *emitted = true;
+                    return true;
+                }
+                if (lv.kind == CJQ_STR) {
+                    eq = (lv.u.str->len == rv.u.str->len &&
+                          (lv.u.str->len == 0 ||
+                           memcmp(lv.u.str->ptr, rv.u.str->ptr, lv.u.str->len) == 0));
+                    *out = cjq_bool(op == CJQ_OP_EQ ? eq : !eq);
+                    *emitted = true;
+                    return true;
+                }
+            } else if (!cjq_val_is_num(lv) || !cjq_val_is_num(rv)) {
+                *out = cjq_bool(op == CJQ_OP_NE);
+                *emitted = true;
+                return true;
+            }
+        }
+
+        if (!apply_binop_values(st, op, lv, rv, out)) {
+            return false;
+        }
+        *emitted = true;
+        return true;
+    }
+
+    case CJQ_AST_CALL: {
+        const char *name = ast->u.call.name;
+        uint32_t nlen = ast->u.call.name_len;
+        if (nlen == 3 && memcmp(name, "not", 3) == 0) {
+            *out = cjq_bool(!cjq_val_truthy(input));
+            *emitted = true;
+            return true;
+        }
+        if (nlen == 4 && memcmp(name, "type", 4) == 0) {
+            const char *tn = cjq_val_type_name(input);
+            *out = cjq_str_view(st->ctx->arena, tn, strlen(tn));
+            *emitted = true;
+            return true;
+        }
+        // length
+        switch (input.kind) {
+        case CJQ_NULL: *out = cjq_int(0); break;
+        case CJQ_STR:
+            *out = cjq_int((int64_t)utf8_cp_count(input.u.str->ptr, input.u.str->len));
+            break;
+        case CJQ_ARR: *out = cjq_int((int64_t)input.u.arr->len); break;
+        case CJQ_OBJ: *out = cjq_int((int64_t)input.u.obj->len); break;
+        case CJQ_INT:
+            *out = (input.u.i64 == INT64_MIN)
+                       ? num_from_double(st->ctx->arena, -(double)INT64_MIN)
+                       : cjq_int(input.u.i64 < 0 ? -input.u.i64 : input.u.i64);
+            break;
+        case CJQ_NUM: *out = num_from_double(st->ctx->arena, fabs(input.u.num->d)); break;
+        default: return raise_err(st, "%s has no length", cjq_val_type_name(input));
+        }
+        *emitted = true;
+        return true;
+    }
+
+    default:
+        return false;
+    }
+}
+
+typedef enum : uint8_t {
+    FAST_STAGE_SELECT = 0,
+    FAST_STAGE_EXPR = 1,
+} fast_stage_kind_t;
+
+typedef struct {
+    fast_stage_kind_t kind;
+    bool simple_field_only; // true if non-optional single `.field` with identity/null base
+    const cjq_ast_t *ast;   // select arg for SELECT, expr node for EXPR
+    uint32_t hints[8];
+} fast_stage_t;
+
+typedef enum : uint8_t {
+    FAST_SINK_COUNT = 0,
+    FAST_SINK_COLLECT = 1,
+    FAST_SINK_EMIT = 2,
+} fast_sink_kind_t;
+
+static constexpr uint32_t CJQ_FAST_PIPE_MAX_NODES = 32;
+static constexpr uint32_t CJQ_FAST_PIPE_MAX_STAGES = 16;
+
+static bool flatten_pipe_nodes(const cjq_ast_t *node, const cjq_ast_t **out, uint32_t *count) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->kind == CJQ_AST_PIPE && !node->optional) {
+        return flatten_pipe_nodes(node->u.pair.lhs, out, count) &&
+               flatten_pipe_nodes(node->u.pair.rhs, out, count);
+    }
+    if (*count >= CJQ_FAST_PIPE_MAX_NODES) {
+        return false;
+    }
+    out[(*count)++] = node;
+    return true;
+}
+
+typedef struct {
+    eval_state_t *st;
+    eval_env_t env;
+    const cjq_ast_t **prefix_nodes;
+    uint32_t prefix_count;
+    const cjq_ast_t *iter_base; // non-null if iter has non-identity base (and !is_to_entries)
+    bool is_to_entries;
+    bool iter_optional;
+    fast_stage_t stages[CJQ_FAST_PIPE_MAX_STAGES];
+    uint32_t stage_count;
+    fast_sink_kind_t sink;
+    uint64_t count;
+    cjq_val_t collect_arr;
+    bool collect_inited;
+    cjq_emit_fn emit;
+    void *udata;
+} fast_iter_pipe_ctx_t;
+
+static bool fast_iter_run_stages(fast_iter_pipe_ctx_t *fc, cjq_val_t cur, bool *passed,
+                                 cjq_val_t *out) {
+    uint32_t nstages = fc->stage_count;
+    for (uint32_t si = 0; si < nstages; ++si) {
+        fast_stage_t *sg = &fc->stages[si];
+        if (sg->kind == FAST_STAGE_SELECT) {
+            cjq_val_t cv = cjq_null();
+            bool em = false;
+            if (CJQ_UNLIKELY(!eval_fast_single(fc->st, sg->ast, cur, sg->hints, 0, &cv, &em))) {
+                return false;
+            }
+            if (!em || !cjq_val_truthy(cv)) {
+                *passed = false;
+                return true;
+            }
+        } else {
+            // In COUNT mode, a trailing simple non-optional `.field` on an object/null
+            // always succeeds and produces 1 value — skip the lookup completely!
+            if (fc->sink == FAST_SINK_COUNT && si + 1u == nstages && sg->simple_field_only &&
+                (cur.kind == CJQ_OBJ || cur.kind == CJQ_NULL)) {
+                *passed = true;
+                *out = cur;
+                return true;
+            }
+            cjq_val_t nv = cjq_null();
+            bool em = false;
+            if (CJQ_UNLIKELY(!eval_fast_single(fc->st, sg->ast, cur, sg->hints, 0, &nv, &em))) {
+                return false;
+            }
+            if (CJQ_UNLIKELY(!em)) {
+                *passed = false;
+                return true;
+            }
+            cur = nv;
+        }
+    }
+    *passed = true;
+    *out = cur;
+    return true;
+}
+
+static bool fast_iter_sink_val(fast_iter_pipe_ctx_t *fc, cjq_val_t v, uint32_t src_len) {
+    if (fc->sink == FAST_SINK_COUNT) {
+        fc->count++;
+        return true;
+    }
+    if (fc->sink == FAST_SINK_COLLECT) {
+        cjq_arena_t *a = fc->st->ctx->arena;
+        if (CJQ_UNLIKELY(!fc->collect_inited)) {
+            uint32_t init_cap = src_len < 16u ? 16u : (src_len > 1024u ? 1024u : src_len);
+            fc->collect_arr = cjq_arr_new(a, init_cap);
+            fc->collect_inited = true;
+        }
+        cjq_arr_t *ar = fc->collect_arr.u.arr;
+        if (CJQ_LIKELY(ar->len < ar->cap)) {
+            ar->items[ar->len++] = v;
+            return true;
+        }
+        return cjq_arr_push(a, fc->collect_arr, v);
+    }
+    return fc->emit(v, fc->udata);
+}
+
+// Helper: extract simple `.field OP lit` (or `.value.field OP lit` when `strip_value_prefix`).
+typedef struct {
+    const char *key;
+    uint32_t key_len;
+    bool key_optional;
+    cjq_binop_t op;
+    cjq_val_t rhs_lit;
+} fast_simple_pred_t;
+
+static bool match_simple_pred(const cjq_ast_t *pred, bool strip_value_prefix,
+                              fast_simple_pred_t *out) {
+    if (pred == nullptr || pred->kind != CJQ_AST_BINOP || pred->optional) {
+        return false;
+    }
+    cjq_binop_t op = pred->u.binop.op;
+    if (op != CJQ_OP_EQ && op != CJQ_OP_NE && op != CJQ_OP_LT && op != CJQ_OP_LE &&
+        op != CJQ_OP_GT && op != CJQ_OP_GE) {
+        return false;
+    }
+    const cjq_ast_t *lhs = pred->u.binop.lhs;
+    const cjq_ast_t *rhs = pred->u.binop.rhs;
+    if (lhs == nullptr || rhs == nullptr || rhs->kind != CJQ_AST_LIT || rhs->optional) {
+        return false;
+    }
+    if (lhs->kind != CJQ_AST_FIELD) {
+        return false;
+    }
+    const cjq_ast_t *base = lhs->u.field.base;
+    if (strip_value_prefix) {
+        if (base == nullptr || base->kind != CJQ_AST_FIELD || base->optional ||
+            base->u.field.len != 5 || memcmp(base->u.field.name, "value", 5) != 0) {
+            return false;
+        }
+        const cjq_ast_t *b2 = base->u.field.base;
+        if (b2 != nullptr && b2->kind != CJQ_AST_IDENTITY) {
+            return false;
+        }
+    } else {
+        if (base != nullptr && base->kind != CJQ_AST_IDENTITY) {
+            return false;
+        }
+    }
+    out->key = lhs->u.field.name;
+    out->key_len = lhs->u.field.len;
+    out->key_optional = lhs->optional;
+    out->op = op;
+    out->rhs_lit = rhs->u.lit;
+    return true;
+}
+
+CJQ_INLINE bool eval_simple_cmp_fast(eval_state_t *st, cjq_binop_t op, cjq_val_t lv, cjq_val_t rv,
+                                     bool *res_out) {
+    if (CJQ_LIKELY(lv.kind == CJQ_INT && rv.kind == CJQ_INT)) {
+        int64_t a = lv.u.i64;
+        int64_t b = rv.u.i64;
+        switch (op) {
+        case CJQ_OP_GT: *res_out = (a > b); return true;
+        case CJQ_OP_GE: *res_out = (a >= b); return true;
+        case CJQ_OP_LT: *res_out = (a < b); return true;
+        case CJQ_OP_LE: *res_out = (a <= b); return true;
+        case CJQ_OP_EQ: *res_out = (a == b); return true;
+        case CJQ_OP_NE: *res_out = (a != b); return true;
+        default: break;
+        }
+    }
+    if (op == CJQ_OP_EQ || op == CJQ_OP_NE) {
+        if (lv.kind == rv.kind) {
+            if (lv.kind == CJQ_TRUE || lv.kind == CJQ_FALSE || lv.kind == CJQ_NULL) {
+                *res_out = (op == CJQ_OP_EQ);
+                return true;
+            }
+            if (lv.kind == CJQ_STR) {
+                bool eq = (lv.u.str->len == rv.u.str->len &&
+                           cjq_key_eq_fast(lv.u.str->ptr, rv.u.str->ptr, lv.u.str->len));
+                *res_out = (op == CJQ_OP_EQ) ? eq : !eq;
+                return true;
+            }
+        } else if (!cjq_val_is_num(lv) || !cjq_val_is_num(rv)) {
+            *res_out = (op == CJQ_OP_NE);
+            return true;
+        }
+    }
+    cjq_val_t out_v = cjq_null();
+    if (!apply_binop_values(st, op, lv, rv, &out_v)) {
+        return false;
+    }
+    *res_out = cjq_val_truthy(out_v);
+    return true;
+}
+
+static bool fast_iter_exec_container(cjq_val_t container, void *udata) {
+    fast_iter_pipe_ctx_t *fc = (fast_iter_pipe_ctx_t *)udata;
+    cjq_arena_t *a = fc->st->ctx->arena;
+
+    if (fc->is_to_entries) {
+        if (container.kind == CJQ_OBJ) {
+            const cjq_obj_t *o = container.u.obj;
+            uint32_t n = o->len;
+            const cjq_kv_t *pairs = o->pairs;
+
+            // Ultra-hot specialized loop: `to_entries[] | select(.value.f OP lit) [| .key]`
+            fast_simple_pred_t sp = {};
+            if (fc->stage_count >= 1 && fc->stage_count <= 2 &&
+                fc->stages[0].kind == FAST_STAGE_SELECT &&
+                match_simple_pred(fc->stages[0].ast, true, &sp)) {
+                bool proj_key = false;
+                bool proj_ok = (fc->stage_count == 1 && fc->sink == FAST_SINK_COUNT);
+                if (fc->stage_count == 2 && fc->stages[1].kind == FAST_STAGE_EXPR &&
+                    fc->stages[1].simple_field_only &&
+                    fc->stages[1].ast->u.field.len == 3 &&
+                    memcmp(fc->stages[1].ast->u.field.name, "key", 3) == 0) {
+                    proj_key = true;
+                    proj_ok = true;
+                }
+                if (proj_ok) {
+                    uint32_t hint = fc->stages[0].hints[0];
+                    uint64_t local_cnt = 0;
+                    for (uint32_t i = 0; i < n; ++i) {
+                        if (i + 8u < n && pairs[i + 8u].val.kind == CJQ_OBJ) {
+                            const cjq_obj_t *po = pairs[i + 8u].val.u.obj;
+                            __builtin_prefetch(po, 0, 1);
+                            __builtin_prefetch((const char *)po + 128, 0, 1);
+                        }
+                        if (i + 4u < n && pairs[i + 4u].val.kind == CJQ_OBJ) {
+                            const cjq_obj_t *po = pairs[i + 4u].val.u.obj;
+                            if (hint < po->len) {
+                                __builtin_prefetch(po->pairs[hint].key, 0, 1);
+                            }
+                        }
+                        cjq_val_t v = pairs[i].val;
+                        cjq_val_t fv = cjq_null();
+                        if (CJQ_LIKELY(v.kind == CJQ_OBJ)) {
+                            (void)obj_get_hinted(v.u.obj, sp.key, sp.key_len, &hint, &fv);
+                        } else if (v.kind != CJQ_NULL) {
+                            if (sp.key_optional) continue;
+                            return raise_err(fc->st, "Cannot index %s with string (\"%.*s\")",
+                                             cjq_val_type_name(v), (int)sp.key_len, sp.key);
+                        }
+                        bool matched = false;
+                        if (CJQ_UNLIKELY(
+                                !eval_simple_cmp_fast(fc->st, sp.op, fv, sp.rhs_lit, &matched))) {
+                            return false;
+                        }
+                        if (!matched) continue;
+                        if (fc->sink == FAST_SINK_COUNT) {
+                            local_cnt++;
+                        } else if (proj_key) {
+                            cjq_val_t kv_str = cjq_str_view(a, pairs[i].key, pairs[i].key_len);
+                            kv_str.u.str->hash = pairs[i].key_hash;
+                            if (CJQ_UNLIKELY(!fast_iter_sink_val(fc, kv_str, n))) return false;
+                        }
+                    }
+                    fc->stages[0].hints[0] = hint;
+                    fc->count += local_cnt;
+                    return true;
+                }
+            }
+
+            cjq_str_t tmp_kstr = {};
+            cjq_kv_t tmp_pairs[2] = {
+                {.key = "key", .key_len = 3, .key_hash = 0, .val = {.kind = CJQ_STR, .u.str = &tmp_kstr}},
+                {.key = "value", .key_len = 5, .key_hash = 0, .val = cjq_null()},
+            };
+            cjq_obj_t tmp_obj = {
+                .pairs = tmp_pairs,
+                .len = 2,
+                .cap = 2,
+                .index = nullptr,
+                .index_mask = 0,
+            };
+            cjq_val_t entry_val = {.kind = CJQ_OBJ, .u.obj = &tmp_obj};
+
+            for (uint32_t i = 0; i < n; ++i) {
+                tmp_kstr.ptr = pairs[i].key != nullptr ? pairs[i].key : "";
+                tmp_kstr.len = pairs[i].key_len;
+                tmp_kstr.hash = pairs[i].key_hash;
+                tmp_pairs[1].val = pairs[i].val;
+
+                bool passed = false;
+                cjq_val_t res = cjq_null();
+                if (CJQ_UNLIKELY(!fast_iter_run_stages(fc, entry_val, &passed, &res))) {
+                    return false;
+                }
+                if (!passed) {
+                    continue;
+                }
+                if (fc->sink != FAST_SINK_COUNT) {
+                    // Materialize stack-local virtual entry or key string only if escaping!
+                    if (CJQ_UNLIKELY(res.kind == CJQ_OBJ && res.u.obj == &tmp_obj)) {
+                        typedef struct {
+                            cjq_obj_t obj;
+                            cjq_kv_t pairs[2];
+                            cjq_str_t kstr;
+                        } entry_block_t;
+                        entry_block_t *eb = (entry_block_t *)cjq_arena_alloc_aligned(
+                            a, sizeof(entry_block_t), alignof(entry_block_t));
+                        if (CJQ_UNLIKELY(eb == nullptr)) {
+                            return raise_err(fc->st, "out of memory");
+                        }
+                        eb->kstr = tmp_kstr;
+                        eb->pairs[0] = (cjq_kv_t){
+                            .key = "key",
+                            .key_len = 3,
+                            .key_hash = 0,
+                            .val = {.kind = CJQ_STR, .u.str = &eb->kstr},
+                        };
+                        eb->pairs[1] = tmp_pairs[1];
+                        eb->obj = (cjq_obj_t){
+                            .pairs = eb->pairs, .len = 2, .cap = 2, .index = nullptr, .index_mask = 0};
+                        res = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj};
+                    } else if (res.kind == CJQ_STR && res.u.str == &tmp_kstr) {
+                        res = cjq_str_view(a, tmp_kstr.ptr, tmp_kstr.len);
+                        res.u.str->hash = tmp_kstr.hash;
+                    }
+                }
+                if (CJQ_UNLIKELY(!fast_iter_sink_val(fc, res, n))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (container.kind == CJQ_ARR) {
+            const cjq_arr_t *ar = container.u.arr;
+            uint32_t n = ar->len;
+            const cjq_val_t *items = ar->items;
+            cjq_kv_t tmp_pairs[2] = {
+                {.key = "key", .key_len = 3, .key_hash = 0, .val = cjq_int(0)},
+                {.key = "value", .key_len = 5, .key_hash = 0, .val = cjq_null()},
+            };
+            cjq_obj_t tmp_obj = {
+                .pairs = tmp_pairs,
+                .len = 2,
+                .cap = 2,
+                .index = nullptr,
+                .index_mask = 0,
+            };
+            cjq_val_t entry_val = {.kind = CJQ_OBJ, .u.obj = &tmp_obj};
+
+            for (uint32_t i = 0; i < n; ++i) {
+                tmp_pairs[0].val = cjq_int((int64_t)i);
+                tmp_pairs[1].val = items[i];
+
+                bool passed = false;
+                cjq_val_t res = cjq_null();
+                if (CJQ_UNLIKELY(!fast_iter_run_stages(fc, entry_val, &passed, &res))) {
+                    return false;
+                }
+                if (!passed) {
+                    continue;
+                }
+                if (fc->sink != FAST_SINK_COUNT && res.kind == CJQ_OBJ && res.u.obj == &tmp_obj) {
+                    typedef struct {
+                        cjq_obj_t obj;
+                        cjq_kv_t pairs[2];
+                    } arr_entry_block_t;
+                    arr_entry_block_t *eb = (arr_entry_block_t *)cjq_arena_alloc_aligned(
+                        a, sizeof(arr_entry_block_t), alignof(arr_entry_block_t));
+                    if (CJQ_UNLIKELY(eb == nullptr)) {
+                        return raise_err(fc->st, "out of memory");
+                    }
+                    eb->pairs[0] = tmp_pairs[0];
+                    eb->pairs[1] = tmp_pairs[1];
+                    eb->obj = (cjq_obj_t){
+                        .pairs = eb->pairs, .len = 2, .cap = 2, .index = nullptr, .index_mask = 0};
+                    res = (cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj};
+                }
+                if (CJQ_UNLIKELY(!fast_iter_sink_val(fc, res, n))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return raise_err(fc->st, "%s has no keys", cjq_val_type_name(container));
+    }
+
+    // Standard `.[]` iteration over array or object
+    if (container.kind == CJQ_ARR) {
+        const cjq_arr_t *ar = container.u.arr;
+        uint32_t n = ar->len;
+        const cjq_val_t *items = ar->items;
+
+        // Ultra-hot specialized loop: `.arr[] | select(.f OP lit) [| .f2]` with 2-stage prefetch!
+        fast_simple_pred_t sp = {};
+        if (fc->stage_count >= 1 && fc->stage_count <= 2 &&
+            fc->stages[0].kind == FAST_STAGE_SELECT &&
+            match_simple_pred(fc->stages[0].ast, false, &sp)) {
+            bool has_proj = (fc->stage_count == 2);
+            bool proj_is_simple = has_proj && fc->stages[1].kind == FAST_STAGE_EXPR &&
+                                  fc->stages[1].simple_field_only;
+            if (!has_proj || proj_is_simple) {
+                const char *pk = proj_is_simple ? fc->stages[1].ast->u.field.name : nullptr;
+                uint32_t pk_len = proj_is_simple ? fc->stages[1].ast->u.field.len : 0;
+                uint32_t hint = fc->stages[0].hints[0];
+                uint32_t phint = proj_is_simple ? fc->stages[1].hints[0] : 0;
+                uint64_t local_cnt = 0;
+
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (i + 8u < n && items[i + 8u].kind == CJQ_OBJ) {
+                        const cjq_obj_t *po = items[i + 8u].u.obj;
+                        __builtin_prefetch(po, 0, 1);
+                        __builtin_prefetch((const char *)po + 128, 0, 1);
+                    }
+                    if (i + 4u < n && items[i + 4u].kind == CJQ_OBJ) {
+                        const cjq_obj_t *po = items[i + 4u].u.obj;
+                        if (hint < po->len) {
+                            __builtin_prefetch(po->pairs[hint].key, 0, 1);
+                        }
+                    }
+                    cjq_val_t it = items[i];
+                    cjq_val_t fv = cjq_null();
+                    if (CJQ_LIKELY(it.kind == CJQ_OBJ)) {
+                        (void)obj_get_hinted(it.u.obj, sp.key, sp.key_len, &hint, &fv);
+                    } else if (it.kind != CJQ_NULL) {
+                        if (sp.key_optional) continue;
+                        return raise_err(fc->st, "Cannot index %s with string (\"%.*s\")",
+                                         cjq_val_type_name(it), (int)sp.key_len, sp.key);
+                    }
+                    bool matched = false;
+                    if (CJQ_UNLIKELY(
+                            !eval_simple_cmp_fast(fc->st, sp.op, fv, sp.rhs_lit, &matched))) {
+                        return false;
+                    }
+                    if (!matched) continue;
+                    if (fc->sink == FAST_SINK_COUNT) {
+                        if (!proj_is_simple || it.kind == CJQ_OBJ || it.kind == CJQ_NULL) {
+                            local_cnt++;
+                            continue;
+                        }
+                    }
+                    cjq_val_t res = it;
+                    if (proj_is_simple) {
+                        if (CJQ_LIKELY(it.kind == CJQ_OBJ)) {
+                            (void)obj_get_hinted(it.u.obj, pk, pk_len, &phint, &res);
+                        } else if (it.kind == CJQ_NULL) {
+                            res = cjq_null();
+                        } else {
+                            return raise_err(fc->st, "Cannot index %s with string (\"%.*s\")",
+                                             cjq_val_type_name(it), (int)pk_len, pk);
+                        }
+                    }
+                    if (CJQ_UNLIKELY(!fast_iter_sink_val(fc, res, n))) return false;
+                }
+                fc->stages[0].hints[0] = hint;
+                if (proj_is_simple) fc->stages[1].hints[0] = phint;
+                fc->count += local_cnt;
+                return true;
+            }
+        }
+
+        for (uint32_t i = 0; i < n; ++i) {
+            bool passed = false;
+            cjq_val_t res = cjq_null();
+            if (CJQ_UNLIKELY(!fast_iter_run_stages(fc, items[i], &passed, &res))) {
+                return false;
+            }
+            if (!passed) {
+                continue;
+            }
+            if (CJQ_UNLIKELY(!fast_iter_sink_val(fc, res, n))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (container.kind == CJQ_OBJ) {
+        const cjq_obj_t *o = container.u.obj;
+        uint32_t n = o->len;
+        const cjq_kv_t *pairs = o->pairs;
+        for (uint32_t i = 0; i < n; ++i) {
+            bool passed = false;
+            cjq_val_t res = cjq_null();
+            if (CJQ_UNLIKELY(!fast_iter_run_stages(fc, pairs[i].val, &passed, &res))) {
+                return false;
+            }
+            if (!passed) {
+                continue;
+            }
+            if (CJQ_UNLIKELY(!fast_iter_sink_val(fc, res, n))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (fc->iter_optional) {
+        return true;
+    }
+    char tv[64];
+    fmt_type_val(container, tv, sizeof(tv));
+    return raise_err(fc->st, "Cannot iterate over %s", tv);
+}
+
+typedef struct {
+    fast_iter_pipe_ctx_t *fc;
+    uint32_t idx;
+} fast_prefix_step_t;
+
+static bool fast_prefix_step_cb(cjq_val_t v, void *udata);
+
+static bool fast_prefix_eval_from(fast_iter_pipe_ctx_t *fc, uint32_t idx, cjq_val_t v) {
+    if (idx < fc->prefix_count) {
+        fast_prefix_step_t next = {.fc = fc, .idx = idx + 1u};
+        return eval_node(fc->st, fc->env, fc->prefix_nodes[idx], v, fast_prefix_step_cb, &next);
+    }
+    if (fc->iter_base != nullptr) {
+        return eval_node(fc->st, fc->env, fc->iter_base, v, fast_iter_exec_container, fc);
+    }
+    return fast_iter_exec_container(v, fc);
+}
+
+static bool fast_prefix_step_cb(cjq_val_t v, void *udata) {
+    fast_prefix_step_t *ps = (fast_prefix_step_t *)udata;
+    return fast_prefix_eval_from(ps->fc, ps->idx, v);
+}
+
+// Attempt to compile and run `ast` as a fused fast iteration pipeline.
+// Returns true if handled (check `*ok_out`), false if caller should fall back to general eval.
+static bool try_eval_fast_iter_pipeline(eval_state_t *st, eval_env_t env, const cjq_ast_t *ast,
+                                        cjq_val_t input, fast_sink_kind_t sink, uint64_t *count_out,
+                                        cjq_val_t *arr_out, cjq_emit_fn emit, void *udata,
+                                        bool *ok_out) {
+    const cjq_ast_t *nodes[CJQ_FAST_PIPE_MAX_NODES];
+    uint32_t node_count = 0;
+    if (!flatten_pipe_nodes(ast, nodes, &node_count) || node_count == 0) {
+        return false;
+    }
+
+    // Find the last CJQ_AST_ITER node whose trailing stages are all fast stages
+    int32_t iter_idx = -1;
+    for (int32_t i = (int32_t)node_count - 1; i >= 0; --i) {
+        if (nodes[i]->kind == CJQ_AST_ITER) {
+            iter_idx = i;
+            break;
+        }
+    }
+    if (iter_idx < 0) {
+        return false;
+    }
+    uint32_t tail_count = node_count - (uint32_t)iter_idx - 1u;
+    if (tail_count > CJQ_FAST_PIPE_MAX_STAGES) {
+        return false;
+    }
+    // Require either at least 1 trailing stage OR to_entries[] OR count/collect sink
+    const cjq_ast_t *iter_node = nodes[iter_idx];
+    bool is_to_entries =
+        !iter_node->optional &&
+        is_builtin_call(iter_node->u.iter.base, env.fns, "to_entries", 10, 0);
+    if (tail_count == 0 && !is_to_entries && sink == FAST_SINK_EMIT) {
+        return false;
+    }
+
+    fast_iter_pipe_ctx_t fc = {};
+    fc.st = st;
+    fc.env = env;
+    fc.prefix_nodes = nodes;
+    fc.prefix_count = (uint32_t)iter_idx;
+    fc.is_to_entries = is_to_entries;
+    fc.iter_optional = iter_node->optional;
+    if (!is_to_entries && iter_node->u.iter.base != nullptr &&
+        iter_node->u.iter.base->kind != CJQ_AST_IDENTITY) {
+        fc.iter_base = iter_node->u.iter.base;
+    }
+    fc.sink = sink;
+    fc.emit = emit;
+    fc.udata = udata;
+
+    for (uint32_t i = 0; i < tail_count; ++i) {
+        const cjq_ast_t *sn = nodes[(uint32_t)iter_idx + 1u + i];
+        fast_stage_t *sg = &fc.stages[i];
+        if (is_builtin_call(sn, env.fns, "select", 6, 1) &&
+            is_fast_single_expr(sn->u.call.args[0], env.fns, 0)) {
+            sg->kind = FAST_STAGE_SELECT;
+            sg->ast = sn->u.call.args[0];
+        } else if (is_fast_single_expr(sn, env.fns, 0)) {
+            sg->kind = FAST_STAGE_EXPR;
+            sg->ast = sn;
+            sg->simple_field_only =
+                (sn->kind == CJQ_AST_FIELD && !sn->optional &&
+                 (sn->u.field.base == nullptr || sn->u.field.base->kind == CJQ_AST_IDENTITY));
+        } else {
+            return false;
+        }
+    }
+    fc.stage_count = tail_count;
+
+    bool ok = fast_prefix_eval_from(&fc, 0, input);
+    *ok_out = ok;
+    if (ok) {
+        if (sink == FAST_SINK_COUNT && count_out != nullptr) {
+            *count_out = fc.count;
+        } else if (sink == FAST_SINK_COLLECT && arr_out != nullptr) {
+            *arr_out = fc.collect_inited ? fc.collect_arr : cjq_arr_new(st->ctx->arena, 0);
+        }
+    }
+    return true;
+}
+
 CJQ_NOINLINE static bool eval_node_impl(eval_state_t *st, eval_env_t env, const cjq_ast_t *ast,
                                         cjq_val_t input, cjq_emit_fn emit, void *udata) {
     if (ast == nullptr || st_aborted(st)) {
@@ -8231,9 +9305,73 @@ CJQ_NOINLINE static bool eval_node_impl(eval_state_t *st, eval_env_t env, const 
     }
 
     case CJQ_AST_PIPE: {
+        const cjq_ast_t *lhs = ast->u.pair.lhs;
+        const cjq_ast_t *rhs = ast->u.pair.rhs;
+
+        // 1. Zero-allocation `[expr] | length` and `map(f) | length` streaming count fusion!
+        if (is_builtin_call(rhs, env.fns, "length", 6, 0)) {
+            if (lhs != nullptr && lhs->kind == CJQ_AST_ARR && !lhs->optional) {
+                if (lhs->u.arr.inner == nullptr) {
+                    ok = emit(cjq_int(0), udata);
+                    break;
+                }
+                uint64_t cnt = 0;
+                bool handled_ok = false;
+                if (try_eval_fast_iter_pipeline(st, env, lhs->u.arr.inner, input, FAST_SINK_COUNT,
+                                                &cnt, nullptr, nullptr, nullptr, &handled_ok)) {
+                    ok = handled_ok ? emit(cjq_int((int64_t)cnt), udata) : false;
+                    break;
+                }
+                ok = eval_node(st, env, lhs->u.arr.inner, input, count_emit_cb, &cnt);
+                if (ok) {
+                    ok = emit(cjq_int((int64_t)cnt), udata);
+                }
+                break;
+            }
+            if (is_builtin_call(lhs, env.fns, "map", 3, 1)) {
+                if (input.kind != CJQ_ARR && input.kind != CJQ_OBJ) {
+                    ok = raise_err(st, "Cannot iterate over %s", cjq_val_type_name(input));
+                    break;
+                }
+                uint64_t cnt = 0;
+                const cjq_ast_t *f_ast = lhs->u.call.args[0];
+                if (input.kind == CJQ_ARR) {
+                    const cjq_arr_t *ar = input.u.arr;
+                    for (uint32_t i = 0; i < ar->len; ++i) {
+                        if (!eval_node(st, env, f_ast, ar->items[i], count_emit_cb, &cnt)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    const cjq_obj_t *o = input.u.obj;
+                    for (uint32_t i = 0; i < o->len; ++i) {
+                        if (!eval_node(st, env, f_ast, o->pairs[i].val, count_emit_cb, &cnt)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok) {
+                    ok = emit(cjq_int((int64_t)cnt), udata);
+                }
+                break;
+            }
+        }
+
+        // 2. Fused fast iterable pipeline (`base[] | select(...) | .field`, `to_entries[] | ...`)
+        {
+            bool handled_ok = false;
+            if (try_eval_fast_iter_pipeline(st, env, ast, input, FAST_SINK_EMIT, nullptr, nullptr,
+                                            emit, udata, &handled_ok)) {
+                ok = handled_ok;
+                break;
+            }
+        }
+
         pipe_cb_ctx_t pc = {
-            .st = st, .env = env, .rhs = ast->u.pair.rhs, .emit = emit, .udata = udata};
-        ok = eval_node(st, env, ast->u.pair.lhs, input, pipe_cb, &pc);
+            .st = st, .env = env, .rhs = rhs, .emit = emit, .udata = udata};
+        ok = eval_node(st, env, lhs, input, pipe_cb, &pc);
         break;
     }
 
@@ -8293,6 +9431,76 @@ CJQ_NOINLINE static bool eval_node_impl(eval_state_t *st, eval_env_t env, const 
     }
 
     case CJQ_AST_ITER: {
+        if (!ast->optional &&
+            is_builtin_call(ast->u.iter.base, env.fns, "to_entries", 10, 0)) {
+            if (input.kind == CJQ_OBJ) {
+                const cjq_obj_t *o = input.u.obj;
+                const cjq_kv_t *src = o->pairs;
+                typedef struct {
+                    cjq_obj_t obj;
+                    cjq_kv_t pairs[2];
+                    cjq_str_t kstr;
+                } entry_block_t;
+                for (uint32_t i = 0; i < o->len; ++i) {
+                    entry_block_t *eb = (entry_block_t *)cjq_arena_alloc_aligned(
+                        a, sizeof(entry_block_t), alignof(entry_block_t));
+                    if (CJQ_UNLIKELY(eb == nullptr)) {
+                        ok = raise_err(st, "out of memory");
+                        break;
+                    }
+                    eb->kstr.ptr = src[i].key != nullptr ? src[i].key : "";
+                    eb->kstr.len = src[i].key_len;
+                    eb->kstr.hash = src[i].key_hash;
+                    eb->pairs[0] = (cjq_kv_t){
+                        .key = "key",
+                        .key_len = 3,
+                        .key_hash = 0,
+                        .val = {.kind = CJQ_STR, .u.str = &eb->kstr},
+                    };
+                    eb->pairs[1] = (cjq_kv_t){
+                        .key = "value",
+                        .key_len = 5,
+                        .key_hash = 0,
+                        .val = src[i].val,
+                    };
+                    eb->obj = (cjq_obj_t){
+                        .pairs = eb->pairs, .len = 2, .cap = 2, .index = nullptr, .index_mask = 0};
+                    if (!emit((cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj}, udata)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                break;
+            }
+            if (input.kind == CJQ_ARR) {
+                const cjq_arr_t *ar = input.u.arr;
+                typedef struct {
+                    cjq_obj_t obj;
+                    cjq_kv_t pairs[2];
+                } arr_entry_block_t;
+                for (uint32_t i = 0; i < ar->len; ++i) {
+                    arr_entry_block_t *eb = (arr_entry_block_t *)cjq_arena_alloc_aligned(
+                        a, sizeof(arr_entry_block_t), alignof(arr_entry_block_t));
+                    if (CJQ_UNLIKELY(eb == nullptr)) {
+                        ok = raise_err(st, "out of memory");
+                        break;
+                    }
+                    eb->pairs[0] = (cjq_kv_t){
+                        .key = "key", .key_len = 3, .key_hash = 0, .val = cjq_int((int64_t)i)};
+                    eb->pairs[1] = (cjq_kv_t){
+                        .key = "value", .key_len = 5, .key_hash = 0, .val = ar->items[i]};
+                    eb->obj = (cjq_obj_t){
+                        .pairs = eb->pairs, .len = 2, .cap = 2, .index = nullptr, .index_mask = 0};
+                    if (!emit((cjq_val_t){.kind = CJQ_OBJ, .u.obj = &eb->obj}, udata)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                break;
+            }
+            ok = raise_err(st, "%s has no keys", cjq_val_type_name(input));
+            break;
+        }
         iter_cb_ctx_t ic = {
             .st = st, .optional = ast->optional, .emit = emit, .udata = udata};
         if (ast->u.iter.base == nullptr || ast->u.iter.base->kind == CJQ_AST_IDENTITY) {
@@ -8308,7 +9516,11 @@ CJQ_NOINLINE static bool eval_node_impl(eval_state_t *st, eval_env_t env, const 
             ok = emit(cjq_arr_new(a, 0), udata);
         } else {
             cjq_val_t arr = cjq_null();
-            if (!eval_collect(st, env, ast->u.arr.inner, input, &arr)) {
+            bool handled_ok = false;
+            if (try_eval_fast_iter_pipeline(st, env, ast->u.arr.inner, input, FAST_SINK_COLLECT,
+                                            nullptr, &arr, nullptr, nullptr, &handled_ok)) {
+                ok = handled_ok ? emit(arr, udata) : false;
+            } else if (!eval_collect(st, env, ast->u.arr.inner, input, &arr)) {
                 ok = false;
             } else {
                 ok = emit(arr, udata);

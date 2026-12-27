@@ -645,6 +645,171 @@ static void test_fuzz_regressions(const char *root) {
     g_passed++;
 }
 
+static void test_parallel_bulk_and_pruned_tree_diff(const char *root) {
+    char repo[CWT_MAX_PATH];
+    snprintf(repo, sizeof(repo), "%s/par_bulk_repo", root);
+
+    char cmd[CWT_MAX_PATH * 3];
+    snprintf(cmd, sizeof(cmd),
+             "git init -q -b main '%s' && "
+             "git -C '%s' config user.email test@example.com && "
+             "git -C '%s' config user.name Tester",
+             repo, repo, repo);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    // Create 320 tracked files across 16 directories (triggers intra-worktree parallel path >= 256!)
+    char path[CWT_MAX_PATH];
+    snprintf(path, sizeof(path), "%s/.gitignore", repo);
+    ASSERT_TRUE(write_text_file(path, "*.log\n!keep.log\nignored_dir/\n"));
+
+    for (int d = 0; d < 16; ++d) {
+        snprintf(path, sizeof(path), "%s/dir_%02d", repo, d);
+        ASSERT_TRUE(mkdir(path, 0755) == 0);
+        for (int f = 0; f < 20; ++f) {
+            snprintf(path, sizeof(path), "%s/dir_%02d/f_%02d.txt", repo, d, f);
+            char content[64];
+            snprintf(content, sizeof(content), "dir=%d file=%d\n", d, f);
+            ASSERT_TRUE(write_text_file(path, content));
+        }
+    }
+    // Add a tracked symlink and an executable script
+    snprintf(path, sizeof(path), "%s/dir_00/link.txt", repo);
+    ASSERT_TRUE(symlink("f_00.txt", path) == 0);
+    snprintf(path, sizeof(path), "%s/dir_00/run.sh", repo);
+    ASSERT_TRUE(write_text_file(path, "#!/bin/sh\necho ok\n"));
+    ASSERT_TRUE(chmod(path, 0755) == 0);
+
+    // Nested .gitignore in dir_05
+    snprintf(path, sizeof(path), "%s/dir_05/.gitignore", repo);
+    ASSERT_TRUE(write_text_file(path, "*.local\n"));
+
+    snprintf(cmd, sizeof(cmd),
+             "git -C '%s' add -A && git -C '%s' commit -q -m 'bulk init' && "
+             "git -C '%s' pack-refs --all && git -C '%s' gc --quiet",
+             repo, repo, repo, repo);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    // 1. Clean scan via cwt_scan_all (single worktree -> exercises intra-worktree parallel bulk stat!)
+    {
+        cwt_config_t cfg = default_cfg();
+        cfg.threads = 4;
+        cfg.check_untracked = true;
+
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {repo};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 1);
+        cwt_scan_all(&list, &cfg);
+        ASSERT_TRUE(list.items[0].ok);
+        ASSERT_TRUE(!list.items[0].dirty);
+        ASSERT_EQ_U64(list.items[0].staged_count, 0);
+        ASSERT_EQ_U64(list.items[0].modified_count, 0);
+        ASSERT_EQ_U64(list.items[0].deleted_count, 0);
+        ASSERT_EQ_U64(list.items[0].untracked_count, 0);
+        cwt_list_destroy(&list);
+    }
+
+    // 2. Mixed changes:
+    //    - staged mod in dir_01/f_00.txt
+    //    - staged add in new_dir/added.txt
+    //    - staged rm of entire dir_15 (20 files!)
+    //    - unstaged mod in dir_02/f_00.txt
+    //    - unstaged chmod -x on dir_00/run.sh
+    //    - unstaged delete of dir_03/f_00.txt
+    //    - untracked: keep.log (negated!), dir_04/untracked.txt
+    //    - ignored: drop.log, dir_05/skip.local, ignored_dir/a.txt
+    snprintf(path, sizeof(path), "%s/dir_01/f_00.txt", repo);
+    ASSERT_TRUE(write_text_file(path, "staged mod!\n"));
+    snprintf(path, sizeof(path), "%s/new_dir", repo);
+    ASSERT_TRUE(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/new_dir/added.txt", repo);
+    ASSERT_TRUE(write_text_file(path, "staged add!\n"));
+    snprintf(cmd, sizeof(cmd),
+             "git -C '%s' add dir_01/f_00.txt new_dir/added.txt && "
+             "git -C '%s' rm -q -r dir_15",
+             repo, repo);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    snprintf(path, sizeof(path), "%s/dir_02/f_00.txt", repo);
+    ASSERT_TRUE(write_text_file(path, "unstaged mod!\n"));
+    snprintf(path, sizeof(path), "%s/dir_00/run.sh", repo);
+    ASSERT_TRUE(chmod(path, 0644) == 0);
+    snprintf(path, sizeof(path), "%s/dir_03/f_00.txt", repo);
+    ASSERT_TRUE(unlink(path) == 0);
+
+    snprintf(path, sizeof(path), "%s/keep.log", repo);
+    ASSERT_TRUE(write_text_file(path, "negated untracked\n"));
+    snprintf(path, sizeof(path), "%s/drop.log", repo);
+    ASSERT_TRUE(write_text_file(path, "ignored\n"));
+    snprintf(path, sizeof(path), "%s/dir_04/untracked.txt", repo);
+    ASSERT_TRUE(write_text_file(path, "untracked\n"));
+    snprintf(path, sizeof(path), "%s/dir_05/skip.local", repo);
+    ASSERT_TRUE(write_text_file(path, "nested ignored\n"));
+    snprintf(path, sizeof(path), "%s/ignored_dir", repo);
+    ASSERT_TRUE(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/ignored_dir/a.txt", repo);
+    ASSERT_TRUE(write_text_file(path, "dir ignored\n"));
+
+    // Verify with BOTH check_untracked=true AND check_untracked=false (parallel + single-thread)!
+    for (int mode = 0; mode < 4; ++mode) {
+        cwt_config_t cfg = default_cfg();
+        cfg.threads = (mode & 1) ? 4 : 1;
+        cfg.check_untracked = (mode & 2) != 0;
+
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {repo};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 1);
+        cwt_scan_all(&list, &cfg);
+
+        ASSERT_TRUE(list.items[0].ok);
+        ASSERT_TRUE(list.items[0].dirty);
+        ASSERT_EQ_U64(list.items[0].staged_count, 22); // 1 mod + 1 add + 20 rm
+        ASSERT_EQ_U64(list.items[0].modified_count, 2); // dir_02/f_00.txt + dir_00/run.sh chmod
+        ASSERT_EQ_U64(list.items[0].deleted_count, 1);  // dir_03/f_00.txt
+        if (cfg.check_untracked) {
+            ASSERT_EQ_U64(list.items[0].untracked_count, 2); // keep.log + dir_04/untracked.txt
+        } else {
+            ASSERT_EQ_U64(list.items[0].untracked_count, 0);
+        }
+        cwt_list_destroy(&list);
+    }
+
+    // 3. Add 3 linked worktrees and scan all 4 concurrently (exercises shared cwt_common_cache_t under TSan!)
+    for (int w = 1; w <= 3; ++w) {
+        char wt[CWT_MAX_PATH];
+        snprintf(wt, sizeof(wt), "%s/par_bulk_wt_%d", root, w);
+        snprintf(cmd, sizeof(cmd), "git -C '%s' worktree add -q -b wt-branch-%d '%s'", repo, w, wt);
+        ASSERT_TRUE(run_cmd(cmd));
+    }
+    snprintf(cmd, sizeof(cmd), "git -C '%s' pack-refs --all", repo);
+    ASSERT_TRUE(run_cmd(cmd));
+
+    {
+        cwt_config_t cfg = default_cfg();
+        cfg.threads = 4;
+        cfg.worktrees_mode = true;
+        cfg.check_untracked = true;
+        cfg.check_ahead_behind = true;
+
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {repo};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 4);
+        cwt_scan_all(&list, &cfg);
+        for (size_t i = 0; i < list.count; ++i) {
+            ASSERT_TRUE(list.items[i].ok);
+            ASSERT_EQ_U64(strlen(list.items[i].sha), 40);
+        }
+        cwt_list_destroy(&list);
+    }
+
+    g_passed++;
+}
+
 int main(void) {
     test_path_normalize();
 
@@ -658,6 +823,7 @@ int main(void) {
     test_git_repo_worktrees_and_index_versions(root);
     test_discovery_size_sort_and_format(root);
     test_fuzz_regressions(root);
+    test_parallel_bulk_and_pruned_tree_diff(root);
 
     rm_rf(root);
 

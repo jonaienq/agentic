@@ -142,15 +142,21 @@ bool cjq_buf_append_double(cjq_buf_t *b, double v) {
 static const char CJQ_HEX_LOWER[] = "0123456789abcdef";
 
 bool cjq_buf_append_json_str(cjq_buf_t *b, const char *s, size_t n) {
-    if (CJQ_UNLIKELY(!cjq_buf_reserve(b, n + 2))) {
+    if (CJQ_UNLIKELY(!cjq_buf_ensure_inline(b, n + 2))) {
         return false;
     }
     b->data[b->len++] = '"';
     if (n > 0 && s != nullptr) {
         const char *p = s;
         const char *end = s + n;
+        const char *hit = cjq_simd_scan_str_esc(p, end);
+        if (CJQ_LIKELY(hit == end)) {
+            memcpy(b->data + b->len, p, n);
+            b->len += n;
+            b->data[b->len++] = '"';
+            return true;
+        }
         while (p < end) {
-            const char *hit = cjq_simd_scan_str_esc(p, end);
             if (hit > p) {
                 if (CJQ_UNLIKELY(!cjq_buf_append(b, p, (size_t)(hit - p)))) {
                     return false;
@@ -205,6 +211,9 @@ bool cjq_buf_append_json_str(cjq_buf_t *b, const char *s, size_t n) {
             }
             }
             p = hit + 1;
+            if (p < end) {
+                hit = cjq_simd_scan_str_esc(p, end);
+            }
         }
     }
     return cjq_buf_append_ch(b, '"');
@@ -213,12 +222,6 @@ bool cjq_buf_append_json_str(cjq_buf_t *b, const char *s, size_t n) {
 // ---------------------------------------------------------------------------
 // Value constructors & container operations
 // ---------------------------------------------------------------------------
-
-CJQ_INLINE uint32_t cjq_key_hash32(const char *key, size_t klen) {
-    uint64_t h = cjq_hash_bytes(key != nullptr ? key : "", klen);
-    uint32_t h32 = (uint32_t)(h ^ (h >> 32));
-    return h32 == 0u ? 1u : h32;
-}
 
 cjq_val_t cjq_num(cjq_arena_t *a, double d) {
     cjq_num_t *num = (cjq_num_t *)cjq_arena_alloc_aligned(a, sizeof(cjq_num_t), alignof(cjq_num_t));
@@ -356,6 +359,9 @@ static bool cjq_obj_rebuild_index(cjq_arena_t *a, cjq_obj_t *o, uint32_t table_s
     memset(idx, 0xFF, bytes); // fill with -1
     uint32_t mask = table_size - 1u;
     for (uint32_t i = 0; i < o->len; ++i) {
+        if (o->pairs[i].key_hash == 0u) {
+            o->pairs[i].key_hash = cjq_key_hash32(o->pairs[i].key, o->pairs[i].key_len);
+        }
         uint32_t slot = o->pairs[i].key_hash & mask;
         while (idx[slot] >= 0) {
             slot = (slot + 1u) & mask;
@@ -367,35 +373,35 @@ static bool cjq_obj_rebuild_index(cjq_arena_t *a, cjq_obj_t *o, uint32_t table_s
     return true;
 }
 
-static inline int32_t cjq_obj_find_slot(const cjq_obj_t *o, const char *key, size_t klen,
-                                        uint32_t kh, uint32_t *empty_slot_out) {
-    if (o->index != nullptr) {
-        uint32_t mask = o->index_mask;
-        uint32_t slot = kh & mask;
-        for (;;) {
-            int32_t pi = o->index[slot];
-            if (pi < 0) {
-                if (empty_slot_out != nullptr) {
-                    *empty_slot_out = slot;
-                }
-                return -1;
-            }
-            const cjq_kv_t *kv = &o->pairs[(uint32_t)pi];
-            if (kv->key_len == klen && kv->key_hash == kh &&
-                (klen == 0 || memcmp(kv->key, key, klen) == 0)) {
-                return pi;
-            }
-            slot = (slot + 1u) & mask;
-        }
-    }
+static inline int32_t cjq_obj_find_linear(const cjq_obj_t *o, const char *key, size_t klen) {
     for (uint32_t i = 0; i < o->len; ++i) {
         const cjq_kv_t *kv = &o->pairs[i];
-        if (kv->key_len == klen && kv->key_hash == kh &&
-            (klen == 0 || memcmp(kv->key, key, klen) == 0)) {
+        if (kv->key_len == klen && (klen == 0 || memcmp(kv->key, key, klen) == 0)) {
             return (int32_t)i;
         }
     }
     return -1;
+}
+
+static inline int32_t cjq_obj_find_indexed(const cjq_obj_t *o, const char *key, size_t klen,
+                                           uint32_t kh, uint32_t *empty_slot_out) {
+    uint32_t mask = o->index_mask;
+    uint32_t slot = kh & mask;
+    for (;;) {
+        int32_t pi = o->index[slot];
+        if (pi < 0) {
+            if (empty_slot_out != nullptr) {
+                *empty_slot_out = slot;
+            }
+            return -1;
+        }
+        const cjq_kv_t *kv = &o->pairs[(uint32_t)pi];
+        if (kv->key_len == klen && kv->key_hash == kh &&
+            (klen == 0 || memcmp(kv->key, key, klen) == 0)) {
+            return pi;
+        }
+        slot = (slot + 1u) & mask;
+    }
 }
 
 bool cjq_obj_set(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t klen, cjq_val_t val) {
@@ -404,9 +410,15 @@ bool cjq_obj_set(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t klen, cj
     }
     cjq_obj_t *o = obj.u.obj;
     const char *kptr = key != nullptr ? key : "";
-    uint32_t kh = cjq_key_hash32(kptr, klen);
+    uint32_t kh = 0;
     uint32_t empty_slot = 0;
-    int32_t pos = cjq_obj_find_slot(o, kptr, klen, kh, &empty_slot);
+    int32_t pos = -1;
+    if (o->index != nullptr) {
+        kh = cjq_key_hash32(kptr, klen);
+        pos = cjq_obj_find_indexed(o, kptr, klen, kh, &empty_slot);
+    } else {
+        pos = cjq_obj_find_linear(o, kptr, klen);
+    }
     if (pos >= 0) {
         o->pairs[(uint32_t)pos].val = val;
         return true;
@@ -474,8 +486,9 @@ bool cjq_obj_get(cjq_val_t obj, const char *key, size_t klen, cjq_val_t *out) {
         return false;
     }
     const char *kptr = key != nullptr ? key : "";
-    uint32_t kh = cjq_key_hash32(kptr, klen);
-    int32_t pos = cjq_obj_find_slot(o, kptr, klen, kh, nullptr);
+    int32_t pos = (o->index != nullptr)
+                      ? cjq_obj_find_indexed(o, kptr, klen, cjq_key_hash32(kptr, klen), nullptr)
+                      : cjq_obj_find_linear(o, kptr, klen);
     if (pos < 0) {
         return false;
     }
@@ -495,8 +508,9 @@ cjq_val_t cjq_obj_del(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t kle
     }
     const cjq_obj_t *o = obj.u.obj;
     const char *kptr = key != nullptr ? key : "";
-    uint32_t kh = cjq_key_hash32(kptr, klen);
-    int32_t drop = cjq_obj_find_slot(o, kptr, klen, kh, nullptr);
+    int32_t drop = (o->index != nullptr)
+                       ? cjq_obj_find_indexed(o, kptr, klen, cjq_key_hash32(kptr, klen), nullptr)
+                       : cjq_obj_find_linear(o, kptr, klen);
     uint32_t new_len = (drop >= 0) ? (o->len - 1u) : o->len;
     cjq_val_t res = cjq_obj_new(a, new_len);
     if (CJQ_UNLIKELY(res.kind != CJQ_OBJ)) {
@@ -1075,6 +1089,66 @@ static bool cjq_val_fmt_rec(cjq_buf_t *dst, cjq_val_t v, const cjq_fmt_opts_t *o
         }
         if (!cjq_buf_append_ch(dst, '\n')) {
             return false;
+        }
+        size_t ind_n = (size_t)(depth + 1u) * (size_t)opts->indent;
+        if (!color && !opts->use_tab && ind_n <= sizeof(CJQ_SPACES) - 1) {
+            if (ar->len >= 64u) {
+                size_t est = 0;
+                if (!ckd_mul(&est, (size_t)ar->len, ind_n + 14u) && est <= 64ULL * 1024ULL * 1024ULL) {
+                    (void)cjq_buf_ensure_inline(dst, est);
+                }
+            }
+            const cjq_val_t *items = ar->items;
+            uint32_t n = ar->len;
+            for (uint32_t i = 0; i < n; ++i) {
+                cjq_val_t ev = items[i];
+                if (CJQ_LIKELY(ev.kind == CJQ_STR)) {
+                    const char *sp = ev.u.str->ptr;
+                    uint32_t sl = ev.u.str->len;
+                    const char *hit =
+                        (sl > 0 && sp != nullptr) ? cjq_simd_scan_str_esc(sp, sp + sl) : sp;
+                    if (CJQ_LIKELY(hit == sp + sl)) {
+                        if (CJQ_UNLIKELY(!cjq_buf_ensure_inline(dst, ind_n + (size_t)sl + 4u))) {
+                            return false;
+                        }
+                        char *w = dst->data + dst->len;
+                        if (ind_n > 0) {
+                            memcpy(w, CJQ_SPACES, ind_n);
+                            w += ind_n;
+                        }
+                        *w++ = '"';
+                        if (sl > 0) {
+                            memcpy(w, sp, sl);
+                            w += sl;
+                        }
+                        *w++ = '"';
+                        if (i + 1u < n) {
+                            *w++ = ',';
+                        }
+                        *w++ = '\n';
+                        dst->len = (size_t)(w - dst->data);
+                        continue;
+                    }
+                }
+                if (CJQ_UNLIKELY(!cjq_buf_ensure_inline(dst, ind_n + 4u))) {
+                    return false;
+                }
+                if (ind_n > 0) {
+                    memcpy(dst->data + dst->len, CJQ_SPACES, ind_n);
+                    dst->len += ind_n;
+                }
+                if (!cjq_val_fmt_rec(dst, ev, opts, depth + 1u)) {
+                    return false;
+                }
+                if (CJQ_UNLIKELY(!cjq_buf_ensure_inline(dst, 2u))) {
+                    return false;
+                }
+                if (i + 1u < n) {
+                    dst->data[dst->len++] = ',';
+                }
+                dst->data[dst->len++] = '\n';
+            }
+            return cjq_fmt_indent(dst, depth, opts) && cjq_buf_append_ch(dst, ']');
         }
         for (uint32_t i = 0; i < ar->len; ++i) {
             if (!cjq_fmt_indent(dst, depth + 1u, opts) ||

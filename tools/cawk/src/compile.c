@@ -1901,10 +1901,18 @@ static void detect_fast_path(cawk_prog_t *prog, const cawk_ast_prog_t *ast,
         return;
     }
 
-    // Literal-regex gated single rule: /literal/ { ... }
-    if (r->pat1->kind == CAWK_EXPR_REGEX && prog->main_ip != UINT32_MAX &&
-        prog->code[prog->main_ip].op == OP_MATCH_DOLLAR0_JZ &&
-        prog->code[prog->main_ip].flags == 0) {
+    // Literal-regex gated single rule: /literal/ { ... } or !/literal/ { ... }
+    bool is_pos_lit_pat =
+        (r->pat1->kind == CAWK_EXPR_REGEX && prog->main_ip != UINT32_MAX &&
+         prog->code[prog->main_ip].op == OP_MATCH_DOLLAR0_JZ &&
+         prog->code[prog->main_ip].flags == 0);
+    bool is_neg_lit_pat =
+        (r->pat1->kind == CAWK_EXPR_UNOP && r->pat1->u.unop.op == CAWK_OP_NOT &&
+         r->pat1->u.unop.arg != nullptr && r->pat1->u.unop.arg->kind == CAWK_EXPR_REGEX &&
+         prog->main_ip != UINT32_MAX &&
+         prog->code[prog->main_ip].op == OP_MATCH_DOLLAR0_JZ &&
+         prog->code[prog->main_ip].flags == CAWK_F_NEGATE);
+    if (is_pos_lit_pat || is_neg_lit_pat) {
         uint32_t re_idx = prog->code[prog->main_ip].a;
         const cawk_lit_finder_t *lit = nullptr;
         if (re_idx < prog->regex_count && cawk_regex_is_literal(prog->regexes[re_idx], &lit) &&
@@ -1913,7 +1921,7 @@ static void detect_fast_path(cawk_prog_t *prog, const cawk_ast_prog_t *ast,
             const cawk_stmt_t *st = unwrap_single_stmt(r->action);
             uint16_t vslot = 0;
             bool neg = false;
-            if (st != nullptr && st->kind == CAWK_STMT_EXPR &&
+            if (is_pos_lit_pat && st != nullptr && st->kind == CAWK_STMT_EXPR &&
                 match_var_incdec_one(prog, st->u.expr.expr, &vslot, &neg)) {
                 prog->fast_kind = CAWK_FAST_LIT_COUNT;
                 prog->fast_slot = vslot;
@@ -1921,9 +1929,37 @@ static void detect_fast_path(cawk_prog_t *prog, const cawk_ast_prog_t *ast,
                 prog->fast_neg = neg;
                 return;
             }
-            // Fast Path F: /literal/ { general action without main getline }
+            // Fast Path H (literal variant): /literal/ or !/literal/ { 1..4 scalar accumulations }
+            if (r->action != nullptr) {
+                cawk_pred_act_t acts[CAWK_PRED_MAX_ACTS];
+                uint8_t act_count = 0;
+                if (collect_pred_actions(prog, r->action, acts, &act_count) && act_count >= 1) {
+                    prog->fast_kind = CAWK_FAST_PRED_AGG;
+                    prog->pred_has_nr = false;
+                    prog->pred_has_field = false;
+                    prog->pred_has_lit = true;
+                    prog->pred_lit_neg = is_neg_lit_pat;
+                    prog->pred_lit_regex_idx = re_idx;
+                    prog->pred_act_count = act_count;
+                    memcpy(prog->pred_acts, acts, act_count * sizeof(cawk_pred_act_t));
+                    return;
+                }
+            }
+            // Fast Path F: /literal/ or !/literal/ { default print or general action without getline }
             if (!main_an->has_main_getline) {
+                bool print_only = (r->action == nullptr);
+                if (!print_only && st != nullptr && st->kind == CAWK_STMT_PRINT &&
+                    st->u.print.redir == CAWK_REDIR_NONE) {
+                    uint32_t pf = 0;
+                    if (st->u.print.arg_count == 0 ||
+                        (st->u.print.arg_count == 1 &&
+                         is_const_field(st->u.print.args[0], &pf) && pf == 0)) {
+                        print_only = true;
+                    }
+                }
                 prog->fast_kind = CAWK_FAST_LIT_FILTER;
+                prog->fast_neg = is_neg_lit_pat;
+                prog->fast_lit_print_only = print_only;
                 prog->fast_regex_idx = re_idx;
                 prog->fast_action_ip = prog->main_ip + 1;
                 return;

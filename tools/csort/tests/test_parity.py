@@ -420,6 +420,49 @@ def run_all_tests(r: ParityRunner) -> None:
         r.assert_sort("decimal_trailing_zero_stable", ["-n", "-s"], dec_bytes)
         r.assert_sort("decimal_trailing_zero_unique", ["-n", "-u"], dec_bytes, b"0.17000000000000000000 x00\n1.30000000000000000000 a00\n")
 
+        # 17. Compound 2-key (LEX+NUM, LEX+LEX, reversed) + heavy numeric ties + -z parallel parity
+        comp_tsv = tdp / "compound_large.tsv"
+        comp_lines = []
+        for i in range(40000):
+            svc = f"svc-prod-{rng.randrange(32):02d}"
+            lvl = ("INFO", "WARN", "ERROR", "DEBUG")[rng.randrange(4)]
+            lat = rng.randrange(400)  # heavy ties (~100 ties per latency!)
+            comp_lines.append(f"2026-04-12T12:00:{i % 60:02d}Z\t{svc}\t{lvl}\t{lat}\treq-{i:06d}\n")
+        comp_lines.append("\n")  # empty line
+        comp_lines.append("2026-04-12T12:00:00Z\tsvc-prod-00\tINFO\t0\tno-trail-nl")  # no trailing \n
+        comp_tsv.write_text("".join(comp_lines), encoding="ascii")
+
+        for cname, cargs in [
+            ("comp_k2_k4nr", ["-t", "\t", "-k2,2", "-k4,4nr"]),
+            ("comp_k2r_k4n", ["-t", "\t", "-k2,2r", "-k4,4n"]),
+            ("comp_k2_k3f", ["-t", "\t", "-k2,2", "-k3,3f"]),
+            ("comp_k2_k4nr_u", ["-t", "\t", "-k2,2", "-k4,4nr", "-u"]),
+            ("comp_k2_k4nr_s", ["-t", "\t", "-k2,2", "-k4,4nr", "-s"]),
+            ("comp_k4n_heavy_ties", ["-t", "\t", "-k4,4n"]),
+            ("comp_k4nr_heavy_ties", ["-t", "\t", "-k4,4nr"]),
+        ]:
+            r1 = r._run(r.csort_bin, ["-j", "1", *cargs, str(comp_tsv)])
+            ra = r._run(r.csort_bin, [*cargs, str(comp_tsv)])
+            r.check(r1.returncode == 0 and ra.returncode == 0 and r1.stdout == ra.stdout, f"{cname}_j1_auto")
+            if r.gnu_sort is not None:
+                gres = r._run(r.gnu_sort, [*cargs, str(comp_tsv)])
+                r.diff_checked += 1
+                r.check(ra.stdout == gres.stdout, f"{cname}_vs_gnu")
+
+        # Large -z NUL-terminated parallel sort spanning > 2 MiB (multiple 1 MiB slabs)
+        big_z = tdp / "big_z.bin"
+        big_z.write_bytes(b"\x00".join(
+            f"2026-04-12\trec-{rng.randrange(50000):05d}\tpayload-{i:06d}".encode()
+            for i in range(45000)
+        ))
+        rz1 = r._run(r.csort_bin, ["-j", "1", "-z", str(big_z)])
+        rza = r._run(r.csort_bin, ["-z", str(big_z)])
+        r.check(rz1.returncode == 0 and rza.returncode == 0 and rz1.stdout == rza.stdout, "big_z_j1_auto")
+        if r.gnu_sort is not None:
+            gres = r._run(r.gnu_sort, ["-z", str(big_z)])
+            r.diff_checked += 1
+            r.check(rza.stdout == gres.stdout, "big_z_vs_gnu")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="GNU coreutils sort parity test suite for csort")

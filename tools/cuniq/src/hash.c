@@ -310,6 +310,33 @@ bool cuniq_bytes_eq(const char *a, const char *b, size_t len) {
         return bytes_eq_sse2(pa, pb, len);
     }
 #endif
+#elif defined(__aarch64__)
+    if (len >= 16u) {
+        const unsigned char *pa = (const unsigned char *)a;
+        const unsigned char *pb = (const unsigned char *)b;
+        size_t i = 0;
+        for (; i + 32u <= len; i += 32u) {
+            uint8x16_t d0 = veorq_u8(vld1q_u8(pa + i), vld1q_u8(pb + i));
+            uint8x16_t d1 = veorq_u8(vld1q_u8(pa + i + 16u), vld1q_u8(pb + i + 16u));
+            if (vmaxvq_u8(vorrq_u8(d0, d1)) != 0u) {
+                return false;
+            }
+        }
+        if (i + 16u <= len) {
+            uint8x16_t d = veorq_u8(vld1q_u8(pa + i), vld1q_u8(pb + i));
+            if (vmaxvq_u8(d) != 0u) {
+                return false;
+            }
+            i += 16u;
+        }
+        if (i < len) {
+            uint8x16_t d = veorq_u8(vld1q_u8(pa + len - 16u), vld1q_u8(pb + len - 16u));
+            if (vmaxvq_u8(d) != 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
 #endif
     return memcmp(a, b, len) == 0;
 }
@@ -589,6 +616,15 @@ const char *cuniq_find_delim(const char *buf, const char *end, uint8_t delim) {
     const char *p = buf;
 #if defined(__aarch64__)
     uint8x16_t vdelim = vdupq_n_u8(delim);
+    if (AG_LIKELY((size_t)(end - p) >= 16u)) {
+        uint8x16_t eq = vceqq_u8(vld1q_u8((const uint8_t *)p), vdelim);
+        uint64_t mask =
+            vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+        if (mask != 0u) {
+            return p + ((size_t)__builtin_ctzll(mask) >> 2);
+        }
+        p += 16;
+    }
     while ((size_t)(end - p) >= 64u) {
         uint8x16_t eq0 = vceqq_u8(vld1q_u8((const uint8_t *)p), vdelim);
         uint8x16_t eq1 = vceqq_u8(vld1q_u8((const uint8_t *)(p + 16)), vdelim);
@@ -627,6 +663,24 @@ const char *cuniq_find_delim(const char *buf, const char *end, uint8_t delim) {
         }
         p += 16;
     }
+    if (p < end && (size_t)(end - buf) >= 16u) {
+        const char *tail = end - 16;
+        uint8x16_t v = vld1q_u8((const uint8_t *)tail);
+        uint8x16_t eq = vceqq_u8(v, vdelim);
+        uint8x8_t nib = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(nib), 0);
+        if (mask != 0u) {
+            return tail + ((size_t)__builtin_ctzll(mask) >> 2);
+        }
+        return nullptr;
+    }
+    while (p < end) {
+        if ((uint8_t)*p == delim) {
+            return p;
+        }
+        p++;
+    }
+    return nullptr;
 #elif defined(__x86_64__)
 #if defined(CUNIQ_X86_STATIC_AVX512)
     return find_delim_avx512(p, end, delim);

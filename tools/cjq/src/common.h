@@ -47,13 +47,38 @@
 #define CJQ_VERSION "0.1.2"
 #endif
 
-// Fast 64-bit FNV-1a / Murmur-finalized hash
+// Fast 64-bit word-at-a-time hash (SplitMix64/Murmur3 avalanche, strict-aliasing safe)
 CJQ_INLINE uint64_t cjq_hash_bytes(const char *data, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL;
     const unsigned char *p = (const unsigned char *)data;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= p[i];
-        h *= 0x100000001b3ULL;
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        h ^= w;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        p += 8;
+        len -= 8;
+    }
+    if (len >= 4) {
+        uint32_t w;
+        memcpy(&w, p, 4);
+        h ^= (uint64_t)w;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        p += 4;
+        len -= 4;
+    }
+    if (len >= 2) {
+        uint16_t w;
+        memcpy(&w, p, 2);
+        h ^= (uint64_t)w;
+        h *= 0x94d049bb133111ebULL;
+        p += 2;
+        len -= 2;
+    }
+    if (len == 1) {
+        h ^= (uint64_t)p[0];
+        h *= 0xbf58476d1ce4e5b9ULL;
     }
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
@@ -125,6 +150,13 @@ static inline void cjq_arena_destroy(cjq_arena_t *a) {
     if (b == nullptr || aligned_used + size > b->cap) {
         size_t need = size + align;
         size_t cap = a->default_block_size;
+        if (b != nullptr) {
+            constexpr size_t CJQ_ARENA_MAX_GROW = 4ULL * 1024ULL * 1024ULL;
+            size_t grown = b->cap <= (CJQ_ARENA_MAX_GROW / 2) ? (b->cap * 2) : CJQ_ARENA_MAX_GROW;
+            if (grown > cap) {
+                cap = grown;
+            }
+        }
         if (need > cap) {
             cap = (need + CJQ_PAGE_SIZE - 1) & ~(size_t)(CJQ_PAGE_SIZE - 1);
         }

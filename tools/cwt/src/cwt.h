@@ -49,6 +49,8 @@ typedef struct {
 // Cache-line aligned so concurrent workers writing disjoint slots never false-share.
 typedef struct {
     alignas(AG_CACHE_LINE) char *path;
+    const char *hint_git_dir;
+    const char *hint_common_dir;
     int64_t mtime;
     uint64_t staged_count;
     uint64_t modified_count;
@@ -59,6 +61,7 @@ typedef struct {
     cwt_state_t state;
     cwt_upstream_t upstream;
     bool is_linked;
+    bool hint_is_linked;
     bool is_detached;
     bool dirty;
     bool ok;
@@ -84,8 +87,17 @@ bool cwt_path_join_normalize(const char *base, const char *rel, char *dst, size_
 bool cwt_git_resolve_dirs(const char *wt_path, char *git_dir_out, size_t git_dir_cap,
                           char *common_dir_out, size_t common_dir_cap, bool *is_linked_out);
 
+typedef struct cwt_common_cache cwt_common_cache_t;
+
+cwt_common_cache_t *cwt_common_cache_create(void);
+void cwt_common_cache_destroy(cwt_common_cache_t *cache);
+
 bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
                      ag_arena_t *scratch);
+bool cwt_git_inspect_cached(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
+                            ag_arena_t *scratch, cwt_common_cache_t *cache);
+bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
+                         ag_arena_t *scratch, cwt_common_cache_t *cache, int intra_threads);
 
 // --- scan.c ---
 void cwt_list_init(cwt_list_t *list);

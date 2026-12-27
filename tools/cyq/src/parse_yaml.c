@@ -1,4 +1,5 @@
 #include "cyq.h"
+#include "cyq_simd.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -77,13 +78,23 @@ static bool yp_at_doc_end(const yaml_p_t *p) {
     return yp_at_marker(p, "...");
 }
 
-static void yp_skip_inline_ws(yaml_p_t *p) {
-    while (p->pos < p->len && is_ws_inline(p->src[p->pos])) {
+static inline void yp_skip_inline_ws(yaml_p_t *p) {
+    if (p->pos >= p->len) return;
+    char c = p->src[p->pos];
+    if (c == ' ') {
         p->pos++;
+        if (p->pos < p->len && p->src[p->pos] == ' ') {
+            p->pos += cyq_simd_skip_spaces(p->src + p->pos, p->len - p->pos);
+        }
+        if (p->pos < p->len && p->src[p->pos] == '\t') {
+            while (p->pos < p->len && is_ws_inline(p->src[p->pos])) p->pos++;
+        }
+    } else if (c == '\t') {
+        while (p->pos < p->len && is_ws_inline(p->src[p->pos])) p->pos++;
     }
 }
 
-static void yp_consume_eol(yaml_p_t *p) {
+static inline void yp_consume_eol(yaml_p_t *p) {
     if (p->pos < p->len && p->src[p->pos] == '\r') {
         p->pos++;
     }
@@ -95,30 +106,32 @@ static void yp_consume_eol(yaml_p_t *p) {
 }
 
 static void yp_skip_to_next_line(yaml_p_t *p) {
-    while (p->pos < p->len && p->src[p->pos] != '\n') {
-        p->pos++;
-    }
-    if (p->pos < p->len && p->src[p->pos] == '\n') {
-        p->pos++;
+    const char *nl = ag_simd_memchr(p->src + p->pos, '\n', p->len - p->pos);
+    if (nl != nullptr) {
+        p->pos = (size_t)(nl - p->src) + 1;
         p->line++;
         p->line_start = p->pos;
+    } else {
+        p->pos = p->len;
     }
 }
 
 static void yp_skip_comment_to_eol(yaml_p_t *p) {
     yp_skip_inline_ws(p);
     if (p->pos < p->len && p->src[p->pos] == '#') {
-        while (p->pos < p->len && p->src[p->pos] != '\n' && p->src[p->pos] != '\r') {
-            p->pos++;
+        const char *nl = ag_simd_memchr(p->src + p->pos, '\n', p->len - p->pos);
+        if (nl != nullptr) {
+            size_t nl_pos = (size_t)(nl - p->src);
+            if (nl_pos > p->pos && p->src[nl_pos - 1] == '\r') nl_pos--;
+            p->pos = nl_pos;
+        } else {
+            p->pos = p->len;
         }
     }
 }
 
 static void yp_skip_blank_and_comments(yaml_p_t *p) {
     while (p->pos < p->len) {
-        size_t save_pos = p->pos;
-        size_t save_line = p->line;
-        size_t save_ls = p->line_start;
         yp_skip_inline_ws(p);
         if (p->pos >= p->len) {
             return;
@@ -132,10 +145,6 @@ static void yp_skip_blank_and_comments(yaml_p_t *p) {
             yp_skip_to_next_line(p);
             continue;
         }
-        // Leave pos at first non-whitespace token on the line (preserving line_start for col)
-        (void)save_pos;
-        (void)save_line;
-        (void)save_ls;
         return;
     }
 }
@@ -210,20 +219,15 @@ static bool yp_parse_hex_n(yaml_p_t *p, int n, uint32_t *out) {
 static bool yp_parse_dquoted(yaml_p_t *p, const char **out_ptr, size_t *out_len) {
     p->pos++; // skip '"'
     size_t fast_start = p->pos;
-    // Fast path: single-line double-quoted string with no escapes
-    while (p->pos < p->len) {
-        char fc = p->src[p->pos];
-        if (fc == '"') {
-            size_t flen = p->pos - fast_start;
-            char *copy = ag_arena_strndup(p->arena, p->src + fast_start, flen);
-            if (copy == nullptr) return false;
-            p->pos++;
-            *out_ptr = copy;
-            *out_len = flen;
-            return true;
-        }
-        if (fc == '\\' || fc == '\n' || fc == '\r') break;
+    // Fast path: SIMD scan for single-line double-quoted string with no escapes
+    size_t step = cyq_simd_find_yaml_dq_stop(p->src + p->pos, p->len - p->pos);
+    p->pos += step;
+    if (p->pos < p->len && p->src[p->pos] == '"') {
+        size_t flen = p->pos - fast_start;
         p->pos++;
+        *out_ptr = p->src + fast_start;
+        *out_len = flen;
+        return true;
     }
 
     ag_buf_t buf;
@@ -392,21 +396,16 @@ static bool yp_parse_dquoted(yaml_p_t *p, const char **out_ptr, size_t *out_len)
 static bool yp_parse_squoted(yaml_p_t *p, const char **out_ptr, size_t *out_len) {
     p->pos++; // skip '\''
     size_t fast_start = p->pos;
-    // Fast path: single-line single-quoted string with no '' escapes
-    while (p->pos < p->len) {
-        char fc = p->src[p->pos];
-        if (fc == '\'') {
-            if (p->pos + 1 < p->len && p->src[p->pos + 1] == '\'') break;
-            size_t flen = p->pos - fast_start;
-            char *copy = ag_arena_strndup(p->arena, p->src + fast_start, flen);
-            if (copy == nullptr) return false;
-            p->pos++;
-            *out_ptr = copy;
-            *out_len = flen;
-            return true;
-        }
-        if (fc == '\n' || fc == '\r') break;
+    // Fast path: SIMD scan for single-line single-quoted string with no '' escapes
+    size_t step = cyq_simd_find_yaml_sq_stop(p->src + p->pos, p->len - p->pos);
+    p->pos += step;
+    if (p->pos < p->len && p->src[p->pos] == '\'' &&
+        !(p->pos + 1 < p->len && p->src[p->pos + 1] == '\'')) {
+        size_t flen = p->pos - fast_start;
         p->pos++;
+        *out_ptr = p->src + fast_start;
+        *out_len = flen;
+        return true;
     }
 
     ag_buf_t buf;
@@ -468,28 +467,47 @@ static bool yp_parse_squoted(yaml_p_t *p, const char **out_ptr, size_t *out_len)
 }
 
 void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
-    memset(out, 0, sizeof(*out));
-    if (len == 0 || (len == 1 && s[0] == '~') ||
-        (len == 4 && (memcmp(s, "null", 4) == 0 || memcmp(s, "Null", 4) == 0 ||
-                      memcmp(s, "NULL", 4) == 0))) {
+    out->flags = 0;
+    out->map_bkt_log2 = 0;
+    if (len == 0) {
         out->type = CYQ_NULL;
         return;
     }
-    if (len == 4 &&
-        (memcmp(s, "true", 4) == 0 || memcmp(s, "True", 4) == 0 || memcmp(s, "TRUE", 4) == 0)) {
-        out->type = CYQ_BOOL;
-        out->u.b = true;
-        return;
-    }
-    if (len == 5 && (memcmp(s, "false", 5) == 0 || memcmp(s, "False", 5) == 0 ||
-                     memcmp(s, "FALSE", 5) == 0)) {
-        out->type = CYQ_BOOL;
-        out->u.b = false;
+    unsigned char c0 = (unsigned char)s[0];
+    // Fast reject: almost all plain strings start with a letter that isn't n/N/t/T/f/F, or aren't 1/4/5 chars
+    if (c0 > '9') {
+        if (len == 4) {
+            if ((c0 == 't' || c0 == 'T') &&
+                (memcmp(s, "true", 4) == 0 || memcmp(s, "True", 4) == 0 ||
+                 memcmp(s, "TRUE", 4) == 0)) {
+                out->type = CYQ_BOOL;
+                out->u.b = true;
+                return;
+            }
+            if ((c0 == 'n' || c0 == 'N') &&
+                (memcmp(s, "null", 4) == 0 || memcmp(s, "Null", 4) == 0 ||
+                 memcmp(s, "NULL", 4) == 0)) {
+                out->type = CYQ_NULL;
+                return;
+            }
+        } else if (len == 5 && (c0 == 'f' || c0 == 'F')) {
+            if (memcmp(s, "false", 5) == 0 || memcmp(s, "False", 5) == 0 ||
+                memcmp(s, "FALSE", 5) == 0) {
+                out->type = CYQ_BOOL;
+                out->u.b = false;
+                return;
+            }
+        } else if (len == 1 && c0 == '~') {
+            out->type = CYQ_NULL;
+            return;
+        }
+        out->type = CYQ_STR;
+        out->u.s.ptr = s;
+        out->u.s.len = len;
         return;
     }
 
     // Fast reject: if first char cannot start a number or special float ('.', '+', '-', '0'..'9')
-    unsigned char c0 = (unsigned char)s[0];
     if (!((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.')) {
         out->type = CYQ_STR;
         out->u.s.ptr = s;
@@ -498,31 +516,24 @@ void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
     }
 
     // Special YAML 1.2 floats
-    if (len == 4 && (memcmp(s, ".inf", 4) == 0 || memcmp(s, ".Inf", 4) == 0 ||
-                     memcmp(s, ".INF", 4) == 0)) {
-        out->type = CYQ_FLOAT;
-        out->u.f = INFINITY;
-        return;
-    }
-    if (len == 5 && c0 == '+' &&
-        (memcmp(s + 1, ".inf", 4) == 0 || memcmp(s + 1, ".Inf", 4) == 0 ||
-         memcmp(s + 1, ".INF", 4) == 0)) {
-        out->type = CYQ_FLOAT;
-        out->u.f = INFINITY;
-        return;
-    }
-    if (len == 5 && c0 == '-' &&
-        (memcmp(s + 1, ".inf", 4) == 0 || memcmp(s + 1, ".Inf", 4) == 0 ||
-         memcmp(s + 1, ".INF", 4) == 0)) {
-        out->type = CYQ_FLOAT;
-        out->u.f = -INFINITY;
-        return;
-    }
-    if (len == 4 && (memcmp(s, ".nan", 4) == 0 || memcmp(s, ".NaN", 4) == 0 ||
-                     memcmp(s, ".NAN", 4) == 0)) {
-        out->type = CYQ_FLOAT;
-        out->u.f = NAN;
-        return;
+    if (c0 == '.' && len == 4) {
+        if (memcmp(s, ".inf", 4) == 0 || memcmp(s, ".Inf", 4) == 0 || memcmp(s, ".INF", 4) == 0) {
+            out->type = CYQ_FLOAT;
+            out->u.f = INFINITY;
+            return;
+        }
+        if (memcmp(s, ".nan", 4) == 0 || memcmp(s, ".NaN", 4) == 0 || memcmp(s, ".NAN", 4) == 0) {
+            out->type = CYQ_FLOAT;
+            out->u.f = NAN;
+            return;
+        }
+    } else if (len == 5 && (c0 == '+' || c0 == '-') && s[1] == '.') {
+        if (memcmp(s + 1, ".inf", 4) == 0 || memcmp(s + 1, ".Inf", 4) == 0 ||
+            memcmp(s + 1, ".INF", 4) == 0) {
+            out->type = CYQ_FLOAT;
+            out->u.f = (c0 == '-') ? -INFINITY : INFINITY;
+            return;
+        }
     }
 
     // Hex / Octal integers (YAML 1.2 core schema: 0x..., 0o...)
@@ -545,7 +556,7 @@ void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
         }
     }
 
-    // Decimal integer or float
+    // Decimal integer or float (single-pass accumulation + Clinger bit-exact float fast path)
     size_t i = 0;
     bool neg = false;
     if (c0 == '+' || c0 == '-') {
@@ -553,54 +564,80 @@ void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
         i++;
     }
     if (i < len && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) {
+        uint64_t mant = 0;
+        uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+        bool int_overflow = false;
+        bool mant_overflow = false;
         size_t int_digits = 0;
         while (i < len && s[i] >= '0' && s[i] <= '9') {
+            uint64_t d = (uint64_t)(s[i] - '0');
+            if (!int_overflow) {
+                if (mant > (limit - d) / 10ULL) {
+                    int_overflow = true;
+                    mant_overflow = true;
+                } else {
+                    mant = mant * 10ULL + d;
+                }
+            }
             int_digits++;
             i++;
         }
-        if (i == len && int_digits > 0) {
-            uint64_t acc = 0;
-            uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
-            size_t j = (c0 == '+' || c0 == '-') ? 1 : 0;
-            bool overflow = false;
-            for (; j < len; ++j) {
-                uint64_t d = (uint64_t)(s[j] - '0');
-                if (acc > (limit - d) / 10ULL) {
-                    overflow = true;
-                    break;
-                }
-                acc = acc * 10ULL + d;
-            }
-            if (!overflow) {
-                out->type = CYQ_INT;
-                out->u.i = neg ? (acc == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)acc)
-                               : (int64_t)acc;
-                return;
-            }
+        if (i == len && int_digits > 0 && !int_overflow) {
+            out->type = CYQ_INT;
+            out->u.i = neg ? (mant == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)mant)
+                           : (int64_t)mant;
+            return;
         }
         bool has_dot = false;
         size_t frac_digits = 0;
+        int exp10 = 0;
         if (i < len && s[i] == '.') {
             has_dot = true;
             i++;
             while (i < len && s[i] >= '0' && s[i] <= '9') {
+                uint64_t d = (uint64_t)(s[i] - '0');
+                if (!mant_overflow) {
+                    if (mant <= (9007199254740991ULL - d) / 10ULL) {
+                        mant = mant * 10ULL + d;
+                        exp10--;
+                    } else {
+                        mant_overflow = true;
+                    }
+                }
                 frac_digits++;
                 i++;
             }
         }
         bool has_exp = false;
         size_t exp_digits = 0;
+        int explicit_exp = 0;
+        bool exp_neg = false;
         if (i < len && (s[i] == 'e' || s[i] == 'E') && (int_digits > 0 || frac_digits > 0)) {
             has_exp = true;
             i++;
-            if (i < len && (s[i] == '+' || s[i] == '-')) i++;
+            if (i < len && (s[i] == '+' || s[i] == '-')) {
+                exp_neg = (s[i] == '-');
+                i++;
+            }
             while (i < len && s[i] >= '0' && s[i] <= '9') {
+                if (explicit_exp < 10000) {
+                    explicit_exp = explicit_exp * 10 + (s[i] - '0');
+                }
                 exp_digits++;
                 i++;
             }
         }
         if (i == len && (int_digits > 0 || frac_digits > 0) && (!has_exp || exp_digits > 0) &&
             (has_dot || has_exp)) {
+            if (!mant_overflow) {
+                int total_exp = exp10 + (exp_neg ? -explicit_exp : explicit_exp);
+                double dv = 0.0;
+                if (cyq_clinger_double(mant, total_exp, neg, &dv)) {
+                    out->type = CYQ_FLOAT;
+                    out->u.f = dv;
+                    return;
+                }
+            }
             char tmp[128];
             if (len < sizeof(tmp)) {
                 memcpy(tmp, s, len);
@@ -622,14 +659,35 @@ void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out) {
 }
 
 static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t len,
-                                          yaml_tag_t tag) {
-    if (tag == YTAG_STR) {
-        return cyq_val_str(a, s, len);
-    }
-    if (tag == YTAG_NULL) {
-        return cyq_val_null(a);
-    }
-    if (tag == YTAG_NONE || tag == YTAG_OTHER || tag == YTAG_INT) {
+                                          yaml_tag_t tag, bool borrow) {
+    if (AG_LIKELY(tag == YTAG_NONE)) {
+        if (AG_UNLIKELY(len == 0)) return cyq_val_null(a);
+        unsigned char c0 = (unsigned char)s[0];
+        if (AG_LIKELY(c0 > '9')) {
+            if (len > 5 || (len != 4 && len != 5 && len != 1)) {
+                return borrow ? cyq_val_str_owned(a, s, len) : cyq_val_str(a, s, len);
+            }
+            if (len == 4) {
+                if ((c0 == 't' || c0 == 'T') &&
+                    (memcmp(s, "true", 4) == 0 || memcmp(s, "True", 4) == 0 ||
+                     memcmp(s, "TRUE", 4) == 0)) {
+                    return cyq_val_bool(a, true);
+                }
+                if ((c0 == 'n' || c0 == 'N') &&
+                    (memcmp(s, "null", 4) == 0 || memcmp(s, "Null", 4) == 0 ||
+                     memcmp(s, "NULL", 4) == 0)) {
+                    return cyq_val_null(a);
+                }
+            } else if (len == 5 && (c0 == 'f' || c0 == 'F')) {
+                if (memcmp(s, "false", 5) == 0 || memcmp(s, "False", 5) == 0 ||
+                    memcmp(s, "FALSE", 5) == 0) {
+                    return cyq_val_bool(a, false);
+                }
+            } else if (len == 1 && c0 == '~') {
+                return cyq_val_null(a);
+            }
+            return borrow ? cyq_val_str_owned(a, s, len) : cyq_val_str(a, s, len);
+        }
         cyq_val_t tmp;
         cyq_yaml_resolve_plain_into(s, len, &tmp);
         switch (tmp.type) {
@@ -637,7 +695,24 @@ static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t l
         case CYQ_BOOL: return cyq_val_bool(a, tmp.u.b);
         case CYQ_INT: return cyq_val_int(a, tmp.u.i);
         case CYQ_FLOAT: return cyq_val_float(a, tmp.u.f);
-        default: return cyq_val_str(a, s, len);
+        default: return borrow ? cyq_val_str_owned(a, s, len) : cyq_val_str(a, s, len);
+        }
+    }
+    if (tag == YTAG_STR) {
+        return borrow ? cyq_val_str_owned(a, s, len) : cyq_val_str(a, s, len);
+    }
+    if (tag == YTAG_NULL) {
+        return cyq_val_null(a);
+    }
+    if (tag == YTAG_OTHER || tag == YTAG_INT) {
+        cyq_val_t tmp;
+        cyq_yaml_resolve_plain_into(s, len, &tmp);
+        switch (tmp.type) {
+        case CYQ_NULL: return cyq_val_null(a);
+        case CYQ_BOOL: return cyq_val_bool(a, tmp.u.b);
+        case CYQ_INT: return cyq_val_int(a, tmp.u.i);
+        case CYQ_FLOAT: return cyq_val_float(a, tmp.u.f);
+        default: return borrow ? cyq_val_str_owned(a, s, len) : cyq_val_str(a, s, len);
         }
     }
     if (tag == YTAG_BOOL) {
@@ -648,7 +723,7 @@ static cyq_val_t *yp_resolve_plain_scalar(ag_arena_t *a, const char *s, size_t l
     cyq_yaml_resolve_plain_into(s, len, &tmp);
     if (tmp.type == CYQ_FLOAT) return cyq_val_float(a, tmp.u.f);
     if (tmp.type == CYQ_INT) return cyq_val_float(a, (double)tmp.u.i);
-    return cyq_val_str(a, s, len);
+    return borrow ? cyq_val_str_owned(a, s, len) : cyq_val_str(a, s, len);
 }
 
 static bool yp_parse_props(yaml_p_t *p, yaml_props_t *props) {
@@ -997,11 +1072,12 @@ static bool yp_merge_into_map(yaml_p_t *p, cyq_val_t *dst, const cyq_val_t *src,
         return false;
     }
     if (src->type == CYQ_MAP) {
-        for (size_t i = 0; i < src->u.map.len; ++i) {
+        for (size_t i = 0; i < src->map_len; ++i) {
             const cyq_kv_t *e = &src->u.map.entries[i];
             if (cyq_map_find(dst, e->key, e->key_len) == nullptr) {
                 cyq_val_t *cloned = yp_clone_alias(p, e->val);
-                if (cloned == nullptr || !cyq_map_set(p->arena, dst, e->key, e->key_len, cloned)) {
+                if (cloned == nullptr ||
+                    !cyq_map_set_owned(p->arena, dst, e->key, e->key_len, cloned)) {
                     return false;
                 }
             }
@@ -1082,7 +1158,7 @@ static cyq_val_t *yp_parse_flow_map(yaml_p_t *p, int depth) {
             (val->type == CYQ_MAP || val->type == CYQ_ARRAY)) {
             if (!yp_merge_into_map(p, map, val, 0)) return nullptr;
         } else {
-            if (!cyq_map_set(p->arena, map, kptr, klen, val)) return nullptr;
+            if (!cyq_map_set_owned(p->arena, map, kptr, klen, val)) return nullptr;
         }
 
         yp_skip_flow_ws(p);
@@ -1164,7 +1240,7 @@ static cyq_val_t *yp_parse_flow_node(yaml_p_t *p, int depth) {
         }
         size_t end = p->pos;
         while (end > start && is_ws_inline(p->src[end - 1])) end--;
-        v = yp_resolve_plain_scalar(p->arena, p->src + start, end - start, props.tag);
+        v = yp_resolve_plain_scalar(p->arena, p->src + start, end - start, props.tag, true);
     }
     if (v != nullptr && props.anchor != nullptr) {
         if (!yp_anchor_set(p, props.anchor, props.anchor_len, v)) return nullptr;
@@ -1172,7 +1248,10 @@ static cyq_val_t *yp_parse_flow_node(yaml_p_t *p, int depth) {
     return v;
 }
 
-static bool yp_line_has_block_map_colon(const yaml_p_t *p) {
+// Returns true if current line starts a block map entry.
+// For plain keys, sets *out_colon_pos to the exact ':' index (SIZE_MAX for quoted/? keys).
+static bool yp_find_block_map_colon(const yaml_p_t *p, size_t *out_colon_pos) {
+    if (out_colon_pos != nullptr) *out_colon_pos = SIZE_MAX;
     if (p->pos >= p->len) return false;
     char first = p->src[p->pos];
     if (first == '?' && is_ws_or_eol(p, p->pos + 1)) return true;
@@ -1185,9 +1264,11 @@ static bool yp_line_has_block_map_colon(const yaml_p_t *p) {
     size_t i = p->pos;
     if (first == '"') {
         i++;
-        while (i < p->len && p->src[i] != '\n' && p->src[i] != '\r') {
-            if (p->src[i] == '\\' && i + 1 < p->len) {
-                i += 2;
+        while (i < p->len) {
+            i += cyq_simd_find_yaml_dq_stop(p->src + i, p->len - i);
+            if (i >= p->len || p->src[i] == '\n' || p->src[i] == '\r') return false;
+            if (p->src[i] == '\\') {
+                i += (i + 1 < p->len) ? 2 : 1;
                 continue;
             }
             if (p->src[i] == '"') {
@@ -1195,13 +1276,14 @@ static bool yp_line_has_block_map_colon(const yaml_p_t *p) {
                 while (i < p->len && is_ws_inline(p->src[i])) i++;
                 return i < p->len && p->src[i] == ':' && is_ws_or_eol(p, i + 1);
             }
-            i++;
         }
         return false;
     }
     if (first == '\'') {
         i++;
-        while (i < p->len && p->src[i] != '\n' && p->src[i] != '\r') {
+        while (i < p->len) {
+            i += cyq_simd_find_yaml_sq_stop(p->src + i, p->len - i);
+            if (i >= p->len || p->src[i] == '\n' || p->src[i] == '\r') return false;
             if (p->src[i] == '\'') {
                 if (i + 1 < p->len && p->src[i + 1] == '\'') {
                     i += 2;
@@ -1211,33 +1293,67 @@ static bool yp_line_has_block_map_colon(const yaml_p_t *p) {
                 while (i < p->len && is_ws_inline(p->src[i])) i++;
                 return i < p->len && p->src[i] == ':' && is_ws_or_eol(p, i + 1);
             }
-            i++;
         }
         return false;
     }
 
-    while (i < p->len && p->src[i] != '\n' && p->src[i] != '\r') {
+    while (i < p->len) {
+        i += cyq_simd_find_yaml_key_stop(p->src + i, p->len - i);
+        if (i >= p->len) return false;
         char ch = p->src[i];
-        if (ch == '#' && i > p->pos && is_ws_inline(p->src[i - 1])) return false;
-        if (ch == ':' && is_ws_or_eol(p, i + 1)) return true;
+        if (ch == '\n' || ch == '\r') return false;
+        if (ch == '#') {
+            if (i > p->pos && is_ws_inline(p->src[i - 1])) return false;
+            i++;
+            continue;
+        }
+        // ch == ':'
+        if (is_ws_or_eol(p, i + 1)) {
+            if (out_colon_pos != nullptr) *out_colon_pos = i;
+            return true;
+        }
         i++;
     }
     return false;
 }
 
+static bool yp_line_has_block_map_colon(const yaml_p_t *p) {
+    return yp_find_block_map_colon(p, nullptr);
+}
+
 static cyq_val_t *yp_parse_plain_block_scalar(yaml_p_t *p, int min_cont_indent, yaml_tag_t tag) {
-    // First line (zero heap alloc fast path when single-line!)
+    // First line (SIMD scan + zero heap alloc fast path when single-line!)
     size_t start = p->pos;
-    while (p->pos < p->len && p->src[p->pos] != '\n' && p->src[p->pos] != '\r') {
-        if (p->src[p->pos] == '#' && p->pos > start && is_ws_inline(p->src[p->pos - 1])) {
-            break;
-        }
+    while (p->pos < p->len) {
+        p->pos += cyq_simd_find_yaml_plain_stop(p->src + p->pos, p->len - p->pos);
+        if (p->pos >= p->len) break;
+        char ch = p->src[p->pos];
+        if (ch == '\n' || ch == '\r') break;
+        // ch == '#'
+        if (p->pos > start && is_ws_inline(p->src[p->pos - 1])) break;
         p->pos++;
     }
     size_t end = p->pos;
     while (end > start && is_ws_inline(p->src[end - 1])) end--;
-    yp_skip_comment_to_eol(p);
+    if (p->pos < p->len && p->src[p->pos] == '#') {
+        yp_skip_comment_to_eol(p);
+    }
     yp_consume_eol(p);
+
+    // Fast reject for the 99.9% single-line case: skip leading spaces on next line ONCE and leave
+    // p->pos right at the first non-space token (preserving p->line_start so yp_col(p) == sp!)
+    if (p->pos < p->len) {
+        size_t sp = cyq_simd_skip_spaces(p->src + p->pos, p->len - p->pos);
+        if (p->pos + sp < p->len) {
+            char nc = p->src[p->pos + sp];
+            if (nc != '\n' && nc != '\r' && nc != '\t' && nc != '#' && (int)sp < min_cont_indent) {
+                if (sp > 0) {
+                    p->pos += sp;
+                }
+                return yp_resolve_plain_scalar(p->arena, p->src + start, end - start, tag, true);
+            }
+        }
+    }
 
     // Peek for multiline continuation before allocating any buffer
     ag_buf_t buf;
@@ -1297,10 +1413,12 @@ static cyq_val_t *yp_parse_plain_block_scalar(yaml_p_t *p, int min_cont_indent, 
         }
 
         size_t cstart = p->pos;
-        while (p->pos < p->len && p->src[p->pos] != '\n' && p->src[p->pos] != '\r') {
-            if (p->src[p->pos] == '#' && p->pos > cstart && is_ws_inline(p->src[p->pos - 1])) {
-                break;
-            }
+        while (p->pos < p->len) {
+            p->pos += cyq_simd_find_yaml_plain_stop(p->src + p->pos, p->len - p->pos);
+            if (p->pos >= p->len) break;
+            char ch = p->src[p->pos];
+            if (ch == '\n' || ch == '\r') break;
+            if (p->pos > cstart && is_ws_inline(p->src[p->pos - 1])) break;
             p->pos++;
         }
         size_t cend = p->pos;
@@ -1309,21 +1427,23 @@ static cyq_val_t *yp_parse_plain_block_scalar(yaml_p_t *p, int min_cont_indent, 
             ag_buf_destroy(&buf);
             return nullptr;
         }
-        yp_skip_comment_to_eol(p);
+        if (p->pos < p->len && p->src[p->pos] == '#') {
+            yp_skip_comment_to_eol(p);
+        }
         yp_consume_eol(p);
     }
 
     if (!multiline) {
-        return yp_resolve_plain_scalar(p->arena, p->src + start, end - start, tag);
+        return yp_resolve_plain_scalar(p->arena, p->src + start, end - start, tag, true);
     }
     cyq_val_t *v = yp_resolve_plain_scalar(p->arena, buf.data != nullptr ? buf.data : "", buf.len,
-                                           tag);
+                                           tag, false);
     ag_buf_destroy(&buf);
     return v;
 }
 
 static cyq_val_t *yp_parse_block_node(yaml_p_t *p, int min_indent, int depth);
-static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth);
+static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth, size_t first_colon);
 static cyq_val_t *yp_parse_block_seq(yaml_p_t *p, int seq_indent, int depth);
 
 static cyq_val_t *yp_parse_inline_or_nested(yaml_p_t *p, int parent_indent, bool allow_same_seq,
@@ -1335,7 +1455,9 @@ static cyq_val_t *yp_parse_inline_or_nested(yaml_p_t *p, int parent_indent, bool
 
     yp_skip_inline_ws(p);
     yaml_props_t props = {};
-    if (!yp_parse_props(p, &props)) return nullptr;
+    if (p->pos < p->len && (p->src[p->pos] == '&' || p->src[p->pos] == '!')) {
+        if (!yp_parse_props(p, &props)) return nullptr;
+    }
 
     // If nothing left on current line (comment or EOL or EOF), value is on next line(s)
     if (p->pos >= p->len || p->src[p->pos] == '#' || p->src[p->pos] == '\r' ||
@@ -1450,10 +1572,13 @@ static cyq_val_t *yp_parse_block_seq(yaml_p_t *p, int seq_indent, int depth) {
             }
         } else if (yp_is_seq_entry(p)) {
             item = yp_parse_block_seq(p, yp_col(p), depth + 1);
-        } else if (yp_line_has_block_map_colon(p)) {
-            item = yp_parse_block_map(p, yp_col(p), depth + 1);
         } else {
-            item = yp_parse_inline_or_nested(p, seq_indent, false, depth + 1);
+            size_t colon_pos = SIZE_MAX;
+            if (yp_find_block_map_colon(p, &colon_pos)) {
+                item = yp_parse_block_map(p, yp_col(p), depth + 1, colon_pos);
+            } else {
+                item = yp_parse_inline_or_nested(p, seq_indent, false, depth + 1);
+            }
         }
 
         if (item == nullptr) return nullptr;
@@ -1462,94 +1587,266 @@ static cyq_val_t *yp_parse_block_seq(yaml_p_t *p, int seq_indent, int depth) {
     return arr;
 }
 
-static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth) {
+// Helper to stage up to 8 map entries on the stack, then finalize into a single contiguous
+// exact-fit allocation (eliminates over-allocation and arena doubling waste on small YAML maps!)
+enum { YP_MAP_STAGE_CAP = 8 };
+
+static bool yp_map_builder_put(ag_arena_t *a, cyq_val_t **map_out, cyq_kv_t *stage, uint32_t *slen,
+                               const char *key, size_t key_len, cyq_val_t *val) {
+    if (*map_out != nullptr) {
+        return cyq_map_set_owned(a, *map_out, key, key_len, val);
+    }
+    if (AG_UNLIKELY(key_len > UINT32_MAX)) return false;
+    uint32_t h = cyq_hash32(key, key_len);
+    uint32_t n = *slen;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (stage[i].hash == h && stage[i].key_len == key_len &&
+            (key_len == 0 || memcmp(stage[i].key, key, key_len) == 0)) {
+            stage[i].val = val;
+            return true;
+        }
+    }
+    if (n < YP_MAP_STAGE_CAP) {
+        stage[n].key = key != nullptr ? key : "";
+        stage[n].val = val;
+        stage[n].key_len = (uint32_t)key_len;
+        stage[n].hash = h;
+        *slen = n + 1;
+        return true;
+    }
+    // Spill staged entries into a growable map (cap=16) and insert the 9th key
+    cyq_val_t *m = cyq_val_map_cap(a, 16);
+    if (AG_UNLIKELY(m == nullptr)) return false;
+    memcpy(m->u.map.entries, stage, (size_t)n * sizeof(cyq_kv_t));
+    m->map_len = n;
+    *map_out = m;
+    return cyq_map_set_owned(a, m, key, key_len, val);
+}
+
+static bool yp_map_builder_spill(ag_arena_t *a, cyq_val_t **map_out, const cyq_kv_t *stage,
+                                 uint32_t slen) {
+    if (*map_out != nullptr) return true;
+    cyq_val_t *m = cyq_val_map_cap(a, slen >= 8 ? 16 : (slen >= 4 ? 8 : 4));
+    if (AG_UNLIKELY(m == nullptr)) return false;
+    if (slen > 0) {
+        memcpy(m->u.map.entries, stage, (size_t)slen * sizeof(cyq_kv_t));
+        m->map_len = slen;
+    }
+    *map_out = m;
+    return true;
+}
+
+static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth, size_t first_colon) {
     if (depth > CYQ_MAX_DEPTH) {
         cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: maximum nesting depth exceeded");
         return nullptr;
     }
-    cyq_val_t *map = cyq_val_map(p->arena);
-    if (map == nullptr) return nullptr;
+    cyq_kv_t stage[YP_MAP_STAGE_CAP];
+    uint32_t slen = 0;
+    cyq_val_t *map = nullptr;
 
+    bool have_first = true;
     while (p->pos < p->len) {
-        yp_skip_blank_and_comments(p);
-        if (p->pos >= p->len || yp_at_doc_start(p) || yp_at_doc_end(p)) break;
-        int indent = yp_col(p);
-        if (indent != map_indent) break;
-        if (!yp_line_has_block_map_colon(p)) break;
+        size_t colon_pos = SIZE_MAX;
+        if (have_first) {
+            have_first = false;
+            colon_pos = first_colon;
+        } else {
+            if (p->pos < p->len) {
+                char c0 = p->src[p->pos];
+                if (c0 == ' ' || c0 == '\t' || c0 == '\n' || c0 == '\r' || c0 == '#') {
+                    yp_skip_blank_and_comments(p);
+                }
+            }
+            if (p->pos >= p->len) break;
+            int indent = yp_col(p);
+            if (indent != map_indent) break;
+            if (AG_UNLIKELY(map_indent == 0 && (yp_at_doc_start(p) || yp_at_doc_end(p)))) break;
+            if (!yp_find_block_map_colon(p, &colon_pos)) break;
+        }
 
         const char *kptr = nullptr;
         size_t klen = 0;
         bool key_quoted = false;
-        char c = p->src[p->pos];
 
-        if (c == '?' && is_ws_or_eol(p, p->pos + 1)) {
-            // Explicit complex key: ? key \n : val
-            p->pos++;
-            cyq_val_t *kv = yp_parse_inline_or_nested(p, map_indent, false, depth + 1);
-            if (kv == nullptr) return nullptr;
-            if (kv->type == CYQ_STR || kv->type == CYQ_DATETIME) {
-                kptr = kv->u.s.ptr;
-                klen = kv->u.s.len;
-            } else {
-                ag_buf_t kb;
-                ag_buf_init(&kb);
-                cyq_emit_opts_t eo = {.format = CYQ_FMT_JSON, .compact = true};
-                (void)cyq_emit_val(kv, &eo, &kb, nullptr);
-                if (kb.len > 0 && kb.data[kb.len - 1] == '\n') kb.len--;
-                kptr = ag_arena_strndup(p->arena, kb.data != nullptr ? kb.data : "", kb.len);
-                klen = kb.len;
-                ag_buf_destroy(&kb);
-            }
-            key_quoted = true;
-            yp_skip_blank_and_comments(p);
-            cyq_val_t *val = nullptr;
-            if (p->pos < p->len && yp_col(p) == map_indent && p->src[p->pos] == ':' &&
-                is_ws_or_eol(p, p->pos + 1)) {
-                p->pos++;
-                val = yp_parse_inline_or_nested(p, map_indent, true, depth + 1);
-            } else {
-                val = cyq_val_null(p->arena);
-            }
-            if (val == nullptr) return nullptr;
-            if (!cyq_map_set(p->arena, map, kptr, klen, val)) return nullptr;
-            continue;
-        }
-
-        if (c == '"') {
-            if (!yp_parse_dquoted(p, &kptr, &klen)) return nullptr;
-            key_quoted = true;
-            yp_skip_inline_ws(p);
-            if (p->pos >= p->len || p->src[p->pos] != ':') {
-                cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: expected ':' after key");
-                return nullptr;
-            }
-            p->pos++;
-        } else if (c == '\'') {
-            if (!yp_parse_squoted(p, &kptr, &klen)) return nullptr;
-            key_quoted = true;
-            yp_skip_inline_ws(p);
-            if (p->pos >= p->len || p->src[p->pos] != ':') {
-                cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: expected ':' after key");
-                return nullptr;
-            }
-            p->pos++;
-        } else {
+        if (AG_LIKELY(colon_pos != SIZE_MAX)) {
+            // Fast path: plain key already located by single SIMD scan!
             size_t start = p->pos;
-            while (p->pos < p->len && p->src[p->pos] != '\n' && p->src[p->pos] != '\r') {
-                if (p->src[p->pos] == ':' && is_ws_or_eol(p, p->pos + 1)) {
-                    break;
-                }
-                p->pos++;
-            }
-            size_t end = p->pos;
+            size_t end = colon_pos;
             while (end > start && is_ws_inline(p->src[end - 1])) end--;
             kptr = p->src + start;
             klen = end - start;
-            if (p->pos >= p->len || p->src[p->pos] != ':') {
-                cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: expected ':' after key");
-                return nullptr;
+            p->pos = colon_pos + 1; // consume ':'
+
+            // Ultra-fast path for simple `key: plain_scalar\n` or `key:\n  nested...`
+            if (AG_LIKELY(p->pos < p->len && !(klen == 2 && kptr[0] == '<' && kptr[1] == '<'))) {
+                char after = p->src[p->pos];
+                if (after == ' ' && p->pos + 1 < p->len) {
+                    size_t vpos = p->pos + 1;
+                    char vc = p->src[vpos];
+                    if (vc > ' ' && vc != '#' && vc != '"' && vc != '\'' && vc != '[' &&
+                        vc != '{' && vc != '|' && vc != '>' && vc != '&' && vc != '!' &&
+                        vc != '*') {
+                        // Scan single-line plain scalar directly
+                        size_t vstart = vpos;
+                        size_t save_line = p->line;
+                        size_t save_ls = p->line_start;
+                        p->pos = vpos;
+                        while (p->pos < p->len) {
+                            p->pos += cyq_simd_find_yaml_plain_stop(p->src + p->pos, p->len - p->pos);
+                            if (p->pos >= p->len) break;
+                            char ch = p->src[p->pos];
+                            if (ch == '\n' || ch == '\r') break;
+                            if (p->pos > vstart && is_ws_inline(p->src[p->pos - 1])) break;
+                            p->pos++;
+                        }
+                        size_t vend = p->pos;
+                        while (vend > vstart && is_ws_inline(p->src[vend - 1])) vend--;
+                        if (AG_UNLIKELY(p->pos < p->len && p->src[p->pos] == '#')) {
+                            yp_skip_comment_to_eol(p);
+                        }
+                        yp_consume_eol(p);
+
+                        // Peek next line indent ONCE; if non-blank & <= map_indent, no continuation!
+                        bool single_line = (p->pos >= p->len);
+                        if (!single_line) {
+                            size_t sp = cyq_simd_skip_spaces(p->src + p->pos, p->len - p->pos);
+                            if (p->pos + sp < p->len) {
+                                char nc = p->src[p->pos + sp];
+                                if (nc != '\n' && nc != '\r' && nc != '\t' && nc != '#' &&
+                                    (int)sp <= map_indent) {
+                                    if (sp > 0) p->pos += sp;
+                                    single_line = true;
+                                }
+                            }
+                        }
+                        if (AG_LIKELY(single_line)) {
+                            cyq_val_t *val = yp_resolve_plain_scalar(
+                                p->arena, p->src + vstart, vend - vstart, YTAG_NONE, true);
+                            if (AG_UNLIKELY(val == nullptr ||
+                                            !yp_map_builder_put(p->arena, &map, stage, &slen, kptr,
+                                                                klen, val))) {
+                                return nullptr;
+                            }
+                            continue;
+                        }
+                        // Rare multiline continuation or blank/comment after scalar: restore and run general path
+                        p->pos = vstart;
+                        p->line = save_line;
+                        p->line_start = save_ls;
+                    }
+                } else if (after == '\n') {
+                    // Ultra-fast path for nested block map/seq (`key:\n  subkey: ...`)
+                    p->pos++;
+                    p->line++;
+                    p->line_start = p->pos;
+                    if (p->pos < p->len) {
+                        size_t sp = cyq_simd_skip_spaces(p->src + p->pos, p->len - p->pos);
+                        if (p->pos + sp < p->len) {
+                            char nc = p->src[p->pos + sp];
+                            if (nc != '\n' && nc != '\r' && nc != '\t' && nc != '#' &&
+                                nc != '&' && nc != '!') {
+                                p->pos += sp;
+                                cyq_val_t *val = nullptr;
+                                if ((int)sp > map_indent) {
+                                    size_t sub_colon = SIZE_MAX;
+                                    if (yp_is_seq_entry(p)) {
+                                        val = yp_parse_block_seq(p, (int)sp, depth + 2);
+                                    } else if (yp_find_block_map_colon(p, &sub_colon)) {
+                                        val = yp_parse_block_map(p, (int)sp, depth + 2, sub_colon);
+                                    } else {
+                                        val = yp_parse_inline_or_nested(p, (int)sp - 1, false,
+                                                                        depth + 2);
+                                    }
+                                } else if ((int)sp == map_indent && yp_is_seq_entry(p)) {
+                                    val = yp_parse_block_seq(p, (int)sp, depth + 1);
+                                } else {
+                                    val = cyq_val_null(p->arena);
+                                }
+                                if (AG_UNLIKELY(val == nullptr ||
+                                                !yp_map_builder_put(p->arena, &map, stage, &slen,
+                                                                    kptr, klen, val))) {
+                                    return nullptr;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    p->pos--;
+                    p->line--;
+                    p->line_start = p->pos;
+                }
             }
-            p->pos++; // consume ':'
+        } else {
+            char c = p->src[p->pos];
+            if (c == '?' && is_ws_or_eol(p, p->pos + 1)) {
+                p->pos++;
+                cyq_val_t *kv = yp_parse_inline_or_nested(p, map_indent, false, depth + 1);
+                if (kv == nullptr) return nullptr;
+                if (kv->type == CYQ_STR || kv->type == CYQ_DATETIME) {
+                    kptr = kv->u.s.ptr;
+                    klen = kv->u.s.len;
+                } else {
+                    ag_buf_t kb;
+                    ag_buf_init(&kb);
+                    cyq_emit_opts_t eo = {.format = CYQ_FMT_JSON, .compact = true};
+                    (void)cyq_emit_val(kv, &eo, &kb, nullptr);
+                    if (kb.len > 0 && kb.data[kb.len - 1] == '\n') kb.len--;
+                    kptr = ag_arena_strndup(p->arena, kb.data != nullptr ? kb.data : "", kb.len);
+                    klen = kb.len;
+                    ag_buf_destroy(&kb);
+                }
+                key_quoted = true;
+                yp_skip_blank_and_comments(p);
+                cyq_val_t *val = nullptr;
+                if (p->pos < p->len && yp_col(p) == map_indent && p->src[p->pos] == ':' &&
+                    is_ws_or_eol(p, p->pos + 1)) {
+                    p->pos++;
+                    val = yp_parse_inline_or_nested(p, map_indent, true, depth + 1);
+                } else {
+                    val = cyq_val_null(p->arena);
+                }
+                if (val == nullptr) return nullptr;
+                if (!yp_map_builder_put(p->arena, &map, stage, &slen, kptr, klen, val)) {
+                    return nullptr;
+                }
+                continue;
+            } else if (c == '"') {
+                if (!yp_parse_dquoted(p, &kptr, &klen)) return nullptr;
+                key_quoted = true;
+                yp_skip_inline_ws(p);
+                if (p->pos >= p->len || p->src[p->pos] != ':') {
+                    cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: expected ':' after key");
+                    return nullptr;
+                }
+                p->pos++;
+            } else if (c == '\'') {
+                if (!yp_parse_squoted(p, &kptr, &klen)) return nullptr;
+                key_quoted = true;
+                yp_skip_inline_ws(p);
+                if (p->pos >= p->len || p->src[p->pos] != ':') {
+                    cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: expected ':' after key");
+                    return nullptr;
+                }
+                p->pos++;
+            } else {
+                size_t start = p->pos;
+                while (p->pos < p->len && p->src[p->pos] != '\n' && p->src[p->pos] != '\r') {
+                    if (p->src[p->pos] == ':' && is_ws_or_eol(p, p->pos + 1)) {
+                        break;
+                    }
+                    p->pos++;
+                }
+                size_t end = p->pos;
+                while (end > start && is_ws_inline(p->src[end - 1])) end--;
+                kptr = p->src + start;
+                klen = end - start;
+                if (p->pos >= p->len || p->src[p->pos] != ':') {
+                    cyq_err_set(p->err, p->line, (size_t)yp_col(p) + 1, "yaml: expected ':' after key");
+                    return nullptr;
+                }
+                p->pos++; // consume ':'
+            }
         }
 
         cyq_val_t *val = yp_parse_inline_or_nested(p, map_indent, true, depth + 1);
@@ -1557,12 +1854,13 @@ static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth) {
 
         if (!key_quoted && klen == 2 && memcmp(kptr, "<<", 2) == 0 &&
             (val->type == CYQ_MAP || val->type == CYQ_ARRAY)) {
+            if (!yp_map_builder_spill(p->arena, &map, stage, slen)) return nullptr;
             if (!yp_merge_into_map(p, map, val, 0)) return nullptr;
         } else {
-            if (!cyq_map_set(p->arena, map, kptr, klen, val)) return nullptr;
+            if (!yp_map_builder_put(p->arena, &map, stage, &slen, kptr, klen, val)) return nullptr;
         }
     }
-    return map;
+    return map != nullptr ? map : cyq_val_map_from_kvs(p->arena, stage, slen);
 }
 
 static cyq_val_t *yp_parse_block_node(yaml_p_t *p, int min_indent, int depth) {
@@ -1606,14 +1904,16 @@ static cyq_val_t *yp_parse_block_node(yaml_p_t *p, int min_indent, int depth) {
     if (yp_is_seq_entry(p)) {
         return yp_parse_block_seq(p, indent, depth + 1);
     }
-    if (yp_line_has_block_map_colon(p)) {
-        return yp_parse_block_map(p, indent, depth + 1);
+    size_t colon_pos = SIZE_MAX;
+    if (yp_find_block_map_colon(p, &colon_pos)) {
+        return yp_parse_block_map(p, indent, depth + 1, colon_pos);
     }
     return yp_parse_inline_or_nested(p, indent - 1, false, depth + 1);
 }
 
-bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
-                    cyq_err_t *err) {
+static bool yp_parse_docs_internal(ag_arena_t *a, const char *src, size_t len, int64_t target_doc,
+                                   cyq_val_list_t *docs, cyq_yaml_doc_cb_t cb, void *ctx,
+                                   cyq_err_t *err) {
     yaml_p_t p = {
         .src = src,
         .len = len,
@@ -1635,6 +1935,7 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
     }
 
     bool ok = true;
+    int64_t di = 0;
     while (p.pos < p.len) {
         yp_skip_blank_and_comments(&p);
         if (p.pos >= p.len) break;
@@ -1656,6 +1957,10 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
         p.anchor_len = 0;
         p.alias_budget = CYQ_YAML_ALIAS_BUDGET;
 
+        if (cb != nullptr) {
+            cyq_arena_reset(a);
+        }
+
         bool explicit_start = false;
         if (yp_at_doc_start(&p)) {
             explicit_start = true;
@@ -1669,10 +1974,15 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
                     ok = false;
                     break;
                 }
-                if (!cyq_list_push(docs, v)) {
-                    ok = false;
-                    break;
+                if (cb != nullptr) {
+                    if (target_doc < 0 || di == target_doc) {
+                        if (!cb(v, di, ctx)) { ok = false; break; }
+                    }
+                } else {
+                    if (!cyq_list_push(docs, v)) { ok = false; break; }
                 }
+                di++;
+                if (target_doc >= 0 && di > target_doc) break;
                 continue;
             }
             yp_skip_comment_to_eol(&p);
@@ -1683,17 +1993,30 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
         if (p.pos >= p.len) {
             if (explicit_start) {
                 cyq_val_t *nv = cyq_val_null(a);
-                if (nv == nullptr || !cyq_list_push(docs, nv)) ok = false;
+                if (cb != nullptr) {
+                    if (target_doc < 0 || di == target_doc) {
+                        if (!cb(nv, di, ctx)) ok = false;
+                    }
+                } else if (nv == nullptr || !cyq_list_push(docs, nv)) {
+                    ok = false;
+                }
+                di++;
             }
             break;
         }
         if (yp_at_doc_end(&p)) {
             if (explicit_start) {
                 cyq_val_t *nv = cyq_val_null(a);
-                if (nv == nullptr || !cyq_list_push(docs, nv)) {
+                if (cb != nullptr) {
+                    if (target_doc < 0 || di == target_doc) {
+                        if (!cb(nv, di, ctx)) { ok = false; break; }
+                    }
+                } else if (nv == nullptr || !cyq_list_push(docs, nv)) {
                     ok = false;
                     break;
                 }
+                di++;
+                if (target_doc >= 0 && di > target_doc) break;
             }
             yp_skip_to_next_line(&p);
             continue;
@@ -1701,10 +2024,16 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
         if (yp_at_doc_start(&p)) {
             if (explicit_start) {
                 cyq_val_t *nv = cyq_val_null(a);
-                if (nv == nullptr || !cyq_list_push(docs, nv)) {
+                if (cb != nullptr) {
+                    if (target_doc < 0 || di == target_doc) {
+                        if (!cb(nv, di, ctx)) { ok = false; break; }
+                    }
+                } else if (nv == nullptr || !cyq_list_push(docs, nv)) {
                     ok = false;
                     break;
                 }
+                di++;
+                if (target_doc >= 0 && di > target_doc) break;
             }
             continue;
         }
@@ -1714,10 +2043,15 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
             ok = false;
             break;
         }
-        if (!cyq_list_push(docs, doc)) {
-            ok = false;
-            break;
+        if (cb != nullptr) {
+            if (target_doc < 0 || di == target_doc) {
+                if (!cb(doc, di, ctx)) { ok = false; break; }
+            }
+        } else {
+            if (!cyq_list_push(docs, doc)) { ok = false; break; }
         }
+        di++;
+        if (target_doc >= 0 && di > target_doc) break;
 
         yp_skip_blank_and_comments(&p);
         if (p.pos < p.len && yp_at_doc_end(&p)) {
@@ -1728,9 +2062,24 @@ bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *
     free(p.anchors);
 
     // Empty YAML document -> single null doc (matches yq)
-    if (ok && docs->len == 0) {
-        cyq_val_t *nv = cyq_val_null(a);
-        if (nv == nullptr || !cyq_list_push(docs, nv)) return false;
+    if (ok && di == 0 && (target_doc <= 0)) {
+        if (cb != nullptr) {
+            cyq_arena_reset(a);
+            if (!cb(cyq_val_null(a), 0, ctx)) return false;
+        } else {
+            cyq_val_t *nv = cyq_val_null(a);
+            if (nv == nullptr || !cyq_list_push(docs, nv)) return false;
+        }
     }
     return ok;
+}
+
+bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
+                    cyq_err_t *err) {
+    return yp_parse_docs_internal(a, src, len, -1, docs, nullptr, nullptr, err);
+}
+
+bool cyq_parse_yaml_stream(ag_arena_t *a, const char *src, size_t len, int64_t target_doc,
+                           cyq_yaml_doc_cb_t cb, void *ctx, cyq_err_t *err) {
+    return yp_parse_docs_internal(a, src, len, target_doc, nullptr, cb, ctx, err);
 }

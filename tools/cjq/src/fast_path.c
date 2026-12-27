@@ -25,6 +25,7 @@ constexpr uint32_t CJQ_FAST_MAX_PRED_PATH = 16;
 constexpr uint32_t CJQ_FAST_MAX_PROJ_FIELDS = 16;
 constexpr uint32_t CJQ_FAST_MAX_WATCH = 20;
 constexpr uint32_t CJQ_FAST_MAX_FUSED_PREDS = 4;
+constexpr uint32_t CJQ_FAST_MAX_COMMA_BRANCHES = 16;
 constexpr size_t CJQ_PARALLEL_MIN_BYTES = 2ULL * 1024ULL * 1024ULL;
 constexpr size_t CJQ_PARALLEL_CHUNK_TARGET = 512ULL * 1024ULL;
 constexpr uint32_t CJQ_PARALLEL_MAX_THREADS = 12;
@@ -179,7 +180,7 @@ struct fast_step {
             bool key_simple;
         } field;
         struct {
-            uint32_t index;
+            int64_t index;
         } idx;
         fast_select_t sel;
         struct {
@@ -191,13 +192,58 @@ struct fast_step {
     } u;
 };
 
+typedef enum : uint8_t {
+    COMMA_NONE = 0,
+    COMMA_MULTI_FIELD = 1, // e.g. `.name, .lockfileVersion` or `.a, .b.c`
+    COMMA_SHARED_ARR = 2,  // e.g. `.items[0], .items[-1]` or `.[0], .[-1]`
+} fast_comma_kind_t;
+
+typedef struct {
+    cjq_fast_plan_t *sub_plan; // owns tail steps (step_count >= 1)
+    int8_t watch_slot;         // for COMMA_MULTI_FIELD
+    int64_t arr_idx;           // for COMMA_SHARED_ARR
+    uint32_t tail_step_start;  // first step to execute on extracted slice
+} fast_comma_branch_t;
+
+typedef struct {
+    fast_comma_kind_t kind;
+    uint32_t branch_count;
+    fast_comma_branch_t branches[CJQ_FAST_MAX_COMMA_BRANCHES];
+    fast_watch_t watch; // for COMMA_MULTI_FIELD
+    // For COMMA_SHARED_ARR: shared leading field prefix steps (0..4)
+    fast_step_t prefix_fields[4];
+    uint32_t prefix_count;
+    bool arr_optional;
+} fast_comma_t;
+
+typedef enum : uint8_t {
+    AF_NONE = 0,
+    AF_ARR_COUNT = 1,    // `[<prefix>[] | select(...) [| .field]] | length`
+    AF_ARR_COLLECT = 2,  // `[<prefix>[] | select(...) [| .field]]`
+    AF_OBJ_TE_COUNT = 3, // `[<prefix> | to_entries[] | select(.value.<pred>) [| .key|.value|.value.<f>]] | length`
+} fast_arr_filter_kind_t;
+
+typedef struct {
+    fast_arr_filter_kind_t kind;
+    fast_step_t prefix_fields[2];
+    uint32_t prefix_count;
+    fast_select_t sel; // predicate evaluated directly on each element (or object value for to_entries)
+    bool has_proj_field;
+    const char *proj_key;
+    size_t proj_key_len;
+    bool proj_key_simple;
+    bool proj_same_as_sel; // true if proj_key == sel.path[0].key
+} fast_arr_filter_t;
+
 struct cjq_fast_plan {
     cjq_arena_t arena;
     cjq_fmt_opts_t fmt;
     fast_step_t steps[CJQ_FAST_MAX_STEPS];
     uint32_t step_count;
-    fast_fused_t root_fuse; // fused plan starting at step 0
-    fast_fused_t iter_fuse; // fused plan starting at step 1 (when step 0 is FAST_STEP_ITER)
+    fast_fused_t root_fuse;       // fused plan starting at step 0
+    fast_fused_t iter_fuse;       // fused plan starting at step 1 (when step 0 is FAST_STEP_ITER)
+    fast_comma_t comma;           // multi-branch comma plan (when comma.kind != COMMA_NONE)
+    fast_arr_filter_t arr_filter; // zero-DOM array/to_entries filter+count/collect plan
 };
 
 // ============================================================================
@@ -824,15 +870,33 @@ static bool compile_ast_steps(cjq_fast_plan_t *plan, const cjq_ast_t *node) {
             return false;
         }
         if (plan->step_count >= CJQ_FAST_MAX_STEPS || node->u.index.idx == nullptr ||
-            node->u.index.idx->kind != CJQ_AST_LIT || node->u.index.idx->optional) {
+            node->u.index.idx->optional) {
             return false;
         }
-        cjq_val_t iv = node->u.index.idx->u.lit;
-        if (iv.kind == CJQ_INT && iv.u.i64 >= 0 && iv.u.i64 <= UINT32_MAX) {
+        const cjq_ast_t *idx_node = node->u.index.idx;
+        if (idx_node->kind == CJQ_AST_UNOP && idx_node->u.unop.arg != nullptr &&
+            idx_node->u.unop.arg->kind == CJQ_AST_LIT && !idx_node->u.unop.arg->optional &&
+            idx_node->u.unop.arg->u.lit.kind == CJQ_INT) {
+            int64_t pos_v = idx_node->u.unop.arg->u.lit.u.i64;
+            if (pos_v >= 1 && pos_v <= 16) {
+                fast_step_t step = {};
+                step.kind = FAST_STEP_INDEX;
+                step.optional = node->optional;
+                step.u.idx.index = -pos_v;
+                plan->steps[plan->step_count++] = step;
+                return true;
+            }
+            return false;
+        }
+        if (idx_node->kind != CJQ_AST_LIT) {
+            return false;
+        }
+        cjq_val_t iv = idx_node->u.lit;
+        if (iv.kind == CJQ_INT && iv.u.i64 >= -16 && iv.u.i64 <= (int64_t)UINT32_MAX) {
             fast_step_t step = {};
             step.kind = FAST_STEP_INDEX;
             step.optional = node->optional;
-            step.u.idx.index = (uint32_t)iv.u.i64;
+            step.u.idx.index = iv.u.i64;
             plan->steps[plan->step_count++] = step;
             return true;
         }
@@ -1009,10 +1073,338 @@ static void build_fused_plan(const cjq_fast_plan_t *plan, uint32_t start_step, f
     }
 }
 
+static bool flatten_comma_ast(const cjq_ast_t *node, const cjq_ast_t **out, uint32_t *count) {
+    if (node == nullptr || node->optional) {
+        return false;
+    }
+    if (node->kind == CJQ_AST_COMMA) {
+        return flatten_comma_ast(node->u.pair.lhs, out, count) &&
+               flatten_comma_ast(node->u.pair.rhs, out, count);
+    }
+    if (*count >= CJQ_FAST_MAX_COMMA_BRANCHES) {
+        return false;
+    }
+    out[(*count)++] = node;
+    return true;
+}
+
+static cjq_fast_plan_t *compile_comma_plan(const cjq_ast_t *ast, const cjq_fmt_opts_t *fmt_opts) {
+    const cjq_ast_t *branches[CJQ_FAST_MAX_COMMA_BRANCHES];
+    uint32_t bcount = 0;
+    if (!flatten_comma_ast(ast, branches, &bcount) || bcount < 2) {
+        return nullptr;
+    }
+
+    cjq_fast_plan_t *plan = (cjq_fast_plan_t *)calloc(1, sizeof(cjq_fast_plan_t));
+    if (plan == nullptr) {
+        return nullptr;
+    }
+    cjq_arena_init(&plan->arena, 4096);
+    plan->fmt = *fmt_opts;
+    plan->comma.branch_count = bcount;
+
+    for (uint32_t i = 0; i < bcount; ++i) {
+        cjq_fast_plan_t *sub = (cjq_fast_plan_t *)calloc(1, sizeof(cjq_fast_plan_t));
+        if (sub == nullptr) {
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+        cjq_arena_init(&sub->arena, 1024);
+        sub->fmt = *fmt_opts;
+        if (!compile_ast_steps(sub, branches[i]) || sub->step_count == 0) {
+            cjq_fast_plan_destroy(sub);
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+        plan->comma.branches[i].sub_plan = sub;
+        plan->comma.branches[i].watch_slot = -1;
+    }
+
+    // 1. Check COMMA_SHARED_ARR: all branches share P (0..4) identical non-optional FIELD steps,
+    //    immediately followed by a FAST_STEP_INDEX (with -16 <= idx <= UINT32_MAX)!
+    const cjq_fast_plan_t *b0 = plan->comma.branches[0].sub_plan;
+    uint32_t pcnt = 0;
+    while (pcnt < b0->step_count && pcnt < 4 && b0->steps[pcnt].kind == FAST_STEP_FIELD &&
+           !b0->steps[pcnt].optional) {
+        pcnt++;
+    }
+    if (pcnt < b0->step_count && b0->steps[pcnt].kind == FAST_STEP_INDEX) {
+        bool shared_arr = true;
+        bool arr_opt = b0->steps[pcnt].optional;
+        for (uint32_t bi = 1; bi < bcount && shared_arr; ++bi) {
+            const cjq_fast_plan_t *sb = plan->comma.branches[bi].sub_plan;
+            if (sb->step_count <= pcnt || sb->steps[pcnt].kind != FAST_STEP_INDEX ||
+                sb->steps[pcnt].optional != arr_opt) {
+                shared_arr = false;
+                break;
+            }
+            for (uint32_t pi = 0; pi < pcnt; ++pi) {
+                if (sb->steps[pi].kind != FAST_STEP_FIELD || sb->steps[pi].optional ||
+                    sb->steps[pi].u.field.key_len != b0->steps[pi].u.field.key_len ||
+                    memcmp(sb->steps[pi].u.field.key, b0->steps[pi].u.field.key,
+                           b0->steps[pi].u.field.key_len) != 0) {
+                    shared_arr = false;
+                    break;
+                }
+            }
+        }
+        if (shared_arr) {
+            plan->comma.kind = COMMA_SHARED_ARR;
+            plan->comma.prefix_count = pcnt;
+            plan->comma.arr_optional = arr_opt;
+            for (uint32_t pi = 0; pi < pcnt; ++pi) {
+                plan->comma.prefix_fields[pi] = b0->steps[pi];
+            }
+            for (uint32_t bi = 0; bi < bcount; ++bi) {
+                const cjq_fast_plan_t *sb = plan->comma.branches[bi].sub_plan;
+                plan->comma.branches[bi].arr_idx = sb->steps[pcnt].u.idx.index;
+                plan->comma.branches[bi].tail_step_start = pcnt + 1u;
+            }
+            return plan;
+        }
+    }
+
+    // 2. Check COMMA_MULTI_FIELD: all branches start with a non-optional FAST_STEP_FIELD!
+    fast_watch_t watch = {};
+    bool all_fields = true;
+    for (uint32_t bi = 0; bi < bcount; ++bi) {
+        const cjq_fast_plan_t *sb = plan->comma.branches[bi].sub_plan;
+        if (sb->steps[0].kind != FAST_STEP_FIELD || sb->steps[0].optional) {
+            all_fields = false;
+            break;
+        }
+        int8_t slot = watch_add_key(&watch, sb->steps[0].u.field.key, sb->steps[0].u.field.key_len,
+                                    sb->steps[0].u.field.key_simple);
+        if (slot < 0) {
+            all_fields = false;
+            break;
+        }
+        plan->comma.branches[bi].watch_slot = slot;
+        plan->comma.branches[bi].tail_step_start = 1u;
+    }
+    if (all_fields && watch.count > 0) {
+        plan->comma.kind = COMMA_MULTI_FIELD;
+        plan->comma.watch = watch;
+        return plan;
+    }
+
+    cjq_fast_plan_destroy(plan);
+    return nullptr;
+}
+
+static bool is_length_call_ast(const cjq_ast_t *node) {
+    return node != nullptr && node->kind == CJQ_AST_CALL && !node->optional &&
+           node->u.call.arg_count == 0 && node->u.call.name_len == 6 &&
+           memcmp(node->u.call.name, "length", 6) == 0;
+}
+
+static bool is_to_entries_call_ast(const cjq_ast_t *node) {
+    return node != nullptr && node->kind == CJQ_AST_CALL && !node->optional &&
+           node->u.call.arg_count == 0 && node->u.call.name_len == 10 &&
+           memcmp(node->u.call.name, "to_entries", 10) == 0;
+}
+
+static bool flatten_pipe_ast_fast(const cjq_ast_t *node, const cjq_ast_t **out, uint32_t *count,
+                                  uint32_t max_nodes) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->kind == CJQ_AST_PIPE && !node->optional) {
+        return flatten_pipe_ast_fast(node->u.pair.lhs, out, count, max_nodes) &&
+               flatten_pipe_ast_fast(node->u.pair.rhs, out, count, max_nodes);
+    }
+    if (*count >= max_nodes) {
+        return false;
+    }
+    out[(*count)++] = node;
+    return true;
+}
+
+// Compile `[ <prefix>[] | select(...) [| .field] ] (| length)?` or
+// `[ <prefix> | to_entries[] | select(.value.<pred>) [| .key|.value|.value.<f>] ] | length`
+// into a zero-DOM single-pass plan.
+static cjq_fast_plan_t *compile_arr_filter_plan(const cjq_ast_t *inner, bool is_count,
+                                                const cjq_fmt_opts_t *fmt_opts) {
+    if (inner == nullptr) {
+        return nullptr;
+    }
+    if (!is_count && (fmt_opts->use_color || fmt_opts->sort_keys)) {
+        return nullptr;
+    }
+
+    const cjq_ast_t *nodes[12];
+    uint32_t ncnt = 0;
+    if (!flatten_pipe_ast_fast(inner, nodes, &ncnt, 12) || ncnt < 2) {
+        return nullptr;
+    }
+
+    // Locate the single CJQ_AST_ITER node
+    int32_t iter_idx = -1;
+    for (uint32_t i = 0; i < ncnt; ++i) {
+        if (nodes[i]->kind == CJQ_AST_ITER) {
+            if (iter_idx >= 0) {
+                return nullptr; // nested iterators -> fall back to DOM
+            }
+            iter_idx = (int32_t)i;
+        }
+    }
+    if (iter_idx < 0 || nodes[iter_idx]->optional) {
+        return nullptr;
+    }
+    uint32_t tail = ncnt - (uint32_t)iter_idx - 1u;
+    if (tail < 1u || tail > 2u) {
+        return nullptr;
+    }
+
+    bool is_to_entries = is_to_entries_call_ast(nodes[iter_idx]->u.iter.base);
+    if (is_to_entries && !is_count) {
+        return nullptr; // collect mode on to_entries[] uses jq_eval fast loop (dup-key order)
+    }
+
+    // Stage right after iter MUST be `select(cond)` compiling to a single fast_select_t
+    const cjq_ast_t *sel_node = nodes[(uint32_t)iter_idx + 1u];
+    if (sel_node->kind != CJQ_AST_CALL || sel_node->optional || sel_node->u.call.arg_count != 1 ||
+        sel_node->u.call.name_len != 6 || memcmp(sel_node->u.call.name, "select", 6) != 0) {
+        return nullptr;
+    }
+
+    cjq_fast_plan_t *plan = (cjq_fast_plan_t *)calloc(1, sizeof(cjq_fast_plan_t));
+    if (plan == nullptr) {
+        return nullptr;
+    }
+    cjq_arena_init(&plan->arena, 4096);
+    plan->fmt = *fmt_opts;
+
+    // Compile prefix (nodes[0..iter_idx-1] plus iter->base if not to_entries)
+    cjq_fast_plan_t psub = {};
+    psub.arena = plan->arena;
+    psub.fmt = *fmt_opts;
+    for (uint32_t i = 0; i < (uint32_t)iter_idx; ++i) {
+        if (!compile_ast_steps(&psub, nodes[i])) {
+            plan->arena = psub.arena;
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+    }
+    if (!is_to_entries && nodes[iter_idx]->u.iter.base != nullptr) {
+        if (!compile_ast_steps(&psub, nodes[iter_idx]->u.iter.base)) {
+            plan->arena = psub.arena;
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+    }
+    plan->arena = psub.arena;
+    if (psub.step_count > 2u) {
+        cjq_fast_plan_destroy(plan);
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < psub.step_count; ++i) {
+        if (psub.steps[i].kind != FAST_STEP_FIELD || psub.steps[i].optional) {
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+        plan->arr_filter.prefix_fields[i] = psub.steps[i];
+    }
+    plan->arr_filter.prefix_count = psub.step_count;
+
+    // Compile select predicate (must be a single FAST_STEP_SELECT with leading PRED_SEG_FIELD)
+    cjq_fast_plan_t ssub = {};
+    ssub.arena = plan->arena;
+    ssub.fmt = *fmt_opts;
+    if (!compile_select_cond(&ssub, sel_node->u.call.args[0]) || ssub.step_count != 1u ||
+        ssub.steps[0].kind != FAST_STEP_SELECT) {
+        plan->arena = ssub.arena;
+        cjq_fast_plan_destroy(plan);
+        return nullptr;
+    }
+    plan->arena = ssub.arena;
+    fast_select_t sel = ssub.steps[0].u.sel;
+
+    if (is_to_entries) {
+        // Require `.value.<field>...` so we can strip `.value` and evaluate directly on obj values!
+        if (sel.path_len < 2u || sel.path[0].kind != PRED_SEG_FIELD || sel.path[0].optional ||
+            sel.path[0].key_len != 5u || memcmp(sel.path[0].key, "value", 5) != 0 ||
+            sel.path[1].kind != PRED_SEG_FIELD || sel.path[1].optional) {
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+        for (uint32_t i = 1; i < sel.path_len; ++i) {
+            sel.path[i - 1u] = sel.path[i];
+        }
+        sel.path_len -= 1u;
+
+        // Optional trailing stage: `.key` or `.value` (always valid on any entry object -> count++)
+        if (tail == 2u) {
+            const cjq_ast_t *pn = nodes[(uint32_t)iter_idx + 2u];
+            if (pn->kind != CJQ_AST_FIELD || pn->optional ||
+                (pn->u.field.base != nullptr && pn->u.field.base->kind != CJQ_AST_IDENTITY)) {
+                cjq_fast_plan_destroy(plan);
+                return nullptr;
+            }
+            bool ok_field = (pn->u.field.len == 3 && memcmp(pn->u.field.name, "key", 3) == 0) ||
+                            (pn->u.field.len == 5 && memcmp(pn->u.field.name, "value", 5) == 0);
+            if (!ok_field) {
+                cjq_fast_plan_destroy(plan);
+                return nullptr;
+            }
+        }
+        plan->arr_filter.kind = AF_OBJ_TE_COUNT;
+        plan->arr_filter.sel = sel;
+        return plan;
+    }
+
+    // Standard array filter (`!is_to_entries`)
+    if (sel.path_len < 1u || sel.path[0].kind != PRED_SEG_FIELD || sel.path[0].optional) {
+        cjq_fast_plan_destroy(plan);
+        return nullptr;
+    }
+    plan->arr_filter.sel = sel;
+
+    if (tail == 2u) {
+        const cjq_ast_t *pn = nodes[(uint32_t)iter_idx + 2u];
+        if (pn->kind != CJQ_AST_FIELD || pn->optional ||
+            (pn->u.field.base != nullptr && pn->u.field.base->kind != CJQ_AST_IDENTITY)) {
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+        char *pk = cjq_arena_strndup(&plan->arena, pn->u.field.name, pn->u.field.len);
+        if (pk == nullptr) {
+            cjq_fast_plan_destroy(plan);
+            return nullptr;
+        }
+        plan->arr_filter.has_proj_field = true;
+        plan->arr_filter.proj_key = pk;
+        plan->arr_filter.proj_key_len = pn->u.field.len;
+        plan->arr_filter.proj_key_simple = is_simple_json_str(pk, pn->u.field.len);
+        plan->arr_filter.proj_same_as_sel =
+            (pn->u.field.len == sel.path[0].key_len &&
+             (pn->u.field.len == 0 || memcmp(pk, sel.path[0].key, pn->u.field.len) == 0));
+    }
+    plan->arr_filter.kind = is_count ? AF_ARR_COUNT : AF_ARR_COLLECT;
+    return plan;
+}
+
 cjq_fast_plan_t *cjq_fast_plan_compile(const cjq_ast_t *ast, const cjq_fmt_opts_t *fmt_opts,
                                        bool has_globals) {
     if (ast == nullptr || fmt_opts == nullptr || has_globals) {
         return nullptr;
+    }
+    if (ast->kind == CJQ_AST_COMMA && !ast->optional) {
+        return compile_comma_plan(ast, fmt_opts);
+    }
+    if (ast->kind == CJQ_AST_PIPE && !ast->optional && is_length_call_ast(ast->u.pair.rhs) &&
+        ast->u.pair.lhs != nullptr && ast->u.pair.lhs->kind == CJQ_AST_ARR &&
+        !ast->u.pair.lhs->optional) {
+        cjq_fast_plan_t *afp = compile_arr_filter_plan(ast->u.pair.lhs->u.arr.inner, true, fmt_opts);
+        if (afp != nullptr) {
+            return afp;
+        }
+    }
+    if (ast->kind == CJQ_AST_ARR && !ast->optional && ast->u.arr.inner != nullptr) {
+        cjq_fast_plan_t *afp = compile_arr_filter_plan(ast->u.arr.inner, false, fmt_opts);
+        if (afp != nullptr) {
+            return afp;
+        }
     }
     cjq_fast_plan_t *plan = (cjq_fast_plan_t *)calloc(1, sizeof(cjq_fast_plan_t));
     if (plan == nullptr) {
@@ -1042,6 +1434,11 @@ cjq_fast_plan_t *cjq_fast_plan_compile(const cjq_ast_t *ast, const cjq_fmt_opts_
 void cjq_fast_plan_destroy(cjq_fast_plan_t *plan) {
     if (plan == nullptr) {
         return;
+    }
+    for (uint32_t i = 0; i < plan->comma.branch_count; ++i) {
+        if (plan->comma.branches[i].sub_plan != nullptr) {
+            cjq_fast_plan_destroy(plan->comma.branches[i].sub_plan);
+        }
     }
     cjq_arena_destroy(&plan->arena);
     free(plan);
@@ -1786,6 +2183,176 @@ static bool fast_simd64_find_one_field(const char *p, const char *end, const cha
     }
     return false;
 }
+
+// Single-pass 64-byte NEON object scanner extracting TWO simple keys (k0 and k1) simultaneously!
+static bool fast_simd64_find_two_fields(const char *p, const char *end, const char *k0,
+                                        size_t k0_len, const char *k1, size_t k1_len,
+                                        const char **out_v0s, const char **out_v0e,
+                                        uint8_t *out_tag0, bool *out_found0,
+                                        const char **out_v1s, const char **out_v1e,
+                                        uint8_t *out_tag1, bool *out_found1,
+                                        const char **out_obj_end) {
+    const uint8x16_t v_bs = vdupq_n_u8('\\');
+    const uint8x16_t v_qt = vdupq_n_u8('"');
+    const uint8x16_t v_20 = vdupq_n_u8(0x20);
+    const uint8x16_t v_op = vdupq_n_u8(0x7B);
+    const uint8x16_t v_cl = vdupq_n_u8(0x7D);
+    const uint8x16_t v_fb0 = vdupq_n_u8((uint8_t)k0[0]);
+    const uint8x16_t v_fb1 = vdupq_n_u8((uint8_t)k1[0]);
+
+    const char *q = p;
+    uint64_t prev_in_str = 0;
+    uint64_t prev_qt_hi = 0;
+    uint8_t stack[16];
+    size_t depth = 0;
+
+    bool found0 = false, found1 = false;
+    const char *v0s = nullptr, *v0e = nullptr;
+    const char *v1s = nullptr, *v1e = nullptr;
+    uint8_t tag0 = VTAG_OTHER, tag1 = VTAG_OTHER;
+
+    while ((size_t)(end - q) >= 64) {
+        uint8x16_t v0 = vld1q_u8((const uint8_t *)q);
+        uint8x16_t v1 = vld1q_u8((const uint8_t *)(q + 16));
+        uint8x16_t v2 = vld1q_u8((const uint8_t *)(q + 32));
+        uint8x16_t v3 = vld1q_u8((const uint8_t *)(q + 48));
+
+        uint8x16_t any_bs = vorrq_u8(vorrq_u8(vceqq_u8(v0, v_bs), vceqq_u8(v1, v_bs)),
+                                     vorrq_u8(vceqq_u8(v2, v_bs), vceqq_u8(v3, v_bs)));
+        if (CJQ_UNLIKELY(vmaxvq_u8(any_bs) != 0)) {
+            return false;
+        }
+        uint64_t qt_mask = fast_neon_movemask64(vceqq_u8(v0, v_qt), vceqq_u8(v1, v_qt),
+                                                vceqq_u8(v2, v_qt), vceqq_u8(v3, v_qt));
+        uint64_t in_str = fast_prefix_xor64(qt_mask) ^ prev_in_str;
+        prev_in_str = (uint64_t)((int64_t)in_str >> 63);
+
+        uint8x16_t o0 = vorrq_u8(v0, v_20);
+        uint8x16_t o1 = vorrq_u8(v1, v_20);
+        uint8x16_t o2 = vorrq_u8(v2, v_20);
+        uint8x16_t o3 = vorrq_u8(v3, v_20);
+        uint64_t br_out =
+            fast_neon_movemask64(vorrq_u8(vceqq_u8(o0, v_op), vceqq_u8(o0, v_cl)),
+                                 vorrq_u8(vceqq_u8(o1, v_op), vceqq_u8(o1, v_cl)),
+                                 vorrq_u8(vceqq_u8(o2, v_op), vceqq_u8(o2, v_cl)),
+                                 vorrq_u8(vceqq_u8(o3, v_op), vceqq_u8(o3, v_cl))) &
+            ~in_str;
+
+        uint8x16_t c0 = vcltq_u8(v0, v_20);
+        uint8x16_t c1 = vcltq_u8(v1, v_20);
+        uint8x16_t c2 = vcltq_u8(v2, v_20);
+        uint8x16_t c3 = vcltq_u8(v3, v_20);
+        uint64_t ctrl_in = 0;
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3))) != 0) {
+            ctrl_in = fast_neon_movemask64(c0, c1, c2, c3) & in_str;
+        }
+        uint64_t bad_mask = ctrl_in | fast_neon_bad_outside64(v0, v1, v2, v3, in_str);
+
+        uint8x16_t f0 = vorrq_u8(vceqq_u8(v0, v_fb0), vceqq_u8(v0, v_fb1));
+        uint8x16_t f1 = vorrq_u8(vceqq_u8(v1, v_fb0), vceqq_u8(v1, v_fb1));
+        uint8x16_t f2 = vorrq_u8(vceqq_u8(v2, v_fb0), vceqq_u8(v2, v_fb1));
+        uint8x16_t f3 = vorrq_u8(vceqq_u8(v3, v_fb0), vceqq_u8(v3, v_fb1));
+        uint64_t cand_mask = 0;
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(f0, f1), vorrq_u8(f2, f3))) != 0) {
+            uint64_t fb_mask = fast_neon_movemask64(f0, f1, f2, f3);
+            cand_mask = ((qt_mask << 1) | prev_qt_hi) & fb_mask & in_str;
+        }
+        prev_qt_hi = qt_mask >> 63;
+
+        uint64_t ev = br_out | cand_mask;
+        while (ev != 0) {
+            unsigned pos = (unsigned)__builtin_ctzll(ev);
+            uint64_t bit = 1ULL << pos;
+            if (br_out & bit) {
+                uint8_t ch = (uint8_t)q[pos];
+                if (ch & 2u) {
+                    if (CJQ_UNLIKELY(depth >= sizeof(stack))) {
+                        return false;
+                    }
+                    stack[depth++] = (uint8_t)(ch + 2u);
+                } else {
+                    if (CJQ_UNLIKELY(depth == 0 || stack[depth - 1] != ch)) {
+                        return false;
+                    }
+                    const char *b = q + pos - 1;
+                    while (b > p && (unsigned char)*b <= ' ') {
+                        b--;
+                    }
+                    if (CJQ_UNLIKELY(*b == ',' || *b == ':')) {
+                        return false;
+                    }
+                    depth--;
+                    if (depth == 0) {
+                        if (CJQ_UNLIKELY((bad_mask & (bit - 1ULL)) != 0)) {
+                            return false;
+                        }
+                        const char *obj_end = q + pos + 1;
+                        if (found0 && v0e == nullptr) v0e = obj_end;
+                        if (found1 && v1e == nullptr) v1e = obj_end;
+                        *out_found0 = found0;
+                        *out_v0s = v0s;
+                        *out_v0e = v0e;
+                        *out_tag0 = tag0;
+                        *out_found1 = found1;
+                        *out_v1s = v1s;
+                        *out_v1e = v1e;
+                        *out_tag1 = tag1;
+                        *out_obj_end = obj_end;
+                        return true;
+                    }
+                }
+            } else if (depth == 1) {
+                const char *ks = q + pos;
+                size_t rem = (size_t)(end - ks);
+                bool m0 = (rem > k0_len && ks[k0_len] == '"' && ks[0] == k0[0] &&
+                           (k0_len <= 1 || memcmp(ks, k0, k0_len) == 0));
+                bool m1 = (!m0 && rem > k1_len && ks[k1_len] == '"' && ks[0] == k1[0] &&
+                           (k1_len <= 1 || memcmp(ks, k1, k1_len) == 0));
+                if (m0 || m1) {
+                    size_t mlen = m0 ? k0_len : k1_len;
+                    const char *b = ks - 2;
+                    while (b > p && (unsigned char)*b <= ' ') {
+                        b--;
+                    }
+                    if (*b == '{' || *b == ',') {
+                        const char *cp = fast_skip_ws_inline(ks + mlen + 1, end);
+                        if (CJQ_LIKELY(cp < end && *cp == ':')) {
+                            const char *val_p = fast_skip_ws_inline(cp + 1, end);
+                            if (CJQ_UNLIKELY(val_p >= end)) {
+                                return false;
+                            }
+                            const char *ve = nullptr;
+                            uint8_t vt = VTAG_OTHER;
+                            if (*val_p != '{' && *val_p != '[') {
+                                ve = fast_skip_value_tagged(val_p, end, &vt);
+                                if (CJQ_UNLIKELY(ve == nullptr)) {
+                                    return false;
+                                }
+                            }
+                            if (m0) {
+                                found0 = true;
+                                v0s = val_p;
+                                v0e = ve;
+                                tag0 = vt;
+                            } else {
+                                found1 = true;
+                                v1s = val_p;
+                                v1e = ve;
+                                tag1 = vt;
+                            }
+                        }
+                    }
+                }
+            }
+            ev &= ev - 1ULL;
+        }
+        if (CJQ_UNLIKELY(bad_mask != 0)) {
+            return false;
+        }
+        q += 64;
+    }
+    return false;
+}
 #endif
 
 // Single-pass scan of JSON object at p ('{') extracting up to CJQ_FAST_MAX_WATCH watched keys.
@@ -2233,44 +2800,129 @@ static bool find_nested_obj_field(const char *p, const char *end, const char *k0
     }
 }
 
-// Scan JSON array at p ('[') to its closing ']', capturing element `target_idx` slice.
-static bool find_arr_elem(const char *p, const char *end, uint32_t target_idx,
+// Scan JSON array at p ('[') to its closing ']', capturing element `target_idx` slice
+// (supports both non-negative and -16..-1 negative indices in ONE 64-byte SIMD pass!).
+static bool find_arr_elem(const char *p, const char *end, int64_t target_idx,
                           const char **out_es, const char **out_ee, bool *out_found,
                           const char **out_arr_end) {
-    *out_found = false;
-    *out_es = nullptr;
-    *out_ee = nullptr;
-    p = cjq_simd_skip_ws(p + 1, end);
-    if (p >= end) {
+    cjq_arr_idx_req_t req = {.idx = target_idx};
+    if (CJQ_UNLIKELY(!cjq_simd_find_arr_indices(p, end, &req, 1, out_arr_end))) {
         return false;
     }
-    if (*p == ']') {
-        *out_arr_end = p + 1;
+    *out_found = req.found;
+    *out_es = req.elem_s;
+    *out_ee = req.elem_e;
+    return true;
+}
+
+// Single-pass scan of JSON object at p ('{') for key `k0` whose value is an array `[...]`,
+// extracting all `reqs[0..req_count-1]` in-place during the SAME SIMD scan (zero double-scan!).
+// Sets `*out_state`: 0 = found array (reqs populated), 1 = missing or null, 2 = non-array/non-null.
+static bool find_obj_field_arr_indices(const char *p, const char *end, const char *k0,
+                                       size_t k0_len, bool k0_simple, cjq_arena_t *tmp_arena,
+                                       cjq_arr_idx_req_t *reqs, uint32_t req_count, int *out_state,
+                                       const char **out_obj_end) {
+    *out_state = 1; // missing => null
+    p = fast_skip_ws_inline(p + 1, end);
+    if (CJQ_UNLIKELY(p >= end)) {
+        return false;
+    }
+    if (*p == '}') {
+        *out_obj_end = p + 1;
         return true;
     }
-    uint32_t idx = 0;
+
     for (;;) {
-        const char *es = p;
-        const char *ee = cjq_simd_skip_value(p, end);
-        if (CJQ_UNLIKELY(ee == nullptr)) {
+        if (CJQ_UNLIKELY(p >= end || *p != '"')) {
             return false;
         }
-        if (idx == target_idx) {
-            *out_found = true;
-            *out_es = es;
-            *out_ee = ee;
+        const char *ks = p + 1;
+        bool matched = false;
+        if (CJQ_LIKELY(k0_simple && (size_t)(end - ks) > k0_len && ks[k0_len] == '"' &&
+                       (k0_len == 0 || (ks[0] == k0[0] && memcmp(ks, k0, k0_len) == 0)))) {
+            matched = true;
+            p = ks + k0_len + 1;
+        } else {
+            const char *kq = fast_scan_str_inline(ks, end);
+            if (CJQ_UNLIKELY(kq >= end)) {
+                return false;
+            }
+            if (CJQ_LIKELY(*kq == '"')) {
+                if (CJQ_UNLIKELY(!k0_simple)) {
+                    size_t klen = (size_t)(kq - ks);
+                    if (klen == k0_len &&
+                        (klen == 0 || (ks[0] == k0[0] && memcmp(ks, k0, klen) == 0))) {
+                        matched = true;
+                    }
+                }
+                p = kq + 1;
+            } else if (*kq == '\\') {
+                cjq_val_t kval;
+                const char *kp = p;
+                char err[64];
+                if (cjq_json_parse_one(tmp_arena, &kp, end, &kval, err, sizeof(err)) !=
+                        CJQ_PARSE_OK ||
+                    kval.kind != CJQ_STR) {
+                    cjq_arena_reset(tmp_arena);
+                    return false;
+                }
+                if (kval.u.str->len == k0_len &&
+                    (k0_len == 0 || memcmp(kval.u.str->ptr, k0, k0_len) == 0)) {
+                    matched = true;
+                }
+                cjq_arena_reset(tmp_arena);
+                p = kp;
+            } else {
+                return false;
+            }
         }
-        idx++;
-        p = cjq_simd_skip_ws(ee, end);
+
+        p = fast_skip_ws_inline(p, end);
+        if (CJQ_UNLIKELY(p >= end || *p != ':')) {
+            return false;
+        }
+        p = fast_skip_ws_inline(p + 1, end);
+        if (CJQ_UNLIKELY(p >= end)) {
+            return false;
+        }
+
+        const char *ve = nullptr;
+        if (matched) {
+            if (CJQ_LIKELY(*p == '[')) {
+                if (CJQ_UNLIKELY(!cjq_simd_find_arr_indices(p, end, reqs, req_count, &ve))) {
+                    return false;
+                }
+                *out_state = 0;
+            } else if (*p == 'n') {
+                ve = match_literal_token(p, end, "null", 4);
+                if (CJQ_UNLIKELY(ve == nullptr)) {
+                    return false;
+                }
+                *out_state = 1;
+            } else {
+                ve = fast_skip_value_inline(p, end);
+                if (CJQ_UNLIKELY(ve == nullptr)) {
+                    return false;
+                }
+                *out_state = 2;
+            }
+        } else {
+            ve = fast_skip_value_inline(p, end);
+            if (CJQ_UNLIKELY(ve == nullptr)) {
+                return false;
+            }
+        }
+
+        p = fast_skip_ws_inline(ve, end);
         if (CJQ_UNLIKELY(p >= end)) {
             return false;
         }
         if (*p == ',') {
-            p = cjq_simd_skip_ws(p + 1, end);
+            p = fast_skip_ws_inline(p + 1, end);
             continue;
         }
-        if (*p == ']') {
-            *out_arr_end = p + 1;
+        if (*p == '}') {
+            *out_obj_end = p + 1;
             return true;
         }
         return false;
@@ -4040,6 +4692,34 @@ static bool exec_fast_step(const cjq_fast_plan_t *plan, uint32_t step_idx, const
             st->had_error = true;
             return false;
         }
+        // Single-pass fusion for `.field[idx]` (avoids scanning large arrays twice!)
+        if (step_idx + 1 < plan->step_count && plan->steps[step_idx + 1].kind == FAST_STEP_INDEX) {
+            const fast_step_t *istep = &plan->steps[step_idx + 1];
+            cjq_arr_idx_req_t req = {.idx = istep->u.idx.index};
+            int arr_state = 1;
+            const char *obj_end = nullptr;
+            if (CJQ_UNLIKELY(!find_obj_field_arr_indices(
+                    p, end, step->u.field.key, step->u.field.key_len, step->u.field.key_simple,
+                    &st->leaf_arena, &req, 1, &arr_state, &obj_end))) {
+                snprintf(st->err_msg, sizeof(st->err_msg), "invalid JSON object");
+                st->had_error = true;
+                return false;
+            }
+            *out_val_end = obj_end;
+            if (arr_state == 2) {
+                if (istep->optional) {
+                    return true;
+                }
+                snprintf(st->err_msg, sizeof(st->err_msg), "Cannot index non-array with number");
+                st->had_error = true;
+                return false;
+            }
+            const char *dummy_end = nullptr;
+            if (arr_state == 0 && req.found) {
+                return exec_fast_step(plan, step_idx + 2, req.elem_s, req.elem_e, st, &dummy_end);
+            }
+            return exec_fast_step(plan, step_idx + 2, k_null_lit, k_null_lit + 4, st, &dummy_end);
+        }
         bool found = false;
         const char *vs = nullptr;
         const char *ve = nullptr;
@@ -4393,8 +5073,815 @@ static bool exec_fast_step(const cjq_fast_plan_t *plan, uint32_t step_idx, const
     return false;
 }
 
+static bool exec_comma_plan(const cjq_fast_plan_t *plan, const char *p, const char *end,
+                            fast_exec_state_t *st, const char **out_val_end) {
+    const fast_comma_t *cm = &plan->comma;
+    unsigned char c = (unsigned char)*p;
+
+    if (cm->kind == COMMA_MULTI_FIELD) {
+        if (c == '{') {
+            const char *vs[CJQ_FAST_MAX_WATCH];
+            const char *ve[CJQ_FAST_MAX_WATCH];
+            uint8_t tags[CJQ_FAST_MAX_WATCH];
+            uint32_t fmask = 0;
+            const char *obj_end = nullptr;
+            if (CJQ_UNLIKELY(!find_multi_obj_fields(p, end, &cm->watch, &st->leaf_arena, vs, ve,
+                                                    tags, &fmask, &obj_end))) {
+                snprintf(st->err_msg, sizeof(st->err_msg), "invalid JSON object");
+                st->had_error = true;
+                return false;
+            }
+            *out_val_end = obj_end;
+            for (uint32_t bi = 0; bi < cm->branch_count; ++bi) {
+                const fast_comma_branch_t *br = &cm->branches[bi];
+                uint32_t slot = (uint32_t)br->watch_slot;
+                bool found = (fmask & (1u << slot)) != 0;
+                if (br->tail_step_start >= br->sub_plan->step_count) {
+                    if (found) {
+                        if (!emit_leaf_tagged(plan, vs[slot], ve[slot], tags[slot], st)) {
+                            return false;
+                        }
+                    } else {
+                        if (!emit_leaf_tagged(plan, k_null_lit, k_null_lit + 4, VTAG_LIT, st)) {
+                            return false;
+                        }
+                    }
+                } else {
+                    const char *dummy_end = nullptr;
+                    const char *bs = found ? vs[slot] : k_null_lit;
+                    const char *be = found ? ve[slot] : (k_null_lit + 4);
+                    if (!exec_fast_step(br->sub_plan, br->tail_step_start, bs, be, st,
+                                        &dummy_end)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (c == 'n') {
+            const char *ve = match_literal_token(p, end, "null", 4);
+            if (CJQ_UNLIKELY(ve == nullptr)) {
+                st->had_error = true;
+                return false;
+            }
+            *out_val_end = ve;
+            for (uint32_t bi = 0; bi < cm->branch_count; ++bi) {
+                const fast_comma_branch_t *br = &cm->branches[bi];
+                const char *dummy_end = nullptr;
+                if (!exec_fast_step(br->sub_plan, br->tail_step_start, k_null_lit, k_null_lit + 4,
+                                    st, &dummy_end)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        st->had_error = true;
+        return false;
+    }
+
+    // COMMA_SHARED_ARR: shared prefix fields (0..4) + single-pass multi-index SIMD array scan!
+    cjq_arr_idx_req_t reqs[CJQ_FAST_MAX_COMMA_BRANCHES];
+    for (uint32_t bi = 0; bi < cm->branch_count; ++bi) {
+        reqs[bi] = (cjq_arr_idx_req_t){.idx = cm->branches[bi].arr_idx};
+    }
+
+    int arr_state = 1; // 0 = array, 1 = null/missing, 2 = non-array
+    const char *cur_s = p;
+    const char *cur_e = end;
+    const char *top_end = nullptr;
+
+    if (cm->prefix_count == 0) {
+        if (c == '[') {
+            if (CJQ_UNLIKELY(
+                    !cjq_simd_find_arr_indices(p, end, reqs, cm->branch_count, &top_end))) {
+                st->had_error = true;
+                return false;
+            }
+            arr_state = 0;
+        } else if (c == 'n') {
+            top_end = match_literal_token(p, end, "null", 4);
+            if (CJQ_UNLIKELY(top_end == nullptr)) {
+                st->had_error = true;
+                return false;
+            }
+            arr_state = 1;
+        } else {
+            st->had_error = true;
+            return false;
+        }
+    } else {
+        // Walk prefix_fields[0 .. prefix_count - 2], then fuse last prefix field + array scan!
+        bool null_prefix = false;
+        for (uint32_t pi = 0; pi + 1u < cm->prefix_count; ++pi) {
+            unsigned char pc = (unsigned char)*cur_s;
+            if (pc == 'n') {
+                const char *ve = match_literal_token(cur_s, cur_e, "null", 4);
+                if (CJQ_UNLIKELY(ve == nullptr)) {
+                    st->had_error = true;
+                    return false;
+                }
+                if (pi == 0) top_end = ve;
+                null_prefix = true;
+                break;
+            }
+            if (pc != '{') {
+                st->had_error = true;
+                return false;
+            }
+            const fast_step_t *fs = &cm->prefix_fields[pi];
+            bool found = false;
+            const char *vs = nullptr, *ve = nullptr, *oe = nullptr;
+            uint8_t vtag = VTAG_OTHER;
+            if (CJQ_UNLIKELY(!find_obj_field_tagged(cur_s, cur_e, fs->u.field.key,
+                                                    fs->u.field.key_len, fs->u.field.key_simple,
+                                                    &st->leaf_arena, &vs, &ve, &vtag, &found,
+                                                    &oe))) {
+                st->had_error = true;
+                return false;
+            }
+            if (pi == 0) top_end = oe;
+            if (!found) {
+                null_prefix = true;
+                break;
+            }
+            cur_s = vs;
+            cur_e = ve;
+        }
+        if (null_prefix) {
+            arr_state = 1;
+        } else {
+            const fast_step_t *last_fs = &cm->prefix_fields[cm->prefix_count - 1u];
+            unsigned char pc = (unsigned char)*cur_s;
+            if (pc == 'n') {
+                const char *ve = match_literal_token(cur_s, cur_e, "null", 4);
+                if (CJQ_UNLIKELY(ve == nullptr)) {
+                    st->had_error = true;
+                    return false;
+                }
+                if (cm->prefix_count == 1u) top_end = ve;
+                arr_state = 1;
+            } else if (pc == '{') {
+                const char *oe = nullptr;
+                if (CJQ_UNLIKELY(!find_obj_field_arr_indices(
+                        cur_s, cur_e, last_fs->u.field.key, last_fs->u.field.key_len,
+                        last_fs->u.field.key_simple, &st->leaf_arena, reqs, cm->branch_count,
+                        &arr_state, &oe))) {
+                    st->had_error = true;
+                    return false;
+                }
+                if (cm->prefix_count == 1u) top_end = oe;
+            } else {
+                st->had_error = true;
+                return false;
+            }
+        }
+    }
+
+    *out_val_end = top_end;
+    if (arr_state == 2) {
+        if (cm->arr_optional) {
+            return true;
+        }
+        st->had_error = true;
+        return false;
+    }
+
+    for (uint32_t bi = 0; bi < cm->branch_count; ++bi) {
+        const fast_comma_branch_t *br = &cm->branches[bi];
+        const char *dummy_end = nullptr;
+        const char *bs = (arr_state == 0 && reqs[bi].found) ? reqs[bi].elem_s : k_null_lit;
+        const char *be = (arr_state == 0 && reqs[bi].found) ? reqs[bi].elem_e : (k_null_lit + 4);
+        if (!exec_fast_step(br->sub_plan, br->tail_step_start, bs, be, st, &dummy_end)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Zero-DOM Array & `to_entries[]` Filter+Count / Filter+Collect Executor
+// ============================================================================
+
+typedef struct {
+    const char *key;
+    uint32_t key_len;
+    uint32_t hash;
+    uint8_t matched;
+    bool occupied;
+} te_dedup_slot_t;
+
+typedef struct {
+    te_dedup_slot_t *slots;
+    uint32_t cap; // power of 2
+    uint32_t len;
+    cjq_arena_t key_arena; // only used if a key has escapes
+    bool key_arena_init;
+} te_dedup_tbl_t;
+
+static void te_dedup_destroy(te_dedup_tbl_t *t) {
+    free(t->slots);
+    t->slots = nullptr;
+    t->cap = 0;
+    t->len = 0;
+    if (t->key_arena_init) {
+        cjq_arena_destroy(&t->key_arena);
+        t->key_arena_init = false;
+    }
+}
+
+static bool te_dedup_grow(te_dedup_tbl_t *t, uint32_t new_cap) {
+    te_dedup_slot_t *ns = (te_dedup_slot_t *)calloc(new_cap, sizeof(te_dedup_slot_t));
+    if (ns == nullptr) {
+        return false;
+    }
+    uint32_t mask = new_cap - 1u;
+    for (uint32_t i = 0; i < t->cap; ++i) {
+        if (!t->slots[i].occupied) continue;
+        uint32_t pos = t->slots[i].hash & mask;
+        while (ns[pos].occupied) {
+            pos = (pos + 1u) & mask;
+        }
+        ns[pos] = t->slots[i];
+    }
+    free(t->slots);
+    t->slots = ns;
+    t->cap = new_cap;
+    return true;
+}
+
+static bool te_dedup_upsert(te_dedup_tbl_t *t, const char *key, uint32_t klen, uint8_t matched,
+                            int64_t *count) {
+    if (CJQ_UNLIKELY(t->len * 2u >= t->cap)) {
+        uint32_t nc = (t->cap == 0) ? 256u : (t->cap * 2u);
+        if (CJQ_UNLIKELY(nc <= t->cap || !te_dedup_grow(t, nc))) {
+            return false;
+        }
+    }
+    uint32_t h = cjq_key_hash32(key, klen);
+    uint32_t mask = t->cap - 1u;
+    uint32_t pos = h & mask;
+    for (;;) {
+        te_dedup_slot_t *sl = &t->slots[pos];
+        if (!sl->occupied) {
+            sl->key = key;
+            sl->key_len = klen;
+            sl->hash = h;
+            sl->matched = matched;
+            sl->occupied = true;
+            t->len++;
+            *count += matched;
+            return true;
+        }
+        if (CJQ_UNLIKELY(sl->hash == h && sl->key_len == klen &&
+                         (klen == 0 || memcmp(sl->key, key, klen) == 0))) {
+            *count += (int64_t)matched - (int64_t)sl->matched;
+            sl->matched = matched;
+            return true;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+// Single-pass scan of JSON object `{ "k": {...}, ... }` for `AF_OBJ_TE_COUNT`.
+static bool exec_af_obj_te_count(const fast_arr_filter_t *af, const char *p, const char *end,
+                                 cjq_arena_t *tmp_arena, int64_t *out_count,
+                                 const char **out_obj_end) {
+    p = fast_skip_ws_inline(p + 1, end);
+    if (CJQ_UNLIKELY(p >= end)) {
+        return false;
+    }
+    if (*p == '}') {
+        *out_count = 0;
+        *out_obj_end = p + 1;
+        return true;
+    }
+
+    const fast_select_t *sel = &af->sel;
+    const pred_seg_t *ps0 = &sel->path[0];
+    te_dedup_tbl_t dedup = {};
+    int64_t count = 0;
+
+    for (;;) {
+        if (CJQ_UNLIKELY(p >= end || *p != '"')) {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+        const char *ks = p + 1;
+        const char *kq = fast_scan_str_inline(ks, end);
+        if (CJQ_UNLIKELY(kq >= end)) {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+        const char *kptr = nullptr;
+        uint32_t klen = 0;
+        if (CJQ_LIKELY(*kq == '"')) {
+            kptr = ks;
+            klen = (uint32_t)(kq - ks);
+            p = kq + 1;
+        } else if (*kq == '\\') {
+            if (!dedup.key_arena_init) {
+                cjq_arena_init(&dedup.key_arena, 4096);
+                dedup.key_arena_init = true;
+            }
+            cjq_val_t kval;
+            const char *kp = p;
+            char err[64];
+            if (cjq_json_parse_one(&dedup.key_arena, &kp, end, &kval, err, sizeof(err)) !=
+                    CJQ_PARSE_OK ||
+                kval.kind != CJQ_STR) {
+                te_dedup_destroy(&dedup);
+                return false;
+            }
+            kptr = kval.u.str->ptr;
+            klen = kval.u.str->len;
+            p = kp;
+        } else {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+
+        p = fast_skip_ws_inline(p, end);
+        if (CJQ_UNLIKELY(p >= end || *p != ':')) {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+        p = fast_skip_ws_inline(p + 1, end);
+        if (CJQ_UNLIKELY(p >= end)) {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+
+        const char *ve = nullptr;
+        pred_res_t pr = PRED_RES_FALSE;
+        if (CJQ_LIKELY(*p == '{')) {
+            const char *pvs = nullptr, *pve = nullptr;
+            uint8_t ptag = VTAG_OTHER;
+            bool pfound = false;
+            if (CJQ_UNLIKELY(!find_obj_field_tagged(p, end, ps0->key, ps0->key_len, ps0->key_simple,
+                                                    tmp_arena, &pvs, &pve, &ptag, &pfound, &ve))) {
+                te_dedup_destroy(&dedup);
+                return false;
+            }
+            const char *cs = pfound ? pvs : k_null_lit;
+            const char *ce = pfound ? pve : (k_null_lit + 4);
+            pr = (sel->path_len == 1u) ? compare_slice_to_lit(cs, ce, sel, tmp_arena)
+                                       : eval_select_tail(sel, 1u, cs, ce, tmp_arena);
+        } else if (*p == 'n') {
+            ve = match_literal_token(p, end, "null", 4);
+            if (CJQ_UNLIKELY(ve == nullptr)) {
+                te_dedup_destroy(&dedup);
+                return false;
+            }
+            pr = (sel->path_len == 1u)
+                     ? compare_slice_to_lit(k_null_lit, k_null_lit + 4, sel, tmp_arena)
+                     : eval_select_tail(sel, 1u, k_null_lit, k_null_lit + 4, tmp_arena);
+        } else {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+
+        if (CJQ_UNLIKELY(pr == PRED_RES_ERR)) {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+        if (CJQ_UNLIKELY(!te_dedup_upsert(&dedup, kptr, klen, pr == PRED_RES_TRUE ? 1u : 0u,
+                                          &count))) {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+
+        p = fast_skip_ws_inline(ve, end);
+        if (CJQ_UNLIKELY(p >= end)) {
+            te_dedup_destroy(&dedup);
+            return false;
+        }
+        if (*p == ',') {
+            p = fast_skip_ws_inline(p + 1, end);
+            continue;
+        }
+        if (*p == '}') {
+            te_dedup_destroy(&dedup);
+            *out_count = count;
+            *out_obj_end = p + 1;
+            return true;
+        }
+        te_dedup_destroy(&dedup);
+        return false;
+    }
+}
+
+// Single-pass scan of JSON array `[ {...}, ... ]` for `AF_ARR_COUNT` or `AF_ARR_COLLECT`.
+static bool exec_af_arr_scan(const cjq_fast_plan_t *plan, const fast_arr_filter_t *af,
+                             const char *p, const char *end, fast_exec_state_t *st,
+                             int64_t *out_count, const char **out_arr_end) {
+    bool is_count = (af->kind == AF_ARR_COUNT);
+    bool compact = plan->fmt.compact;
+    size_t ind_n = compact ? 0 : (plan->fmt.use_tab ? 1u : (size_t)plan->fmt.indent);
+    char ind_buf[64];
+    if (!compact && ind_n > 0) {
+        if (ind_n > sizeof(ind_buf)) {
+            return false;
+        }
+        memset(ind_buf, plan->fmt.use_tab ? '\t' : ' ', ind_n);
+    }
+
+    p = fast_skip_ws_inline(p + 1, end);
+    if (CJQ_UNLIKELY(p >= end)) {
+        return false;
+    }
+    if (*p == ']') {
+        if (is_count) {
+            *out_count = 0;
+        } else {
+            if (!fast_out_append(st, "[]", 2)) return false;
+        }
+        *out_arr_end = p + 1;
+        return true;
+    }
+
+    const fast_select_t *sel = &af->sel;
+    const pred_seg_t *ps0 = &sel->path[0];
+    int64_t count = 0;
+    size_t open_pos = st->out.len;
+    bool emitted_elem = false;
+
+    if (!is_count) {
+        if (compact) {
+            if (!fast_out_ch(st, '[')) return false;
+        } else {
+            if (!fast_out_append(st, "[\n", 2)) return false;
+        }
+    }
+
+    for (;;) {
+        const char *el = p;
+        const char *el_end = nullptr;
+        const char *pvs = nullptr, *pve = nullptr;
+        uint8_t ptag = VTAG_OTHER;
+        bool pfound = false;
+        const char *ovs_pre = nullptr, *ove_pre = nullptr;
+        uint8_t otag_pre = VTAG_OTHER;
+        bool ofound_pre = false;
+        bool have_pre_proj = false;
+        pred_res_t pr = PRED_RES_FALSE;
+        bool el_is_null = false;
+
+        if (CJQ_LIKELY(*el == '{')) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (!is_count && af->has_proj_field && !af->proj_same_as_sel && ps0->key_simple &&
+                ps0->key_len > 0 && af->proj_key_simple && af->proj_key_len > 0 &&
+                (size_t)(end - el) >= 64) {
+                if (CJQ_LIKELY(fast_simd64_find_two_fields(
+                        el, end, ps0->key, ps0->key_len, af->proj_key, af->proj_key_len, &pvs, &pve,
+                        &ptag, &pfound, &ovs_pre, &ove_pre, &otag_pre, &ofound_pre, &el_end))) {
+                    have_pre_proj = true;
+                }
+            }
+#endif
+            if (!have_pre_proj) {
+                if (CJQ_UNLIKELY(!find_obj_field_tagged(el, end, ps0->key, ps0->key_len,
+                                                        ps0->key_simple, &st->leaf_arena, &pvs,
+                                                        &pve, &ptag, &pfound, &el_end))) {
+                    return false;
+                }
+            }
+            const char *cs = pfound ? pvs : k_null_lit;
+            const char *ce = pfound ? pve : (k_null_lit + 4);
+            pr = (sel->path_len == 1u) ? compare_slice_to_lit(cs, ce, sel, &st->leaf_arena)
+                                       : eval_select_tail(sel, 1u, cs, ce, &st->leaf_arena);
+        } else if (*el == 'n') {
+            el_end = match_literal_token(el, end, "null", 4);
+            if (CJQ_UNLIKELY(el_end == nullptr)) {
+                return false;
+            }
+            el_is_null = true;
+            pr = (sel->path_len == 1u)
+                     ? compare_slice_to_lit(k_null_lit, k_null_lit + 4, sel, &st->leaf_arena)
+                     : eval_select_tail(sel, 1u, k_null_lit, k_null_lit + 4, &st->leaf_arena);
+        } else {
+            return false;
+        }
+
+        if (CJQ_UNLIKELY(pr == PRED_RES_ERR)) {
+            return false;
+        }
+
+        if (pr == PRED_RES_TRUE) {
+            if (is_count) {
+                count++;
+            } else {
+                const char *ovs = k_null_lit;
+                const char *ove = k_null_lit + 4;
+                uint8_t otag = VTAG_LIT;
+                if (!af->has_proj_field) {
+                    ovs = el;
+                    ove = el_end;
+                    otag = el_is_null ? VTAG_LIT : VTAG_OTHER;
+                } else if (!el_is_null) {
+                    if (have_pre_proj) {
+                        if (ofound_pre) {
+                            ovs = ovs_pre;
+                            ove = ove_pre;
+                            otag = otag_pre;
+                        }
+                    } else if (af->proj_same_as_sel) {
+                        if (pfound) {
+                            ovs = pvs;
+                            ove = pve;
+                            otag = ptag;
+                        }
+                    } else {
+                        const char *tmp_oe = nullptr;
+                        bool ofound = false;
+                        if (CJQ_UNLIKELY(!find_obj_field_tagged(
+                                el, el_end, af->proj_key, af->proj_key_len, af->proj_key_simple,
+                                &st->leaf_arena, &ovs, &ove, &otag, &ofound, &tmp_oe))) {
+                            return false;
+                        }
+                        if (!ofound) {
+                            ovs = k_null_lit;
+                            ove = k_null_lit + 4;
+                            otag = VTAG_LIT;
+                        }
+                    }
+                }
+
+                if (CJQ_LIKELY(otag != VTAG_OTHER)) {
+                    size_t vlen = (size_t)(ove - ovs);
+                    size_t need = vlen + ind_n + 4u;
+                    if (CJQ_UNLIKELY(st->out.len + need > st->out.cap)) {
+                        if (!cjq_buf_reserve(&st->out, need)) {
+                            return false;
+                        }
+                    }
+                    char *w = st->out.data + st->out.len;
+                    if (emitted_elem) {
+                        *w++ = ',';
+                        if (!compact) *w++ = '\n';
+                    }
+                    if (!compact && ind_n > 0) {
+                        memcpy(w, ind_buf, ind_n);
+                        w += ind_n;
+                    }
+                    memcpy(w, ovs, vlen);
+                    w += vlen;
+                    st->out.len = (size_t)(w - st->out.data);
+                } else {
+                    if (!compact && (*ovs == '{' || *ovs == '[')) {
+                        return false; // nested pretty container -> clean DOM fallback!
+                    }
+                    if (emitted_elem) {
+                        if (compact) {
+                            if (!fast_out_ch(st, ',')) return false;
+                        } else {
+                            if (!fast_out_append(st, ",\n", 2)) return false;
+                        }
+                    }
+                    if (!compact && ind_n > 0) {
+                        if (!fast_out_append(st, ind_buf, ind_n)) return false;
+                    }
+                    const char *vp = ovs;
+                    cjq_val_t val;
+                    char err[64];
+                    if (cjq_json_parse_one(&st->leaf_arena, &vp, ove, &val, err, sizeof(err)) !=
+                        CJQ_PARSE_OK) {
+                        cjq_arena_reset(&st->leaf_arena);
+                        return false;
+                    }
+                    cjq_fmt_opts_t elem_fmt = plan->fmt;
+                    elem_fmt.raw_output = false;
+                    bool ok = cjq_val_fmt(&st->out, val, &elem_fmt);
+                    cjq_arena_reset(&st->leaf_arena);
+                    if (!ok) {
+                        return false;
+                    }
+                }
+                emitted_elem = true;
+            }
+        }
+
+        p = fast_skip_ws_inline(el_end, end);
+        if (CJQ_UNLIKELY(p >= end)) {
+            return false;
+        }
+        if (*p == ',') {
+            p = fast_skip_ws_inline(p + 1, end);
+            continue;
+        }
+        if (*p == ']') {
+            *out_arr_end = p + 1;
+            if (is_count) {
+                *out_count = count;
+            } else {
+                if (!emitted_elem) {
+                    st->out.len = open_pos;
+                    if (!fast_out_append(st, "[]", 2)) return false;
+                } else if (compact) {
+                    if (!fast_out_ch(st, ']')) return false;
+                } else {
+                    if (!fast_out_append(st, "\n]", 2)) return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+}
+
+// Single-pass scan of outer `{...}` for key `k0` fusing inner array/to_entries filter in place!
+static bool find_obj_field_exec_af(const cjq_fast_plan_t *plan, const fast_arr_filter_t *af,
+                                   const char *p, const char *end, const char *k0, size_t k0_len,
+                                   bool k0_simple, fast_exec_state_t *st, int64_t *out_count,
+                                   bool *out_found, const char **out_obj_end) {
+    *out_found = false;
+    *out_count = 0;
+    size_t saved_out_len = st->out.len;
+
+    p = fast_skip_ws_inline(p + 1, end);
+    if (CJQ_UNLIKELY(p >= end)) {
+        return false;
+    }
+    if (*p == '}') {
+        *out_obj_end = p + 1;
+        return true;
+    }
+
+    bool expect_obj = (af->kind == AF_OBJ_TE_COUNT);
+    for (;;) {
+        if (CJQ_UNLIKELY(p >= end || *p != '"')) {
+            return false;
+        }
+        const char *ks = p + 1;
+        bool matched = false;
+        if (CJQ_LIKELY(k0_simple && (size_t)(end - ks) > k0_len && ks[k0_len] == '"' &&
+                       (k0_len == 0 || (ks[0] == k0[0] && memcmp(ks, k0, k0_len) == 0)))) {
+            matched = true;
+            p = ks + k0_len + 1;
+        } else {
+            const char *kq = fast_scan_str_inline(ks, end);
+            if (CJQ_UNLIKELY(kq >= end)) {
+                return false;
+            }
+            if (CJQ_LIKELY(*kq == '"')) {
+                if (CJQ_UNLIKELY(!k0_simple)) {
+                    size_t klen = (size_t)(kq - ks);
+                    if (klen == k0_len &&
+                        (klen == 0 || (ks[0] == k0[0] && memcmp(ks, k0, klen) == 0))) {
+                        matched = true;
+                    }
+                }
+                p = kq + 1;
+            } else if (*kq == '\\') {
+                cjq_val_t kval;
+                const char *kp = p;
+                char err[64];
+                if (cjq_json_parse_one(&st->leaf_arena, &kp, end, &kval, err, sizeof(err)) !=
+                        CJQ_PARSE_OK ||
+                    kval.kind != CJQ_STR) {
+                    cjq_arena_reset(&st->leaf_arena);
+                    return false;
+                }
+                if (kval.u.str->len == k0_len &&
+                    (k0_len == 0 || memcmp(kval.u.str->ptr, k0, k0_len) == 0)) {
+                    matched = true;
+                }
+                cjq_arena_reset(&st->leaf_arena);
+                p = kp;
+            } else {
+                return false;
+            }
+        }
+
+        p = fast_skip_ws_inline(p, end);
+        if (CJQ_UNLIKELY(p >= end || *p != ':')) {
+            return false;
+        }
+        p = fast_skip_ws_inline(p + 1, end);
+        if (CJQ_UNLIKELY(p >= end)) {
+            return false;
+        }
+
+        const char *ve = nullptr;
+        if (matched) {
+            st->out.len = saved_out_len;
+            if (expect_obj) {
+                if (CJQ_UNLIKELY(*p != '{')) {
+                    return false;
+                }
+                if (CJQ_UNLIKELY(
+                        !exec_af_obj_te_count(af, p, end, &st->leaf_arena, out_count, &ve))) {
+                    return false;
+                }
+            } else {
+                if (CJQ_UNLIKELY(*p != '[')) {
+                    return false;
+                }
+                if (CJQ_UNLIKELY(!exec_af_arr_scan(plan, af, p, end, st, out_count, &ve))) {
+                    return false;
+                }
+            }
+            *out_found = true;
+        } else {
+            ve = fast_skip_value_inline(p, end);
+            if (CJQ_UNLIKELY(ve == nullptr)) {
+                return false;
+            }
+        }
+
+        p = fast_skip_ws_inline(ve, end);
+        if (CJQ_UNLIKELY(p >= end)) {
+            return false;
+        }
+        if (*p == ',') {
+            p = fast_skip_ws_inline(p + 1, end);
+            continue;
+        }
+        if (*p == '}') {
+            *out_obj_end = p + 1;
+            return true;
+        }
+        return false;
+    }
+}
+
+static bool exec_arr_filter_plan(const cjq_fast_plan_t *plan, const char *p, const char *end,
+                                 fast_exec_state_t *st, const char **out_val_end) {
+    const fast_arr_filter_t *af = &plan->arr_filter;
+    bool is_count = (af->kind != AF_ARR_COLLECT);
+    bool expect_obj = (af->kind == AF_OBJ_TE_COUNT);
+    int64_t count = 0;
+    size_t saved_out_len = st->out.len;
+
+    if (af->prefix_count == 0) {
+        if (expect_obj) {
+            if (*p != '{' ||
+                !exec_af_obj_te_count(af, p, end, &st->leaf_arena, &count, out_val_end)) {
+                st->out.len = saved_out_len;
+                st->had_error = true;
+                return false;
+            }
+        } else {
+            if (*p != '[' || !exec_af_arr_scan(plan, af, p, end, st, &count, out_val_end)) {
+                st->out.len = saved_out_len;
+                st->had_error = true;
+                return false;
+            }
+        }
+    } else {
+        const char *cur_s = p;
+        const char *cur_e = end;
+        const char *top_end = nullptr;
+        for (uint32_t pi = 0; pi + 1u < af->prefix_count; ++pi) {
+            if (*cur_s != '{') {
+                st->out.len = saved_out_len;
+                st->had_error = true;
+                return false;
+            }
+            const fast_step_t *fs = &af->prefix_fields[pi];
+            bool found = false;
+            const char *vs = nullptr, *ve = nullptr, *oe = nullptr;
+            uint8_t vtag = VTAG_OTHER;
+            if (!find_obj_field_tagged(cur_s, cur_e, fs->u.field.key, fs->u.field.key_len,
+                                       fs->u.field.key_simple, &st->leaf_arena, &vs, &ve, &vtag,
+                                       &found, &oe) ||
+                !found) {
+                st->out.len = saved_out_len;
+                st->had_error = true;
+                return false;
+            }
+            if (pi == 0) top_end = oe;
+            cur_s = vs;
+            cur_e = ve;
+        }
+        const fast_step_t *last_fs = &af->prefix_fields[af->prefix_count - 1u];
+        bool found = false;
+        const char *oe = nullptr;
+        if (*cur_s != '{' ||
+            !find_obj_field_exec_af(plan, af, cur_s, cur_e, last_fs->u.field.key,
+                                    last_fs->u.field.key_len, last_fs->u.field.key_simple, st,
+                                    &count, &found, &oe) ||
+            !found) {
+            st->out.len = saved_out_len;
+            st->had_error = true;
+            return false;
+        }
+        *out_val_end = (af->prefix_count == 1u) ? oe : top_end;
+    }
+
+    if (is_count) {
+        return emit_length_i64(plan, count, st);
+    }
+    return finish_emitted_value(st, true);
+}
+
 CJQ_INLINE bool exec_fast_top(const cjq_fast_plan_t *plan, const char *p, const char *end,
                               fast_exec_state_t *st, const char **out_val_end) {
+    if (CJQ_UNLIKELY(plan->arr_filter.kind != AF_NONE)) {
+        return exec_arr_filter_plan(plan, p, end, st, out_val_end);
+    }
+    if (CJQ_UNLIKELY(plan->comma.kind != COMMA_NONE)) {
+        return exec_comma_plan(plan, p, end, st, out_val_end);
+    }
     if (CJQ_LIKELY(plan->root_fuse.kind != FUSE_NONE)) {
         return exec_fused_obj(plan, &plan->root_fuse, p, end, st, out_val_end);
     }
@@ -4475,8 +5962,13 @@ static uint32_t split_ndjson_chunks(const char *buf, size_t len, uint32_t target
     if (p >= end || !is_json_value_start((unsigned char)*p)) {
         return 0;
     }
-    // Check first line completes a valid JSON value before '\n'
-    const char *nl1 = cjq_simd_memchr(p, '\n', (size_t)(end - p));
+    // Check first line completes a valid JSON value before '\n' (cap probe at 1 MiB so huge
+    // single-line JSON documents don't pay a full-file memchr scan just to decline NDJSON!)
+    size_t first_probe = (size_t)(end - p);
+    if (first_probe > 1048576u) {
+        first_probe = 1048576u;
+    }
+    const char *nl1 = cjq_simd_memchr(p, '\n', first_probe);
     if (nl1 == nullptr) {
         return 0;
     }

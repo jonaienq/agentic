@@ -28,6 +28,20 @@ static int g_tests_failed = 0;
         }                                                                                          \
     } while (0)
 
+#define ASSERT_VAL_STREQ(v, b)                                                                     \
+    do {                                                                                           \
+        const cyq_val_t *_v = (v);                                                                 \
+        const char *_b = (b);                                                                      \
+        size_t _blen = strlen(_b);                                                                 \
+        if (_v == nullptr || (_v->type != CYQ_STR && _v->type != CYQ_DATETIME) ||                  \
+            _v->u.s.len != _blen || (_blen > 0 && memcmp(_v->u.s.ptr, _b, _blen) != 0)) {          \
+            fprintf(stderr, "FAIL %s:%d: '%.*s' != '%s'\n", __FILE__, __LINE__,                    \
+                    _v ? (int)_v->u.s.len : 6, _v ? _v->u.s.ptr : "(null)", _b);                   \
+            g_tests_failed++;                                                                      \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
 #define ASSERT_EQ_I64(a, b)                                                                        \
     do {                                                                                           \
         int64_t _a = (a), _b = (b);                                                                \
@@ -204,11 +218,11 @@ static void test_yaml_structures_and_schema(void) {
     cyq_val_t *root = docs.items[0];
     ASSERT_TRUE(root->type == CYQ_MAP);
 
-    ASSERT_STREQ(cyq_map_get(root, "name", 4)->u.s.ptr, "cyq");
-    ASSERT_STREQ(cyq_map_get(root, "url", 3)->u.s.ptr, "https://example.com:8080/a#frag");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "name", 4), "cyq");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "url", 3), "https://example.com:8080/a#frag");
     // YAML 1.2 core schema: yes/no are strings!
     ASSERT_TRUE(cyq_map_get(root, "norway", 6)->type == CYQ_STR);
-    ASSERT_STREQ(cyq_map_get(root, "norway", 6)->u.s.ptr, "no");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "norway", 6), "no");
     ASSERT_TRUE(cyq_map_get(root, "yes_str", 7)->type == CYQ_STR);
     ASSERT_TRUE(cyq_map_get(root, "enabled", 7)->type == CYQ_BOOL &&
                 cyq_map_get(root, "enabled", 7)->u.b == true);
@@ -226,23 +240,23 @@ static void test_yaml_structures_and_schema(void) {
                 cyq_map_get(root, "neg_inf", 7)->u.f < 0);
     ASSERT_TRUE(isnan(cyq_map_get(root, "not_a_num", 9)->u.f));
     ASSERT_TRUE(cyq_map_get(root, "forced_str", 10)->type == CYQ_STR);
-    ASSERT_STREQ(cyq_map_get(root, "forced_str", 10)->u.s.ptr, "123");
-    ASSERT_STREQ(cyq_map_get(root, "dquoted", 7)->u.s.ptr, "line1\n\t\"ok\"");
-    ASSERT_STREQ(cyq_map_get(root, "squoted", 7)->u.s.ptr, "it's fine");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "forced_str", 10), "123");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "dquoted", 7), "line1\n\t\"ok\"");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "squoted", 7), "it's fine");
 
     cyq_val_t *sis = cyq_map_get(root, "same_indent_seq", 15);
     ASSERT_TRUE(sis->type == CYQ_ARRAY && sis->u.arr.len == 2);
-    ASSERT_STREQ(sis->u.arr.items[0]->u.s.ptr, "first");
-    ASSERT_STREQ(sis->u.arr.items[1]->u.s.ptr, "second");
+    ASSERT_VAL_STREQ(sis->u.arr.items[0], "first");
+    ASSERT_VAL_STREQ(sis->u.arr.items[1], "second");
 
     cyq_val_t *fa = cyq_map_get(root, "flow_arr", 8);
     ASSERT_TRUE(fa->type == CYQ_ARRAY && fa->u.arr.len == 3);
-    ASSERT_STREQ(cyq_map_get(fa->u.arr.items[2], "k", 1)->u.s.ptr, "v");
+    ASSERT_VAL_STREQ(cyq_map_get(fa->u.arr.items[2], "k", 1), "v");
 
     cyq_val_t *ns = cyq_map_get(root, "nested_seq", 10);
     ASSERT_TRUE(ns->type == CYQ_ARRAY && ns->u.arr.len == 2);
     ASSERT_EQ_I64((int64_t)ns->u.arr.items[0]->u.arr.len, 2);
-    ASSERT_STREQ(ns->u.arr.items[1]->u.arr.items[0]->u.s.ptr, "c");
+    ASSERT_VAL_STREQ(ns->u.arr.items[1]->u.arr.items[0], "c");
 
     cyq_list_destroy(&docs);
     ag_arena_destroy(&a);
@@ -322,15 +336,15 @@ static void test_yaml_anchors_aliases_merge_compose(void) {
 
     cyq_val_t *v = eval_one(&a, root, ".services.web.logging.driver");
     ASSERT_TRUE(v != nullptr);
-    ASSERT_STREQ(v->u.s.ptr, "json-file");
+    ASSERT_VAL_STREQ(v, "json-file");
 
     // Explicit key overrides merged key
     v = eval_one(&a, root, ".services.web.restart");
-    ASSERT_STREQ(v->u.s.ptr, "on-failure");
+    ASSERT_VAL_STREQ(v, "on-failure");
 
     // Multi-merge priority: *common comes before *extra
     v = eval_one(&a, root, ".services.worker.restart");
-    ASSERT_STREQ(v->u.s.ptr, "unless-stopped");
+    ASSERT_VAL_STREQ(v, "unless-stopped");
     v = eval_one(&a, root, ".services.worker.cpus");
     ASSERT_EQ_I64(v->u.i, 2);
 
@@ -378,9 +392,9 @@ static void test_yaml_multidoc_k8s(void) {
 
     ASSERT_TRUE(cyq_parse_yaml(&a, k8s, strlen(k8s), &docs, &err));
     ASSERT_EQ_I64((int64_t)docs.len, 3);
-    ASSERT_STREQ(eval_one(&a, docs.items[0], ".kind")->u.s.ptr, "Namespace");
-    ASSERT_STREQ(eval_one(&a, docs.items[1], ".kind")->u.s.ptr, "Deployment");
-    ASSERT_STREQ(eval_one(&a, docs.items[2], ".kind")->u.s.ptr, "Service");
+    ASSERT_VAL_STREQ(eval_one(&a, docs.items[0], ".kind"), "Namespace");
+    ASSERT_VAL_STREQ(eval_one(&a, docs.items[1], ".kind"), "Deployment");
+    ASSERT_VAL_STREQ(eval_one(&a, docs.items[2], ".kind"), "Service");
 
     // Complex k8s container image update via select in path!
     cyq_val_t *updated = eval_one(
@@ -388,10 +402,10 @@ static void test_yaml_multidoc_k8s(void) {
         "(.spec.template.spec.containers[] | select(.name == \"app\") | .image) = \"myorg/api:2.0.0\" | .spec.replicas += 2");
     ASSERT_TRUE(updated != nullptr);
     ASSERT_EQ_I64(eval_one(&a, updated, ".spec.replicas")->u.i, 5);
-    ASSERT_STREQ(eval_one(&a, updated, ".spec.template.spec.containers[0].image")->u.s.ptr,
-                 "myorg/api:2.0.0");
-    ASSERT_STREQ(eval_one(&a, updated, ".spec.template.spec.containers[1].image")->u.s.ptr,
-                 "envoy:1.29");
+    ASSERT_VAL_STREQ(eval_one(&a, updated, ".spec.template.spec.containers[0].image"),
+                     "myorg/api:2.0.0");
+    ASSERT_VAL_STREQ(eval_one(&a, updated, ".spec.template.spec.containers[1].image"),
+                     "envoy:1.29");
 
     cyq_list_destroy(&docs);
     ag_arena_destroy(&a);
@@ -454,7 +468,7 @@ static void test_toml_full_spec_and_cargo(void) {
     }
     ASSERT_TRUE(root != nullptr);
 
-    ASSERT_STREQ(cyq_map_get(root, "title", 5)->u.s.ptr, "TOML Example");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "title", 5), "TOML Example");
     ASSERT_EQ_I64(cyq_map_get(root, "hex", 3)->u.i, 0xdeadbeefLL);
     ASSERT_EQ_I64(cyq_map_get(root, "oct", 3)->u.i, 0755);
     ASSERT_EQ_I64(cyq_map_get(root, "bin_val", 7)->u.i, 0xd6);
@@ -467,18 +481,18 @@ static void test_toml_full_spec_and_cargo(void) {
                 cyq_map_get(root, "ninf_v", 6)->u.f < 0);
     ASSERT_TRUE(isnan(cyq_map_get(root, "nan_v", 5)->u.f));
     ASSERT_TRUE(cyq_map_get(root, "odt", 3)->type == CYQ_DATETIME);
-    ASSERT_STREQ(cyq_map_get(root, "odt", 3)->u.s.ptr, "1979-05-27T07:32:00Z");
-    ASSERT_STREQ(cyq_map_get(root, "ldt", 3)->u.s.ptr, "1979-05-27 07:32:00.999");
-    ASSERT_STREQ(cyq_map_get(root, "ldate", 5)->u.s.ptr, "1979-05-27");
-    ASSERT_STREQ(cyq_map_get(root, "ltime", 5)->u.s.ptr, "07:32:00");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "odt", 3), "1979-05-27T07:32:00Z");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "ldt", 3), "1979-05-27 07:32:00.999");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "ldate", 5), "1979-05-27");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "ltime", 5), "07:32:00");
     ASSERT_EQ_I64(eval_one(&a, root, ".a.b.c")->u.i, 99);
-    ASSERT_STREQ(cyq_map_get(root, "ml_basic", 8)->u.s.ptr, "hello world \"\"");
-    ASSERT_STREQ(cyq_map_get(root, "ml_lit", 6)->u.s.ptr, "C:\\Users\\test\\n");
-    ASSERT_STREQ(eval_one(&a, root, ".dependencies.serde.features[0]")->u.s.ptr, "derive");
-    ASSERT_STREQ(eval_one(&a, root, ".target.\"cfg(unix)\".dependencies.libc")->u.s.ptr, "0.2");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "ml_basic", 8), "hello world \"\"");
+    ASSERT_VAL_STREQ(cyq_map_get(root, "ml_lit", 6), "C:\\Users\\test\\n");
+    ASSERT_VAL_STREQ(eval_one(&a, root, ".dependencies.serde.features[0]"), "derive");
+    ASSERT_VAL_STREQ(eval_one(&a, root, ".target.\"cfg(unix)\".dependencies.libc"), "0.2");
     ASSERT_EQ_I64(eval_one(&a, root, ".bin | length")->u.i, 2);
-    ASSERT_STREQ(eval_one(&a, root, ".bin[1].name")->u.s.ptr, "helper");
-    ASSERT_STREQ(eval_one(&a, root, ".default.\"extend-words\".ba")->u.s.ptr, "ba");
+    ASSERT_VAL_STREQ(eval_one(&a, root, ".bin[1].name"), "helper");
+    ASSERT_VAL_STREQ(eval_one(&a, root, ".default.\"extend-words\".ba"), "ba");
 
     // Round-trip TOML emit -> parse
     ag_buf_t emitted;
@@ -491,9 +505,9 @@ static void test_toml_full_spec_and_cargo(void) {
                 emitted.data);
     }
     ASSERT_TRUE(reparsed != nullptr);
-    ASSERT_STREQ(eval_one(&a, reparsed, ".package.name")->u.s.ptr, "my-crate");
-    ASSERT_STREQ(eval_one(&a, reparsed, ".bin[0].name")->u.s.ptr, "cyq");
-    ASSERT_STREQ(eval_one(&a, reparsed, ".odt")->u.s.ptr, "1979-05-27T07:32:00Z");
+    ASSERT_VAL_STREQ(eval_one(&a, reparsed, ".package.name"), "my-crate");
+    ASSERT_VAL_STREQ(eval_one(&a, reparsed, ".bin[0].name"), "cyq");
+    ASSERT_VAL_STREQ(eval_one(&a, reparsed, ".odt"), "1979-05-27T07:32:00Z");
 
     ag_buf_destroy(&emitted);
     ag_arena_destroy(&a);
@@ -664,7 +678,7 @@ static void test_large_map_hash_buckets(void) {
         int n = snprintf(kbuf, sizeof(kbuf), "key_%03d", i);
         ASSERT_TRUE(cyq_map_set(&a, m, kbuf, (size_t)n, cyq_val_int(&a, i)));
     }
-    ASSERT_EQ_I64((int64_t)m->u.map.len, 200);
+    ASSERT_EQ_I64((int64_t)m->map_len, 200);
     for (int i = 0; i < 200; ++i) {
         int n = snprintf(kbuf, sizeof(kbuf), "key_%03d", i);
         cyq_val_t *v = cyq_map_get(m, kbuf, (size_t)n);
@@ -675,7 +689,7 @@ static void test_large_map_hash_buckets(void) {
         int n = snprintf(kbuf, sizeof(kbuf), "key_%03d", i);
         ASSERT_TRUE(cyq_map_del(&a, m, kbuf, (size_t)n));
     }
-    ASSERT_EQ_I64((int64_t)m->u.map.len, 100);
+    ASSERT_EQ_I64((int64_t)m->map_len, 100);
     for (int i = 0; i < 200; ++i) {
         int n = snprintf(kbuf, sizeof(kbuf), "key_%03d", i);
         cyq_val_t *v = cyq_map_get(m, kbuf, (size_t)n);
@@ -752,6 +766,218 @@ static void test_fuzz_regressions(void) {
     }
 }
 
+static void test_yaml_parallel_fast_path(void) {
+    // Build a >2.2 MiB multi-doc YAML stream with mixed scalar types, comments, and explicit empty docs
+    ag_buf_t src;
+    ag_buf_init(&src);
+    const int ndocs = 5600;
+    for (int i = 0; i < ndocs; ++i) {
+        char doc[640];
+        int n = 0;
+        if (i % 500 == 499) {
+            n = snprintf(doc, sizeof(doc), "---\n# explicit empty doc\n");
+        } else if (i % 7 == 0) {
+            n = snprintf(doc, sizeof(doc),
+                         "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: %d\n"
+                         "  namespace: ns-%d\nspec:\n  padding: "
+                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+                         i, i % 16);
+        } else {
+            n = snprintf(doc, sizeof(doc),
+                         "---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n"
+                         "  name: deploy-%05d\n  namespace: prod-%d\nspec:\n  replicas: %d\n"
+                         "  padding: "
+                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+                         "...\n",
+                         i, i % 16, (i % 4) + 1);
+        }
+        ASSERT_TRUE(n > 0 && ag_buf_append(&src, doc, (size_t)n));
+    }
+    ASSERT_TRUE(src.len >= 2ULL * 1024ULL * 1024ULL);
+
+    ag_arena_t a;
+    ag_arena_init(&a, 16384);
+    cyq_err_t err = {};
+    cyq_expr_t *ex = cyq_query_compile(&a, ".metadata.name", 14, &err);
+    ASSERT_TRUE(ex != nullptr);
+    cyq_path_seg_t segs[16];
+    size_t nsegs = 0;
+    ASSERT_TRUE(cyq_query_extract_dotted_path(ex, segs, 16, &nsegs) && nsegs == 2);
+
+    // 1. Compare parallel fast path vs streaming DOM on YAML and raw-output modes
+    cyq_emit_opts_t modes[2] = {
+        {.format = CYQ_FMT_YAML, .raw_output = false, .indent = 2},
+        {.format = CYQ_FMT_YAML, .raw_output = true, .indent = 2},
+    };
+    for (int m = 0; m < 2; ++m) {
+        ag_buf_t out_par, out_dom;
+        ag_buf_init(&out_par);
+        ag_buf_init(&out_dom);
+        bool par_any = false, par_truthy = false;
+        bool dom_any = false, dom_truthy = false;
+
+        cyq_fp_status_t st = cyq_fast_path_yaml(src.data, src.len, ex, segs, nsegs, -1, &modes[m],
+                                                &out_par, &par_any, &par_truthy, &err);
+        ASSERT_TRUE(st == CYQ_FP_HANDLED);
+        ASSERT_TRUE(cyq_stream_yaml_eval(src.data, src.len, ex, -1, &modes[m], &out_dom, &dom_any,
+                                         &dom_truthy, &err));
+        ASSERT_TRUE(par_any == dom_any && par_truthy == dom_truthy);
+        ASSERT_EQ_I64((int64_t)out_par.len, (int64_t)out_dom.len);
+        ASSERT_TRUE(memcmp(out_par.data, out_dom.data, out_par.len) == 0);
+        ag_buf_destroy(&out_par);
+        ag_buf_destroy(&out_dom);
+    }
+
+    // 2. Append an anchored doc at the end -> parallel fast path MUST cleanly return CYQ_FP_FALLBACK
+    const char *anchor_doc =
+        "---\nmetadata:\n  name: &nm anchored-name\nspec:\n  alias: *nm\n";
+    ASSERT_TRUE(ag_buf_append(&src, anchor_doc, strlen(anchor_doc)));
+    {
+        ag_buf_t out_fb;
+        ag_buf_init(&out_fb);
+        bool fb_any = false, fb_truthy = false;
+        cyq_fp_status_t st = cyq_fast_path_yaml(src.data, src.len, ex, segs, nsegs, -1, &modes[0],
+                                                &out_fb, &fb_any, &fb_truthy, &err);
+        ASSERT_TRUE(st == CYQ_FP_FALLBACK);
+        ag_buf_destroy(&out_fb);
+    }
+
+    ag_arena_destroy(&a);
+    ag_buf_destroy(&src);
+}
+
+static void test_wave2_dom_regressions(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 32768);
+    cyq_err_t err = {};
+
+    // 1. Exact-fit stack-staged YAML maps (1..8 entries, spill at 9+, hash at 16+) + mutation/del
+    {
+        const char *yaml =
+            "small1:\n  a: 1\n"
+            "small8:\n  k1: 1\n  k2: 2\n  k3: 3\n  k4: 4\n  k5: 5\n  k6: 6\n  k7: 7\n  k8: 8\n"
+            "spill9:\n  k1: 1\n  k2: 2\n  k3: 3\n  k4: 4\n  k5: 5\n  k6: 6\n  k7: 7\n  k8: 8\n  k9: 9\n"
+            "dup_in_stage:\n  a: first\n  b: keep\n  a: second\n"
+            "re_test: \"hello_world_123\"\n"
+            "num_str: \"42\"\n"
+            "flt_str: \"3.25\"\n"
+            "env_key: \"CYQ_W2_ENV\"\n"
+            "utf8_str: \"caf\xC3\xA9_\xF0\x9F\x9A\x80_0123456789abcdef_end\"\n"
+            "url_val: https://example.com:8443/path#anchor\n";
+        cyq_val_list_t docs;
+        cyq_list_init(&docs);
+        ASSERT_TRUE(cyq_parse_yaml(&a, yaml, strlen(yaml), &docs, &err));
+        ASSERT_EQ_I64((int64_t)docs.len, 1);
+        cyq_val_t *root = docs.items[0];
+
+        // Mutating an exact-fit staged map (cap_log2 == 0) must grow cleanly
+        cyq_val_t *m = eval_one(&a, root, ".small8.k9 = 9 | .small1.b = 2 | del(.small8.k1)");
+        ASSERT_TRUE(m != nullptr);
+        ASSERT_EQ_I64(eval_one(&a, m, ".small8.k9")->u.i, 9);
+        ASSERT_EQ_I64(eval_one(&a, m, ".small8 | length")->u.i, 8);
+        ASSERT_EQ_I64(eval_one(&a, m, ".small1.b")->u.i, 2);
+        ASSERT_EQ_I64(eval_one(&a, root, ".spill9.k9")->u.i, 9);
+        ASSERT_VAL_STREQ(eval_one(&a, root, ".dup_in_stage.a"), "second");
+        ASSERT_VAL_STREQ(eval_one(&a, root, ".dup_in_stage.b"), "keep");
+
+        // Zero-copy (non-NUL-terminated) slices in test(), tonumber, env()
+        ASSERT_TRUE(eval_one(&a, root, ".re_test | test(\"^hello_[a-z]+_[0-9]+$\")")->u.b == true);
+        ASSERT_EQ_I64(eval_one(&a, root, ".num_str | tonumber")->u.i, 42);
+        ASSERT_TRUE(fabs(eval_one(&a, root, ".flt_str | tonumber")->u.f - 3.25) < 1e-12);
+        setenv("CYQ_W2_ENV", "zero_copy_ok", 1);
+        ASSERT_VAL_STREQ(eval_one(&a, root, "env(.env_key)"), "zero_copy_ok");
+        ASSERT_VAL_STREQ(eval_one(&a, root, ".utf8_str"),
+                         "caf\xC3\xA9_\xF0\x9F\x9A\x80_0123456789abcdef_end");
+        ASSERT_VAL_STREQ(eval_one(&a, root, ".url_val"), "https://example.com:8443/path#anchor");
+
+        // Round-trip emit JSON & YAML preserves UTF-8 & colon-URL without corruption
+        ag_buf_t out_j, out_y;
+        ag_buf_init(&out_j);
+        ag_buf_init(&out_y);
+        cyq_emit_opts_t ej = {.format = CYQ_FMT_JSON, .indent = 2};
+        cyq_emit_opts_t ey = {.format = CYQ_FMT_YAML, .indent = 2};
+        ASSERT_TRUE(cyq_emit_val(root, &ej, &out_j, &err));
+        ASSERT_TRUE(cyq_emit_val(root, &ey, &out_y, &err));
+        cyq_val_t *reparsed_j = cyq_parse_json(&a, out_j.data, out_j.len, &err);
+        ASSERT_TRUE(reparsed_j != nullptr);
+        ASSERT_VAL_STREQ(cyq_map_get(reparsed_j, "utf8_str", 8),
+                         "caf\xC3\xA9_\xF0\x9F\x9A\x80_0123456789abcdef_end");
+        ASSERT_VAL_STREQ(cyq_map_get(reparsed_j, "url_val", 7),
+                         "https://example.com:8443/path#anchor");
+        ag_buf_destroy(&out_j);
+        ag_buf_destroy(&out_y);
+        cyq_list_destroy(&docs);
+    }
+
+    // 2. Clinger float parser & dyadic float emitter bit-exact parity vs strtod / snprintf("%.17g")
+    {
+        const double test_vals[] = {
+            0.0,     -0.0,    0.0625,  0.125,  0.1875, 0.25,   0.3125, 0.375,   0.4375,
+            0.5,     0.5625,  0.625,   0.6875, 0.75,   0.8125, 0.875,  0.9375,  1.0,
+            -1.0,    42.25,   -123.75, 0.1,    0.3,    1e-5,   1e-22,  1e22,    1e23,
+            999999999999.0,   1000000000000.0, 3.141592653589793,
+        };
+        ag_buf_t out;
+        ag_buf_init(&out);
+        cyq_emit_opts_t ej = {.format = CYQ_FMT_JSON, .compact = true};
+        for (size_t i = 0; i < sizeof(test_vals) / sizeof(test_vals[0]); ++i) {
+            double f = test_vals[i];
+            out.len = 0;
+            ASSERT_TRUE(cyq_emit_val(cyq_val_float(&a, f), &ej, &out, &err));
+            if (out.len > 0 && out.data[out.len - 1] == '\n') out.data[--out.len] = '\0';
+
+            char expected[64];
+            int n = snprintf(expected, sizeof(expected), "%.17g", f);
+            ASSERT_TRUE(n > 0);
+            bool has_de = false;
+            for (int k = 0; k < n; ++k) {
+                if (expected[k] == '.' || expected[k] == 'e' || expected[k] == 'E') has_de = true;
+            }
+            if (!has_de) {
+                expected[n++] = '.';
+                expected[n++] = '0';
+                expected[n] = '\0';
+            }
+            ASSERT_STREQ(out.data, expected);
+        }
+        ag_buf_destroy(&out);
+
+        // Parse edge floats & ints in TOML and YAML
+        const char *toml_nums =
+            "i_min = -9223372036854775808\n"
+            "i_max = 9223372036854775807\n"
+            "i_zero = 0\n"
+            "i_pos = 2021\n"
+            "f_negzero = -0.0\n"
+            "f_clinger = 12345.625\n"
+            "f_big = 1.2345678901234567e+25\n"
+            "f_small = 1.5e-25\n"
+            "s_long = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"
+            "s_tab = \"a\tb\"\n"
+            "lit_tab = 'x\ty'\n";
+        cyq_val_t *tr = cyq_parse_toml(&a, toml_nums, strlen(toml_nums), &err);
+        ASSERT_TRUE(tr != nullptr);
+        ASSERT_EQ_I64(cyq_map_get(tr, "i_min", 5)->u.i, INT64_MIN);
+        ASSERT_EQ_I64(cyq_map_get(tr, "i_max", 5)->u.i, INT64_MAX);
+        ASSERT_EQ_I64(cyq_map_get(tr, "i_zero", 6)->u.i, 0);
+        ASSERT_EQ_I64(cyq_map_get(tr, "i_pos", 5)->u.i, 2021);
+        ASSERT_TRUE(signbit(cyq_map_get(tr, "f_negzero", 9)->u.f) != 0);
+        ASSERT_TRUE(cyq_map_get(tr, "f_clinger", 9)->u.f == 12345.625);
+        ASSERT_TRUE(fabs(cyq_map_get(tr, "f_big", 5)->u.f - 1.2345678901234567e+25) / 1e25 < 1e-14);
+        ASSERT_TRUE(fabs(cyq_map_get(tr, "f_small", 7)->u.f - 1.5e-25) / 1e-25 < 1e-14);
+        ASSERT_VAL_STREQ(cyq_map_get(tr, "s_tab", 5), "a\tb");
+        ASSERT_VAL_STREQ(cyq_map_get(tr, "lit_tab", 7), "x\ty");
+    }
+
+    ag_arena_destroy(&a);
+}
+
 int main(void) {
     RUN_TEST(test_json_basic);
     RUN_TEST(test_json_multidoc);
@@ -765,6 +991,8 @@ int main(void) {
     RUN_TEST(test_format_detect_and_emit);
     RUN_TEST(test_large_map_hash_buckets);
     RUN_TEST(test_fuzz_regressions);
+    RUN_TEST(test_yaml_parallel_fast_path);
+    RUN_TEST(test_wave2_dom_regressions);
 
     printf("\nRan %d tests, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

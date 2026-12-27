@@ -11,7 +11,7 @@ target_include_directories(cyq_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/common
 )
-target_link_libraries(cyq_core PUBLIC agentic_common)
+target_link_libraries(cyq_core PUBLIC agentic_common Threads::Threads)
 agentic_configure_target(cyq_core NEEDS_MATH)
 
 add_executable(cyq src/main.c)

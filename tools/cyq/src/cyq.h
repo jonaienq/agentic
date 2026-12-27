@@ -47,9 +47,6 @@ typedef struct {
 typedef struct {
     cyq_kv_t *entries;
     uint32_t *buckets;
-    uint32_t len;
-    uint32_t cap;
-    uint32_t bucket_cap;
 } cyq_map_t;
 
 typedef struct {
@@ -61,6 +58,9 @@ typedef struct {
 struct cyq_val {
     cyq_type_t type;
     uint8_t flags;
+    uint8_t map_bkt_log2;
+    uint8_t map_cap_log2;
+    uint32_t map_len;
     union {
         bool b;
         int64_t i;
@@ -73,6 +73,7 @@ struct cyq_val {
         cyq_map_t map;
     } u;
 };
+static_assert(sizeof(cyq_val_t) == 24, "cyq_val_t must stay compact at 24 bytes");
 
 typedef struct {
     cyq_val_t **items;
@@ -107,8 +108,50 @@ void cyq_err_set(cyq_err_t *err, size_t line, size_t col, const char *fmt, ...)
 [[nodiscard]] cyq_val_t *cyq_val_str_cstr(ag_arena_t *a, const char *s);
 [[nodiscard]] cyq_val_t *cyq_val_str_owned(ag_arena_t *a, const char *arena_s, size_t len);
 [[nodiscard]] cyq_val_t *cyq_val_datetime(ag_arena_t *a, const char *s, size_t len);
+[[nodiscard]] cyq_val_t *cyq_val_datetime_owned(ag_arena_t *a, const char *s, size_t len);
 [[nodiscard]] cyq_val_t *cyq_val_array(ag_arena_t *a);
 [[nodiscard]] cyq_val_t *cyq_val_map(ag_arena_t *a);
+[[nodiscard]] cyq_val_t *cyq_val_map_cap(ag_arena_t *a, uint32_t initial_cap);
+[[nodiscard]] cyq_val_t *cyq_val_map_from_kvs(ag_arena_t *a, const cyq_kv_t *kvs, uint32_t n);
+
+// Ultra-fast key hash (shared by val.c and stack-staged map builders)
+AG_INLINE uint32_t cyq_hash32(const char *key, size_t len) {
+    const unsigned char *p = (const unsigned char *)key;
+    if (AG_LIKELY(len <= 8)) {
+        uint64_t w = 0;
+        if (len >= 4) {
+            uint32_t lo = 0, hi = 0;
+            memcpy(&lo, p, 4);
+            memcpy(&hi, p + len - 4, 4);
+            w = (uint64_t)lo | ((uint64_t)hi << 32);
+        } else if (len > 0) {
+            w = ((uint64_t)p[0]) | ((uint64_t)p[len >> 1] << 8) | ((uint64_t)p[len - 1] << 16);
+        }
+        w ^= (uint64_t)len * 0x9E3779B185EBCA87ULL;
+        w *= 0xBF58476D1CE4E5B9ULL;
+        return (uint32_t)(w ^ (w >> 32));
+    }
+    uint64_t h = (uint64_t)len * 0x9E3779B185EBCA87ULL ^ 0xA0761D6478BD642FULL;
+    size_t rem = len;
+    while (rem >= 8) {
+        uint64_t w = 0;
+        memcpy(&w, p, 8);
+        h ^= w * 0xE7037ED1A0B428DBULL;
+        h = (h << 31) | (h >> 33);
+        h *= 0x9E3779B185EBCA87ULL;
+        p += 8;
+        rem -= 8;
+    }
+    if (rem > 0) {
+        uint64_t w = 0;
+        memcpy(&w, key + len - 8, 8);
+        h ^= w * 0xE7037ED1A0B428DBULL;
+    }
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    return (uint32_t)h;
+}
 
 bool cyq_arr_push(ag_arena_t *a, cyq_val_t *arr, cyq_val_t *item);
 bool cyq_arr_del(cyq_val_t *arr, size_t idx);
@@ -116,6 +159,10 @@ bool cyq_arr_del(cyq_val_t *arr, size_t idx);
 cyq_kv_t *cyq_map_find(const cyq_val_t *map, const char *key, size_t key_len);
 cyq_val_t *cyq_map_get(const cyq_val_t *map, const char *key, size_t key_len);
 bool cyq_map_set(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len, cyq_val_t *val);
+bool cyq_map_set_owned(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len,
+                       cyq_val_t *val);
+bool cyq_map_insert_unique_owned(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len,
+                                 cyq_val_t *val, bool *out_dup);
 bool cyq_map_del(ag_arena_t *a, cyq_val_t *map, const char *key, size_t key_len);
 
 [[nodiscard]] cyq_val_t *cyq_val_clone(ag_arena_t *a, const cyq_val_t *v);
@@ -143,6 +190,11 @@ bool cyq_parse_json_docs(ag_arena_t *a, const char *src, size_t len, cyq_val_lis
 [[nodiscard]] cyq_val_t *cyq_parse_toml(ag_arena_t *a, const char *src, size_t len, cyq_err_t *err);
 bool cyq_parse_yaml(ag_arena_t *a, const char *src, size_t len, cyq_val_list_t *docs,
                     cyq_err_t *err);
+
+// Single-pass streaming YAML doc-by-doc callback parser (zero pre-scan, low RSS)
+typedef bool (*cyq_yaml_doc_cb_t)(cyq_val_t *doc, int64_t doc_idx, void *ctx);
+bool cyq_parse_yaml_stream(ag_arena_t *a, const char *src, size_t len, int64_t target_doc,
+                           cyq_yaml_doc_cb_t cb, void *ctx, cyq_err_t *err);
 
 // Stack-allocated YAML 1.2 plain scalar resolver (zero arena allocation, borrows s for CYQ_STR)
 void cyq_yaml_resolve_plain_into(const char *s, size_t len, cyq_val_t *out);

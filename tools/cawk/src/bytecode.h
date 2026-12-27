@@ -334,7 +334,8 @@ struct cawk_prog {
     bool uses_environ;        // true only if ENVIRON is referenced
 
     cawk_fast_kind_t fast_kind;
-    bool fast_neg;            // true for -= or --
+    bool fast_neg;            // true for -=, --, or !/lit/
+    bool fast_lit_print_only; // true for /lit/ or !/lit/ with default print ($0) action
     bool end_uses_nr;         // true if END (or called funcs) reads NR/FNR
     bool main_uses_nr;        // true if main rule reads NR/FNR
     uint16_t fast_slot;       // global scalar or array slot for fast path
@@ -346,6 +347,9 @@ struct cawk_prog {
     // CAWK_FAST_PRED_AGG descriptor
     bool pred_has_nr;
     bool pred_has_field;
+    bool pred_has_lit;
+    bool pred_lit_neg;
+    uint32_t pred_lit_regex_idx;
     cawk_cmp_op_t pred_nr_op;
     cawk_cmp_op_t pred_field_op;
     double pred_nr_val;

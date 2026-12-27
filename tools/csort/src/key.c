@@ -338,12 +338,26 @@ void csort_plan_init(csort_plan_t *plan, const csort_cfg_t *cfg) {
     }
 }
 
-// Fast inline separator search optimized for short-to-medium CSV/TSV fields
+// Fast SWAR inline separator search optimized for short-to-medium CSV/TSV fields
 AG_INLINE size_t find_sep_pos(const char *line, size_t pos, size_t len, unsigned char sep) {
     size_t rem = len - pos;
-    if (AG_LIKELY(rem <= 64u)) {
+    if (AG_LIKELY(rem <= 96u)) {
         const unsigned char *p = (const unsigned char *)(line + pos);
         const unsigned char *end = (const unsigned char *)(line + len);
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        uint64_t sep_mask = (uint64_t)sep * 0x0101010101010101ULL;
+        while (p + 8u <= end) {
+            uint64_t w;
+            memcpy(&w, p, sizeof(w));
+            uint64_t x = w ^ sep_mask;
+            uint64_t hit = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+            if (hit != 0ULL) {
+                return (size_t)(p - (const unsigned char *)line) +
+                       (size_t)((unsigned)__builtin_ctzll(hit) >> 3);
+            }
+            p += 8u;
+        }
+#endif
         while (p < end && *p != sep) {
             p++;
         }
@@ -638,6 +652,27 @@ static const uint64_t k_pow10_u64[14] = {
 // Positive numbers map to (0x8000000000000000 + mag), negative to (0x8000000000000000 - mag).
 static uint64_t encode_dec_u64(const char *s, size_t len, bool parse_unit, bool rev,
                                bool *exact_out) {
+    // Fast path for common -n positive/negative integers (1..13 digits, no dot/leading zero)
+    if (AG_LIKELY(!parse_unit && len > 0u)) {
+        unsigned char c0 = (unsigned char)s[0];
+        if (AG_LIKELY(c0 >= '1' && c0 <= '9')) {
+            uint64_t mant = (uint64_t)(c0 - '0');
+            size_t i = 1u;
+            size_t limit = (len < 13u) ? len : 13u;
+            while (i < limit && is_digit_byte((unsigned char)s[i])) {
+                mant = mant * 10ULL + (uint64_t)(s[i] - '0');
+                i++;
+            }
+            if (AG_LIKELY(i == len || (s[i] != '.' && !is_digit_byte((unsigned char)s[i])))) {
+                mant *= k_pow10_u64[13u - i];
+                uint64_t bexp = (uint64_t)((int64_t)i - 1 + 262144);
+                uint64_t key = 0x8000000000000000ULL + ((bexp << 44) | mant);
+                if (exact_out != nullptr) *exact_out = true;
+                return rev ? ~key : key;
+            }
+        }
+    }
+
     size_t i = 0;
     while (i < len && is_blank_byte((unsigned char)s[i])) i++;
 
@@ -742,6 +777,113 @@ static uint64_t encode_dec_u64(const char *s, size_t len, bool parse_unit, bool 
     if (exact_out != nullptr) *exact_out = !truncated;
     uint64_t key = neg ? (0x8000000000000000ULL - mag) : (0x8000000000000000ULL + mag);
     return rev ? ~key : key;
+}
+
+// Compact n-bit (n in {32, 40, 48, 56}) order-preserving decimal encoder for compound 2-key sort.
+// Layout: [1 sign-order][10-bit biased exp10 (-511..+510)][(n-11)-bit normalized decimal mantissa].
+static uint64_t encode_dec_nbits(const char *s, size_t len, size_t nbits, bool rev,
+                                 bool *exact_out) {
+    size_t mant_bits = nbits - 11u;
+    size_t max_digs = (nbits >= 56u) ? 13u : (nbits >= 48u) ? 11u : (nbits >= 40u) ? 8u : 6u;
+    uint64_t zero_val = 1ULL << (nbits - 1u);
+    uint64_t mask = (1ULL << nbits) - 1ULL;
+
+    // Fast path: positive 1..max_digs digit integer
+    if (AG_LIKELY(len > 0u)) {
+        unsigned char c0 = (unsigned char)s[0];
+        if (AG_LIKELY(c0 >= '1' && c0 <= '9')) {
+            uint64_t mant = (uint64_t)(c0 - '0');
+            size_t i = 1u;
+            size_t limit = (len < max_digs) ? len : max_digs;
+            while (i < limit && is_digit_byte((unsigned char)s[i])) {
+                mant = mant * 10ULL + (uint64_t)(s[i] - '0');
+                i++;
+            }
+            if (AG_LIKELY(i == len || (s[i] != '.' && !is_digit_byte((unsigned char)s[i])))) {
+                mant *= k_pow10_u64[max_digs - i];
+                uint64_t bexp = (uint64_t)((int64_t)i - 1 + 512);
+                uint64_t val = zero_val + ((bexp << mant_bits) | mant);
+                if (exact_out != nullptr) *exact_out = true;
+                return rev ? ((~val) & mask) : val;
+            }
+        }
+    }
+
+    size_t i = 0;
+    while (i < len && is_blank_byte((unsigned char)s[i])) i++;
+
+    bool neg = false;
+    if (i < len && s[i] == '-') {
+        neg = true;
+        i++;
+    }
+
+    while (i < len && s[i] == '0') i++;
+
+    uint64_t mant = 0;
+    size_t sig_digits = 0;
+    size_t int_digits = 0;
+    size_t lead_frac_zeros = 0;
+    bool truncated = false;
+
+    while (i < len && is_digit_byte((unsigned char)s[i])) {
+        unsigned d = (unsigned)(s[i] - '0');
+        if (int_digits < 1000000u) int_digits++;
+        if (sig_digits < max_digs) {
+            mant = mant * 10ULL + (uint64_t)d;
+            sig_digits++;
+        } else if (d != 0u) {
+            truncated = true;
+        }
+        i++;
+    }
+
+    if (AG_UNLIKELY(i < len && s[i] == '.')) {
+        i++;
+        if (int_digits == 0u) {
+            while (i < len && s[i] == '0') {
+                if (lead_frac_zeros < 1000000u) lead_frac_zeros++;
+                i++;
+            }
+        }
+        while (i < len && is_digit_byte((unsigned char)s[i])) {
+            unsigned d = (unsigned)(s[i] - '0');
+            if (sig_digits < max_digs) {
+                mant = mant * 10ULL + (uint64_t)d;
+                sig_digits++;
+            } else if (d != 0u) {
+                truncated = true;
+            }
+            i++;
+        }
+    }
+
+    if (sig_digits == 0u) {
+        if (exact_out != nullptr) *exact_out = true;
+        return rev ? ((~zero_val) & mask) : zero_val;
+    }
+
+    mant *= k_pow10_u64[max_digs - sig_digits];
+    int64_t exp10 = (int_digits > 0u) ? ((int64_t)int_digits - 1)
+                                      : -((int64_t)lead_frac_zeros + 1);
+
+    uint64_t bexp = 0;
+    if (exp10 < -511) {
+        bexp = 0ULL;
+        mant = 1ULL;
+        truncated = true;
+    } else if (exp10 > 510) {
+        bexp = 1023ULL;
+        mant = 0ULL;
+        truncated = true;
+    } else {
+        bexp = (uint64_t)(exp10 + 512);
+    }
+
+    uint64_t mag = (bexp << mant_bits) | mant;
+    uint64_t val = neg ? (zero_val - mag) : (zero_val + mag);
+    if (exact_out != nullptr) *exact_out = !truncated;
+    return rev ? ((~val) & mask) : val;
 }
 
 // Parse general numeric (-g) via strtod and return bijective sortable uint64_t
@@ -1061,6 +1203,145 @@ uint64_t csort_pack_whole_lex_at(const char *line, size_t len, size_t depth, boo
     return pack_lex_prefix(line + depth, len - depth, false, rev);
 }
 
+uint64_t csort_pack_key0_prefix(const csort_plan_t *plan, const char *line, size_t len,
+                                const char *ref_prefix, size_t prefix_len, bool *prefix_ok) {
+    const char *kp = line;
+    size_t klen = len;
+    if (!plan->whole_line_fast) {
+        csort_extract_key(&plan->cfg, &plan->cfg.keys[0], line, len, &kp, &klen);
+    } else if (plan->key0_blanks) {
+        while (klen > 0u && is_blank_byte((unsigned char)*kp)) {
+            kp++;
+            klen--;
+        }
+    }
+    if (AG_LIKELY(*prefix_ok && klen >= prefix_len &&
+                  (prefix_len == 0u || memcmp(kp, ref_prefix, prefix_len) == 0))) {
+        return pack_lex_prefix(kp + prefix_len, klen - prefix_len, false, plan->key0_reverse);
+    }
+    *prefix_ok = false;
+    return 0ULL;
+}
+
+uint64_t csort_pack_compound(const csort_plan_t *plan, const csort_compound_t *cp,
+                             const char *line, size_t len, bool *ok, bool *k1_exact_out) {
+    if (AG_UNLIKELY(!*ok)) {
+        if (k1_exact_out != nullptr) *k1_exact_out = false;
+        return 0ULL;
+    }
+
+    const char *kp0 = nullptr;
+    size_t k0_len = 0;
+    const char *kp1 = nullptr;
+    size_t k1_len = 0;
+
+    if (AG_LIKELY(cp->fast_sep_pair)) {
+        const csort_cfg_t *cfg = &plan->cfg;
+        const csort_key_t *k0 = &cfg->keys[0];
+        const csort_key_t *k1 = &cfg->keys[1];
+        unsigned char sep = cfg->sep;
+        size_t pos = 0;
+        size_t f = 1u;
+        while (f < k0->start_field && pos < len) {
+            size_t next = find_sep_pos(line, pos, len, sep);
+            if (next >= len) {
+                pos = len;
+                break;
+            }
+            pos = next + 1u;
+            f++;
+        }
+        size_t k0_end = len;
+        if (f == k0->start_field) {
+            k0_end = find_sep_pos(line, pos, len, sep);
+            kp0 = line + pos;
+            k0_len = k0_end - pos;
+        } else {
+            kp0 = line + len;
+            k0_len = 0u;
+        }
+
+        pos = (k0_end < len) ? (k0_end + 1u) : len;
+        f = k0->start_field + 1u;
+        while (f < k1->start_field && pos < len) {
+            size_t next = find_sep_pos(line, pos, len, sep);
+            if (next >= len) {
+                pos = len;
+                break;
+            }
+            pos = next + 1u;
+            f++;
+        }
+        if (f == k1->start_field) {
+            size_t k1_end = find_sep_pos(line, pos, len, sep);
+            kp1 = line + pos;
+            k1_len = k1_end - pos;
+        } else {
+            kp1 = line + len;
+            k1_len = 0u;
+        }
+    } else {
+        csort_extract_key(&plan->cfg, &plan->cfg.keys[0], line, len, &kp0, &k0_len);
+        csort_extract_key(&plan->cfg, &plan->cfg.keys[1], line, len, &kp1, &k1_len);
+    }
+
+    size_t pfx = cp->k0_prefix;
+    if (AG_UNLIKELY(k0_len < pfx || (pfx > 0u && memcmp(kp0, cp->k0_ref, pfx) != 0))) {
+        *ok = false;
+        if (k1_exact_out != nullptr) *k1_exact_out = false;
+        return 0ULL;
+    }
+
+    size_t rem0 = k0_len - pfx;
+    if (AG_UNLIKELY(rem0 > cp->k0_bytes)) {
+        *ok = false;
+        if (k1_exact_out != nullptr) *k1_exact_out = false;
+        return 0ULL;
+    }
+
+    uint64_t k0_part = 0ULL;
+    const unsigned char *u0 = (const unsigned char *)(kp0 + pfx);
+    for (size_t i = 0; i < rem0; ++i) {
+        unsigned char c = u0[i];
+        if (AG_UNLIKELY(c == 0u)) {
+            *ok = false;
+            if (k1_exact_out != nullptr) *k1_exact_out = false;
+            return 0ULL;
+        }
+        k0_part |= (uint64_t)c << (56u - (i << 3));
+    }
+    size_t k1_bits = cp->k1_bits;
+    uint64_t k1_mask = (1ULL << k1_bits) - 1ULL;
+    if (cp->k0_rev) {
+        k0_part = (~k0_part) & ~k1_mask;
+    }
+
+    uint64_t k1_part = 0ULL;
+    if (cp->k1_mode == CSORT_FAST_NUM) {
+        k1_part = encode_dec_nbits(kp1, k1_len, k1_bits, cp->k1_rev, k1_exact_out);
+    } else {
+        // CSORT_FAST_LEX: pack top (8 - k0_bytes) bytes into bottom k1_bits
+        size_t k1_bytes = 8u - cp->k0_bytes;
+        size_t take = (k1_len < k1_bytes) ? k1_len : k1_bytes;
+        const unsigned char *u1 = (const unsigned char *)kp1;
+        if (cp->k1_fold) {
+            for (size_t i = 0; i < take; ++i) {
+                k1_part |= (uint64_t)fold_upper(u1[i]) << (k1_bits - 8u - (i << 3));
+            }
+        } else {
+            for (size_t i = 0; i < take; ++i) {
+                k1_part |= (uint64_t)u1[i] << (k1_bits - 8u - (i << 3));
+            }
+        }
+        if (cp->k1_rev) {
+            k1_part = (~k1_part) & k1_mask;
+        }
+        if (k1_exact_out != nullptr) *k1_exact_out = false;
+    }
+
+    return k0_part | (k1_part & k1_mask);
+}
+
 bool csort_check_lex_and_pack_next(const csort_plan_t *plan, size_t cur_key_idx, size_t ref_len,
                                    const char *line, size_t len, uint64_t *next_key_out,
                                    bool *next_exact_out) {
@@ -1224,18 +1505,26 @@ int csort_cmp_keys(const csort_plan_t *plan, const char *a, size_t alen, const c
     return 0;
 }
 
-AG_INLINE int cmp_last_resort(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
-                              size_t blen) {
-    size_t m = (alen < blen) ? alen : blen;
+int csort_cmp_last_resort_at(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                             size_t blen, size_t skip) {
+    if (skip > alen || skip > blen) skip = 0u;
+    size_t ra = alen - skip;
+    size_t rb = blen - skip;
+    size_t m = (ra < rb) ? ra : rb;
     int c = 0;
     if (m > 0u) {
-        c = memcmp(a, b, m);
+        c = memcmp(a + skip, b + skip, m);
         if (c != 0) c = (c < 0) ? -1 : 1;
     }
-    if (c == 0 && alen != blen) {
-        c = (alen < blen) ? -1 : 1;
+    if (c == 0 && ra != rb) {
+        c = (ra < rb) ? -1 : 1;
     }
     return ((plan->cfg.global_opts & CSORT_OPT_REVERSE) != 0) ? -c : c;
+}
+
+AG_INLINE int cmp_last_resort(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                              size_t blen) {
+    return csort_cmp_last_resort_at(plan, a, alen, b, blen, 0u);
 }
 
 int csort_cmp_lines(const csort_plan_t *plan, const char *a, size_t alen, const char *b,

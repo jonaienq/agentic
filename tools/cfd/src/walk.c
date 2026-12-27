@@ -100,7 +100,9 @@ constexpr size_t CFD_DIR_BUF_LARGE = 128 * 1024; // 128 KiB XNU cluster buffer f
 #endif
 constexpr size_t CFD_ARENA_BLOCK_SIZE = 16 * 1024;
 constexpr int32_t CFD_MAX_PINNED_FDS = 2048;
-constexpr uint64_t CFD_BOOST_DELAY_NS = 190ULL * 1000000ULL; // 190 ms adaptive boost threshold (above idle P-core finish, catches loaded/mega trees)
+constexpr uint64_t CFD_BOOST_DELAY_NS = 50ULL * 1000000ULL; // 50 ms adaptive boost threshold (keeps small repos on P-cores, boosts mega/loaded trees)
+constexpr size_t CFD_JOB_SLOT_SIZE = 384;                   // fixed slab slot (fits >=280B paths; 99.99%+ of dirs)
+constexpr uint32_t CFD_JOB_SLAB_SLOTS = 42;                 // ~16 KiB per slab chunk (low RSS, 97.6% fewer mallocs)
 
 // Refcounted pinned parent directory FD so sibling subdirs open via openat(parent_fd, basename)
 // without re-traversing the VFS path from AT_FDCWD (heap-allocated, freed when refs hit 0)
@@ -116,9 +118,12 @@ typedef struct cfd_ancestor {
     ino_t ino;
 } cfd_ancestor_t;
 
-// Directory job pushed onto Chase-Lev deque (heap-allocated, freed immediately on pop/drain)
-typedef struct {
-    cfd_ignore_frame_t *ignore_frame;
+// Directory job pushed onto Chase-Lev deque (per-worker slab-pooled for <=280B paths, malloc fallback)
+typedef struct cfd_dir_job {
+    union {
+        cfd_ignore_frame_t *ignore_frame;
+        struct cfd_dir_job *next_free;
+    };
     cfd_ancestor_t *ancestors;
     cfd_pinned_fd_t *parent_pin;
     dev_t root_dev;
@@ -129,12 +134,22 @@ typedef struct {
     uint32_t path_len;
     uint32_t child_name_off;
     uint32_t expected_entries;
+    uint32_t pool_owner; // owning worker id if slab-pooled, UINT32_MAX if heap malloc'd
     bool has_dev_ino;
     bool has_expected_entries;
     bool is_apfs;
     bool has_nlink_subdirs;
     char path[];
 } cfd_dir_job_t;
+
+static_assert(sizeof(cfd_dir_job_t) + 256u <= CFD_JOB_SLOT_SIZE,
+              "CFD_JOB_SLOT_SIZE must fit >= 256-byte directory paths");
+
+typedef struct cfd_job_slab {
+    struct cfd_job_slab *prev;
+    uint32_t used;
+    alignas(16) unsigned char data[];
+} cfd_job_slab_t;
 
 // Per-directory child subdir entry stored in reusable per-worker scratch arrays
 typedef struct {
@@ -226,6 +241,11 @@ typedef struct {
     cfd_dir_job_t **serial_stack;
     size_t serial_len;
     size_t serial_cap;
+
+    // Per-worker fixed-size job slab & local freelist (eliminates per-dir malloc/free)
+    cfd_job_slab_t *job_slabs;
+    cfd_dir_job_t *job_free;
+    alignas(CFD_CACHE_LINE) _Atomic(cfd_dir_job_t *) remote_free;
 
     // Per-worker zero-copy output buffer & PCRE2 scratch
     cfd_outbuf_t outbuf;
@@ -648,9 +668,59 @@ CFD_INLINE bool worker_push_sub(cfd_worker_t *w, const char *name, uint32_t nlen
     return true;
 }
 
-static cfd_dir_job_t *alloc_dir_job(const char *prefix, uint32_t prefix_len, const char *child,
-                                    uint32_t child_len, uint32_t rel_offset, uint32_t depth,
-                                    cfd_ignore_frame_t *frame, dev_t root_dev,
+CFD_COLD static cfd_dir_job_t *alloc_dir_job_slab_slow(cfd_worker_t *w) {
+    // Reclaim any slots returned by thieves via lock-free exchange first
+    cfd_dir_job_t *reclaimed =
+        atomic_exchange_explicit(&w->remote_free, nullptr, memory_order_acquire);
+    if (reclaimed != nullptr) {
+        w->job_free = reclaimed->next_free;
+        return reclaimed;
+    }
+
+    cfd_job_slab_t *slab = w->job_slabs;
+    if (slab == nullptr || slab->used >= CFD_JOB_SLAB_SLOTS) {
+        size_t bytes = sizeof(cfd_job_slab_t) + (size_t)CFD_JOB_SLAB_SLOTS * CFD_JOB_SLOT_SIZE;
+        cfd_job_slab_t *ns = (cfd_job_slab_t *)malloc(bytes);
+        if (CFD_UNLIKELY(ns == nullptr)) {
+            return nullptr;
+        }
+        ns->prev = slab;
+        ns->used = 0;
+        w->job_slabs = ns;
+        slab = ns;
+    }
+    cfd_dir_job_t *slot =
+        (cfd_dir_job_t *)(void *)(slab->data + (size_t)slab->used * CFD_JOB_SLOT_SIZE);
+    slab->used++;
+    return slot;
+}
+
+CFD_INLINE void free_dir_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job) {
+    if (CFD_UNLIKELY(job == nullptr)) {
+        return;
+    }
+    uint32_t owner = job->pool_owner;
+    if (CFD_UNLIKELY(owner == UINT32_MAX)) {
+        free(job);
+        return;
+    }
+    if (CFD_LIKELY(owner == w->id)) {
+        job->next_free = w->job_free;
+        w->job_free = job;
+        return;
+    }
+    // Stolen job: return lock-free to owning worker's MPSC remote_free stack
+    cfd_worker_t *ow = &ctx->workers[owner];
+    cfd_dir_job_t *head = atomic_load_explicit(&ow->remote_free, memory_order_relaxed);
+    do {
+        job->next_free = head;
+    } while (!atomic_compare_exchange_weak_explicit(&ow->remote_free, &head, job,
+                                                    memory_order_release, memory_order_relaxed));
+}
+
+static cfd_dir_job_t *alloc_dir_job(cfd_worker_t *w, const char *prefix, uint32_t prefix_len,
+                                    const char *child, uint32_t child_len, uint32_t rel_offset,
+                                    uint32_t depth, cfd_ignore_frame_t *frame, dev_t root_dev,
                                     cfd_ancestor_t *ancestors, cfd_pinned_fd_t *parent_pin,
                                     bool has_dev_ino, dev_t dev, ino_t ino,
                                     bool has_expected_entries, uint32_t expected_entries,
@@ -659,7 +729,20 @@ static cfd_dir_job_t *alloc_dir_job(const char *prefix, uint32_t prefix_len, con
     uint32_t child_off = prefix_len + (need_sep ? 1u : 0u);
     uint32_t plen = child_off + child_len;
     size_t sz = sizeof(cfd_dir_job_t) + (size_t)plen + 1u;
-    cfd_dir_job_t *job = (cfd_dir_job_t *)malloc(sz);
+
+    cfd_dir_job_t *job = nullptr;
+    uint32_t owner = UINT32_MAX;
+    if (CFD_LIKELY(sz <= CFD_JOB_SLOT_SIZE)) {
+        if (CFD_LIKELY(w->job_free != nullptr)) {
+            job = w->job_free;
+            w->job_free = job->next_free;
+        } else {
+            job = alloc_dir_job_slab_slow(w);
+        }
+        owner = w->id;
+    } else {
+        job = (cfd_dir_job_t *)malloc(sz);
+    }
     if (CFD_UNLIKELY(job == nullptr)) {
         return nullptr;
     }
@@ -674,6 +757,7 @@ static cfd_dir_job_t *alloc_dir_job(const char *prefix, uint32_t prefix_len, con
     job->path_len = plen;
     job->child_name_off = child_off;
     job->expected_entries = expected_entries;
+    job->pool_owner = owner;
     job->has_dev_ino = has_dev_ino;
     job->has_expected_entries = has_expected_entries;
     job->is_apfs = is_apfs;
@@ -1716,7 +1800,9 @@ static void parse_darwin_dirent_chunk(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int 
         }
 
         if (prescan_only) {
-            prescan_check_name(ctx, name, nlen, ps);
+            if (CFD_UNLIKELY(name[0] == '.' || ctx->cfg->num_ignore_contain > 0)) {
+                prescan_check_name(ctx, name, nlen, ps);
+            }
             continue;
         }
 
@@ -2653,7 +2739,7 @@ static bool push_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job) {
             if (CFD_UNLIKELY(ns == nullptr)) {
                 pin_unref(ctx, job->parent_pin);
                 cfd_ignore_frame_unref(job->ignore_frame);
-                free(job);
+                free_dir_job(ctx, w, job);
                 return false;
             }
             w->serial_stack = ns;
@@ -2668,7 +2754,7 @@ static bool push_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job) {
         atomic_fetch_sub_explicit(&ctx->active_jobs, 1, memory_order_relaxed);
         pin_unref(ctx, job->parent_pin);
         cfd_ignore_frame_unref(job->ignore_frame);
-        free(job);
+        free_dir_job(ctx, w, job);
         return false;
     }
     wake_workers(ctx, 1);
@@ -2737,7 +2823,7 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
 
     if (CFD_UNLIKELY(!ensure_buf(&w->cur_path, &w->cur_path_cap, (size_t)path_len + 1u) ||
                      !ensure_dir_buf(&w->dir_buf, &w->dir_buf_cap))) {
-        free(job);
+        free_dir_job(ctx, w, job);
         pin_unref(ctx, parent_pin);
         cfd_ignore_frame_unref(frame);
         finish_job_count(ctx);
@@ -2747,7 +2833,7 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
         memcpy(w->cur_path, job->path, path_len);
     }
     w->cur_path[path_len] = '\0';
-    free(job);
+    free_dir_job(ctx, w, job);
 
     int dirfd = -1;
     bool xdev_checked = false;
@@ -2863,16 +2949,21 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
                        has_nlink_subdirs);
 #endif
 
-        // Adaptive thread-cap boost on worker 0 for loaded P-cores or mega/cold trees past 190 ms
+        // Adaptive thread-cap boost on worker 0 for loaded P-cores or mega/cold trees past 50 ms
+        // (or immediately when fanout exceeds 512 pending dirs, e.g. mega trees like Homebrew Cellar!)
         if (w->id == 0 && ctx->max_threads > ctx->base_threads) {
             w->dirs_scanned++;
-            if (CFD_UNLIKELY((w->dirs_scanned & 127u) == 0) &&
-                atomic_load_explicit(&ctx->thread_cap, memory_order_relaxed) < ctx->max_threads &&
-                atomic_load_explicit(&ctx->active_jobs, memory_order_relaxed) >=
-                    (int64_t)ctx->base_threads * 2) {
-                uint64_t now_ns = monotonic_ns();
-                if (ctx->start_ns != 0 && now_ns > ctx->start_ns &&
-                    (now_ns - ctx->start_ns) >= CFD_BOOST_DELAY_NS) {
+            if (CFD_UNLIKELY((w->dirs_scanned & 31u) == 0) &&
+                atomic_load_explicit(&ctx->thread_cap, memory_order_relaxed) < ctx->max_threads) {
+                int64_t active = atomic_load_explicit(&ctx->active_jobs, memory_order_relaxed);
+                bool huge_fanout = (active >= 512);
+                bool past_delay = false;
+                if (!huge_fanout && active >= (int64_t)ctx->base_threads * 2) {
+                    uint64_t now_ns = monotonic_ns();
+                    past_delay = (ctx->start_ns != 0 && now_ns > ctx->start_ns &&
+                                  (now_ns - ctx->start_ns) >= CFD_BOOST_DELAY_NS);
+                }
+                if (huge_fanout || past_delay) {
                     atomic_store_explicit(&ctx->thread_cap, ctx->max_threads, memory_order_release);
                     maybe_spawn_workers(ctx, ctx->max_threads);
                 }
@@ -2933,14 +3024,14 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
                     uint32_t j_pfx_len = dash_guard ? 1u : path_len;
                     uint32_t j_rel_off = dash_guard ? 2u : rel_offset;
                     cfd_dir_job_t *sjob = alloc_dir_job(
-                        j_pfx, j_pfx_len, sname, sub->name_len, j_rel_off, child_depth, frame,
+                        w, j_pfx, j_pfx_len, sname, sub->name_len, j_rel_off, child_depth, frame,
                         root_dev, child_ancestors, pin, sub->has_dev_ino, sub->dev, sub->ino,
                         sub->has_expected_entries, sub->expected_entries, sub->is_apfs,
                         sub->has_nlink_subdirs);
                     if (CFD_LIKELY(sjob != nullptr && w->serial_len < w->serial_cap)) {
                         w->serial_stack[w->serial_len++] = sjob;
                     } else {
-                        free(sjob);
+                        free_dir_job(ctx, w, sjob);
                         pin_unref(ctx, pin);
                         cfd_ignore_frame_unref(frame);
                     }
@@ -2962,7 +3053,7 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
                     uint32_t j_pfx_len = dash_guard ? 1u : path_len;
                     uint32_t j_rel_off = dash_guard ? 2u : rel_offset;
                     cfd_dir_job_t *sjob = alloc_dir_job(
-                        j_pfx, j_pfx_len, sname, sub->name_len, j_rel_off, child_depth, frame,
+                        w, j_pfx, j_pfx_len, sname, sub->name_len, j_rel_off, child_depth, frame,
                         root_dev, child_ancestors, pin, sub->has_dev_ino, sub->dev, sub->ino,
                         sub->has_expected_entries, sub->expected_entries, sub->is_apfs,
                         sub->has_nlink_subdirs);
@@ -2970,7 +3061,7 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
                         pushed++;
                     } else {
                         failed++;
-                        free(sjob);
+                        free_dir_job(ctx, w, sjob);
                         pin_unref(ctx, pin);
                         cfd_ignore_frame_unref(frame);
                     }
@@ -3172,6 +3263,7 @@ static bool worker_init(cfd_worker_t *w, cfd_walk_ctx_t *ctx, uint32_t id, bool 
     w->ctx = ctx;
     w->id = id;
     w->rng_state = (id + 1u) * 0x9e3779b9u + 0x85ebca6bu;
+    atomic_init(&w->remote_free, nullptr);
 
     if (ctx->cfg->follow_symlinks) {
         cfd_arena_init(&w->arena, CFD_ARENA_BLOCK_SIZE);
@@ -3201,14 +3293,18 @@ static void worker_drain_jobs(cfd_walk_ctx_t *ctx, cfd_worker_t *w, bool paralle
             cfd_dir_job_t *job = (cfd_dir_job_t *)item;
             pin_unref(ctx, job->parent_pin);
             cfd_ignore_frame_unref(job->ignore_frame);
-            free(job);
+            if (job->pool_owner == UINT32_MAX) {
+                free(job);
+            }
         }
     } else if (w->serial_stack != nullptr) {
         for (size_t i = 0; i < w->serial_len; ++i) {
             cfd_dir_job_t *job = w->serial_stack[i];
             pin_unref(ctx, job->parent_pin);
             cfd_ignore_frame_unref(job->ignore_frame);
-            free(job);
+            if (job->pool_owner == UINT32_MAX) {
+                free(job);
+            }
         }
         w->serial_len = 0;
     }
@@ -3221,6 +3317,15 @@ static void worker_destroy(cfd_worker_t *w, bool parallel) {
     } else {
         free(w->serial_stack);
     }
+
+    cfd_job_slab_t *slab = w->job_slabs;
+    while (slab != nullptr) {
+        cfd_job_slab_t *prev = slab->prev;
+        free(slab);
+        slab = prev;
+    }
+    w->job_slabs = nullptr;
+    w->job_free = nullptr;
 
     free(w->dir_buf);
     free(w->dir_buf2);
@@ -3828,10 +3933,9 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
         }
 #endif
 
-        cfd_dir_job_t *rjob =
-            alloc_dir_job(disp, dlen, "", 0, rel_offset, 0, root_frame, rst.st_dev, nullptr,
-                          nullptr, true, rst.st_dev, rst.st_ino, false, 0, root_is_apfs,
-                          root_has_nlink_subdirs);
+        cfd_dir_job_t *rjob = alloc_dir_job(
+            &ctx.workers[0], disp, dlen, "", 0, rel_offset, 0, root_frame, rst.st_dev, nullptr,
+            nullptr, true, rst.st_dev, rst.st_ino, false, 0, root_is_apfs, root_has_nlink_subdirs);
         if (rjob == nullptr) {
             cfd_ignore_frame_unref(root_frame);
             continue;

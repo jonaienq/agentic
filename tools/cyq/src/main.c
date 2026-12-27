@@ -436,31 +436,48 @@ int main(int argc, char **argv) {
         bool have_fmt = false;
 
         int loop_n = nfiles > 0 ? nfiles : 1;
+        cyq_input_t *slurp_inputs = (cyq_input_t *)calloc((size_t)loop_n, sizeof(cyq_input_t));
+        if (slurp_inputs == nullptr) {
+            fprintf(stderr, "cyq: out of memory\n");
+            ag_arena_destroy(&arena);
+            free(pos_args);
+            return 2;
+        }
+        int loaded_n = 0;
         for (int fi = 0; fi < loop_n; ++fi) {
             const char *fpath = nfiles > 0 ? files[fi] : "-";
             bool is_stdin = strcmp(fpath, "-") == 0;
-            cyq_input_t inp;
-            if (!cyq_input_load(fpath, is_stdin, &inp)) {
+            cyq_input_t *inp = &slurp_inputs[fi];
+            if (!cyq_input_load(fpath, is_stdin, inp)) {
                 fprintf(stderr, "cyq: cannot read '%s': %s\n", is_stdin ? "<stdin>" : fpath,
                         strerror(errno));
-                cyq_input_destroy(&inp);
+                for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
+                free(slurp_inputs);
                 ag_arena_destroy(&arena);
                 free(pos_args);
                 return 2;
             }
+            loaded_n++;
+            if (inp->len >= 32768) {
+                size_t bsz = inp->len / 2;
+                if (bsz < 65536) bsz = 65536;
+                if (bsz > 2u * 1024u * 1024u) bsz = 2u * 1024u * 1024u;
+                if (bsz > arena.default_block_size) arena.default_block_size = bsz;
+            }
             cyq_fmt_t f = in_fmt;
             if (f == CYQ_FMT_AUTO && !is_stdin) f = cyq_detect_fmt_path(fpath);
-            if (f == CYQ_FMT_AUTO) f = cyq_detect_fmt_content(inp.data, inp.len);
+            if (f == CYQ_FMT_AUTO) f = cyq_detect_fmt_content(inp->data, inp->len);
             if (!have_fmt) {
                 detected_fmt = f;
                 have_fmt = true;
             }
             cyq_val_list_t docs;
             cyq_list_init(&docs);
-            if (!parse_input_docs(&arena, inp.data, inp.len, f, &docs, &err)) {
+            if (!parse_input_docs(&arena, inp->data, inp->len, f, &docs, &err)) {
                 print_err(is_stdin ? "<stdin>" : fpath, &err);
                 cyq_list_destroy(&docs);
-                cyq_input_destroy(&inp);
+                for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
+                free(slurp_inputs);
                 ag_arena_destroy(&arena);
                 free(pos_args);
                 return 2;
@@ -470,7 +487,6 @@ int main(int argc, char **argv) {
                 (void)cyq_arr_push(&arena, slurp_arr, docs.items[di]);
             }
             cyq_list_destroy(&docs);
-            cyq_input_destroy(&inp);
         }
 
         cyq_val_list_t results;
@@ -478,6 +494,8 @@ int main(int argc, char **argv) {
         if (!cyq_query_eval(&arena, expr, slurp_arr, &results, &err)) {
             print_err("eval", &err);
             cyq_list_destroy(&results);
+            for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
+            free(slurp_inputs);
             ag_arena_destroy(&arena);
             free(pos_args);
             return 2;
@@ -495,6 +513,8 @@ int main(int argc, char **argv) {
             print_err("emit", &err);
             ag_buf_destroy(&out);
             cyq_list_destroy(&results);
+            for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
+            free(slurp_inputs);
             ag_arena_destroy(&arena);
             free(pos_args);
             return 2;
@@ -508,6 +528,8 @@ int main(int argc, char **argv) {
         }
         ag_buf_destroy(&out);
         cyq_list_destroy(&results);
+        for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
+        free(slurp_inputs);
     } else {
         int loop_n = nfiles > 0 ? nfiles : 1;
         ag_buf_t stdout_buf;
@@ -605,6 +627,13 @@ int main(int argc, char **argv) {
                 continue;
             }
 
+            if (inp.len >= 32768) {
+                size_t bsz = inp.len / 2;
+                if (bsz < 65536) bsz = 65536;
+                if (bsz > 2u * 1024u * 1024u) bsz = 2u * 1024u * 1024u;
+                if (bsz > arena.default_block_size) arena.default_block_size = bsz;
+            }
+
             cyq_val_list_t docs;
             cyq_list_init(&docs);
             if (!parse_input_docs(&arena, inp.data, inp.len, f, &docs, &err)) {
@@ -616,7 +645,6 @@ int main(int argc, char **argv) {
                 free(pos_args);
                 return 2;
             }
-            cyq_input_destroy(&inp);
 
             cyq_val_list_t results;
             cyq_list_init(&results);
@@ -631,6 +659,7 @@ int main(int argc, char **argv) {
                     print_err(is_stdin ? "<stdin>" : fpath, &err);
                     cyq_list_destroy(&results);
                     cyq_list_destroy(&docs);
+                    cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
                     free(pos_args);
@@ -653,6 +682,7 @@ int main(int argc, char **argv) {
                     print_err(fpath, &err);
                     ag_buf_destroy(&fbuf);
                     cyq_list_destroy(&results);
+                    cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
                     free(pos_args);
@@ -667,6 +697,7 @@ int main(int argc, char **argv) {
                 if (!cyq_emit_docs(&results, &eo, &stdout_buf, &err)) {
                     print_err(is_stdin ? "<stdin>" : fpath, &err);
                     cyq_list_destroy(&results);
+                    cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
                     free(pos_args);
@@ -674,6 +705,13 @@ int main(int argc, char **argv) {
                 }
             }
             cyq_list_destroy(&results);
+#if AG_FAST_EXIT_ALLOWED
+            if (loop_n > 1 || inplace) {
+                cyq_input_destroy(&inp);
+            }
+#else
+            cyq_input_destroy(&inp);
+#endif
         }
 
         if (!inplace && stdout_buf.len > 0) {
@@ -681,7 +719,9 @@ int main(int argc, char **argv) {
                 exit_code = 2;
             }
         }
+#if !AG_FAST_EXIT_ALLOWED
         ag_buf_destroy(&stdout_buf);
+#endif
     }
 
     if (exit_code == 0 && exit_status) {

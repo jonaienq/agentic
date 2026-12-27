@@ -334,7 +334,15 @@ int main(int argc, char **argv) {
         }
     }
 
+#if AG_FAST_EXIT_ALLOWED
+    cfg.fast_exit = (cfg.output_path == nullptr && !cfg.check);
+#endif
     int rc = csort_run(&cfg, paths, path_count, STDOUT_FILENO);
+#if AG_FAST_EXIT_ALLOWED
+    if (rc == 0 && cfg.fast_exit) {
+        _exit(0);
+    }
+#endif
     free(paths);
     return rc;
 }

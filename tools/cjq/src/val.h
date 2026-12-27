@@ -69,6 +69,11 @@ struct cjq_kv {
 };
 
 // Constructors
+CJQ_INLINE uint32_t cjq_key_hash32(const char *key, size_t klen) {
+    uint64_t h = cjq_hash_bytes(key != nullptr ? key : "", klen);
+    uint32_t h32 = (uint32_t)(h ^ (h >> 32));
+    return h32 == 0u ? 1u : h32;
+}
 CJQ_INLINE cjq_val_t cjq_null(void) { return (cjq_val_t){.kind = CJQ_NULL}; }
 CJQ_INLINE cjq_val_t cjq_bool(bool b) { return (cjq_val_t){.kind = b ? CJQ_TRUE : CJQ_FALSE}; }
 CJQ_INLINE cjq_val_t cjq_int(int64_t v) { return (cjq_val_t){.kind = CJQ_INT, .u.i64 = v}; }

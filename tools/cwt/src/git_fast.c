@@ -3,10 +3,19 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#include <sys/attr.h>
+#include <sys/vnode.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 static inline uint16_t read_be16(const uint8_t *p) {
     uint16_t v;
@@ -238,8 +247,11 @@ static bool read_small_file_at(int dir_fd, const char *rel_path, char *buf, size
     return true;
 }
 
-bool cwt_git_resolve_dirs(const char *wt_path, char *git_dir_out, size_t git_dir_cap,
-                          char *common_dir_out, size_t common_dir_cap, bool *is_linked_out) {
+static bool resolve_dirs_keep_fds(const char *wt_path, char *git_dir_out, size_t git_dir_cap,
+                                  char *common_dir_out, size_t common_dir_cap, bool *is_linked_out,
+                                  int *wt_fd_out, int *git_fd_out) {
+    if (wt_fd_out != nullptr) *wt_fd_out = -1;
+    if (git_fd_out != nullptr) *git_fd_out = -1;
     if (wt_path == nullptr || git_dir_out == nullptr || common_dir_out == nullptr) {
         return false;
     }
@@ -248,43 +260,73 @@ bool cwt_git_resolve_dirs(const char *wt_path, char *git_dir_out, size_t git_dir
         return false;
     }
 
+    int dotgit_fd = openat(wt_fd, ".git", O_RDONLY | O_CLOEXEC);
+    if (dotgit_fd < 0) {
+        close(wt_fd);
+        return false;
+    }
+
     struct stat st;
-    if (fstatat(wt_fd, ".git", &st, 0) != 0) {
+    if (fstat(dotgit_fd, &st) != 0) {
+        close(dotgit_fd);
         close(wt_fd);
         return false;
     }
 
     if (S_ISDIR(st.st_mode)) {
-        close(wt_fd);
         if (!cwt_path_join_normalize(wt_path, ".git", git_dir_out, git_dir_cap)) {
+            close(dotgit_fd);
+            close(wt_fd);
             return false;
         }
         size_t glen = strlen(git_dir_out);
         if (glen >= common_dir_cap) {
+            close(dotgit_fd);
+            close(wt_fd);
             return false;
         }
         memcpy(common_dir_out, git_dir_out, glen + 1);
         if (is_linked_out != nullptr) {
             *is_linked_out = false;
         }
+        if (wt_fd_out != nullptr) {
+            *wt_fd_out = wt_fd;
+        } else {
+            close(wt_fd);
+        }
+        if (git_fd_out != nullptr) {
+            *git_fd_out = dotgit_fd;
+        } else {
+            close(dotgit_fd);
+        }
         return true;
     }
 
     if (!S_ISREG(st.st_mode)) {
+        close(dotgit_fd);
         close(wt_fd);
         return false;
     }
 
     char buf[CWT_MAX_PATH];
     size_t blen = 0;
-    bool read_ok = read_small_file_at(wt_fd, ".git", buf, sizeof(buf), &blen, nullptr);
-    close(wt_fd);
-    if (!read_ok) {
-        return false;
+    while (blen + 1 < sizeof(buf)) {
+        ssize_t n = read(dotgit_fd, buf + blen, sizeof(buf) - 1 - blen);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(dotgit_fd);
+            close(wt_fd);
+            return false;
+        }
+        if (n == 0) break;
+        blen += (size_t)n;
     }
+    close(dotgit_fd);
+    buf[blen] = '\0';
 
     blen = trim_trailing_ws(buf, blen);
     if (blen < 7 || memcmp(buf, "gitdir:", 7) != 0) {
+        close(wt_fd);
         return false;
     }
     const char *raw_dir = buf + 7;
@@ -292,10 +334,12 @@ bool cwt_git_resolve_dirs(const char *wt_path, char *git_dir_out, size_t git_dir
         raw_dir++;
     }
     if (*raw_dir == '\0') {
+        close(wt_fd);
         return false;
     }
 
     if (!cwt_path_join_normalize(wt_path, raw_dir, git_dir_out, git_dir_cap)) {
+        close(wt_fd);
         return false;
     }
 
@@ -305,27 +349,275 @@ bool cwt_git_resolve_dirs(const char *wt_path, char *git_dir_out, size_t git_dir
 
     int gfd = open(git_dir_out, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (gfd < 0) {
+        close(wt_fd);
         return false;
     }
 
     char cbuf[CWT_MAX_PATH];
     size_t clen = 0;
+    bool common_ok = false;
     if (read_small_file_at(gfd, "commondir", cbuf, sizeof(cbuf), &clen, nullptr)) {
-        close(gfd);
         clen = trim_trailing_ws(cbuf, clen);
         if (clen > 0) {
-            return cwt_path_join_normalize(git_dir_out, cbuf, common_dir_out, common_dir_cap);
+            common_ok = cwt_path_join_normalize(git_dir_out, cbuf, common_dir_out, common_dir_cap);
         }
+    }
+    if (!common_ok) {
+        size_t glen = strlen(git_dir_out);
+        if (glen >= common_dir_cap) {
+            close(gfd);
+            close(wt_fd);
+            return false;
+        }
+        memcpy(common_dir_out, git_dir_out, glen + 1);
+    }
+
+    if (wt_fd_out != nullptr) {
+        *wt_fd_out = wt_fd;
+    } else {
+        close(wt_fd);
+    }
+    if (git_fd_out != nullptr) {
+        *git_fd_out = gfd;
     } else {
         close(gfd);
     }
-
-    size_t glen = strlen(git_dir_out);
-    if (glen >= common_dir_cap) {
-        return false;
-    }
-    memcpy(common_dir_out, git_dir_out, glen + 1);
     return true;
+}
+
+bool cwt_git_resolve_dirs(const char *wt_path, char *git_dir_out, size_t git_dir_cap,
+                          char *common_dir_out, size_t common_dir_cap, bool *is_linked_out) {
+    return resolve_dirs_keep_fds(wt_path, git_dir_out, git_dir_cap, common_dir_out, common_dir_cap,
+                                 is_linked_out, nullptr, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Shared Read-Only Common-Dir Cache (packed-refs, config, exclude, packfiles)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char pack_name[CWT_MAX_NAME];
+    const uint8_t *idx_data;
+    size_t idx_len;
+    _Atomic bool pack_checked;
+    const uint8_t *pack_data;
+    size_t pack_len;
+} cwt_pack_entry_t;
+
+constexpr size_t CWT_COMMIT_TREE_SLOTS = 256u;
+
+typedef struct {
+    uint8_t commit_oid[20];
+    uint8_t tree_oid[20];
+    bool used;
+} cwt_commit_tree_slot_t;
+
+typedef struct {
+    char common_dir[CWT_MAX_PATH];
+    size_t common_dir_len;
+    uint64_t key_hash;
+    int common_fd;
+
+    // Config (loaded eagerly once per common_dir, immutable after init)
+    char *config_buf;
+    size_t config_len;
+    bool core_filemode;
+
+    // Lazy packed-refs cache
+    pthread_mutex_t packed_refs_mu;
+    _Atomic bool packed_refs_loaded;
+    const char *packed_refs_data;
+    size_t packed_refs_len;
+    size_t packed_refs_body_off;
+    void *packed_refs_map;
+    char *packed_refs_buf;
+    int64_t packed_refs_mtime;
+    bool packed_refs_sorted;
+
+    // Lazy info/exclude cache
+    pthread_mutex_t exclude_mu;
+    _Atomic bool exclude_loaded;
+    char *exclude_buf;
+    size_t exclude_len;
+
+    // Lazy packfile cache (objects/pack/*.idx + *.pack)
+    pthread_mutex_t pack_mu;
+    _Atomic bool packs_loaded;
+    int pack_dir_fd;
+    cwt_pack_entry_t *packs;
+    size_t pack_count;
+
+    // Commit OID -> Tree OID cache
+    pthread_mutex_t tree_mu;
+    cwt_commit_tree_slot_t commit_trees[CWT_COMMIT_TREE_SLOTS];
+} cwt_common_entry_t;
+
+struct cwt_common_cache {
+    pthread_mutex_t mu;
+    cwt_common_entry_t **entries;
+    size_t count;
+    size_t cap;
+};
+
+static bool parse_config_core_filemode(const char *cfg_buf, size_t clen) {
+    bool filemode = true;
+    bool in_core = false;
+    const char *p = cfg_buf;
+    const char *end = cfg_buf + clen;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl != nullptr ? nl : end;
+        while (p < le && (*p == ' ' || *p == '\t')) p++;
+        while (le > p && (le[-1] == '\r' || le[-1] == ' ' || le[-1] == '\t')) le--;
+        size_t len = (size_t)(le - p);
+        if (len > 0 && p[0] == '[') {
+            in_core = (len == 6u && memcmp(p, "[core]", 6u) == 0);
+        } else if (len > 0 && in_core && p[0] != '#' && p[0] != ';') {
+            const char *eq = (const char *)memchr(p, '=', len);
+            if (eq != nullptr) {
+                const char *ke = eq;
+                while (ke > p && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+                size_t klen = (size_t)(ke - p);
+                const char *vs = eq + 1;
+                while (vs < le && (*vs == ' ' || *vs == '\t')) vs++;
+                size_t vlen = (size_t)(le - vs);
+                if (klen == 8u && memcmp(p, "filemode", 8u) == 0) {
+                    if (vlen == 5u && memcmp(vs, "false", 5u) == 0) {
+                        filemode = false;
+                    } else if (vlen == 4u && memcmp(vs, "true", 4u) == 0) {
+                        filemode = true;
+                    }
+                }
+            }
+        }
+        p = nl != nullptr ? (nl + 1) : end;
+    }
+    return filemode;
+}
+
+static cwt_common_entry_t *cwt_common_entry_create(const char *common_dir, size_t dlen,
+                                                   uint64_t khash) {
+    int cfd = open(common_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cfd < 0) {
+        return nullptr;
+    }
+    cwt_common_entry_t *ce = (cwt_common_entry_t *)calloc(1, sizeof(cwt_common_entry_t));
+    if (ce == nullptr) {
+        close(cfd);
+        return nullptr;
+    }
+    memcpy(ce->common_dir, common_dir, dlen + 1);
+    ce->common_dir_len = dlen;
+    ce->key_hash = khash;
+    ce->common_fd = cfd;
+    ce->pack_dir_fd = -1;
+    ce->core_filemode = true;
+
+    pthread_mutex_init(&ce->packed_refs_mu, nullptr);
+    atomic_init(&ce->packed_refs_loaded, false);
+    pthread_mutex_init(&ce->exclude_mu, nullptr);
+    atomic_init(&ce->exclude_loaded, false);
+    pthread_mutex_init(&ce->pack_mu, nullptr);
+    atomic_init(&ce->packs_loaded, false);
+    pthread_mutex_init(&ce->tree_mu, nullptr);
+
+    // Load config once per common_dir (max 32 KiB)
+    char tmp_cfg[32768];
+    size_t clen = 0;
+    if (read_small_file_at(cfd, "config", tmp_cfg, sizeof(tmp_cfg), &clen, nullptr) && clen > 0) {
+        ce->config_buf = (char *)malloc(clen + 1);
+        if (ce->config_buf != nullptr) {
+            memcpy(ce->config_buf, tmp_cfg, clen + 1);
+            ce->config_len = clen;
+            ce->core_filemode = parse_config_core_filemode(ce->config_buf, clen);
+        }
+    }
+
+    return ce;
+}
+
+static void cwt_common_entry_destroy(cwt_common_entry_t *ce) {
+    if (ce == nullptr) return;
+    if (ce->packed_refs_map != nullptr) {
+        munmap(ce->packed_refs_map, ce->packed_refs_len);
+    }
+    free(ce->packed_refs_buf);
+    free(ce->config_buf);
+    free(ce->exclude_buf);
+    if (ce->packs != nullptr) {
+        for (size_t i = 0; i < ce->pack_count; ++i) {
+            if (ce->packs[i].idx_data != nullptr) {
+                munmap((void *)(uintptr_t)ce->packs[i].idx_data, ce->packs[i].idx_len);
+            }
+            if (ce->packs[i].pack_data != nullptr) {
+                munmap((void *)(uintptr_t)ce->packs[i].pack_data, ce->packs[i].pack_len);
+            }
+        }
+        free(ce->packs);
+    }
+    if (ce->pack_dir_fd >= 0) close(ce->pack_dir_fd);
+    if (ce->common_fd >= 0) close(ce->common_fd);
+    pthread_mutex_destroy(&ce->packed_refs_mu);
+    pthread_mutex_destroy(&ce->exclude_mu);
+    pthread_mutex_destroy(&ce->pack_mu);
+    pthread_mutex_destroy(&ce->tree_mu);
+    free(ce);
+}
+
+cwt_common_cache_t *cwt_common_cache_create(void) {
+    cwt_common_cache_t *cache = (cwt_common_cache_t *)calloc(1, sizeof(cwt_common_cache_t));
+    if (cache == nullptr) return nullptr;
+    if (pthread_mutex_init(&cache->mu, nullptr) != 0) {
+        free(cache);
+        return nullptr;
+    }
+    return cache;
+}
+
+void cwt_common_cache_destroy(cwt_common_cache_t *cache) {
+    if (cache == nullptr) return;
+    for (size_t i = 0; i < cache->count; ++i) {
+        cwt_common_entry_destroy(cache->entries[i]);
+    }
+    free(cache->entries);
+    pthread_mutex_destroy(&cache->mu);
+    free(cache);
+}
+
+static cwt_common_entry_t *cwt_common_cache_get(cwt_common_cache_t *cache, const char *common_dir) {
+    if (cache == nullptr || common_dir == nullptr) return nullptr;
+    size_t dlen = strlen(common_dir);
+    if (dlen >= CWT_MAX_PATH) return nullptr;
+    uint64_t khash = ag_hash_bytes(common_dir, dlen);
+
+    pthread_mutex_lock(&cache->mu);
+    for (size_t i = 0; i < cache->count; ++i) {
+        cwt_common_entry_t *e = cache->entries[i];
+        if (e->key_hash == khash && e->common_dir_len == dlen &&
+            memcmp(e->common_dir, common_dir, dlen) == 0) {
+            pthread_mutex_unlock(&cache->mu);
+            return e;
+        }
+    }
+
+    cwt_common_entry_t *ce = cwt_common_entry_create(common_dir, dlen, khash);
+    if (ce != nullptr) {
+        if (cache->count == cache->cap) {
+            size_t ncap = cache->cap == 0 ? 8 : cache->cap * 2;
+            cwt_common_entry_t **ne =
+                (cwt_common_entry_t **)realloc(cache->entries, ncap * sizeof(cwt_common_entry_t *));
+            if (ne == nullptr) {
+                pthread_mutex_unlock(&cache->mu);
+                cwt_common_entry_destroy(ce);
+                return nullptr;
+            }
+            cache->entries = ne;
+            cache->cap = ncap;
+        }
+        cache->entries[cache->count++] = ce;
+    }
+    pthread_mutex_unlock(&cache->mu);
+    return ce;
 }
 
 static bool parse_packed_ref_line(const char *p, const char *end, const char **rstart_out,
@@ -432,8 +724,98 @@ static bool search_packed_refs_sorted(const char *start, const char *end, const 
     return search_packed_refs_linear(lo, hi, ref_name, ref_len, sha_out, sha_cap);
 }
 
-static bool resolve_packed_ref(int common_fd, const char *ref_name, size_t ref_len, char *sha_out,
-                               size_t sha_cap, int64_t *mtime_out) {
+static void ensure_packed_refs_loaded(cwt_common_entry_t *ce) {
+    if (atomic_load_explicit(&ce->packed_refs_loaded, memory_order_acquire)) {
+        return;
+    }
+    pthread_mutex_lock(&ce->packed_refs_mu);
+    if (!atomic_load_explicit(&ce->packed_refs_loaded, memory_order_relaxed)) {
+        int fd = openat(ce->common_fd, "packed-refs", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                size_t fsz = (size_t)st.st_size;
+                const char *data = nullptr;
+                if (fsz <= 65536u) {
+                    char *buf = (char *)malloc(fsz);
+                    if (buf != nullptr) {
+                        size_t total = 0;
+                        while (total < fsz) {
+                            ssize_t n = read(fd, buf + total, fsz - total);
+                            if (n < 0) {
+                                if (errno == EINTR) continue;
+                                total = 0;
+                                break;
+                            }
+                            if (n == 0) break;
+                            total += (size_t)n;
+                        }
+                        if (total > 0) {
+                            ce->packed_refs_buf = buf;
+                            ce->packed_refs_len = total;
+                            data = buf;
+                        } else {
+                            free(buf);
+                        }
+                    }
+                } else {
+                    void *mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+                    if (mapped != MAP_FAILED) {
+                        ce->packed_refs_map = mapped;
+                        ce->packed_refs_len = fsz;
+                        data = (const char *)mapped;
+                    }
+                }
+                if (data != nullptr) {
+                    ce->packed_refs_data = data;
+                    ce->packed_refs_mtime = stat_mtime_sec(&st);
+                    const char *p = data;
+                    const char *end = data + ce->packed_refs_len;
+                    if (p < end && p[0] == '#') {
+                        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+                        const char *hdr_end = nl != nullptr ? nl : end;
+                        if (ag_simd_find_lit(p, (size_t)(hdr_end - p), "sorted", 6) != nullptr) {
+                            ce->packed_refs_sorted = true;
+                        }
+                        p = (nl != nullptr) ? (nl + 1) : end;
+                    }
+                    ce->packed_refs_body_off = (size_t)(p - data);
+                }
+            }
+            close(fd);
+        }
+        atomic_store_explicit(&ce->packed_refs_loaded, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&ce->packed_refs_mu);
+}
+
+static bool search_packed_refs_buf(const char *body, const char *end, bool is_sorted,
+                                   const char *ref_name, size_t ref_len, char *sha_out,
+                                   size_t sha_cap) {
+    if (body >= end) return false;
+    if (is_sorted && (size_t)(end - body) > 1024u) {
+        return search_packed_refs_sorted(body, end, ref_name, ref_len, sha_out, sha_cap);
+    }
+    return search_packed_refs_linear(body, end, ref_name, ref_len, sha_out, sha_cap);
+}
+
+static bool resolve_packed_ref(int common_fd, cwt_common_entry_t *ce, const char *ref_name,
+                               size_t ref_len, char *sha_out, size_t sha_cap, int64_t *mtime_out) {
+    if (ce != nullptr) {
+        ensure_packed_refs_loaded(ce);
+        if (ce->packed_refs_data == nullptr) {
+            return false;
+        }
+        const char *body = ce->packed_refs_data + ce->packed_refs_body_off;
+        const char *end = ce->packed_refs_data + ce->packed_refs_len;
+        bool found = search_packed_refs_buf(body, end, ce->packed_refs_sorted, ref_name, ref_len,
+                                            sha_out, sha_cap);
+        if (found && mtime_out != nullptr && ce->packed_refs_mtime > *mtime_out) {
+            *mtime_out = ce->packed_refs_mtime;
+        }
+        return found;
+    }
+
     int fd = openat(common_fd, "packed-refs", O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return false;
@@ -485,12 +867,7 @@ static bool resolve_packed_ref(int common_fd, const char *ref_name, size_t ref_l
         p = (nl != nullptr) ? (nl + 1) : end;
     }
 
-    bool found = false;
-    if (is_sorted && (size_t)(end - p) > 1024u) {
-        found = search_packed_refs_sorted(p, end, ref_name, ref_len, sha_out, sha_cap);
-    } else {
-        found = search_packed_refs_linear(p, end, ref_name, ref_len, sha_out, sha_cap);
-    }
+    bool found = search_packed_refs_buf(p, end, is_sorted, ref_name, ref_len, sha_out, sha_cap);
 
     if (found && mtime_out != nullptr) {
         int64_t mt = stat_mtime_sec(&st);
@@ -505,8 +882,14 @@ static bool resolve_packed_ref(int common_fd, const char *ref_name, size_t ref_l
     return found;
 }
 
-static bool resolve_ref(int git_fd, int common_fd, const char *ref_name, char *sha_out,
-                        size_t sha_cap, int64_t *mtime_out, int depth) {
+static bool is_shared_common_ref(const char *ref_name) {
+    return strncmp(ref_name, "refs/heads/", 11) == 0 ||
+           strncmp(ref_name, "refs/remotes/", 13) == 0 ||
+           strncmp(ref_name, "refs/tags/", 10) == 0;
+}
+
+static bool resolve_ref(int git_fd, int common_fd, cwt_common_entry_t *ce, const char *ref_name,
+                        char *sha_out, size_t sha_cap, int64_t *mtime_out, int depth) {
     if (depth > 8 || ref_name == nullptr || ref_name[0] == '\0') {
         return false;
     }
@@ -515,7 +898,7 @@ static bool resolve_ref(int git_fd, int common_fd, const char *ref_name, char *s
     int64_t ref_mtime = 0;
     bool got = false;
 
-    if (git_fd != common_fd) {
+    if (git_fd != common_fd && !is_shared_common_ref(ref_name)) {
         got = read_small_file_at(git_fd, ref_name, buf, sizeof(buf), &blen, &ref_mtime);
     }
     if (!got) {
@@ -532,7 +915,8 @@ static bool resolve_ref(int git_fd, int common_fd, const char *ref_name, char *s
             while (*target == ' ' || *target == '\t') {
                 target++;
             }
-            return resolve_ref(git_fd, common_fd, target, sha_out, sha_cap, mtime_out, depth + 1);
+            return resolve_ref(git_fd, common_fd, ce, target, sha_out, sha_cap, mtime_out,
+                               depth + 1);
         }
         if (is_hex_str(buf, blen) && blen < sha_cap) {
             memcpy(sha_out, buf, blen + 1);
@@ -541,10 +925,139 @@ static bool resolve_ref(int git_fd, int common_fd, const char *ref_name, char *s
         return false;
     }
 
-    return resolve_packed_ref(common_fd, ref_name, strlen(ref_name), sha_out, sha_cap, mtime_out);
+    return resolve_packed_ref(common_fd, ce, ref_name, strlen(ref_name), sha_out, sha_cap,
+                              mtime_out);
 }
 
+static inline void check_state_name(const char *ename, size_t elen, unsigned *mask) {
+    switch (elen) {
+    case 10:
+        if (memcmp(ename, "MERGE_HEAD", 10) == 0) *mask |= 2u;
+        else if (memcmp(ename, "BISECT_LOG", 10) == 0) *mask |= 16u;
+        break;
+    case 11:
+        if (memcmp(ename, "REBASE_HEAD", 11) == 0) *mask |= 1u;
+        else if (memcmp(ename, "REVERT_HEAD", 11) == 0) *mask |= 8u;
+        break;
+    case 12:
+        if (memcmp(ename, "rebase-merge", 12) == 0 || memcmp(ename, "rebase-apply", 12) == 0) {
+            *mask |= 1u;
+        }
+        break;
+    case 16:
+        if (memcmp(ename, "CHERRY_PICK_HEAD", 16) == 0) *mask |= 4u;
+        break;
+    default:
+        break;
+    }
+}
+
+static inline cwt_state_t state_from_mask(unsigned mask) {
+    if ((mask & 1u) != 0) return CWT_STATE_REBASE;
+    if ((mask & 2u) != 0) return CWT_STATE_MERGE;
+    if ((mask & 4u) != 0) return CWT_STATE_CHERRY_PICK;
+    if ((mask & 8u) != 0) return CWT_STATE_REVERT;
+    if ((mask & 16u) != 0) return CWT_STATE_BISECT;
+    return CWT_STATE_NORMAL;
+}
+
+#if defined(__linux__)
+typedef struct {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[];
+} cwt_git_dirent64_t;
+#endif
+
 static cwt_state_t detect_git_state(int git_fd) {
+#if defined(__APPLE__)
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME;
+
+    uint8_t buf[4096];
+    unsigned mask = 0;
+    bool bulk_ok = true;
+    for (;;) {
+        int cnt = getattrlistbulk(git_fd, &al, buf, sizeof(buf), 0);
+        if (cnt < 0) {
+            bulk_ok = false;
+            break;
+        }
+        if (cnt == 0) break;
+        const uint8_t *p = buf;
+        const uint8_t *buf_end = buf + sizeof(buf);
+        for (int i = 0; i < cnt; ++i) {
+            if (p + sizeof(uint32_t) > buf_end) {
+                bulk_ok = false;
+                break;
+            }
+            uint32_t elen = 0;
+            memcpy(&elen, p, sizeof(elen));
+            if (elen < sizeof(uint32_t) + sizeof(attribute_set_t) || p + elen > buf_end) {
+                bulk_ok = false;
+                break;
+            }
+            const uint8_t *entry_end = p + elen;
+            const uint8_t *f = p + sizeof(uint32_t);
+            attribute_set_t ret;
+            memcpy(&ret, f, sizeof(ret));
+            f += sizeof(ret);
+            if ((ret.commonattr & ATTR_CMN_NAME) != 0 && f + sizeof(attrreference_t) <= entry_end) {
+                attrreference_t nref;
+                memcpy(&nref, f, sizeof(nref));
+                if (nref.attr_dataoffset >= 0) {
+                    const uint8_t *nptr = f + (size_t)nref.attr_dataoffset;
+                    if (nptr >= p && nptr < entry_end &&
+                        nref.attr_length <= (uint32_t)(entry_end - nptr)) {
+                        const char *ename = (const char *)nptr;
+                        size_t nlen = (size_t)nref.attr_length;
+                        while (nlen > 0 && ename[nlen - 1] == '\0') nlen--;
+                        check_state_name(ename, nlen, &mask);
+                    }
+                }
+            }
+            p = entry_end;
+        }
+        if (!bulk_ok) break;
+    }
+    if (bulk_ok) {
+        return state_from_mask(mask);
+    }
+#elif defined(__linux__)
+    uint8_t buf[4096];
+    unsigned mask = 0;
+    bool dents_ok = true;
+    for (;;) {
+        long nread = syscall(SYS_getdents64, git_fd, buf, sizeof(buf));
+        if (nread < 0) {
+            dents_ok = false;
+            break;
+        }
+        if (nread == 0) break;
+        size_t bpos = 0;
+        while (bpos < (size_t)nread) {
+            cwt_git_dirent64_t hdr;
+            memcpy(&hdr, buf + bpos, sizeof(hdr));
+            if (hdr.d_reclen == 0 || bpos + hdr.d_reclen > (size_t)nread) {
+                dents_ok = false;
+                break;
+            }
+            const char *ename =
+                (const char *)(buf + bpos + offsetof(cwt_git_dirent64_t, d_name));
+            size_t nlen = strnlen(ename, hdr.d_reclen - offsetof(cwt_git_dirent64_t, d_name));
+            check_state_name(ename, nlen, &mask);
+            bpos += hdr.d_reclen;
+        }
+        if (!dents_ok) break;
+    }
+    if (dents_ok) {
+        return state_from_mask(mask);
+    }
+#endif
     if (faccessat(git_fd, "rebase-merge", F_OK, 0) == 0 ||
         faccessat(git_fd, "rebase-apply", F_OK, 0) == 0 ||
         faccessat(git_fd, "REBASE_HEAD", F_OK, 0) == 0) {
@@ -690,51 +1203,21 @@ static bool ignore_list_push(ignore_list_t *list, ignore_rule_t rule) {
     return true;
 }
 
-static void load_gitignore_file(int dir_fd, const char *filename, const char *base_prefix,
-                                size_t base_len, ag_arena_t *arena, ignore_list_t *list) {
-    int fd = openat(dir_fd, filename, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+static void parse_gitignore_buffer(const char *buf, size_t total, const char *base_prefix,
+                                   size_t base_len, ag_arena_t *arena, ignore_list_t *list) {
+    if (buf == nullptr || total == 0) {
         return;
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        st.st_size > 4 * 1024 * 1024) {
-        close(fd);
-        return;
-    }
-    size_t fsz = (size_t)st.st_size;
-    char *buf = (char *)ag_arena_alloc_aligned(arena, fsz + 1, 1);
-    if (buf == nullptr) {
-        close(fd);
-        return;
-    }
-    size_t total = 0;
-    while (total < fsz) {
-        ssize_t n = read(fd, buf + total, fsz - total);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (n == 0) {
-            break;
-        }
-        total += (size_t)n;
-    }
-    close(fd);
-    buf[total] = '\0';
-
     const char *base_copy = base_len > 0 ? ag_arena_strndup(arena, base_prefix, base_len) : "";
     if (base_copy == nullptr) {
         return;
     }
 
-    char *p = buf;
-    char *end = buf + total;
+    const char *p = buf;
+    const char *end = buf + total;
     while (p < end) {
-        char *nl = (char *)memchr(p, '\n', (size_t)(end - p));
-        char *le = nl != nullptr ? nl : end;
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl != nullptr ? nl : end;
         while (le > p && (le[-1] == '\r' || le[-1] == ' ' || le[-1] == '\t')) {
             le--;
         }
@@ -775,6 +1258,86 @@ static void load_gitignore_file(int dir_fd, const char *filename, const char *ba
     }
 }
 
+static void load_gitignore_file(int dir_fd, const char *filename, const char *base_prefix,
+                                size_t base_len, ag_arena_t *arena, ignore_list_t *list) {
+    int fd = openat(dir_fd, filename, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > 4 * 1024 * 1024) {
+        close(fd);
+        return;
+    }
+    size_t fsz = (size_t)st.st_size;
+    char *buf = (char *)ag_arena_alloc_aligned(arena, fsz + 1, 1);
+    if (buf == nullptr) {
+        close(fd);
+        return;
+    }
+    size_t total = 0;
+    while (total < fsz) {
+        ssize_t n = read(fd, buf + total, fsz - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    parse_gitignore_buffer(buf, total, base_prefix, base_len, arena, list);
+}
+
+static void load_exclude_cached(int common_fd, cwt_common_entry_t *ce, ag_arena_t *arena,
+                                ignore_list_t *list) {
+    if (ce == nullptr) {
+        load_gitignore_file(common_fd, "info/exclude", "", 0, arena, list);
+        return;
+    }
+    if (!atomic_load_explicit(&ce->exclude_loaded, memory_order_acquire)) {
+        pthread_mutex_lock(&ce->exclude_mu);
+        if (!atomic_load_explicit(&ce->exclude_loaded, memory_order_relaxed)) {
+            int fd = openat(ce->common_fd, "info/exclude", O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat st;
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                    st.st_size <= 4 * 1024 * 1024) {
+                    size_t fsz = (size_t)st.st_size;
+                    char *buf = (char *)malloc(fsz + 1);
+                    if (buf != nullptr) {
+                        size_t total = 0;
+                        while (total < fsz) {
+                            ssize_t n = read(fd, buf + total, fsz - total);
+                            if (n < 0) {
+                                if (errno == EINTR) continue;
+                                break;
+                            }
+                            if (n == 0) break;
+                            total += (size_t)n;
+                        }
+                        buf[total] = '\0';
+                        ce->exclude_buf = buf;
+                        ce->exclude_len = total;
+                    }
+                }
+                close(fd);
+            }
+            atomic_store_explicit(&ce->exclude_loaded, true, memory_order_release);
+        }
+        pthread_mutex_unlock(&ce->exclude_mu);
+    }
+    if (ce->exclude_buf != nullptr && ce->exclude_len > 0) {
+        parse_gitignore_buffer(ce->exclude_buf, ce->exclude_len, "", 0, arena, list);
+    }
+}
+
 static bool is_ignored(const ignore_list_t *list, const char *rel_path, size_t rel_len,
                        const char *name, size_t name_len, bool is_dir) {
     bool ignored = false;
@@ -807,94 +1370,1178 @@ static bool is_ignored(const ignore_list_t *list, const char *rel_path, size_t r
     return ignored;
 }
 
-static void walk_untracked(int dir_fd, const char *rel_prefix, size_t prefix_len,
-                           const tracked_set_t *tracked, ignore_list_t *ignores,
-                           ag_arena_t *arena, int depth, uint64_t *untracked_out) {
+// ---------------------------------------------------------------------------
+// macOS APFS getattrlistbulk Directory Stat Cache (batches tracked-file stats
+// AND is reused directly by walk_untracked to avoid re-reading directories!)
+// ---------------------------------------------------------------------------
+
+constexpr size_t CWT_WALK_IO_BUF_SZ = 65536u;
+
+#if defined(__APPLE__)
+typedef struct {
+    uint64_t name_hash;
+    const char *name;
+    uint32_t name_len;
+    int64_t mtime_sec;
+    uint32_t mtime_nsec;
+    uint32_t accessmask;
+    uint64_t data_len;
+    uint8_t obj_type; // 1=VREG, 2=VLNK, 3=VDIR, 0=other
+    bool valid_stat;
+} bulk_file_t;
+
+typedef struct {
+    uint64_t dir_hash;
+    const char *dir_path;
+    uint32_t dir_len;
+    bulk_file_t *files;
+    uint32_t file_count;
+    uint32_t *ht_idx; // 1-based index into files[]
+    uint32_t ht_mask;
+    bool has_gitignore;
+    bool load_failed;
+} bulk_dir_t;
+
+typedef struct {
+    ag_arena_t *arena;
+    uint8_t *io_buf;
+    bulk_file_t *tmp_files;
+    size_t tmp_cap;
+    bulk_dir_t **slots;
+    size_t cap;
+    size_t count;
+    bulk_dir_t *last_dir;
+    char pending_dir[CWT_MAX_PATH];
+    size_t pending_len;
+    uint32_t pending_hits;
+} bulk_cache_t;
+
+static void bulk_cache_init(bulk_cache_t *bc, ag_arena_t *arena, uint8_t *io_buf) {
+    memset(bc, 0, sizeof(*bc));
+    bc->arena = arena;
+    bc->io_buf = io_buf;
+}
+
+static void bulk_cache_destroy(bulk_cache_t *bc) {
+    free(bc->tmp_files);
+    free(bc->slots);
+    bc->tmp_files = nullptr;
+    bc->slots = nullptr;
+}
+
+static inline uint64_t hash_non_zero(const char *s, size_t len) {
+    uint64_t h = ag_hash_bytes(s, len);
+    return h == 0 ? 1u : h;
+}
+
+static bool bulk_cache_grow_slots(bulk_cache_t *bc, size_t new_cap) {
+    bulk_dir_t **ns = (bulk_dir_t **)calloc(new_cap, sizeof(bulk_dir_t *));
+    if (ns == nullptr) return false;
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < bc->cap; ++i) {
+        bulk_dir_t *d = bc->slots[i];
+        if (d == nullptr) continue;
+        size_t pos = (size_t)d->dir_hash & mask;
+        while (ns[pos] != nullptr) pos = (pos + 1u) & mask;
+        ns[pos] = d;
+    }
+    free(bc->slots);
+    bc->slots = ns;
+    bc->cap = new_cap;
+    return true;
+}
+
+static bulk_dir_t *bulk_cache_find(bulk_cache_t *bc, const char *dir_path, size_t dir_len) {
+    if (bc == nullptr) return nullptr;
+    if (bc->last_dir != nullptr && bc->last_dir->dir_len == dir_len &&
+        (dir_len == 0 || memcmp(bc->last_dir->dir_path, dir_path, dir_len) == 0)) {
+        return bc->last_dir;
+    }
+    if (bc->cap == 0) return nullptr;
+    uint64_t h = hash_non_zero(dir_path, dir_len);
+    size_t mask = bc->cap - 1u;
+    size_t pos = (size_t)h & mask;
+    for (;;) {
+        bulk_dir_t *d = bc->slots[pos];
+        if (d == nullptr) return nullptr;
+        if (d->dir_hash == h && d->dir_len == dir_len &&
+            (dir_len == 0 || memcmp(d->dir_path, dir_path, dir_len) == 0)) {
+            bc->last_dir = d;
+            return d;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static bulk_dir_t *bulk_cache_load(bulk_cache_t *bc, int wt_fd, const char *dir_path,
+                                   size_t dir_len, bool check_filemode) {
+    if (bc == nullptr || bc->io_buf == nullptr || dir_len > UINT32_MAX) return nullptr;
+    if (bc->cap == 0) {
+        if (!bulk_cache_grow_slots(bc, 64u)) return nullptr;
+    } else if ((bc->count + 1u) * 2u >= bc->cap) {
+        if (!bulk_cache_grow_slots(bc, bc->cap * 2u)) return nullptr;
+    }
+
+    bulk_dir_t *bd =
+        (bulk_dir_t *)ag_arena_alloc_aligned(bc->arena, sizeof(bulk_dir_t), alignof(bulk_dir_t));
+    if (bd == nullptr) return nullptr;
+    memset(bd, 0, sizeof(*bd));
+    bd->dir_hash = hash_non_zero(dir_path, dir_len);
+    bd->dir_path = dir_len > 0 ? ag_arena_strndup(bc->arena, dir_path, dir_len) : "";
+    if (bd->dir_path == nullptr) return nullptr;
+    bd->dir_len = (uint32_t)dir_len;
+
+    int dfd = openat(wt_fd, dir_len > 0 ? bd->dir_path : ".",
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        bd->load_failed = true;
+    } else {
+        struct attrlist al;
+        memset(&al, 0, sizeof(al));
+        al.bitmapcount = ATTR_BIT_MAP_COUNT;
+        al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME |
+                        ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME |
+                        (check_filemode ? ATTR_CMN_ACCESSMASK : 0u);
+        al.fileattr = ATTR_FILE_DATALENGTH;
+
+        size_t tmp_n = 0;
+        bool ok = true;
+        for (;;) {
+            int cnt = getattrlistbulk(dfd, &al, bc->io_buf, CWT_WALK_IO_BUF_SZ, 0);
+            if (cnt < 0) {
+                ok = false;
+                break;
+            }
+            if (cnt == 0) break;
+
+            const uint8_t *p = bc->io_buf;
+            const uint8_t *buf_end = bc->io_buf + CWT_WALK_IO_BUF_SZ;
+            for (int ei = 0; ei < cnt; ++ei) {
+                if (p + sizeof(uint32_t) > buf_end) {
+                    ok = false;
+                    break;
+                }
+                uint32_t elen = 0;
+                memcpy(&elen, p, sizeof(elen));
+                if (elen < sizeof(uint32_t) + sizeof(attribute_set_t) || p + elen > buf_end) {
+                    ok = false;
+                    break;
+                }
+                const uint8_t *entry_end = p + elen;
+                const uint8_t *f = p + sizeof(uint32_t);
+
+                attribute_set_t ret;
+                memcpy(&ret, f, sizeof(ret));
+                f += sizeof(ret);
+
+                uint32_t entry_err = 0;
+                if ((ret.commonattr & ATTR_CMN_ERROR) != 0) {
+                    if (f + sizeof(uint32_t) > entry_end) {
+                        p = entry_end;
+                        continue;
+                    }
+                    memcpy(&entry_err, f, sizeof(entry_err));
+                    f += sizeof(uint32_t);
+                }
+
+                const char *ename = nullptr;
+                size_t nlen = 0;
+                if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
+                    if (f + sizeof(attrreference_t) > entry_end) {
+                        p = entry_end;
+                        continue;
+                    }
+                    attrreference_t nref;
+                    memcpy(&nref, f, sizeof(nref));
+                    if (nref.attr_dataoffset >= 0) {
+                        const uint8_t *nptr = f + (size_t)nref.attr_dataoffset;
+                        if (nptr >= p && nptr < entry_end &&
+                            nref.attr_length <= (uint32_t)(entry_end - nptr)) {
+                            ename = (const char *)nptr;
+                            nlen = (size_t)nref.attr_length;
+                            while (nlen > 0 && ename[nlen - 1] == '\0') nlen--;
+                        }
+                    }
+                    f += sizeof(attrreference_t);
+                }
+
+                if (ename == nullptr || nlen == 0 ||
+                    (nlen == 1 && ename[0] == '.') ||
+                    (nlen == 2 && ename[0] == '.' && ename[1] == '.')) {
+                    p = entry_end;
+                    continue;
+                }
+
+                if (nlen == 10 && memcmp(ename, ".gitignore", 10) == 0) {
+                    bd->has_gitignore = true;
+                }
+
+                fsobj_type_t otype = VNON;
+                bool has_otype = false;
+                if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0 &&
+                    f + sizeof(fsobj_type_t) <= entry_end) {
+                    memcpy(&otype, f, sizeof(otype));
+                    has_otype = true;
+                    f += sizeof(fsobj_type_t);
+                }
+
+                struct timespec mt = {0, 0};
+                bool has_mt = false;
+                if ((ret.commonattr & ATTR_CMN_MODTIME) != 0 &&
+                    f + sizeof(struct timespec) <= entry_end) {
+                    memcpy(&mt, f, sizeof(mt));
+                    has_mt = true;
+                    f += sizeof(struct timespec);
+                }
+
+                uint32_t acc = 0;
+                bool has_acc = !check_filemode;
+                if ((ret.commonattr & ATTR_CMN_ACCESSMASK) != 0 &&
+                    f + sizeof(uint32_t) <= entry_end) {
+                    memcpy(&acc, f, sizeof(acc));
+                    has_acc = true;
+                    f += sizeof(uint32_t);
+                }
+
+                off_t dlen = 0;
+                bool has_dlen = false;
+                if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0 && f + sizeof(off_t) <= entry_end) {
+                    memcpy(&dlen, f, sizeof(dlen));
+                    has_dlen = true;
+                    f += sizeof(off_t);
+                }
+
+                if (tmp_n == bc->tmp_cap) {
+                    size_t ncap = bc->tmp_cap == 0 ? 128u : bc->tmp_cap * 2u;
+                    bulk_file_t *nf =
+                        (bulk_file_t *)realloc(bc->tmp_files, ncap * sizeof(bulk_file_t));
+                    if (nf == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    bc->tmp_files = nf;
+                    bc->tmp_cap = ncap;
+                }
+
+                char *name_copy = ag_arena_strndup(bc->arena, ename, nlen);
+                if (name_copy == nullptr) {
+                    ok = false;
+                    break;
+                }
+
+                uint8_t ot = 0;
+                if (has_otype) {
+                    if (otype == VREG) ot = 1;
+                    else if (otype == VLNK) ot = 2;
+                    else if (otype == VDIR) ot = 3;
+                }
+                bool vstat = (entry_err == 0) && has_otype && has_mt && has_acc &&
+                             (ot == 3 || (has_dlen && dlen >= 0));
+
+                bc->tmp_files[tmp_n++] = (bulk_file_t){
+                    .name_hash = hash_non_zero(name_copy, nlen),
+                    .name = name_copy,
+                    .name_len = (uint32_t)nlen,
+                    .mtime_sec = (int64_t)mt.tv_sec,
+                    .mtime_nsec = (uint32_t)mt.tv_nsec,
+                    .accessmask = acc,
+                    .data_len = dlen > 0 ? (uint64_t)dlen : 0ULL,
+                    .obj_type = ot,
+                    .valid_stat = vstat,
+                };
+                p = entry_end;
+            }
+            if (!ok) break;
+        }
+        close(dfd);
+
+        if (!ok) {
+            bd->load_failed = true;
+        } else if (tmp_n > 0) {
+            size_t fbytes = 0;
+            if (tmp_n <= UINT32_MAX && !ckd_mul(&fbytes, tmp_n, sizeof(bulk_file_t))) {
+                bulk_file_t *arr = (bulk_file_t *)ag_arena_alloc_aligned(bc->arena, fbytes,
+                                                                         alignof(bulk_file_t));
+                if (arr != nullptr) {
+                    memcpy(arr, bc->tmp_files, fbytes);
+                    bd->files = arr;
+                    bd->file_count = (uint32_t)tmp_n;
+
+                    size_t ht_cap = 16u;
+                    size_t ht_need = tmp_n * 2u;
+                    while (ht_cap < ht_need && ht_cap <= (1u << 26)) ht_cap <<= 1;
+                    size_t ht_bytes = 0;
+                    if (ht_cap >= ht_need && !ckd_mul(&ht_bytes, ht_cap, sizeof(uint32_t))) {
+                        uint32_t *ht = (uint32_t *)ag_arena_alloc_aligned(bc->arena, ht_bytes,
+                                                                          alignof(uint32_t));
+                        if (ht != nullptr) {
+                            memset(ht, 0, ht_bytes);
+                            uint32_t hmask = (uint32_t)(ht_cap - 1u);
+                            for (uint32_t fi = 0; fi < bd->file_count; ++fi) {
+                                uint32_t hpos = (uint32_t)arr[fi].name_hash & hmask;
+                                while (ht[hpos] != 0) hpos = (hpos + 1u) & hmask;
+                                ht[hpos] = fi + 1u;
+                            }
+                            bd->ht_idx = ht;
+                            bd->ht_mask = hmask;
+                        }
+                    }
+                } else {
+                    bd->load_failed = true;
+                }
+            } else {
+                bd->load_failed = true;
+            }
+        }
+    }
+
+    size_t mask = bc->cap - 1u;
+    size_t pos = (size_t)bd->dir_hash & mask;
+    while (bc->slots[pos] != nullptr) pos = (pos + 1u) & mask;
+    bc->slots[pos] = bd;
+    bc->count++;
+    bc->last_dir = bd;
+    return bd;
+}
+
+// Register pre-parsed directory entries (produced by parallel intra-worktree workers) into bulk_cache
+static void bulk_cache_register(bulk_cache_t *bc, const char *dir_path, size_t dir_len,
+                                bulk_file_t *files, uint32_t file_count, bool has_gitignore,
+                                bool load_failed) {
+    if (bc == nullptr || dir_len > UINT32_MAX) return;
+    if (bc->cap == 0) {
+        if (!bulk_cache_grow_slots(bc, 64u)) return;
+    } else if ((bc->count + 1u) * 2u >= bc->cap) {
+        if (!bulk_cache_grow_slots(bc, bc->cap * 2u)) return;
+    }
+    bulk_dir_t *bd =
+        (bulk_dir_t *)ag_arena_alloc_aligned(bc->arena, sizeof(bulk_dir_t), alignof(bulk_dir_t));
+    if (bd == nullptr) return;
+    memset(bd, 0, sizeof(*bd));
+    bd->dir_hash = hash_non_zero(dir_path, dir_len);
+    bd->dir_path = dir_len > 0 ? ag_arena_strndup(bc->arena, dir_path, dir_len) : "";
+    if (bd->dir_path == nullptr) return;
+    bd->dir_len = (uint32_t)dir_len;
+    bd->files = files;
+    bd->file_count = file_count;
+    bd->has_gitignore = has_gitignore;
+    bd->load_failed = load_failed;
+
+    size_t mask = bc->cap - 1u;
+    size_t pos = (size_t)bd->dir_hash & mask;
+    while (bc->slots[pos] != nullptr) pos = (pos + 1u) & mask;
+    bc->slots[pos] = bd;
+    bc->count++;
+}
+
+// Zero-copy single-directory bulk stat reader (for !check_untracked & parallel workers):
+// Reads a directory with getattrlistbulk into a reusable buffer + hash table with ZERO arena allocs
+// when the directory fits in 64 KiB (99.99% of directories).
+typedef struct {
+    uint8_t *io_buf;
+    bulk_file_t *files;
+    size_t files_cap;
+    uint32_t file_count;
+    char *overflow_names; // only used if directory > 64 KiB (multi-batch)
+    size_t overflow_len;
+    size_t overflow_cap;
+    uint32_t *ht_idx;
+    size_t ht_cap;
+    uint32_t ht_mask;
+    char cur_dir[CWT_MAX_PATH];
+    size_t cur_dir_len;
+    bool loaded;
+    bool load_failed;
+    bool has_gitignore;
+} bulk_single_t;
+
+static void bulk_single_init(bulk_single_t *bs, uint8_t *io_buf) {
+    memset(bs, 0, sizeof(*bs));
+    bs->io_buf = io_buf;
+}
+
+static void bulk_single_destroy(bulk_single_t *bs) {
+    free(bs->files);
+    free(bs->overflow_names);
+    free(bs->ht_idx);
+}
+
+static bool bulk_single_push_overflow_name(bulk_single_t *bs, const char *s, size_t nlen,
+                                           size_t *off_out) {
+    size_t need = 0;
+    if (ckd_add(&need, bs->overflow_len, nlen) || ckd_add(&need, need, 1u)) return false;
+    if (need > bs->overflow_cap) {
+        size_t ncap = bs->overflow_cap == 0 ? 4096u : bs->overflow_cap;
+        while (ncap < need) {
+            if (ncap > (SIZE_MAX >> 1)) return false;
+            ncap <<= 1;
+        }
+        char *nb = (char *)realloc(bs->overflow_names, ncap);
+        if (nb == nullptr) return false;
+        bs->overflow_names = nb;
+        bs->overflow_cap = ncap;
+    }
+    *off_out = bs->overflow_len;
+    memcpy(bs->overflow_names + bs->overflow_len, s, nlen);
+    bs->overflow_names[bs->overflow_len + nlen] = '\0';
+    bs->overflow_len += nlen + 1u;
+    return true;
+}
+
+static bool bulk_single_load(bulk_single_t *bs, int wt_fd, const char *dir_path, size_t dir_len,
+                             bool check_filemode) {
+    bs->loaded = true;
+    bs->load_failed = false;
+    bs->file_count = 0;
+    bs->overflow_len = 0;
+    bs->has_gitignore = false;
+    bs->ht_mask = 0;
+    if (dir_len >= sizeof(bs->cur_dir)) {
+        bs->load_failed = true;
+        return false;
+    }
+    if (dir_len > 0) memcpy(bs->cur_dir, dir_path, dir_len);
+    bs->cur_dir[dir_len] = '\0';
+    bs->cur_dir_len = dir_len;
+
+    int dfd = openat(wt_fd, dir_len > 0 ? bs->cur_dir : ".",
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        bs->load_failed = true;
+        return false;
+    }
+
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME |
+                    ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME |
+                    (check_filemode ? ATTR_CMN_ACCESSMASK : 0u);
+    al.fileattr = ATTR_FILE_DATALENGTH;
+
+    bool ok = true;
+    bool using_overflow = false;
+    size_t io_used = 0;
+
+    for (;;) {
+        size_t avail = CWT_WALK_IO_BUF_SZ - io_used;
+        if (avail < 4096u) {
+            // Giant directory > 64 KiB: spill existing io_buf names to overflow_names once
+            if (!using_overflow) {
+                for (uint32_t fi = 0; fi < bs->file_count; ++fi) {
+                    size_t off = 0;
+                    if (!bulk_single_push_overflow_name(bs, bs->files[fi].name,
+                                                        bs->files[fi].name_len, &off)) {
+                        ok = false;
+                        break;
+                    }
+                    bs->files[fi].name = (const char *)(uintptr_t)off;
+                }
+                if (!ok) break;
+                using_overflow = true;
+            }
+            io_used = 0;
+            avail = CWT_WALK_IO_BUF_SZ;
+        }
+
+        uint8_t *batch = bs->io_buf + io_used;
+        int cnt = getattrlistbulk(dfd, &al, batch, avail, 0);
+        if (cnt < 0) {
+            ok = false;
+            break;
+        }
+        if (cnt == 0) break;
+
+        const uint8_t *p = batch;
+        const uint8_t *buf_end = batch + avail;
+        for (int ei = 0; ei < cnt; ++ei) {
+            if (p + sizeof(uint32_t) > buf_end) {
+                ok = false;
+                break;
+            }
+            uint32_t elen = 0;
+            memcpy(&elen, p, sizeof(elen));
+            if (elen < sizeof(uint32_t) + sizeof(attribute_set_t) || p + elen > buf_end) {
+                ok = false;
+                break;
+            }
+            const uint8_t *entry_end = p + elen;
+            const uint8_t *f = p + sizeof(uint32_t);
+
+            attribute_set_t ret;
+            memcpy(&ret, f, sizeof(ret));
+            f += sizeof(ret);
+
+            uint32_t entry_err = 0;
+            if ((ret.commonattr & ATTR_CMN_ERROR) != 0) {
+                if (f + sizeof(uint32_t) > entry_end) {
+                    p = entry_end;
+                    continue;
+                }
+                memcpy(&entry_err, f, sizeof(entry_err));
+                f += sizeof(uint32_t);
+            }
+
+            const char *ename = nullptr;
+            size_t nlen = 0;
+            if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
+                if (f + sizeof(attrreference_t) > entry_end) {
+                    p = entry_end;
+                    continue;
+                }
+                attrreference_t nref;
+                memcpy(&nref, f, sizeof(nref));
+                if (nref.attr_dataoffset >= 0) {
+                    const uint8_t *nptr = f + (size_t)nref.attr_dataoffset;
+                    if (nptr >= p && nptr < entry_end &&
+                        nref.attr_length <= (uint32_t)(entry_end - nptr)) {
+                        ename = (const char *)nptr;
+                        nlen = (size_t)nref.attr_length;
+                        while (nlen > 0 && ename[nlen - 1] == '\0') nlen--;
+                    }
+                }
+                f += sizeof(attrreference_t);
+            }
+
+            if (ename == nullptr || nlen == 0 || (nlen == 1 && ename[0] == '.') ||
+                (nlen == 2 && ename[0] == '.' && ename[1] == '.')) {
+                p = entry_end;
+                continue;
+            }
+            if (nlen == 10 && memcmp(ename, ".gitignore", 10) == 0) {
+                bs->has_gitignore = true;
+            }
+
+            fsobj_type_t otype = VNON;
+            bool has_otype = false;
+            if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0 &&
+                f + sizeof(fsobj_type_t) <= entry_end) {
+                memcpy(&otype, f, sizeof(otype));
+                has_otype = true;
+                f += sizeof(fsobj_type_t);
+            }
+            struct timespec mt = {0, 0};
+            bool has_mt = false;
+            if ((ret.commonattr & ATTR_CMN_MODTIME) != 0 &&
+                f + sizeof(struct timespec) <= entry_end) {
+                memcpy(&mt, f, sizeof(mt));
+                has_mt = true;
+                f += sizeof(struct timespec);
+            }
+            uint32_t acc = 0;
+            bool has_acc = !check_filemode;
+            if ((ret.commonattr & ATTR_CMN_ACCESSMASK) != 0 && f + sizeof(uint32_t) <= entry_end) {
+                memcpy(&acc, f, sizeof(acc));
+                has_acc = true;
+                f += sizeof(uint32_t);
+            }
+            off_t dlen = 0;
+            bool has_dlen = false;
+            if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0 && f + sizeof(off_t) <= entry_end) {
+                memcpy(&dlen, f, sizeof(dlen));
+                has_dlen = true;
+                f += sizeof(off_t);
+            }
+
+            if (bs->file_count == bs->files_cap) {
+                size_t ncap = bs->files_cap == 0 ? 128u : bs->files_cap * 2u;
+                bulk_file_t *nf = (bulk_file_t *)realloc(bs->files, ncap * sizeof(bulk_file_t));
+                if (nf == nullptr) {
+                    ok = false;
+                    break;
+                }
+                bs->files = nf;
+                bs->files_cap = ncap;
+            }
+
+            const char *stored_name = ename;
+            if (using_overflow) {
+                size_t off = 0;
+                if (!bulk_single_push_overflow_name(bs, ename, nlen, &off)) {
+                    ok = false;
+                    break;
+                }
+                stored_name = (const char *)(uintptr_t)off;
+            }
+
+            uint8_t ot = 0;
+            if (has_otype) {
+                if (otype == VREG) ot = 1;
+                else if (otype == VLNK) ot = 2;
+                else if (otype == VDIR) ot = 3;
+            }
+            bool vstat = (entry_err == 0) && has_otype && has_mt && has_acc &&
+                         (ot == 3 || (has_dlen && dlen >= 0));
+
+            bs->files[bs->file_count++] = (bulk_file_t){
+                .name_hash = hash_non_zero(ename, nlen),
+                .name = stored_name,
+                .name_len = (uint32_t)nlen,
+                .mtime_sec = (int64_t)mt.tv_sec,
+                .mtime_nsec = (uint32_t)mt.tv_nsec,
+                .accessmask = acc,
+                .data_len = dlen > 0 ? (uint64_t)dlen : 0ULL,
+                .obj_type = ot,
+                .valid_stat = vstat,
+            };
+            p = entry_end;
+        }
+        if (!ok) break;
+        if (!using_overflow) {
+            io_used = (size_t)(p - bs->io_buf);
+            io_used = (io_used + 7u) & ~(size_t)7u;
+        }
+    }
+    close(dfd);
+
+    if (!ok) {
+        bs->load_failed = true;
+        bs->file_count = 0;
+        return false;
+    }
+
+    if (using_overflow) {
+        for (uint32_t fi = 0; fi < bs->file_count; ++fi) {
+            bs->files[fi].name = bs->overflow_names + (size_t)(uintptr_t)bs->files[fi].name;
+        }
+    }
+
+    if (bs->file_count > 0) {
+        size_t ht_need = (size_t)bs->file_count * 2u;
+        size_t ht_cap = 32u;
+        while (ht_cap < ht_need && ht_cap <= (1u << 26)) ht_cap <<= 1;
+        if (ht_cap < ht_need) {
+            bs->load_failed = true;
+            return false;
+        }
+        if (ht_cap > bs->ht_cap) {
+            uint32_t *nh = (uint32_t *)realloc(bs->ht_idx, ht_cap * sizeof(uint32_t));
+            if (nh == nullptr) {
+                bs->load_failed = true;
+                return false;
+            }
+            bs->ht_idx = nh;
+            bs->ht_cap = ht_cap;
+        }
+        memset(bs->ht_idx, 0, ht_cap * sizeof(uint32_t));
+        uint32_t hmask = (uint32_t)(ht_cap - 1u);
+        for (uint32_t fi = 0; fi < bs->file_count; ++fi) {
+            uint32_t hpos = (uint32_t)bs->files[fi].name_hash & hmask;
+            while (bs->ht_idx[hpos] != 0) hpos = (hpos + 1u) & hmask;
+            bs->ht_idx[hpos] = fi + 1u;
+        }
+        bs->ht_mask = hmask;
+    }
+    return true;
+}
+
+static inline const bulk_file_t *bulk_single_find(const bulk_single_t *bs, const char *name,
+                                                  size_t name_len) {
+    if (bs == nullptr || bs->load_failed || bs->file_count == 0 || bs->ht_idx == nullptr ||
+        name_len == 0) {
+        return nullptr;
+    }
+    uint64_t h = hash_non_zero(name, name_len);
+    uint32_t mask = bs->ht_mask;
+    uint32_t pos = (uint32_t)h & mask;
+    for (;;) {
+        uint32_t idx1 = bs->ht_idx[pos];
+        if (idx1 == 0) return nullptr;
+        const bulk_file_t *bf = &bs->files[idx1 - 1u];
+        if (bf->name_hash == h && bf->name_len == (uint32_t)name_len &&
+            memcmp(bf->name, name, name_len) == 0) {
+            return bf;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static inline const bulk_file_t *bulk_dir_find(const bulk_dir_t *bd, const char *name,
+                                               size_t name_len) {
+    if (bd == nullptr || bd->ht_idx == nullptr || name_len == 0) return nullptr;
+    uint64_t h = hash_non_zero(name, name_len);
+    uint32_t mask = bd->ht_mask;
+    uint32_t pos = (uint32_t)h & mask;
+    for (;;) {
+        uint32_t idx1 = bd->ht_idx[pos];
+        if (idx1 == 0) return nullptr;
+        const bulk_file_t *bf = &bd->files[idx1 - 1u];
+        if (bf->name_hash == h && bf->name_len == (uint32_t)name_len &&
+            memcmp(bf->name, name, name_len) == 0) {
+            return bf;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// High-speed Untracked Walker: APFS getattrlistbulk (macOS) / SYS_getdents64 (Linux)
+// Zero dup(), zero fdopendir(), zero per-dir heap alloc, reuses bulk_cache_t!
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    int wt_fd;
+    const tracked_set_t *tracked;
+    ignore_list_t *ignores;
+    ag_arena_t *arena;
+    uint8_t *io_buf;
+    char *sub_names;
+    size_t sub_names_len;
+    size_t sub_names_cap;
+    uint32_t *sub_offs;
+    uint32_t *sub_lens;
+    size_t sub_count;
+    size_t sub_cap;
+    uint64_t untracked;
+#if defined(__APPLE__)
+    bulk_cache_t *bulk_cache;
+#endif
+} walk_ctx_t;
+
+static void walk_ctx_destroy(walk_ctx_t *ctx) {
+    free(ctx->sub_names);
+    free(ctx->sub_offs);
+    free(ctx->sub_lens);
+}
+
+static bool walk_ctx_push_sub(walk_ctx_t *ctx, const char *name, size_t nlen) {
+    if (nlen == 0 || nlen > UINT32_MAX) return false;
+    size_t need_str = 0;
+    if (ckd_add(&need_str, ctx->sub_names_len, nlen) || ckd_add(&need_str, need_str, 1u)) {
+        return false;
+    }
+    if (need_str > ctx->sub_names_cap) {
+        size_t ncap = ctx->sub_names_cap == 0 ? 4096u : ctx->sub_names_cap;
+        while (ncap < need_str) {
+            if (ncap > (SIZE_MAX >> 1)) return false;
+            ncap <<= 1;
+        }
+        char *nb = (char *)realloc(ctx->sub_names, ncap);
+        if (nb == nullptr) return false;
+        ctx->sub_names = nb;
+        ctx->sub_names_cap = ncap;
+    }
+    if (ctx->sub_count == ctx->sub_cap) {
+        size_t ncap = ctx->sub_cap == 0 ? 128u : ctx->sub_cap * 2u;
+        uint32_t *no = (uint32_t *)realloc(ctx->sub_offs, ncap * sizeof(uint32_t));
+        if (no == nullptr) return false;
+        ctx->sub_offs = no;
+        uint32_t *nl = (uint32_t *)realloc(ctx->sub_lens, ncap * sizeof(uint32_t));
+        if (nl == nullptr) return false;
+        ctx->sub_lens = nl;
+        ctx->sub_cap = ncap;
+    }
+    uint32_t off = (uint32_t)ctx->sub_names_len;
+    memcpy(ctx->sub_names + off, name, nlen);
+    ctx->sub_names[off + nlen] = '\0';
+    ctx->sub_names_len = (size_t)off + nlen + 1u;
+    ctx->sub_offs[ctx->sub_count] = off;
+    ctx->sub_lens[ctx->sub_count] = (uint32_t)nlen;
+    ctx->sub_count++;
+    return true;
+}
+
+static inline bool build_child_rel(const char *rel_prefix, size_t prefix_len, const char *dname,
+                                   size_t nlen, char *child_rel, size_t cap, size_t *clen_out) {
+    if (prefix_len > 0) {
+        if (prefix_len + 1u + nlen >= cap) return false;
+        memcpy(child_rel, rel_prefix, prefix_len);
+        child_rel[prefix_len] = '/';
+        memcpy(child_rel + prefix_len + 1u, dname, nlen);
+        child_rel[prefix_len + 1u + nlen] = '\0';
+        *clen_out = prefix_len + 1u + nlen;
+    } else {
+        if (nlen >= cap) return false;
+        memcpy(child_rel, dname, nlen);
+        child_rel[nlen] = '\0';
+        *clen_out = nlen;
+    }
+    return true;
+}
+
+static inline void walk_handle_entry(walk_ctx_t *ctx, const char *rel_prefix, size_t prefix_len,
+                                     const char *dname, size_t nlen, bool is_dir) {
+    if (nlen == 0 || (dname[0] == '.' &&
+                      (nlen == 1 || (nlen == 2 && dname[1] == '.') ||
+                       (nlen == 4 && memcmp(dname, ".git", 4) == 0)))) {
+        return;
+    }
+    char child_rel[CWT_MAX_PATH];
+    size_t clen = 0;
+    if (!build_child_rel(rel_prefix, prefix_len, dname, nlen, child_rel, sizeof(child_rel),
+                         &clen)) {
+        return;
+    }
+    if (!is_dir) {
+        if (tracked_set_contains(ctx->tracked, child_rel, clen)) {
+            return;
+        }
+        if (!is_ignored(ctx->ignores, child_rel, clen, dname, nlen, false)) {
+            ctx->untracked++;
+        }
+        return;
+    }
+    if (is_ignored(ctx->ignores, child_rel, clen, dname, nlen, true)) {
+        return;
+    }
+    (void)walk_ctx_push_sub(ctx, dname, nlen);
+}
+
+#if defined(__APPLE__)
+static void walk_process_attrbulk_span(walk_ctx_t *ctx, const uint8_t *span_start,
+                                       const uint8_t *span_end, const char *rel_prefix,
+                                       size_t prefix_len) {
+    const uint8_t *p = span_start;
+    while (p + sizeof(uint32_t) <= span_end) {
+        uint32_t elen = 0;
+        memcpy(&elen, p, sizeof(elen));
+        if (elen < sizeof(uint32_t) + sizeof(attribute_set_t) || p + elen > span_end) {
+            break;
+        }
+        const uint8_t *entry_end = p + elen;
+        const uint8_t *f = p + sizeof(uint32_t);
+        attribute_set_t ret;
+        memcpy(&ret, f, sizeof(ret));
+        f += sizeof(ret);
+
+        const char *ename = nullptr;
+        size_t nlen = 0;
+        if ((ret.commonattr & ATTR_CMN_NAME) != 0 && f + sizeof(attrreference_t) <= entry_end) {
+            attrreference_t nref;
+            memcpy(&nref, f, sizeof(nref));
+            if (nref.attr_dataoffset >= 0) {
+                const uint8_t *nptr = f + (size_t)nref.attr_dataoffset;
+                if (nptr >= p && nptr < entry_end &&
+                    nref.attr_length <= (uint32_t)(entry_end - nptr)) {
+                    ename = (const char *)nptr;
+                    nlen = (size_t)nref.attr_length;
+                    while (nlen > 0 && ename[nlen - 1] == '\0') nlen--;
+                }
+            }
+            f += sizeof(attrreference_t);
+        }
+
+        fsobj_type_t otype = VNON;
+        if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0 && f + sizeof(fsobj_type_t) <= entry_end) {
+            memcpy(&otype, f, sizeof(otype));
+        }
+
+        if (ename != nullptr && nlen > 0) {
+            walk_handle_entry(ctx, rel_prefix, prefix_len, ename, nlen, otype == VDIR);
+        }
+        p = entry_end;
+    }
+}
+
+static bool attrbulk_span_has_gitignore(const uint8_t *span_start, const uint8_t *span_end) {
+    const uint8_t *p = span_start;
+    while (p + sizeof(uint32_t) <= span_end) {
+        uint32_t elen = 0;
+        memcpy(&elen, p, sizeof(elen));
+        if (elen < sizeof(uint32_t) + sizeof(attribute_set_t) || p + elen > span_end) {
+            break;
+        }
+        const uint8_t *entry_end = p + elen;
+        const uint8_t *f = p + sizeof(uint32_t);
+        attribute_set_t ret;
+        memcpy(&ret, f, sizeof(ret));
+        f += sizeof(ret);
+        if ((ret.commonattr & ATTR_CMN_NAME) != 0 && f + sizeof(attrreference_t) <= entry_end) {
+            attrreference_t nref;
+            memcpy(&nref, f, sizeof(nref));
+            if (nref.attr_dataoffset >= 0) {
+                const uint8_t *nptr = f + (size_t)nref.attr_dataoffset;
+                if (nptr >= p && nptr < entry_end &&
+                    nref.attr_length <= (uint32_t)(entry_end - nptr)) {
+                    const char *ename = (const char *)nptr;
+                    size_t nlen = (size_t)nref.attr_length;
+                    while (nlen > 0 && ename[nlen - 1] == '\0') nlen--;
+                    if (nlen == 10 && memcmp(ename, ".gitignore", 10) == 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        p = entry_end;
+    }
+    return false;
+}
+
+static size_t attrbulk_span_bytes(const uint8_t *buf, size_t cap, int cnt) {
+    const uint8_t *p = buf;
+    const uint8_t *end = buf + cap;
+    for (int i = 0; i < cnt; ++i) {
+        if (p + sizeof(uint32_t) > end) break;
+        uint32_t elen = 0;
+        memcpy(&elen, p, sizeof(elen));
+        if (elen < sizeof(uint32_t) || p + elen > end) break;
+        p += elen;
+    }
+    return (size_t)(p - buf);
+}
+#elif defined(__linux__)
+static bool getdents_span_has_gitignore(const uint8_t *buf, size_t nbytes) {
+    size_t bpos = 0;
+    while (bpos + offsetof(cwt_git_dirent64_t, d_name) < nbytes) {
+        cwt_git_dirent64_t hdr;
+        memcpy(&hdr, buf + bpos, sizeof(hdr));
+        if (hdr.d_reclen == 0 || bpos + hdr.d_reclen > nbytes) break;
+        const char *ename = (const char *)(buf + bpos + offsetof(cwt_git_dirent64_t, d_name));
+        size_t nlen = strnlen(ename, hdr.d_reclen - offsetof(cwt_git_dirent64_t, d_name));
+        if (nlen == 10 && memcmp(ename, ".gitignore", 10) == 0) return true;
+        bpos += hdr.d_reclen;
+    }
+    return false;
+}
+
+static void walk_process_getdents_span(walk_ctx_t *ctx, int dir_fd, const uint8_t *buf,
+                                       size_t nbytes, const char *rel_prefix, size_t prefix_len) {
+    size_t bpos = 0;
+    while (bpos + offsetof(cwt_git_dirent64_t, d_name) < nbytes) {
+        cwt_git_dirent64_t hdr;
+        memcpy(&hdr, buf + bpos, sizeof(hdr));
+        if (hdr.d_reclen == 0 || bpos + hdr.d_reclen > nbytes) break;
+        const char *ename = (const char *)(buf + bpos + offsetof(cwt_git_dirent64_t, d_name));
+        size_t nlen = strnlen(ename, hdr.d_reclen - offsetof(cwt_git_dirent64_t, d_name));
+        bpos += hdr.d_reclen;
+
+        bool is_dir = false;
+        if (hdr.d_type == DT_DIR) {
+            is_dir = true;
+        } else if (hdr.d_type == DT_UNKNOWN) {
+            struct stat st;
+            if (fstatat(dir_fd, ename, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode)) {
+                is_dir = true;
+            }
+        }
+        walk_handle_entry(ctx, rel_prefix, prefix_len, ename, nlen, is_dir);
+    }
+}
+#endif
+
+static void walk_untracked_rec(walk_ctx_t *ctx, int dir_fd, const char *rel_prefix,
+                               size_t prefix_len, int depth) {
     if (depth > 48) {
         return;
     }
 
-    size_t saved_rules = ignores->count;
-    if (depth > 0) {
-        load_gitignore_file(dir_fd, ".gitignore", rel_prefix, prefix_len, arena, ignores);
-    }
+    size_t saved_rules = ctx->ignores->count;
+    size_t saved_subs = ctx->sub_count;
+    size_t saved_sub_names = ctx->sub_names_len;
 
-    int dup_fd = dup(dir_fd);
-    if (dup_fd < 0) {
-        ignores->count = saved_rules;
-        return;
-    }
-    DIR *dp = fdopendir(dup_fd);
-    if (dp == nullptr) {
-        close(dup_fd);
-        ignores->count = saved_rules;
-        return;
-    }
-
-    char child_rel[CWT_MAX_PATH];
-    struct dirent *de;
-    while ((de = readdir(dp)) != nullptr) {
-        const char *dname = de->d_name;
-        if (dname[0] == '.' &&
-            (dname[1] == '\0' || (dname[1] == '.' && dname[2] == '\0') ||
-             (dname[1] == 'g' && dname[2] == 'i' && dname[3] == 't' && dname[4] == '\0'))) {
-            continue;
+#if defined(__APPLE__)
+    // Fast path: reuse directory entries already fetched by getattrlistbulk in scan_git_index()!
+    const bulk_dir_t *cached =
+        (ctx->bulk_cache != nullptr) ? bulk_cache_find(ctx->bulk_cache, rel_prefix, prefix_len)
+                                     : nullptr;
+    if (cached != nullptr && !cached->load_failed) {
+        if (depth > 0 && cached->has_gitignore) {
+            char gi_rel[CWT_MAX_PATH];
+            size_t gi_len = 0;
+            if (build_child_rel(rel_prefix, prefix_len, ".gitignore", 10, gi_rel, sizeof(gi_rel),
+                                &gi_len)) {
+                load_gitignore_file(ctx->wt_fd, gi_rel, rel_prefix, prefix_len, ctx->arena,
+                                    ctx->ignores);
+            }
         }
-        size_t nlen = strlen(dname);
-        size_t clen = 0;
-        if (prefix_len > 0) {
-            if (prefix_len + 1 + nlen >= sizeof(child_rel)) {
-                continue;
+        for (uint32_t fi = 0; fi < cached->file_count; ++fi) {
+            const bulk_file_t *bf = &cached->files[fi];
+            walk_handle_entry(ctx, rel_prefix, prefix_len, bf->name, bf->name_len,
+                              bf->obj_type == 3);
+        }
+    } else
+#endif
+    {
+        int local_fd = dir_fd;
+        bool close_local = false;
+        if (local_fd < 0) {
+            local_fd = openat(ctx->wt_fd, prefix_len > 0 ? rel_prefix : ".",
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (local_fd < 0) {
+                ctx->ignores->count = saved_rules;
+                return;
             }
-            memcpy(child_rel, rel_prefix, prefix_len);
-            child_rel[prefix_len] = '/';
-            memcpy(child_rel + prefix_len + 1, dname, nlen + 1);
-            clen = prefix_len + 1 + nlen;
-        } else {
-            if (nlen >= sizeof(child_rel)) {
-                continue;
-            }
-            memcpy(child_rel, dname, nlen + 1);
-            clen = nlen;
+            close_local = true;
         }
 
-        bool is_dir = false;
-#if defined(DT_DIR) && defined(DT_UNKNOWN)
-        if (de->d_type == DT_DIR) {
-            is_dir = true;
-        } else if (de->d_type == DT_UNKNOWN) {
-            struct stat st;
-            if (fstatat(dir_fd, dname, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode)) {
-                is_dir = true;
+#if defined(__APPLE__)
+        struct attrlist al;
+        memset(&al, 0, sizeof(al));
+        al.bitmapcount = ATTR_BIT_MAP_COUNT;
+        al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
+
+        bool gi_checked = (depth == 0);
+        size_t used = 0;
+        for (;;) {
+            size_t avail = CWT_WALK_IO_BUF_SZ - used;
+            if (avail < 4096u) {
+                // Buffer full before EOF (huge directory): check .gitignore once then flush
+                if (!gi_checked) {
+                    load_gitignore_file(local_fd, ".gitignore", rel_prefix, prefix_len, ctx->arena,
+                                        ctx->ignores);
+                    gi_checked = true;
+                }
+                walk_process_attrbulk_span(ctx, ctx->io_buf, ctx->io_buf + used, rel_prefix,
+                                           prefix_len);
+                used = 0;
+                avail = CWT_WALK_IO_BUF_SZ;
             }
+            int cnt = getattrlistbulk(local_fd, &al, ctx->io_buf + used, avail, 0);
+            if (cnt <= 0) {
+                break;
+            }
+            size_t got = attrbulk_span_bytes(ctx->io_buf + used, avail, cnt);
+            if (got == 0) break;
+            used += got;
+            used = (used + 7u) & ~(size_t)7u;
+        }
+        if (used > 0) {
+            if (!gi_checked && attrbulk_span_has_gitignore(ctx->io_buf, ctx->io_buf + used)) {
+                load_gitignore_file(local_fd, ".gitignore", rel_prefix, prefix_len, ctx->arena,
+                                    ctx->ignores);
+            }
+            walk_process_attrbulk_span(ctx, ctx->io_buf, ctx->io_buf + used, rel_prefix,
+                                       prefix_len);
+        }
+#elif defined(__linux__)
+        bool gi_checked = (depth == 0);
+        size_t used = 0;
+        for (;;) {
+            size_t avail = CWT_WALK_IO_BUF_SZ - used;
+            if (avail < 4096u) {
+                if (!gi_checked) {
+                    load_gitignore_file(local_fd, ".gitignore", rel_prefix, prefix_len, ctx->arena,
+                                        ctx->ignores);
+                    gi_checked = true;
+                }
+                walk_process_getdents_span(ctx, local_fd, ctx->io_buf, used, rel_prefix,
+                                           prefix_len);
+                used = 0;
+                avail = CWT_WALK_IO_BUF_SZ;
+            }
+            long nread = syscall(SYS_getdents64, local_fd, ctx->io_buf + used, avail);
+            if (nread <= 0) {
+                break;
+            }
+            used += (size_t)nread;
+        }
+        if (used > 0) {
+            if (!gi_checked && getdents_span_has_gitignore(ctx->io_buf, used)) {
+                load_gitignore_file(local_fd, ".gitignore", rel_prefix, prefix_len, ctx->arena,
+                                    ctx->ignores);
+            }
+            walk_process_getdents_span(ctx, local_fd, ctx->io_buf, used, rel_prefix, prefix_len);
         }
 #else
-        struct stat st;
-        if (fstatat(dir_fd, dname, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode)) {
-            is_dir = true;
+        if (depth > 0) {
+            load_gitignore_file(local_fd, ".gitignore", rel_prefix, prefix_len, ctx->arena,
+                                ctx->ignores);
+        }
+        int dup_fd = dup(local_fd);
+        if (dup_fd >= 0) {
+            DIR *dp = fdopendir(dup_fd);
+            if (dp != nullptr) {
+                struct dirent *de;
+                while ((de = readdir(dp)) != nullptr) {
+                    const char *dname = de->d_name;
+                    size_t nlen = strlen(dname);
+                    bool is_dir = false;
+#if defined(DT_DIR) && defined(DT_UNKNOWN)
+                    if (de->d_type == DT_DIR) {
+                        is_dir = true;
+                    } else if (de->d_type == DT_UNKNOWN) {
+                        struct stat st;
+                        if (fstatat(local_fd, dname, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                            S_ISDIR(st.st_mode)) {
+                            is_dir = true;
+                        }
+                    }
+#else
+                    struct stat st;
+                    if (fstatat(local_fd, dname, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                        S_ISDIR(st.st_mode)) {
+                        is_dir = true;
+                    }
+#endif
+                    walk_handle_entry(ctx, rel_prefix, prefix_len, dname, nlen, is_dir);
+                }
+                closedir(dp);
+            } else {
+                close(dup_fd);
+            }
         }
 #endif
-
-        if (is_ignored(ignores, child_rel, clen, dname, nlen, is_dir)) {
-            continue;
-        }
-
-        if (is_dir) {
-            int sub_fd = openat(dir_fd, dname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (sub_fd >= 0) {
-                walk_untracked(sub_fd, child_rel, clen, tracked, ignores, arena, depth + 1,
-                               untracked_out);
-                close(sub_fd);
-            }
-        } else {
-            if (!tracked_set_contains(tracked, child_rel, clen)) {
-                (*untracked_out)++;
-            }
+        if (close_local) {
+            close(local_fd);
         }
     }
 
-    closedir(dp);
-    ignores->count = saved_rules;
+    // Now ctx->io_buf is 100% free — recurse into collected non-ignored subdirectories!
+    size_t end_subs = ctx->sub_count;
+    char child_rel[CWT_MAX_PATH];
+    for (size_t si = saved_subs; si < end_subs; ++si) {
+        const char *dname = ctx->sub_names + ctx->sub_offs[si];
+        size_t nlen = ctx->sub_lens[si];
+        size_t clen = 0;
+        if (!build_child_rel(rel_prefix, prefix_len, dname, nlen, child_rel, sizeof(child_rel),
+                             &clen)) {
+            continue;
+        }
+#if defined(__APPLE__)
+        // If child directory is already in bulk_cache, avoid openat()/close() completely!
+        const bulk_dir_t *child_cached =
+            (ctx->bulk_cache != nullptr) ? bulk_cache_find(ctx->bulk_cache, child_rel, clen)
+                                         : nullptr;
+        if (child_cached != nullptr && !child_cached->load_failed) {
+            walk_untracked_rec(ctx, -1, child_rel, clen, depth + 1);
+            continue;
+        }
+#endif
+        int open_base = (dir_fd >= 0) ? dir_fd : ctx->wt_fd;
+        const char *open_rel = (dir_fd >= 0) ? dname : child_rel;
+        int sub_fd = openat(open_base, open_rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sub_fd >= 0) {
+            walk_untracked_rec(ctx, sub_fd, child_rel, clen, depth + 1);
+            close(sub_fd);
+        }
+    }
+
+    ctx->sub_count = saved_subs;
+    ctx->sub_names_len = saved_sub_names;
+    ctx->ignores->count = saved_rules;
+}
+
+static void walk_untracked(int wt_fd, const tracked_set_t *tracked, ignore_list_t *ignores,
+                           ag_arena_t *arena, uint8_t *io_buf,
+#if defined(__APPLE__)
+                           bulk_cache_t *bulk_cache,
+#endif
+                           uint64_t *untracked_out) {
+    uint8_t *local_buf = io_buf;
+    bool free_buf = false;
+    if (local_buf == nullptr) {
+        local_buf = (uint8_t *)malloc(CWT_WALK_IO_BUF_SZ);
+        if (local_buf == nullptr) return;
+        free_buf = true;
+    }
+
+    walk_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.wt_fd = wt_fd;
+    ctx.tracked = tracked;
+    ctx.ignores = ignores;
+    ctx.arena = arena;
+    ctx.io_buf = local_buf;
+#if defined(__APPLE__)
+    ctx.bulk_cache = bulk_cache;
+#endif
+
+    walk_untracked_rec(&ctx, -1, "", 0, 0);
+    *untracked_out = ctx.untracked;
+
+    walk_ctx_destroy(&ctx);
+    if (free_buf) free(local_buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,8 +3148,9 @@ static void oid20_to_hex(const uint8_t oid[20], char hex[41]) {
     hex[40] = '\0';
 }
 
-static bool read_git_object(int common_fd, const uint8_t oid[20], uint8_t **payload_out,
-                            size_t *payload_len_out, int *type_out, size_t max_out, int depth);
+static bool read_git_object(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
+                            uint8_t **payload_out, size_t *payload_len_out, int *type_out,
+                            size_t max_out, int depth);
 
 static bool apply_git_delta(const uint8_t *base, size_t base_len, const uint8_t *delta,
                             size_t delta_len, uint8_t **out_buf, size_t *out_len) {
@@ -1593,9 +3241,9 @@ static bool apply_git_delta(const uint8_t *base, size_t base_len, const uint8_t 
     return true;
 }
 
-static bool read_pack_entry_at(int common_fd, const uint8_t *pack, size_t pack_len, uint64_t off,
-                               uint8_t **out_buf, size_t *out_len, int *type_out, size_t max_out,
-                               int depth) {
+static bool read_pack_entry_at(int common_fd, cwt_common_entry_t *ce, const uint8_t *pack,
+                               size_t pack_len, uint64_t off, uint8_t **out_buf, size_t *out_len,
+                               int *type_out, size_t max_out, int depth) {
     if (depth > 16 || off >= pack_len) return false;
     size_t pos = (size_t)off;
     uint8_t b = pack[pos++];
@@ -1617,7 +3265,7 @@ static bool read_pack_entry_at(int common_fd, const uint8_t *pack, size_t pack_l
         uint8_t *base = nullptr;
         size_t base_len = 0;
         int base_type = 0;
-        if (!read_pack_entry_at(common_fd, pack, pack_len, off - neg_ofs, &base, &base_len,
+        if (!read_pack_entry_at(common_fd, ce, pack, pack_len, off - neg_ofs, &base, &base_len,
                                 &base_type, 0, depth + 1)) {
             return false;
         }
@@ -1641,7 +3289,7 @@ static bool read_pack_entry_at(int common_fd, const uint8_t *pack, size_t pack_l
         uint8_t *base = nullptr;
         size_t base_len = 0;
         int base_type = 0;
-        if (!read_git_object(common_fd, base_oid, &base, &base_len, &base_type, 0, depth + 1)) {
+        if (!read_git_object(common_fd, ce, base_oid, &base, &base_len, &base_type, 0, depth + 1)) {
             return false;
         }
         uint8_t *delta = nullptr;
@@ -1658,8 +3306,149 @@ static bool read_pack_entry_at(int common_fd, const uint8_t *pack, size_t pack_l
     return false;
 }
 
-static bool read_packed_object(int common_fd, const uint8_t oid[20], uint8_t **out_buf,
-                               size_t *out_len, int *type_out, size_t max_out, int depth) {
+static uint64_t lookup_pack_idx_v2(const uint8_t *idata, size_t isz, const uint8_t oid[20]) {
+    if (isz < 1032u || idata[0] != 0xFFu || idata[1] != 't' || idata[2] != 'O' ||
+        idata[3] != 'c' || read_be32(idata + 4) != 2u) {
+        return UINT64_MAX;
+    }
+    uint32_t total = read_be32(idata + 8u + 255u * 4u);
+    size_t oids_off = 8u + 1024u;
+    size_t oids_sz = 0, crcs_off = 0, crcs_sz = 0, offs_off = 0, offs_sz = 0, large_off = 0;
+    bool idx_bounds_ok = !ckd_mul(&oids_sz, (size_t)total, (size_t)20u) &&
+                         !ckd_add(&crcs_off, oids_off, oids_sz) &&
+                         !ckd_mul(&crcs_sz, (size_t)total, (size_t)4u) &&
+                         !ckd_add(&offs_off, crcs_off, crcs_sz) &&
+                         !ckd_mul(&offs_sz, (size_t)total, (size_t)4u) &&
+                         !ckd_add(&large_off, offs_off, offs_sz) && large_off <= isz;
+    if (!idx_bounds_ok) return UINT64_MAX;
+
+    uint32_t lo = (oid[0] == 0) ? 0u : read_be32(idata + 8u + (size_t)(oid[0] - 1) * 4u);
+    uint32_t hi = read_be32(idata + 8u + (size_t)oid[0] * 4u);
+    if (lo > hi || hi > total) return UINT64_MAX;
+
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        int c = memcmp(idata + oids_off + (size_t)mid * 20u, oid, 20u);
+        if (c == 0) {
+            uint32_t o32 = read_be32(idata + offs_off + (size_t)mid * 4u);
+            if ((o32 & 0x80000000u) != 0) {
+                uint32_t lidx = o32 & 0x7FFFFFFFu;
+                size_t lbytes = 0, lend = 0;
+                if (!ckd_mul(&lbytes, (size_t)lidx + 1u, (size_t)8u) &&
+                    !ckd_add(&lend, large_off, lbytes) && lend <= isz) {
+                    return read_be64(idata + large_off + (size_t)lidx * 8u);
+                }
+                return UINT64_MAX;
+            }
+            return (uint64_t)o32;
+        }
+        if (c < 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    return UINT64_MAX;
+}
+
+static void ensure_packs_loaded(cwt_common_entry_t *ce) {
+    if (atomic_load_explicit(&ce->packs_loaded, memory_order_acquire)) {
+        return;
+    }
+    pthread_mutex_lock(&ce->pack_mu);
+    if (!atomic_load_explicit(&ce->packs_loaded, memory_order_relaxed)) {
+        int pdir_fd = openat(ce->common_fd, "objects/pack", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (pdir_fd >= 0) {
+            ce->pack_dir_fd = pdir_fd;
+            int dup_fd = dup(pdir_fd);
+            if (dup_fd >= 0) {
+                DIR *dp = fdopendir(dup_fd);
+                if (dp != nullptr) {
+                    size_t cap = 0;
+                    struct dirent *de;
+                    while ((de = readdir(dp)) != nullptr) {
+                        size_t nlen = strlen(de->d_name);
+                        if (nlen < 5u || nlen + 2u >= CWT_MAX_NAME ||
+                            memcmp(de->d_name + nlen - 4u, ".idx", 4u) != 0) {
+                            continue;
+                        }
+                        int ifd = openat(pdir_fd, de->d_name, O_RDONLY | O_CLOEXEC);
+                        if (ifd < 0) continue;
+                        struct stat ist;
+                        if (fstat(ifd, &ist) != 0 || !S_ISREG(ist.st_mode) || ist.st_size < 1032) {
+                            close(ifd);
+                            continue;
+                        }
+                        size_t isz = (size_t)ist.st_size;
+                        void *imap = mmap(nullptr, isz, PROT_READ, MAP_PRIVATE, ifd, 0);
+                        close(ifd);
+                        if (imap == MAP_FAILED) continue;
+
+                        if (ce->pack_count == cap) {
+                            size_t ncap = cap == 0 ? 4u : cap * 2u;
+                            cwt_pack_entry_t *np = (cwt_pack_entry_t *)realloc(
+                                ce->packs, ncap * sizeof(cwt_pack_entry_t));
+                            if (np == nullptr) {
+                                munmap(imap, isz);
+                                break;
+                            }
+                            ce->packs = np;
+                            cap = ncap;
+                        }
+                        cwt_pack_entry_t *pk = &ce->packs[ce->pack_count++];
+                        memset(pk, 0, sizeof(*pk));
+                        memcpy(pk->pack_name, de->d_name, nlen - 4u);
+                        memcpy(pk->pack_name + nlen - 4u, ".pack", 6u);
+                        pk->idx_data = (const uint8_t *)imap;
+                        pk->idx_len = isz;
+                        atomic_init(&pk->pack_checked, false);
+                    }
+                    closedir(dp);
+                } else {
+                    close(dup_fd);
+                }
+            }
+        }
+        atomic_store_explicit(&ce->packs_loaded, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&ce->pack_mu);
+}
+
+static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
+                               uint8_t **out_buf, size_t *out_len, int *type_out, size_t max_out,
+                               int depth) {
+    if (ce != nullptr) {
+        ensure_packs_loaded(ce);
+        for (size_t pi = 0; pi < ce->pack_count; ++pi) {
+            cwt_pack_entry_t *pk = &ce->packs[pi];
+            uint64_t pack_off = lookup_pack_idx_v2(pk->idx_data, pk->idx_len, oid);
+            if (pack_off == UINT64_MAX) continue;
+
+            if (!atomic_load_explicit(&pk->pack_checked, memory_order_acquire)) {
+                pthread_mutex_lock(&ce->pack_mu);
+                if (!atomic_load_explicit(&pk->pack_checked, memory_order_relaxed)) {
+                    int pfd = openat(ce->pack_dir_fd, pk->pack_name, O_RDONLY | O_CLOEXEC);
+                    if (pfd >= 0) {
+                        struct stat pst;
+                        if (fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 12) {
+                            size_t psz = (size_t)pst.st_size;
+                            void *pmap = mmap(nullptr, psz, PROT_READ, MAP_PRIVATE, pfd, 0);
+                            if (pmap != MAP_FAILED) {
+                                pk->pack_data = (const uint8_t *)pmap;
+                                pk->pack_len = psz;
+                            }
+                        }
+                        close(pfd);
+                    }
+                    atomic_store_explicit(&pk->pack_checked, true, memory_order_release);
+                }
+                pthread_mutex_unlock(&ce->pack_mu);
+            }
+            if (pk->pack_data != nullptr) {
+                return read_pack_entry_at(common_fd, ce, pk->pack_data, pk->pack_len, pack_off,
+                                          out_buf, out_len, type_out, max_out, depth);
+            }
+        }
+        return false;
+    }
+
     int pdir_fd = openat(common_fd, "objects/pack", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pdir_fd < 0) return false;
     DIR *dp = fdopendir(pdir_fd);
@@ -1686,46 +3475,7 @@ static bool read_packed_object(int common_fd, const uint8_t oid[20], uint8_t **o
         close(ifd);
         if (imap == MAP_FAILED) continue;
 
-        const uint8_t *idata = (const uint8_t *)imap;
-        uint64_t pack_off = UINT64_MAX;
-        if (idata[0] == 0xFFu && idata[1] == 't' && idata[2] == 'O' && idata[3] == 'c' &&
-            read_be32(idata + 4) == 2u) {
-            uint32_t total = read_be32(idata + 8u + 255u * 4u);
-            size_t oids_off = 8u + 1024u;
-            size_t oids_sz = 0, crcs_off = 0, crcs_sz = 0, offs_off = 0, offs_sz = 0, large_off = 0;
-            bool idx_bounds_ok = !ckd_mul(&oids_sz, (size_t)total, (size_t)20u) &&
-                                 !ckd_add(&crcs_off, oids_off, oids_sz) &&
-                                 !ckd_mul(&crcs_sz, (size_t)total, (size_t)4u) &&
-                                 !ckd_add(&offs_off, crcs_off, crcs_sz) &&
-                                 !ckd_mul(&offs_sz, (size_t)total, (size_t)4u) &&
-                                 !ckd_add(&large_off, offs_off, offs_sz) && large_off <= isz;
-            if (idx_bounds_ok) {
-                uint32_t lo = (oid[0] == 0) ? 0u : read_be32(idata + 8u + (size_t)(oid[0] - 1) * 4u);
-                uint32_t hi = read_be32(idata + 8u + (size_t)oid[0] * 4u);
-                if (lo <= hi && hi <= total) {
-                    while (lo < hi) {
-                        uint32_t mid = lo + ((hi - lo) >> 1);
-                        int c = memcmp(idata + oids_off + (size_t)mid * 20u, oid, 20u);
-                        if (c == 0) {
-                            uint32_t o32 = read_be32(idata + offs_off + (size_t)mid * 4u);
-                            if ((o32 & 0x80000000u) != 0) {
-                                uint32_t lidx = o32 & 0x7FFFFFFFu;
-                                size_t lbytes = 0, lend = 0;
-                                if (!ckd_mul(&lbytes, (size_t)lidx + 1u, (size_t)8u) &&
-                                    !ckd_add(&lend, large_off, lbytes) && lend <= isz) {
-                                    pack_off = read_be64(idata + large_off + (size_t)lidx * 8u);
-                                }
-                            } else {
-                                pack_off = (uint64_t)o32;
-                            }
-                            break;
-                        }
-                        if (c < 0) lo = mid + 1u;
-                        else hi = mid;
-                    }
-                }
-            }
-        }
+        uint64_t pack_off = lookup_pack_idx_v2((const uint8_t *)imap, isz, oid);
         munmap(imap, isz);
 
         if (pack_off != UINT64_MAX && nlen + 2u < CWT_MAX_NAME) {
@@ -1739,8 +3489,9 @@ static bool read_packed_object(int common_fd, const uint8_t oid[20], uint8_t **o
                     size_t psz = (size_t)pst.st_size;
                     void *pmap = mmap(nullptr, psz, PROT_READ, MAP_PRIVATE, pfd, 0);
                     if (pmap != MAP_FAILED) {
-                        found = read_pack_entry_at(common_fd, (const uint8_t *)pmap, psz, pack_off,
-                                                   out_buf, out_len, type_out, max_out, depth);
+                        found = read_pack_entry_at(common_fd, nullptr, (const uint8_t *)pmap, psz,
+                                                   pack_off, out_buf, out_len, type_out, max_out,
+                                                   depth);
                         munmap(pmap, psz);
                     }
                 }
@@ -1753,8 +3504,21 @@ static bool read_packed_object(int common_fd, const uint8_t oid[20], uint8_t **o
     return found;
 }
 
-static bool read_git_object(int common_fd, const uint8_t oid[20], uint8_t **payload_out,
-                            size_t *payload_len_out, int *type_out, size_t max_out, int depth) {
+static bool read_git_object(int common_fd, cwt_common_entry_t *ce, const uint8_t oid[20],
+                            uint8_t **payload_out, size_t *payload_len_out, int *type_out,
+                            size_t max_out, int depth) {
+    // Fast path: if packfiles are already loaded for this common_dir, search in-memory .idx first
+    // (0 syscalls, content-addressed SHA-1 guarantees identical payload to any loose copy).
+    bool tried_pack_first = false;
+    if (ce != nullptr && atomic_load_explicit(&ce->packs_loaded, memory_order_acquire) &&
+        ce->pack_count > 0) {
+        tried_pack_first = true;
+        if (read_packed_object(common_fd, ce, oid, payload_out, payload_len_out, type_out, max_out,
+                               depth)) {
+            return true;
+        }
+    }
+
     char hex[41];
     oid20_to_hex(oid, hex);
     char rel[64];
@@ -1808,18 +3572,40 @@ static bool read_git_object(int common_fd, const uint8_t oid[20], uint8_t **payl
         close(fd);
     }
 
-    return read_packed_object(common_fd, oid, payload_out, payload_len_out, type_out, max_out,
+    if (tried_pack_first) {
+        return false;
+    }
+    return read_packed_object(common_fd, ce, oid, payload_out, payload_len_out, type_out, max_out,
                               depth);
 }
 
-static bool read_head_tree_oid(int common_fd, const char *head_sha_hex, uint8_t tree_oid_out[20]) {
+static bool read_head_tree_oid(int common_fd, cwt_common_entry_t *ce, const char *head_sha_hex,
+                               uint8_t tree_oid_out[20]) {
     uint8_t commit_oid[20];
     if (!hex_to_oid20(head_sha_hex, commit_oid)) return false;
+
+    size_t slot_start = 0;
+    if (ce != nullptr) {
+        uint64_t h = ag_hash_bytes((const char *)commit_oid, 20u);
+        slot_start = (size_t)h & (CWT_COMMIT_TREE_SLOTS - 1u);
+        pthread_mutex_lock(&ce->tree_mu);
+        for (size_t probe = 0; probe < 16u; ++probe) {
+            const cwt_commit_tree_slot_t *s =
+                &ce->commit_trees[(slot_start + probe) & (CWT_COMMIT_TREE_SLOTS - 1u)];
+            if (!s->used) break;
+            if (memcmp(s->commit_oid, commit_oid, 20u) == 0) {
+                memcpy(tree_oid_out, s->tree_oid, 20u);
+                pthread_mutex_unlock(&ce->tree_mu);
+                return true;
+            }
+        }
+        pthread_mutex_unlock(&ce->tree_mu);
+    }
 
     uint8_t *buf = nullptr;
     size_t len = 0;
     int obj_type = 0;
-    if (!read_git_object(common_fd, commit_oid, &buf, &len, &obj_type, 256u, 0)) {
+    if (!read_git_object(common_fd, ce, commit_oid, &buf, &len, &obj_type, 256u, 0)) {
         return false;
     }
     bool ok = false;
@@ -1827,12 +3613,222 @@ static bool read_head_tree_oid(int common_fd, const char *head_sha_hex, uint8_t 
         ok = hex_to_oid20((const char *)(buf + 5), tree_oid_out);
     }
     free(buf);
+
+    if (ok && ce != nullptr) {
+        pthread_mutex_lock(&ce->tree_mu);
+        for (size_t probe = 0; probe < 16u; ++probe) {
+            cwt_commit_tree_slot_t *s =
+                &ce->commit_trees[(slot_start + probe) & (CWT_COMMIT_TREE_SLOTS - 1u)];
+            if (!s->used || memcmp(s->commit_oid, commit_oid, 20u) == 0) {
+                memcpy(s->commit_oid, commit_oid, 20u);
+                memcpy(s->tree_oid, tree_oid_out, 20u);
+                s->used = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&ce->tree_mu);
+    }
     return ok;
 }
 
 // ---------------------------------------------------------------------------
-// Staged Change Map (only constructed when TREE extension is missing/invalid)
+// Cache-Tree (TREE extension) Pruned HEAD-vs-Index Staged Diff
 // ---------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t hash;
+    const char *dir_path;
+    uint32_t dir_len;
+    uint8_t oid[20];
+    bool matched_in_head;
+} cache_tree_slot_t;
+
+typedef struct {
+    cache_tree_slot_t *slots;
+    size_t cap;
+    size_t count;
+    size_t matched_count;
+} cache_tree_map_t;
+
+static void cache_tree_map_destroy(cache_tree_map_t *m) {
+    free(m->slots);
+    m->slots = nullptr;
+    m->cap = 0;
+    m->count = 0;
+    m->matched_count = 0;
+}
+
+static bool cache_tree_map_grow(cache_tree_map_t *m, size_t new_cap) {
+    cache_tree_slot_t *ns = (cache_tree_slot_t *)calloc(new_cap, sizeof(cache_tree_slot_t));
+    if (ns == nullptr) return false;
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < m->cap; ++i) {
+        if (m->slots[i].dir_path == nullptr) continue;
+        size_t pos = (size_t)m->slots[i].hash & mask;
+        while (ns[pos].dir_path != nullptr) pos = (pos + 1u) & mask;
+        ns[pos] = m->slots[i];
+    }
+    free(m->slots);
+    m->slots = ns;
+    m->cap = new_cap;
+    return true;
+}
+
+static bool cache_tree_map_insert(cache_tree_map_t *m, ag_arena_t *arena, const char *dir_path,
+                                  size_t dir_len, const uint8_t oid[20]) {
+    if (dir_len == 0 || dir_len > UINT32_MAX) return true;
+    if (m->cap == 0) {
+        if (!cache_tree_map_grow(m, 64u)) return false;
+    } else if ((m->count + 1u) * 2u >= m->cap) {
+        if (!cache_tree_map_grow(m, m->cap * 2u)) return false;
+    }
+    const char *copy = ag_arena_strndup(arena, dir_path, dir_len);
+    if (copy == nullptr) return false;
+    uint64_t h = ag_hash_bytes(copy, dir_len);
+    if (h == 0) h = 1u;
+    size_t mask = m->cap - 1u;
+    size_t pos = (size_t)h & mask;
+    for (;;) {
+        cache_tree_slot_t *s = &m->slots[pos];
+        if (s->dir_path == nullptr) {
+            s->hash = h;
+            s->dir_path = copy;
+            s->dir_len = (uint32_t)dir_len;
+            memcpy(s->oid, oid, 20u);
+            s->matched_in_head = false;
+            m->count++;
+            return true;
+        }
+        if (s->hash == h && s->dir_len == (uint32_t)dir_len &&
+            memcmp(s->dir_path, copy, dir_len) == 0) {
+            return true;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static cache_tree_slot_t *cache_tree_map_find(cache_tree_map_t *m, const char *dir_path,
+                                              size_t dir_len) {
+    if (m == nullptr || m->slots == nullptr || dir_len == 0 || dir_len > UINT32_MAX) return nullptr;
+    uint64_t h = ag_hash_bytes(dir_path, dir_len);
+    if (h == 0) h = 1u;
+    size_t mask = m->cap - 1u;
+    size_t pos = (size_t)h & mask;
+    for (;;) {
+        cache_tree_slot_t *s = &m->slots[pos];
+        if (s->dir_path == nullptr) return nullptr;
+        if (s->hash == h && s->dir_len == (uint32_t)dir_len &&
+            memcmp(s->dir_path, dir_path, dir_len) == 0) {
+            return s;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static bool parse_cache_tree_rec(const uint8_t **pp, const uint8_t *end, size_t oid_len,
+                                 const char *prefix, size_t prefix_len, ag_arena_t *arena,
+                                 cache_tree_map_t *ctm, int depth) {
+    if (depth > 64 || *pp >= end) return false;
+    const uint8_t *p = *pp;
+    const uint8_t *nul = (const uint8_t *)memchr(p, '\0', (size_t)(end - p));
+    if (nul == nullptr) return false;
+    const char *comp = (const char *)p;
+    size_t clen = (size_t)(nul - p);
+    p = nul + 1u;
+
+    const uint8_t *sp = (const uint8_t *)memchr(p, ' ', (size_t)(end - p));
+    if (sp == nullptr || sp == p) return false;
+    bool neg_entries = (p[0] == '-');
+    const uint8_t *ep = neg_entries ? (p + 1u) : p;
+    if (ep == sp) return false;
+    for (const uint8_t *q = ep; q < sp; ++q) {
+        if (*q < '0' || *q > '9') return false;
+    }
+    p = sp + 1u;
+
+    const uint8_t *nl = (const uint8_t *)memchr(p, '\n', (size_t)(end - p));
+    if (nl == nullptr || nl == p) return false;
+    uint64_t subtrees = 0;
+    for (const uint8_t *q = p; q < nl; ++q) {
+        if (*q < '0' || *q > '9') return false;
+        subtrees = subtrees * 10u + (uint64_t)(*q - '0');
+        if (subtrees > 1000000u) return false;
+    }
+    p = nl + 1u;
+
+    char full_path[CWT_MAX_PATH];
+    size_t full_len = 0;
+    if (prefix_len > 0 && clen > 0) {
+        if (prefix_len + 1u + clen >= sizeof(full_path)) return false;
+        memcpy(full_path, prefix, prefix_len);
+        full_path[prefix_len] = '/';
+        memcpy(full_path + prefix_len + 1u, comp, clen + 1u);
+        full_len = prefix_len + 1u + clen;
+    } else if (clen > 0) {
+        if (clen >= sizeof(full_path)) return false;
+        memcpy(full_path, comp, clen + 1u);
+        full_len = clen;
+    } else {
+        full_path[0] = '\0';
+        full_len = 0;
+    }
+
+    if (!neg_entries) {
+        if ((size_t)(end - p) < oid_len) return false;
+        if (oid_len == 20u && full_len > 0) {
+            if (!cache_tree_map_insert(ctm, arena, full_path, full_len, p)) {
+                return false;
+            }
+        }
+        p += oid_len;
+    }
+
+    *pp = p;
+    for (uint64_t si = 0; si < subtrees; ++si) {
+        if (!parse_cache_tree_rec(pp, end, oid_len, full_path, full_len, arena, ctm, depth + 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Parse TREE cache-tree extension after index entries.
+// Returns 1 if root tree is valid (writes root_oid), -1 if root is invalidated, 0 if absent.
+// Also optionally outputs the raw TREE extension payload [ext_out, ext_end_out) for subtree pruning.
+static int parse_index_tree_ext(const uint8_t *data, size_t pos, size_t data_end, size_t oid_len,
+                                uint8_t root_oid_out[32], const uint8_t **ext_out,
+                                const uint8_t **ext_end_out) {
+    if (ext_out != nullptr) *ext_out = nullptr;
+    if (ext_end_out != nullptr) *ext_end_out = nullptr;
+    while (pos + 8u <= data_end) {
+        const uint8_t *sig = data + pos;
+        uint32_t ext_sz = read_be32(data + pos + 4u);
+        pos += 8u;
+        if (ext_sz > data_end - pos) break;
+        if (memcmp(sig, "TREE", 4u) == 0) {
+            const uint8_t *ext = data + pos;
+            const uint8_t *ext_end = ext + ext_sz;
+            if (ext_out != nullptr) *ext_out = ext;
+            if (ext_end_out != nullptr) *ext_end_out = ext_end;
+            // Root cache-tree entry has empty path ""\0 followed by "<entry_count> <subtrees>\n"
+            if (ext < ext_end && ext[0] == '\0') {
+                const uint8_t *p = ext + 1u;
+                const uint8_t *nl = (const uint8_t *)memchr(p, '\n', (size_t)(ext_end - p));
+                if (nl == nullptr) return 0;
+                if (p < nl && *p == '-') {
+                    return -1; // Root cache-tree invalidated (e.g. git add / git rm)
+                }
+                if ((size_t)(ext_end - (nl + 1u)) >= oid_len) {
+                    memcpy(root_oid_out, nl + 1u, oid_len);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        pos += ext_sz;
+    }
+    return 0;
+}
 
 typedef struct {
     uint64_t hash;
@@ -1840,86 +3836,96 @@ typedef struct {
     uint32_t path_len;
     uint32_t mode;
     uint8_t oid[20];
-    bool seen_in_head;
-} idx_stage_slot_t;
+    bool seen_in_index;
+} head_blob_slot_t;
 
 typedef struct {
-    idx_stage_slot_t *slots;
-    size_t mask;
+    head_blob_slot_t *slots;
+    size_t cap;
     size_t count;
-} idx_stage_map_t;
+} head_blob_map_t;
 
-static bool idx_stage_map_init(idx_stage_map_t *m, ag_arena_t *arena, size_t expected) {
-    size_t cap = 64u;
-    size_t target = expected < 32u ? 64u : expected;
-    if (expected >= 32u && ckd_mul(&target, expected, (size_t)2u)) {
-        return false;
-    }
-    while (cap < target) {
-        if (cap > (SIZE_MAX >> 1)) return false;
-        cap <<= 1;
-    }
-    size_t bytes = 0;
-    if (ckd_mul(&bytes, cap, sizeof(idx_stage_slot_t))) {
-        return false;
-    }
-    idx_stage_slot_t *slots = (idx_stage_slot_t *)ag_arena_alloc_aligned(arena, bytes, 16);
-    if (slots == nullptr) return false;
-    memset(slots, 0, cap * sizeof(idx_stage_slot_t));
-    m->slots = slots;
-    m->mask = cap - 1u;
+static void head_blob_map_destroy(head_blob_map_t *m) {
+    free(m->slots);
+    m->slots = nullptr;
+    m->cap = 0;
     m->count = 0;
+}
+
+static bool head_blob_map_grow(head_blob_map_t *m, size_t new_cap) {
+    head_blob_slot_t *ns = (head_blob_slot_t *)calloc(new_cap, sizeof(head_blob_slot_t));
+    if (ns == nullptr) return false;
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < m->cap; ++i) {
+        if (m->slots[i].path == nullptr) continue;
+        size_t pos = (size_t)m->slots[i].hash & mask;
+        while (ns[pos].path != nullptr) pos = (pos + 1u) & mask;
+        ns[pos] = m->slots[i];
+    }
+    free(m->slots);
+    m->slots = ns;
+    m->cap = new_cap;
     return true;
 }
 
-static void idx_stage_map_insert(idx_stage_map_t *m, const char *path, size_t len, uint32_t mode,
-                                 const uint8_t oid[20]) {
-    if (m->slots == nullptr || len == 0 || len > UINT32_MAX) return;
-    uint64_t h = ag_hash_bytes(path, len);
+static bool head_blob_map_insert(head_blob_map_t *m, ag_arena_t *arena, const char *path,
+                                 size_t len, uint32_t mode, const uint8_t oid[20]) {
+    if (len == 0 || len > UINT32_MAX) return true;
+    if (m->cap == 0) {
+        if (!head_blob_map_grow(m, 128u)) return false;
+    } else if ((m->count + 1u) * 2u >= m->cap) {
+        if (!head_blob_map_grow(m, m->cap * 2u)) return false;
+    }
+    const char *copy = ag_arena_strndup(arena, path, len);
+    if (copy == nullptr) return false;
+    uint64_t h = ag_hash_bytes(copy, len);
     if (h == 0) h = 1u;
-    size_t pos = (size_t)h & m->mask;
+    size_t mask = m->cap - 1u;
+    size_t pos = (size_t)h & mask;
     for (;;) {
-        idx_stage_slot_t *s = &m->slots[pos];
+        head_blob_slot_t *s = &m->slots[pos];
         if (s->path == nullptr) {
             s->hash = h;
-            s->path = path;
+            s->path = copy;
             s->path_len = (uint32_t)len;
             s->mode = mode;
             memcpy(s->oid, oid, 20u);
-            s->seen_in_head = false;
+            s->seen_in_index = false;
             m->count++;
-            return;
+            return true;
         }
-        if (s->hash == h && s->path_len == (uint32_t)len && memcmp(s->path, path, len) == 0) {
-            return;
+        if (s->hash == h && s->path_len == (uint32_t)len && memcmp(s->path, copy, len) == 0) {
+            return true;
         }
-        pos = (pos + 1u) & m->mask;
+        pos = (pos + 1u) & mask;
     }
 }
 
-static idx_stage_slot_t *idx_stage_map_find(idx_stage_map_t *m, const char *path, size_t len) {
-    if (m->slots == nullptr || len == 0 || len > UINT32_MAX) return nullptr;
+static head_blob_slot_t *head_blob_map_find(head_blob_map_t *m, const char *path, size_t len) {
+    if (m == nullptr || m->slots == nullptr || len == 0 || len > UINT32_MAX) return nullptr;
     uint64_t h = ag_hash_bytes(path, len);
     if (h == 0) h = 1u;
-    size_t pos = (size_t)h & m->mask;
+    size_t mask = m->cap - 1u;
+    size_t pos = (size_t)h & mask;
     for (;;) {
-        idx_stage_slot_t *s = &m->slots[pos];
+        head_blob_slot_t *s = &m->slots[pos];
         if (s->path == nullptr) return nullptr;
         if (s->hash == h && s->path_len == (uint32_t)len && memcmp(s->path, path, len) == 0) {
             return s;
         }
-        pos = (pos + 1u) & m->mask;
+        pos = (pos + 1u) & mask;
     }
 }
 
-static bool walk_head_tree_diff(int common_fd, const uint8_t tree_oid[20], const char *prefix,
-                                size_t prefix_len, idx_stage_map_t *imap, uint64_t *staged_out,
-                                int depth) {
+static bool collect_head_blobs_pruned(int common_fd, cwt_common_entry_t *ce,
+                                      const uint8_t tree_oid[20], const char *prefix,
+                                      size_t prefix_len, cache_tree_map_t *ctm,
+                                      head_blob_map_t *hmap, ag_arena_t *arena, int depth) {
     if (depth > 64) return false;
     uint8_t *tbuf = nullptr;
     size_t tlen = 0;
     int obj_type = 0;
-    if (!read_git_object(common_fd, tree_oid, &tbuf, &tlen, &obj_type, 0, 0)) {
+    if (!read_git_object(common_fd, ce, tree_oid, &tbuf, &tlen, &obj_type, 0, 0)) {
         return false;
     }
     if (obj_type != 2) {
@@ -1976,20 +3982,24 @@ static bool walk_head_tree_diff(int common_fd, const uint8_t tree_oid[20], const
         }
 
         if (mode == 0040000u) {
-            if (!walk_head_tree_diff(common_fd, eoid, child_path, clen, imap, staged_out,
-                                     depth + 1)) {
+            cache_tree_slot_t *ct = cache_tree_map_find(ctm, child_path, clen);
+            if (ct != nullptr && memcmp(ct->oid, eoid, 20u) == 0) {
+                // O(1) subtree skip: entire subtree matches HEAD!
+                if (!ct->matched_in_head) {
+                    ct->matched_in_head = true;
+                    ctm->matched_count++;
+                }
+                continue;
+            }
+            if (!collect_head_blobs_pruned(common_fd, ce, eoid, child_path, clen, ctm, hmap, arena,
+                                           depth + 1)) {
                 ok = false;
                 break;
             }
         } else {
-            idx_stage_slot_t *slot = idx_stage_map_find(imap, child_path, clen);
-            if (slot == nullptr) {
-                (*staged_out)++; // staged deletion
-            } else {
-                slot->seen_in_head = true;
-                if (memcmp(slot->oid, eoid, 20u) != 0 || slot->mode != mode) {
-                    (*staged_out)++; // staged modification
-                }
+            if (!head_blob_map_insert(hmap, arena, child_path, clen, mode, eoid)) {
+                ok = false;
+                break;
             }
         }
     }
@@ -1998,49 +4008,32 @@ static bool walk_head_tree_diff(int common_fd, const uint8_t tree_oid[20], const
     return ok;
 }
 
-// Parse TREE cache-tree extension after index entries.
-// Returns 1 if root tree is valid (writes root_oid), -1 if root is invalidated, 0 if absent.
-static int parse_index_tree_ext(const uint8_t *data, size_t pos, size_t data_end, size_t oid_len,
-                                uint8_t root_oid_out[32]) {
-    while (pos + 8u <= data_end) {
-        const uint8_t *sig = data + pos;
-        uint32_t ext_sz = read_be32(data + pos + 4u);
-        pos += 8u;
-        if (ext_sz > data_end - pos) break;
-        if (memcmp(sig, "TREE", 4u) == 0) {
-            const uint8_t *ext = data + pos;
-            const uint8_t *ext_end = ext + ext_sz;
-            // Root cache-tree entry has empty path ""\0 followed by "<entry_count> <subtrees>\n"
-            if (ext < ext_end && ext[0] == '\0') {
-                const uint8_t *p = ext + 1u;
-                const uint8_t *nl = (const uint8_t *)memchr(p, '\n', (size_t)(ext_end - p));
-                if (nl == nullptr) return 0;
-                if (p < nl && *p == '-') {
-                    return -1; // Root cache-tree invalidated (e.g. git add / git rm)
-                }
-                if ((size_t)(ext_end - (nl + 1u)) >= oid_len) {
-                    memcpy(root_oid_out, nl + 1u, oid_len);
-                    return 1;
-                }
-            }
-            return 0;
-        }
-        pos += ext_sz;
-    }
-    return 0;
-}
-
 // Lightweight parser for <common_dir>/config: checks core.filemode & branch.<name>.remote/merge
-static void read_repo_config_hints(int common_fd, const char *branch, bool *filemode_out,
-                                   char *upstream_ref_out, size_t upstream_ref_cap) {
+static void read_repo_config_hints(int common_fd, cwt_common_entry_t *ce, const char *branch,
+                                   bool *filemode_out, char *upstream_ref_out,
+                                   size_t upstream_ref_cap) {
     *filemode_out = true;
     if (upstream_ref_out != nullptr && upstream_ref_cap > 0) {
         upstream_ref_out[0] = '\0';
     }
-    char cfg_buf[32768];
+
+    char stack_cfg[32768];
+    const char *cfg_buf = nullptr;
     size_t clen = 0;
-    if (!read_small_file_at(common_fd, "config", cfg_buf, sizeof(cfg_buf), &clen, nullptr)) {
-        return;
+    if (ce != nullptr) {
+        *filemode_out = ce->core_filemode;
+        if (upstream_ref_out == nullptr || upstream_ref_cap == 0 || branch == nullptr ||
+            branch[0] == '\0' || ce->config_buf == nullptr || ce->config_len == 0) {
+            return;
+        }
+        cfg_buf = ce->config_buf;
+        clen = ce->config_len;
+    } else {
+        if (!read_small_file_at(common_fd, "config", stack_cfg, sizeof(stack_cfg), &clen,
+                                nullptr)) {
+            return;
+        }
+        cfg_buf = stack_cfg;
     }
 
     char remote_name[128] = {};
@@ -2058,7 +4051,7 @@ static void read_repo_config_hints(int common_fd, const char *branch, bool *file
         while (le > p && (le[-1] == '\r' || le[-1] == ' ' || le[-1] == '\t')) le--;
         size_t len = (size_t)(le - p);
         if (len > 0 && p[0] == '[') {
-            in_core = (len == 6u && memcmp(p, "[core]", 6u) == 0);
+            in_core = (ce == nullptr) && (len == 6u && memcmp(p, "[core]", 6u) == 0);
             in_branch = false;
             if (blen > 0 && len > 10u && memcmp(p, "[branch \"", 9u) == 0 && p[len - 1u] == ']' &&
                 p[len - 2u] == '"') {
@@ -2109,19 +4102,327 @@ static void read_repo_config_hints(int common_fd, const char *branch, bool *file
     }
 }
 
+static inline bool is_racy_git_mtime(int64_t f_sec, uint32_t f_nsec, uint32_t idx_entry_nsec,
+                                     int64_t idx_mt_sec, uint32_t idx_mt_nsec) {
+    if (f_sec > idx_mt_sec) return true;
+    if (f_sec < idx_mt_sec) return false;
+    return (idx_entry_nsec == 0 || idx_mt_nsec == 0 || f_nsec >= idx_mt_nsec);
+}
+
+// Check if the next v2/v3 index entry shares the exact same parent directory prefix.
+static inline bool peek_next_v23_same_dir(const uint8_t *data, size_t next_pos, size_t data_end,
+                                          uint32_t version, size_t oid_len, const char *dir_path,
+                                          size_t dlen) {
+    size_t fh = 40u + oid_len + 2u;
+    if (next_pos + fh >= data_end) return false;
+    uint16_t nflags = read_be16(data + next_pos + 40u + oid_len);
+    size_t nstart = next_pos + fh;
+    if (version >= 3 && (nflags & 0x4000u) != 0) {
+        if (nstart + 2u >= data_end) return false;
+        nstart += 2u;
+    }
+    if (dlen == 0) {
+        // Root directory: next entry is in root iff it contains no '/' before NUL
+        uint16_t nlf = nflags & 0x0fffu;
+        size_t max_scan = (nlf < 0x0fffu) ? (size_t)nlf : (data_end - nstart);
+        if (nstart + max_scan > data_end) return false;
+        const char *np = (const char *)(data + nstart);
+        for (size_t k = 0; k < max_scan && np[k] != '\0'; ++k) {
+            if (np[k] == '/') return false;
+        }
+        return true;
+    }
+    if (nstart + dlen + 1u >= data_end) return false;
+    if (memcmp(data + nstart, dir_path, dlen) != 0 || data[nstart + dlen] != '/') {
+        return false;
+    }
+    // Ensure there is no deeper subdirectory slash after dir_path/
+    uint16_t nlf = nflags & 0x0fffu;
+    size_t max_scan = (nlf < 0x0fffu) ? (size_t)nlf : (data_end - nstart);
+    if (nstart + max_scan > data_end) return false;
+    const char *np = (const char *)(data + nstart);
+    for (size_t k = dlen + 1u; k < max_scan && np[k] != '\0'; ++k) {
+        if (np[k] == '/') return false;
+    }
+    return true;
+}
+
+static inline void verify_entry_stat_values(int wt_fd, const char *entry_path, uint32_t obj_type,
+                                            uint32_t mode, uint32_t file_size, uint32_t mtime_sec,
+                                            uint32_t mtime_nsec, const uint8_t *entry_oid,
+                                            size_t oid_len, bool check_filemode, int64_t idx_mt,
+                                            uint32_t idx_mt_nsec, int64_t f_sec, uint32_t f_nsec,
+                                            uint64_t f_size, bool f_is_reg, bool f_is_lnk,
+                                            bool f_exec, uint64_t *modified_io,
+                                            int64_t *max_mtime_io) {
+    if (f_sec > *max_mtime_io) {
+        *max_mtime_io = f_sec;
+    }
+    if (obj_type == 0100000u) {
+        if (!f_is_reg) {
+            (*modified_io)++;
+            return;
+        }
+        if (check_filemode && (((mode & 0100u) != 0) != f_exec)) {
+            (*modified_io)++;
+            return;
+        }
+    } else if (obj_type == 0120000u) {
+        if (!f_is_lnk) {
+            (*modified_io)++;
+            return;
+        }
+    }
+    if ((uint32_t)f_size != file_size) {
+        (*modified_io)++;
+        return;
+    }
+    bool need_content_check = false;
+    if (mtime_sec != 0) {
+        if ((uint32_t)f_sec != mtime_sec || (mtime_nsec != 0 && f_nsec != mtime_nsec)) {
+            need_content_check = true;
+        } else if (f_size <= 4u * 1024u * 1024u &&
+                   is_racy_git_mtime(f_sec, f_nsec, mtime_nsec, idx_mt, idx_mt_nsec)) {
+            need_content_check = true;
+        }
+    }
+    if (need_content_check) {
+        if (oid_len == 20u) {
+            if (!verify_worktree_blob_sha1(wt_fd, entry_path, obj_type == 0120000u, f_size,
+                                           entry_oid)) {
+                (*modified_io)++;
+            }
+        } else {
+            (*modified_io)++;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intra-Worktree Parallel Directory Stat Engine (used when spare cores exist,
+// e.g. scanning 1 large worktree with thousands of files across P-cores!)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const char *path;
+    const char *base_name;
+    const uint8_t *oid;
+    uint32_t path_len;
+    uint32_t base_len;
+    uint32_t mode;
+    uint32_t file_size;
+    uint32_t mtime_sec;
+    uint32_t mtime_nsec;
+    int32_t next_in_dir; // linked list of entries in the same directory (-1 = end)
+} idx_par_entry_t;
+
+typedef struct {
+    const char *dir_path;
+    uint32_t dir_len;
+    uint64_t dir_hash;
+    int32_t head_entry;
+    uint32_t entry_count;
+#if defined(__APPLE__)
+    // Optional output filled by the owning worker thread when check_untracked is true
+    bulk_file_t *out_files;
+    char *out_names;
+    uint32_t out_file_count;
+    bool out_has_gitignore;
+    bool out_load_failed;
+    bool out_populated;
+#endif
+} idx_par_dir_t;
+
+typedef struct {
+    alignas(AG_CACHE_LINE) uint64_t modified_count;
+    uint64_t deleted_count;
+    int64_t max_mtime;
+} idx_par_res_t;
+
+typedef struct {
+    alignas(AG_CACHE_LINE) _Atomic size_t next_dir;
+    alignas(AG_CACHE_LINE) int wt_fd;
+    size_t oid_len;
+    bool check_filemode;
+    bool save_for_untracked;
+    int64_t idx_mt;
+    uint32_t idx_mt_nsec;
+    const idx_par_entry_t *entries;
+    idx_par_dir_t *dirs;
+    size_t dir_count;
+    idx_par_res_t *results;
+    uint8_t *io_bufs; // nworkers * CWT_WALK_IO_BUF_SZ (nullable)
+    _Atomic int next_tid;
+} idx_par_pool_t;
+
+static void *intra_stat_worker_fn(void *arg) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    idx_par_pool_t *pool = (idx_par_pool_t *)arg;
+    int tid = atomic_fetch_add_explicit(&pool->next_tid, 1, memory_order_relaxed);
+    uint64_t local_mod = 0;
+    uint64_t local_del = 0;
+    int64_t local_max_mt = 0;
+
+#if defined(__APPLE__)
+    uint8_t *io_buf = (pool->io_bufs != nullptr)
+                          ? (pool->io_bufs + (size_t)tid * CWT_WALK_IO_BUF_SZ)
+                          : nullptr;
+    bool free_io_buf = false;
+    if (io_buf == nullptr) {
+        io_buf = (uint8_t *)malloc(CWT_WALK_IO_BUF_SZ);
+        free_io_buf = true;
+    }
+    bulk_single_t bs;
+    bulk_single_init(&bs, io_buf);
+#endif
+
+    for (;;) {
+        size_t di = atomic_fetch_add_explicit(&pool->next_dir, 1, memory_order_relaxed);
+        if (di >= pool->dir_count) break;
+        idx_par_dir_t *dg = &pool->dirs[di];
+
+#if defined(__APPLE__)
+        bool use_bulk = (io_buf != nullptr) && (dg->entry_count >= 2u || pool->save_for_untracked);
+        bool bulk_loaded = false;
+        if (use_bulk) {
+            bulk_loaded = bulk_single_load(&bs, pool->wt_fd, dg->dir_path, dg->dir_len,
+                                           pool->check_filemode);
+        }
+#endif
+
+        for (int32_t ei = dg->head_entry; ei >= 0; ei = pool->entries[ei].next_in_dir) {
+            const idx_par_entry_t *e = &pool->entries[ei];
+            uint32_t obj_type = e->mode & 0170000u;
+            bool got_stat = false;
+            int64_t f_sec = 0;
+            uint32_t f_nsec = 0;
+            uint64_t f_size = 0;
+            bool f_is_reg = false;
+            bool f_is_lnk = false;
+            bool f_exec = false;
+
+#if defined(__APPLE__)
+            if (bulk_loaded) {
+                const bulk_file_t *bf = bulk_single_find(&bs, e->base_name, e->base_len);
+                if (bf != nullptr && bf->valid_stat) {
+                    got_stat = true;
+                    f_sec = bf->mtime_sec;
+                    f_nsec = bf->mtime_nsec;
+                    f_size = bf->data_len;
+                    f_is_reg = (bf->obj_type == 1);
+                    f_is_lnk = (bf->obj_type == 2);
+                    f_exec = (bf->accessmask & 0100u) != 0;
+                }
+            }
+#endif
+            if (!got_stat) {
+                struct stat fst;
+                if (fstatat(pool->wt_fd, e->path, &fst, AT_SYMLINK_NOFOLLOW) != 0) {
+                    if (errno == ENOENT || errno == ENOTDIR) local_del++;
+                    continue;
+                }
+                f_sec = stat_mtime_sec(&fst);
+                f_nsec = stat_mtime_nsec(&fst);
+                f_size = (uint64_t)fst.st_size;
+                f_is_reg = S_ISREG(fst.st_mode);
+                f_is_lnk = S_ISLNK(fst.st_mode);
+                f_exec = (fst.st_mode & 0100u) != 0;
+            }
+
+            verify_entry_stat_values(pool->wt_fd, e->path, obj_type, e->mode, e->file_size,
+                                     e->mtime_sec, e->mtime_nsec, e->oid, pool->oid_len,
+                                     pool->check_filemode, pool->idx_mt, pool->idx_mt_nsec, f_sec,
+                                     f_nsec, f_size, f_is_reg, f_is_lnk, f_exec, &local_mod,
+                                     &local_max_mt);
+        }
+
+#if defined(__APPLE__)
+        if (pool->save_for_untracked && use_bulk) {
+            dg->out_load_failed = !bulk_loaded;
+            dg->out_has_gitignore = bs.has_gitignore;
+            dg->out_populated = true;
+            if (bulk_loaded && bs.file_count > 0) {
+                size_t total_name_bytes = 0;
+                for (uint32_t fi = 0; fi < bs.file_count; ++fi) {
+                    total_name_bytes += (size_t)bs.files[fi].name_len + 1u;
+                }
+                bulk_file_t *fcopy =
+                    (bulk_file_t *)malloc((size_t)bs.file_count * sizeof(bulk_file_t));
+                char *ncopy = (char *)malloc(total_name_bytes > 0 ? total_name_bytes : 1u);
+                if (fcopy != nullptr && ncopy != nullptr) {
+                    size_t noff = 0;
+                    for (uint32_t fi = 0; fi < bs.file_count; ++fi) {
+                        fcopy[fi] = bs.files[fi];
+                        memcpy(ncopy + noff, bs.files[fi].name, bs.files[fi].name_len);
+                        ncopy[noff + bs.files[fi].name_len] = '\0';
+                        fcopy[fi].name = ncopy + noff;
+                        noff += (size_t)bs.files[fi].name_len + 1u;
+                    }
+                    dg->out_files = fcopy;
+                    dg->out_names = ncopy;
+                    dg->out_file_count = bs.file_count;
+                } else {
+                    free(fcopy);
+                    free(ncopy);
+                    dg->out_load_failed = true;
+                }
+            }
+        }
+#endif
+    }
+
+#if defined(__APPLE__)
+    bulk_single_destroy(&bs);
+    if (free_io_buf) free(io_buf);
+#endif
+
+    pool->results[tid].modified_count = local_mod;
+    pool->results[tid].deleted_count = local_del;
+    pool->results[tid].max_mtime = local_max_mt;
+    return nullptr;
+}
+
+static bool is_under_matched_cache_tree(cache_tree_map_t *ctm, const char *path, size_t plen,
+                                        const char **skip_pfx_io, size_t *skip_len_io) {
+    if (ctm->matched_count == 0) return false;
+    if (*skip_len_io > 0 && plen > *skip_len_io && path[*skip_len_io] == '/' &&
+        memcmp(path, *skip_pfx_io, *skip_len_io) == 0) {
+        return true;
+    }
+    for (size_t k = 0; k < plen; ++k) {
+        if (path[k] == '/') {
+            cache_tree_slot_t *ct = cache_tree_map_find(ctm, path, k);
+            if (ct != nullptr && ct->matched_in_head) {
+                *skip_pfx_io = ct->dir_path;
+                *skip_len_io = ct->dir_len;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // --- Native Git Index v2 / v3 / v4 Parser & Stat Comparer ---
-static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_config_t *cfg,
-                           size_t oid_len, bool check_filemode, cwt_entry_t *out,
-                           int64_t *max_mtime, ag_arena_t *scratch) {
+static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entry_t *ce,
+                           const cwt_config_t *cfg, size_t oid_len, bool check_filemode,
+                           cwt_entry_t *out, int64_t *max_mtime, ag_arena_t *scratch,
+                           int intra_threads) {
     int idx_fd = openat(git_fd, "index", O_RDONLY | O_CLOEXEC);
     if (idx_fd < 0) {
         // Fresh unborn repo has no index yet; still check untracked if requested.
         if (cfg->check_untracked) {
             tracked_set_t empty_set = {nullptr, 0, 0};
             ignore_list_t ignores = {nullptr, 0, 0};
-            load_gitignore_file(common_fd, "info/exclude", "", 0, scratch, &ignores);
+            load_exclude_cached(common_fd, ce, scratch, &ignores);
             load_gitignore_file(wt_fd, ".gitignore", "", 0, scratch, &ignores);
-            walk_untracked(wt_fd, "", 0, &empty_set, &ignores, scratch, 0, &out->untracked_count);
+            uint8_t *io_buf = (uint8_t *)ag_arena_alloc_aligned(scratch, CWT_WALK_IO_BUF_SZ, 16);
+            walk_untracked(wt_fd, &empty_set, &ignores, scratch, io_buf,
+#if defined(__APPLE__)
+                           nullptr,
+#endif
+                           &out->untracked_count);
             ignore_list_destroy(&ignores);
         }
         return true;
@@ -2133,6 +4434,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
         return false;
     }
     int64_t idx_mt = stat_mtime_sec(&idx_st);
+    uint32_t idx_mt_nsec = stat_mtime_nsec(&idx_st);
     if (idx_mt > *max_mtime) {
         *max_mtime = idx_mt;
     }
@@ -2143,22 +4445,20 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
         return false;
     }
 
-    // Small index fast path (<= 64 KiB): single read() avoids mmap/munmap TLB shootdowns
+    // Small index fast path (<= 64 KiB): read into reusable scratch arena (zero malloc/mmap!)
     void *mapped = nullptr;
-    uint8_t *heap_buf = nullptr;
     const uint8_t *data = nullptr;
     if (fsz <= 65536u) {
-        heap_buf = (uint8_t *)malloc(fsz);
-        if (heap_buf == nullptr) {
+        uint8_t *arena_buf = (uint8_t *)ag_arena_alloc_aligned(scratch, fsz, 8);
+        if (arena_buf == nullptr) {
             close(idx_fd);
             return false;
         }
         size_t total = 0;
         while (total < fsz) {
-            ssize_t n = read(idx_fd, heap_buf + total, fsz - total);
+            ssize_t n = read(idx_fd, arena_buf + total, fsz - total);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                free(heap_buf);
                 close(idx_fd);
                 return false;
             }
@@ -2167,11 +4467,10 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
         }
         close(idx_fd);
         if (total < 12u + oid_len) {
-            free(heap_buf);
             return false;
         }
         fsz = total;
-        data = heap_buf;
+        data = arena_buf;
     } else {
         mapped = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, idx_fd, 0);
         close(idx_fd);
@@ -2188,7 +4487,6 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
 
     if (memcmp(data, "DIRC", 4) != 0) {
         if (mapped != nullptr) munmap(mapped, fsz);
-        free(heap_buf);
         return false;
     }
 
@@ -2198,7 +4496,6 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
     if (version < 2 || version > 4 ||
         (size_t)num_entries > (data_end - 12u) / min_entry_sz) {
         if (mapped != nullptr) munmap(mapped, fsz);
-        free(heap_buf);
         return false;
     }
 
@@ -2210,6 +4507,19 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
         }
     }
 
+    uint8_t *io_buf = nullptr;
+    if (num_entries >= 4u || cfg->check_untracked) {
+        io_buf = (uint8_t *)ag_arena_alloc_aligned(scratch, CWT_WALK_IO_BUF_SZ, 16);
+    }
+
+#if defined(__APPLE__)
+    bulk_cache_t bulk_cache;
+    bool use_bulk_cache = false;
+    bulk_single_t bulk_single;
+    bool use_bulk_single = false;
+#endif
+
+    bool use_intra_par = (intra_threads > 1 && num_entries >= 256u);
     size_t pos = 12;
     char prev_path[CWT_MAX_PATH];
     prev_path[0] = '\0';
@@ -2221,214 +4531,648 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
 
     uint64_t stage0_non_ita = 0;
     bool parse_ok = true;
-    for (uint32_t i = 0; i < num_entries; ++i) {
-        size_t entry_start = pos;
-        size_t fixed_hdr = 40 + oid_len + 2;
-        if (pos + fixed_hdr > data_end) {
-            parse_ok = false;
-            break;
+
+    idx_par_dir_t *par_dirs = nullptr;
+    size_t par_dir_count = 0;
+
+    if (use_intra_par) {
+        // Pass 1: Fast in-memory parse of all entries + group by unique parent directory
+        size_t par_entries_bytes = 0;
+        idx_par_entry_t *par_entries = nullptr;
+        if (!ckd_mul(&par_entries_bytes, (size_t)num_entries, sizeof(idx_par_entry_t))) {
+            par_entries = (idx_par_entry_t *)ag_arena_alloc_aligned(scratch, par_entries_bytes,
+                                                                    alignof(idx_par_entry_t));
         }
-
-        uint32_t mtime_sec = read_be32(data + pos + 8);
-        uint32_t mtime_nsec = read_be32(data + pos + 12);
-        uint32_t mode = read_be32(data + pos + 24);
-        uint32_t file_size = read_be32(data + pos + 36);
-        const uint8_t *entry_oid = data + pos + 40;
-        uint16_t flags = read_be16(data + pos + 40 + oid_len);
-        pos += fixed_hdr;
-
-        uint16_t ext_flags = 0;
-        if (version >= 3 && (flags & 0x4000u) != 0) {
-            if (pos + 2 > data_end) {
-                parse_ok = false;
-                break;
-            }
-            ext_flags = read_be16(data + pos);
-            pos += 2;
-        }
-
-        const char *entry_path = nullptr;
-        size_t entry_path_len = 0;
-
-        if (version == 4) {
-            uint64_t strip_len = 0;
-            if (!decode_git_ofs_varint(data, data_end, &pos, &strip_len) ||
-                strip_len > prev_len) {
-                parse_ok = false;
-                break;
-            }
-            const uint8_t *nul = (const uint8_t *)memchr(data + pos, '\0', data_end - pos);
-            if (nul == nullptr) {
-                parse_ok = false;
-                break;
-            }
-            size_t suffix_len = (size_t)(nul - (data + pos));
-            size_t keep_len = prev_len - (size_t)strip_len;
-            size_t new_len = 0;
-            if (ckd_add(&new_len, keep_len, suffix_len) || new_len >= sizeof(prev_path)) {
-                parse_ok = false;
-                break;
-            }
-            if (suffix_len > 0) {
-                memcpy(prev_path + keep_len, data + pos, suffix_len);
-            }
-            prev_len = new_len;
-            prev_path[prev_len] = '\0';
-            pos = (size_t)(nul - data) + 1;
-
-            entry_path = prev_path;
-            entry_path_len = prev_len;
-
-            if (build_tracked) {
-                const char *dup_p = ag_arena_strndup(scratch, entry_path, entry_path_len);
-                if (dup_p != nullptr) {
-                    tracked_set_insert(&tracked, dup_p, entry_path_len);
-                }
-            }
+        if (par_entries == nullptr) {
+            use_intra_par = false;
         } else {
-            uint16_t name_len_field = flags & 0x0fffu;
-            size_t name_start = pos;
-            if (name_len_field < 0x0fffu) {
-                entry_path_len = (size_t)name_len_field;
-                if (name_start + entry_path_len >= data_end ||
-                    data[name_start + entry_path_len] != '\0') {
-                    parse_ok = false;
-                    break;
-                }
+            size_t par_entry_count = 0;
+            size_t par_dir_cap = 64u;
+            par_dirs = (idx_par_dir_t *)calloc(par_dir_cap, sizeof(idx_par_dir_t));
+            size_t dmap_cap = 128u;
+            int32_t *dmap = (int32_t *)malloc(dmap_cap * sizeof(int32_t));
+            if (par_dirs == nullptr || dmap == nullptr) {
+                free(par_dirs);
+                free(dmap);
+                par_dirs = nullptr;
+                use_intra_par = false;
             } else {
-                const uint8_t *nul =
-                    (const uint8_t *)memchr(data + name_start, '\0', data_end - name_start);
-                if (nul == nullptr) {
-                    parse_ok = false;
-                    break;
+                for (size_t k = 0; k < dmap_cap; ++k) dmap[k] = -1;
+                int32_t last_dg_idx = -1;
+
+                for (uint32_t i = 0; i < num_entries; ++i) {
+                    size_t entry_start = pos;
+                    size_t fixed_hdr = 40 + oid_len + 2;
+                    if (pos + fixed_hdr > data_end) {
+                        parse_ok = false;
+                        break;
+                    }
+                    uint32_t mtime_sec = read_be32(data + pos + 8);
+                    uint32_t mtime_nsec = read_be32(data + pos + 12);
+                    uint32_t mode = read_be32(data + pos + 24);
+                    uint32_t file_size = read_be32(data + pos + 36);
+                    const uint8_t *entry_oid = data + pos + 40;
+                    uint16_t flags = read_be16(data + pos + 40 + oid_len);
+                    pos += fixed_hdr;
+
+                    uint16_t ext_flags = 0;
+                    if (version >= 3 && (flags & 0x4000u) != 0) {
+                        if (pos + 2 > data_end) {
+                            parse_ok = false;
+                            break;
+                        }
+                        ext_flags = read_be16(data + pos);
+                        pos += 2;
+                    }
+
+                    const char *entry_path = nullptr;
+                    size_t entry_path_len = 0;
+                    if (version == 4) {
+                        uint64_t strip_len = 0;
+                        if (!decode_git_ofs_varint(data, data_end, &pos, &strip_len) ||
+                            strip_len > prev_len) {
+                            parse_ok = false;
+                            break;
+                        }
+                        const uint8_t *nul =
+                            (const uint8_t *)memchr(data + pos, '\0', data_end - pos);
+                        if (nul == nullptr) {
+                            parse_ok = false;
+                            break;
+                        }
+                        size_t suffix_len = (size_t)(nul - (data + pos));
+                        size_t keep_len = prev_len - (size_t)strip_len;
+                        size_t new_len = 0;
+                        if (ckd_add(&new_len, keep_len, suffix_len) ||
+                            new_len >= sizeof(prev_path)) {
+                            parse_ok = false;
+                            break;
+                        }
+                        if (suffix_len > 0) memcpy(prev_path + keep_len, data + pos, suffix_len);
+                        prev_len = new_len;
+                        prev_path[prev_len] = '\0';
+                        pos = (size_t)(nul - data) + 1;
+                        entry_path = ag_arena_strndup(scratch, prev_path, prev_len);
+                        if (entry_path == nullptr) {
+                            parse_ok = false;
+                            break;
+                        }
+                        entry_path_len = prev_len;
+                    } else {
+                        uint16_t name_len_field = flags & 0x0fffu;
+                        size_t name_start = pos;
+                        if (name_len_field < 0x0fffu) {
+                            entry_path_len = (size_t)name_len_field;
+                            if (name_start + entry_path_len >= data_end ||
+                                data[name_start + entry_path_len] != '\0') {
+                                parse_ok = false;
+                                break;
+                            }
+                        } else {
+                            const uint8_t *nul = (const uint8_t *)memchr(
+                                data + name_start, '\0', data_end - name_start);
+                            if (nul == nullptr) {
+                                parse_ok = false;
+                                break;
+                            }
+                            entry_path_len = (size_t)(nul - (data + name_start));
+                        }
+                        entry_path = (const char *)(data + name_start);
+                        size_t raw_entry_len = (name_start - entry_start) + entry_path_len;
+                        size_t padded_len = (raw_entry_len + 8u) & ~(size_t)7u;
+                        if (padded_len > data_end - entry_start) {
+                            parse_ok = false;
+                            break;
+                        }
+                        pos = entry_start + padded_len;
+                    }
+
+                    if (build_tracked) {
+                        tracked_set_insert(&tracked, entry_path, entry_path_len);
+                    }
+
+                    uint16_t stage = (flags >> 12) & 0x3u;
+                    if (stage != 0) {
+                        if (entry_path_len != last_conflict_len ||
+                            memcmp(entry_path, last_conflict_path, entry_path_len) != 0) {
+                            out->modified_count++;
+                            if (entry_path_len < sizeof(last_conflict_path)) {
+                                memcpy(last_conflict_path, entry_path, entry_path_len + 1);
+                                last_conflict_len = entry_path_len;
+                            }
+                        }
+                        continue;
+                    }
+                    if ((ext_flags & 0x2000u) != 0) {
+                        out->modified_count++;
+                        continue;
+                    }
+                    stage0_non_ita++;
+                    if ((flags & 0x8000u) != 0 || (ext_flags & 0x4000u) != 0) continue;
+                    if ((mode & 0170000u) == 0160000u) continue;
+
+                    size_t dlen = 0;
+                    const char *base_name = entry_path;
+                    size_t base_len = entry_path_len;
+                    for (size_t k = entry_path_len; k > 0; --k) {
+                        if (entry_path[k - 1] == '/') {
+                            dlen = k - 1;
+                            base_name = entry_path + k;
+                            base_len = entry_path_len - k;
+                            break;
+                        }
+                    }
+
+                    int32_t dg_idx = -1;
+                    if (last_dg_idx >= 0 && par_dirs[last_dg_idx].dir_len == dlen &&
+                        (dlen == 0 || memcmp(par_dirs[last_dg_idx].dir_path, entry_path, dlen) == 0)) {
+                        dg_idx = last_dg_idx;
+                    } else {
+                        uint64_t dh = ag_hash_bytes(entry_path, dlen);
+                        if (dh == 0) dh = 1u;
+                        size_t dmask = dmap_cap - 1u;
+                        size_t dpos = (size_t)dh & dmask;
+                        for (;;) {
+                            int32_t cand = dmap[dpos];
+                            if (cand < 0) break;
+                            if (par_dirs[cand].dir_hash == dh && par_dirs[cand].dir_len == dlen &&
+                                (dlen == 0 || memcmp(par_dirs[cand].dir_path, entry_path, dlen) == 0)) {
+                                dg_idx = cand;
+                                break;
+                            }
+                            dpos = (dpos + 1u) & dmask;
+                        }
+                        if (dg_idx < 0) {
+                            if (par_dir_count == par_dir_cap) {
+                                size_t ncap = par_dir_cap * 2u;
+                                idx_par_dir_t *nd =
+                                    (idx_par_dir_t *)realloc(par_dirs, ncap * sizeof(idx_par_dir_t));
+                                if (nd == nullptr) {
+                                    parse_ok = false;
+                                    break;
+                                }
+                                par_dirs = nd;
+                                par_dir_cap = ncap;
+                            }
+                            if ((par_dir_count + 1u) * 2u >= dmap_cap) {
+                                size_t ncap = dmap_cap * 2u;
+                                int32_t *nm = (int32_t *)malloc(ncap * sizeof(int32_t));
+                                if (nm == nullptr) {
+                                    parse_ok = false;
+                                    break;
+                                }
+                                for (size_t k = 0; k < ncap; ++k) nm[k] = -1;
+                                size_t nmask = ncap - 1u;
+                                for (size_t k = 0; k < par_dir_count; ++k) {
+                                    size_t p2 = (size_t)par_dirs[k].dir_hash & nmask;
+                                    while (nm[p2] >= 0) p2 = (p2 + 1u) & nmask;
+                                    nm[p2] = (int32_t)k;
+                                }
+                                free(dmap);
+                                dmap = nm;
+                                dmap_cap = ncap;
+                                dmask = nmask;
+                            }
+                            dg_idx = (int32_t)par_dir_count++;
+                            memset(&par_dirs[dg_idx], 0, sizeof(par_dirs[dg_idx]));
+                            par_dirs[dg_idx].dir_path = entry_path;
+                            par_dirs[dg_idx].dir_len = (uint32_t)dlen;
+                            par_dirs[dg_idx].dir_hash = dh;
+                            par_dirs[dg_idx].head_entry = -1;
+
+                            size_t ipos = (size_t)dh & dmask;
+                            while (dmap[ipos] >= 0) ipos = (ipos + 1u) & dmask;
+                            dmap[ipos] = dg_idx;
+                        }
+                        last_dg_idx = dg_idx;
+                    }
+
+                    int32_t cur_ei = (int32_t)par_entry_count++;
+                    par_entries[cur_ei] = (idx_par_entry_t){
+                        .path = entry_path,
+                        .base_name = base_name,
+                        .oid = entry_oid,
+                        .path_len = (uint32_t)entry_path_len,
+                        .base_len = (uint32_t)base_len,
+                        .mode = mode,
+                        .file_size = file_size,
+                        .mtime_sec = mtime_sec,
+                        .mtime_nsec = mtime_nsec,
+                        .next_in_dir = par_dirs[dg_idx].head_entry,
+                    };
+                    par_dirs[dg_idx].head_entry = cur_ei;
+                    par_dirs[dg_idx].entry_count++;
                 }
-                entry_path_len = (size_t)(nul - (data + name_start));
-            }
-            entry_path = (const char *)(data + name_start);
 
-            // v2/v3 entries are padded with 1-8 NUL bytes to an 8-byte boundary.
-            size_t raw_entry_len = (name_start - entry_start) + entry_path_len;
-            size_t padded_len = (raw_entry_len + 8u) & ~(size_t)7u;
-            if (padded_len > data_end - entry_start) {
-                parse_ok = false;
-                break;
-            }
-            pos = entry_start + padded_len;
+                free(dmap);
 
-            if (build_tracked) {
-                // Zero-copy: points directly into index buffer while alive.
-                tracked_set_insert(&tracked, entry_path, entry_path_len);
-            }
-        }
+                // Pass 2: Execute directory bulk stats across intra_threads workers
+                if (par_dir_count > 0) {
+                    int nworkers = intra_threads;
+                    if ((size_t)nworkers > par_dir_count) nworkers = (int)par_dir_count;
+                    if (nworkers > 8) nworkers = 8;
+                    if (nworkers < 1) nworkers = 1;
 
-        uint16_t stage = (flags >> 12) & 0x3u;
-        if (stage != 0) {
-            if (entry_path_len != last_conflict_len ||
-                memcmp(entry_path, last_conflict_path, entry_path_len) != 0) {
-                out->modified_count++;
-                if (entry_path_len < sizeof(last_conflict_path)) {
-                    memcpy(last_conflict_path, entry_path, entry_path_len + 1);
-                    last_conflict_len = entry_path_len;
+                    idx_par_res_t res_slots[8];
+                    memset(res_slots, 0, sizeof(res_slots));
+                    uint8_t *par_io_bufs = nullptr;
+#if defined(__APPLE__)
+                    par_io_bufs = (uint8_t *)ag_arena_alloc_aligned(
+                        scratch, (size_t)nworkers * CWT_WALK_IO_BUF_SZ, 16);
+#endif
+
+                    idx_par_pool_t ipool = {
+                        .next_dir = 0,
+                        .wt_fd = wt_fd,
+                        .oid_len = oid_len,
+                        .check_filemode = check_filemode,
+                        .save_for_untracked = cfg->check_untracked && build_tracked,
+                        .idx_mt = idx_mt,
+                        .idx_mt_nsec = idx_mt_nsec,
+                        .entries = par_entries,
+                        .dirs = par_dirs,
+                        .dir_count = par_dir_count,
+                        .results = res_slots,
+                        .io_bufs = par_io_bufs,
+                        .next_tid = 0,
+                    };
+
+                    pthread_attr_t pattr;
+                    bool has_pattr = (pthread_attr_init(&pattr) == 0);
+#if defined(__APPLE__)
+                    if (has_pattr) {
+                        (void)pthread_attr_set_qos_class_np(&pattr, QOS_CLASS_USER_INITIATED, 0);
+                    }
+#endif
+                    pthread_t wtids[8];
+                    int wspawned = 0;
+                    for (int wi = 0; wi < nworkers - 1; ++wi) {
+                        if (pthread_create(&wtids[wspawned], has_pattr ? &pattr : nullptr,
+                                           intra_stat_worker_fn, &ipool) == 0) {
+                            wspawned++;
+                        }
+                    }
+                    if (has_pattr) pthread_attr_destroy(&pattr);
+                    (void)intra_stat_worker_fn(&ipool);
+                    for (int wi = 0; wi < wspawned; ++wi) {
+                        (void)pthread_join(wtids[wi], nullptr);
+                    }
+
+                    int total_ran = wspawned + 1;
+                    for (int wi = 0; wi < total_ran; ++wi) {
+                        out->modified_count += res_slots[wi].modified_count;
+                        out->deleted_count += res_slots[wi].deleted_count;
+                        if (res_slots[wi].max_mtime > *max_mtime) {
+                            *max_mtime = res_slots[wi].max_mtime;
+                        }
+                    }
+
+#if defined(__APPLE__)
+                    if (cfg->check_untracked && build_tracked && io_buf != nullptr) {
+                        bulk_cache_init(&bulk_cache, scratch, io_buf);
+                        use_bulk_cache = true;
+                        for (size_t di = 0; di < par_dir_count; ++di) {
+                            if (par_dirs[di].out_populated) {
+                                bulk_cache_register(&bulk_cache, par_dirs[di].dir_path,
+                                                    par_dirs[di].dir_len, par_dirs[di].out_files,
+                                                    par_dirs[di].out_file_count,
+                                                    par_dirs[di].out_has_gitignore,
+                                                    par_dirs[di].out_load_failed);
+                            }
+                        }
+                    }
+#endif
                 }
-            }
-            continue;
-        }
-
-        // Intent-to-add (ext 0x2000) is always unstaged dirty (not staged)
-        if ((ext_flags & 0x2000u) != 0) {
-            out->modified_count++;
-            continue;
-        }
-
-        stage0_non_ita++;
-
-        // Skip assume-valid (0x8000) and skip-worktree (ext 0x4000) for worktree stat
-        if ((flags & 0x8000u) != 0 || (ext_flags & 0x4000u) != 0) {
-            continue;
-        }
-
-        uint32_t obj_type = mode & 0170000u;
-        if (obj_type == 0160000u) {
-            // Gitlink / submodule: directory on disk, don't compare file mtime/size
-            continue;
-        }
-
-        struct stat fst;
-        if (fstatat(wt_fd, entry_path, &fst, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == ENOENT || errno == ENOTDIR) {
-                out->deleted_count++;
-            }
-            continue;
-        }
-
-        int64_t f_sec = stat_mtime_sec(&fst);
-        if (f_sec > *max_mtime) {
-            *max_mtime = f_sec;
-        }
-
-        if (obj_type == 0100000u) {
-            if (!S_ISREG(fst.st_mode)) {
-                out->modified_count++;
-                continue;
-            }
-            if (check_filemode && (((mode & 0100u) != 0) != ((fst.st_mode & 0100u) != 0))) {
-                out->modified_count++;
-                continue;
-            }
-        } else if (obj_type == 0120000u) {
-            if (!S_ISLNK(fst.st_mode)) {
-                out->modified_count++;
-                continue;
-            }
-        }
-
-        if ((uint32_t)fst.st_size != file_size) {
-            out->modified_count++;
-            continue;
-        }
-
-        bool need_content_check = false;
-        if (mtime_sec != 0) {
-            uint32_t f_nsec = stat_mtime_nsec(&fst);
-            if ((uint32_t)f_sec != mtime_sec || (mtime_nsec != 0 && f_nsec != mtime_nsec)) {
-                need_content_check = true;
-            } else if (f_sec >= idx_mt && (uint64_t)fst.st_size <= 4u * 1024u * 1024u) {
-                // Racy-git window: file mtime >= index mtime (same-second edit possible)
-                need_content_check = true;
-            }
-        }
-
-        if (need_content_check) {
-            if (oid_len == 20u) {
-                if (!verify_worktree_blob_sha1(wt_fd, entry_path, obj_type == 0120000u,
-                                               (uint64_t)fst.st_size, entry_oid)) {
-                    out->modified_count++;
-                }
-            } else {
-                out->modified_count++;
             }
         }
     }
 
-    // Native staged-change detection (index vs HEAD tree)
+    if (!use_intra_par) {
+#if defined(__APPLE__)
+        if (io_buf != nullptr) {
+            if (cfg->check_untracked) {
+                bulk_cache_init(&bulk_cache, scratch, io_buf);
+                use_bulk_cache = true;
+            } else if (num_entries >= 4u) {
+                bulk_single_init(&bulk_single, io_buf);
+                use_bulk_single = true;
+            }
+        }
+        char v4_pending_dir[CWT_MAX_PATH];
+        v4_pending_dir[0] = '\0';
+        size_t v4_pending_len = 0;
+        uint32_t v4_pending_hits = 0;
+#elif defined(__linux__)
+        int cached_dir_fd = -1;
+        char cached_dir_path[CWT_MAX_PATH];
+        cached_dir_path[0] = '\0';
+        size_t cached_dir_len = 0;
+        bool cached_dir_failed = false;
+#endif
+
+        for (uint32_t i = 0; i < num_entries; ++i) {
+            size_t entry_start = pos;
+            size_t fixed_hdr = 40 + oid_len + 2;
+            if (pos + fixed_hdr > data_end) {
+                parse_ok = false;
+                break;
+            }
+
+            uint32_t mtime_sec = read_be32(data + pos + 8);
+            uint32_t mtime_nsec = read_be32(data + pos + 12);
+            uint32_t mode = read_be32(data + pos + 24);
+            uint32_t file_size = read_be32(data + pos + 36);
+            const uint8_t *entry_oid = data + pos + 40;
+            uint16_t flags = read_be16(data + pos + 40 + oid_len);
+            pos += fixed_hdr;
+
+            uint16_t ext_flags = 0;
+            if (version >= 3 && (flags & 0x4000u) != 0) {
+                if (pos + 2 > data_end) {
+                    parse_ok = false;
+                    break;
+                }
+                ext_flags = read_be16(data + pos);
+                pos += 2;
+            }
+
+            const char *entry_path = nullptr;
+            size_t entry_path_len = 0;
+
+            if (version == 4) {
+                uint64_t strip_len = 0;
+                if (!decode_git_ofs_varint(data, data_end, &pos, &strip_len) ||
+                    strip_len > prev_len) {
+                    parse_ok = false;
+                    break;
+                }
+                const uint8_t *nul = (const uint8_t *)memchr(data + pos, '\0', data_end - pos);
+                if (nul == nullptr) {
+                    parse_ok = false;
+                    break;
+                }
+                size_t suffix_len = (size_t)(nul - (data + pos));
+                size_t keep_len = prev_len - (size_t)strip_len;
+                size_t new_len = 0;
+                if (ckd_add(&new_len, keep_len, suffix_len) || new_len >= sizeof(prev_path)) {
+                    parse_ok = false;
+                    break;
+                }
+                if (suffix_len > 0) {
+                    memcpy(prev_path + keep_len, data + pos, suffix_len);
+                }
+                prev_len = new_len;
+                prev_path[prev_len] = '\0';
+                pos = (size_t)(nul - data) + 1;
+
+                entry_path = prev_path;
+                entry_path_len = prev_len;
+
+                if (build_tracked) {
+                    const char *dup_p = ag_arena_strndup(scratch, entry_path, entry_path_len);
+                    if (dup_p != nullptr) {
+                        tracked_set_insert(&tracked, dup_p, entry_path_len);
+                    }
+                }
+            } else {
+                uint16_t name_len_field = flags & 0x0fffu;
+                size_t name_start = pos;
+                if (name_len_field < 0x0fffu) {
+                    entry_path_len = (size_t)name_len_field;
+                    if (name_start + entry_path_len >= data_end ||
+                        data[name_start + entry_path_len] != '\0') {
+                        parse_ok = false;
+                        break;
+                    }
+                } else {
+                    const uint8_t *nul =
+                        (const uint8_t *)memchr(data + name_start, '\0', data_end - name_start);
+                    if (nul == nullptr) {
+                        parse_ok = false;
+                        break;
+                    }
+                    entry_path_len = (size_t)(nul - (data + name_start));
+                }
+                entry_path = (const char *)(data + name_start);
+
+                // v2/v3 entries are padded with 1-8 NUL bytes to an 8-byte boundary.
+                size_t raw_entry_len = (name_start - entry_start) + entry_path_len;
+                size_t padded_len = (raw_entry_len + 8u) & ~(size_t)7u;
+                if (padded_len > data_end - entry_start) {
+                    parse_ok = false;
+                    break;
+                }
+                pos = entry_start + padded_len;
+
+                if (build_tracked) {
+                    // Zero-copy: points directly into index buffer while alive.
+                    tracked_set_insert(&tracked, entry_path, entry_path_len);
+                }
+            }
+
+            uint16_t stage = (flags >> 12) & 0x3u;
+            if (stage != 0) {
+                if (entry_path_len != last_conflict_len ||
+                    memcmp(entry_path, last_conflict_path, entry_path_len) != 0) {
+                    out->modified_count++;
+                    if (entry_path_len < sizeof(last_conflict_path)) {
+                        memcpy(last_conflict_path, entry_path, entry_path_len + 1);
+                        last_conflict_len = entry_path_len;
+                    }
+                }
+                continue;
+            }
+
+            // Intent-to-add (ext 0x2000) is always unstaged dirty (not staged)
+            if ((ext_flags & 0x2000u) != 0) {
+                out->modified_count++;
+                continue;
+            }
+
+            stage0_non_ita++;
+
+            // Skip assume-valid (0x8000) and skip-worktree (ext 0x4000) for worktree stat
+            if ((flags & 0x8000u) != 0 || (ext_flags & 0x4000u) != 0) {
+                continue;
+            }
+
+            uint32_t obj_type = mode & 0170000u;
+            if (obj_type == 0160000u) {
+                // Gitlink / submodule: directory on disk, don't compare file mtime/size
+                continue;
+            }
+
+            bool got_stat = false;
+            int64_t f_sec = 0;
+            uint32_t f_nsec = 0;
+            uint64_t f_size = 0;
+            bool f_is_reg = false;
+            bool f_is_lnk = false;
+            bool f_exec = false;
+
+#if defined(__APPLE__)
+            if (use_bulk_cache || use_bulk_single) {
+                size_t dlen = 0;
+                const char *base_name = entry_path;
+                size_t base_len = entry_path_len;
+                for (size_t k = entry_path_len; k > 0; --k) {
+                    if (entry_path[k - 1] == '/') {
+                        dlen = k - 1;
+                        base_name = entry_path + k;
+                        base_len = entry_path_len - k;
+                        break;
+                    }
+                }
+                const bulk_file_t *bf = nullptr;
+                if (use_bulk_cache) {
+                    const bulk_dir_t *bd = bulk_cache_find(&bulk_cache, entry_path, dlen);
+                    if (bd == nullptr) {
+                        bd = bulk_cache_load(&bulk_cache, wt_fd, entry_path, dlen, check_filemode);
+                    }
+                    if (bd != nullptr && !bd->load_failed) {
+                        bf = bulk_dir_find(bd, base_name, base_len);
+                    }
+                } else {
+                    // Zero-copy single-dir path (!check_untracked) with v2/v3 next-entry peek!
+                    bool matches_cur = bulk_single.loaded && bulk_single.cur_dir_len == dlen &&
+                                       (dlen == 0 || memcmp(bulk_single.cur_dir, entry_path, dlen) == 0);
+                    if (!matches_cur) {
+                        bool should_load = false;
+                        if (version < 4) {
+                            should_load = (i + 1u < num_entries) &&
+                                          peek_next_v23_same_dir(data, pos, data_end, version,
+                                                                 oid_len, entry_path, dlen);
+                        } else {
+                            if (dlen == v4_pending_len &&
+                                (dlen == 0 || memcmp(v4_pending_dir, entry_path, dlen) == 0)) {
+                                v4_pending_hits++;
+                                should_load = (v4_pending_hits >= 1u);
+                            } else if (dlen < sizeof(v4_pending_dir)) {
+                                if (dlen > 0) memcpy(v4_pending_dir, entry_path, dlen);
+                                v4_pending_dir[dlen] = '\0';
+                                v4_pending_len = dlen;
+                                v4_pending_hits = 1u;
+                            }
+                        }
+                        if (should_load) {
+                            matches_cur = bulk_single_load(&bulk_single, wt_fd, entry_path, dlen,
+                                                           check_filemode);
+                        }
+                    }
+                    if (matches_cur && !bulk_single.load_failed) {
+                        bf = bulk_single_find(&bulk_single, base_name, base_len);
+                    }
+                }
+                if (bf != nullptr && bf->valid_stat) {
+                    got_stat = true;
+                    f_sec = bf->mtime_sec;
+                    f_nsec = bf->mtime_nsec;
+                    f_size = bf->data_len;
+                    f_is_reg = (bf->obj_type == 1);
+                    f_is_lnk = (bf->obj_type == 2);
+                    f_exec = (bf->accessmask & 0100u) != 0;
+                }
+            }
+#endif
+
+            if (!got_stat) {
+                struct stat fst;
+                int stat_rc = -1;
+#if defined(__linux__)
+                size_t dlen = 0;
+                const char *base_name = entry_path;
+                for (size_t k = entry_path_len; k > 0; --k) {
+                    if (entry_path[k - 1] == '/') {
+                        dlen = k - 1;
+                        base_name = entry_path + k;
+                        break;
+                    }
+                }
+                if (dlen > 0 && dlen < sizeof(cached_dir_path)) {
+                    if (dlen != cached_dir_len || memcmp(cached_dir_path, entry_path, dlen) != 0) {
+                        if (cached_dir_fd >= 0) {
+                            close(cached_dir_fd);
+                            cached_dir_fd = -1;
+                        }
+                        memcpy(cached_dir_path, entry_path, dlen);
+                        cached_dir_path[dlen] = '\0';
+                        cached_dir_len = dlen;
+                        cached_dir_fd = openat(wt_fd, cached_dir_path,
+                                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        cached_dir_failed = (cached_dir_fd < 0);
+                    }
+                    if (!cached_dir_failed && cached_dir_fd >= 0) {
+                        stat_rc = fstatat(cached_dir_fd, base_name, &fst, AT_SYMLINK_NOFOLLOW);
+                    } else {
+                        stat_rc = fstatat(wt_fd, entry_path, &fst, AT_SYMLINK_NOFOLLOW);
+                    }
+                } else {
+                    stat_rc = fstatat(wt_fd, entry_path, &fst, AT_SYMLINK_NOFOLLOW);
+                }
+#else
+                stat_rc = fstatat(wt_fd, entry_path, &fst, AT_SYMLINK_NOFOLLOW);
+#endif
+                if (stat_rc != 0) {
+                    if (errno == ENOENT || errno == ENOTDIR) {
+                        out->deleted_count++;
+                    }
+                    continue;
+                }
+                f_sec = stat_mtime_sec(&fst);
+                f_nsec = stat_mtime_nsec(&fst);
+                f_size = (uint64_t)fst.st_size;
+                f_is_reg = S_ISREG(fst.st_mode);
+                f_is_lnk = S_ISLNK(fst.st_mode);
+                f_exec = (fst.st_mode & 0100u) != 0;
+            }
+
+            verify_entry_stat_values(wt_fd, entry_path, obj_type, mode, file_size, mtime_sec,
+                                     mtime_nsec, entry_oid, oid_len, check_filemode, idx_mt,
+                                     idx_mt_nsec, f_sec, f_nsec, f_size, f_is_reg, f_is_lnk,
+                                     f_exec, &out->modified_count, max_mtime);
+        }
+
+#if defined(__linux__)
+        if (cached_dir_fd >= 0) {
+            close(cached_dir_fd);
+        }
+#endif
+    }
+
+    // Native staged-change detection (index vs HEAD tree, pruned via TREE cache-tree extension!)
     if (parse_ok) {
         if (out->sha[0] == '\0') {
             // Unborn HEAD (no commit yet): any staged entries in index are staged additions
             out->staged_count = stage0_non_ita;
         } else if (oid_len == 20u) {
             uint8_t root_tree_oid[32] = {};
-            int tree_ext = parse_index_tree_ext(data, pos, data_end, oid_len, root_tree_oid);
+            const uint8_t *tree_ext_ptr = nullptr;
+            const uint8_t *tree_ext_end = nullptr;
+            int tree_ext = parse_index_tree_ext(data, pos, data_end, oid_len, root_tree_oid,
+                                                &tree_ext_ptr, &tree_ext_end);
             uint8_t head_tree_oid[20] = {};
-            bool got_head_tree = read_head_tree_oid(common_fd, out->sha, head_tree_oid);
+            bool got_head_tree = read_head_tree_oid(common_fd, ce, out->sha, head_tree_oid);
 
             if (got_head_tree && tree_ext == 1 &&
                 memcmp(root_tree_oid, head_tree_oid, 20u) == 0) {
                 // O(1) fast path: cache-tree root OID matches HEAD^{tree} -> zero staged changes!
                 out->staged_count = 0;
             } else if (got_head_tree) {
-                // Build stage-0 index map from already-loaded index buffer and diff against HEAD tree
-                idx_stage_map_t imap = {nullptr, 0, 0};
-                if (idx_stage_map_init(&imap, scratch, (size_t)num_entries)) {
+                cache_tree_map_t ctm = {nullptr, 0, 0, 0};
+                if (tree_ext_ptr != nullptr && tree_ext_end > tree_ext_ptr) {
+                    const uint8_t *tp = tree_ext_ptr;
+                    if (!parse_cache_tree_rec(&tp, tree_ext_end, oid_len, "", 0, scratch, &ctm, 0)) {
+                        cache_tree_map_destroy(&ctm);
+                    }
+                }
+
+                head_blob_map_t hmap = {nullptr, 0, 0};
+                if (collect_head_blobs_pruned(common_fd, ce, head_tree_oid, "", 0, &ctm, &hmap,
+                                              scratch, 0)) {
+                    uint64_t staged = 0;
+                    const char *skip_pfx = nullptr;
+                    size_t skip_len = 0;
+
                     size_t p2 = 12;
                     prev_path[0] = '\0';
                     prev_len = 0;
@@ -2465,7 +5209,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
                             prev_len = new_len;
                             prev_path[prev_len] = '\0';
                             p2 = (size_t)(nul - data) + 1;
-                            ep = ag_arena_strndup(scratch, prev_path, prev_len);
+                            ep = prev_path;
                             eplen = prev_len;
                         } else {
                             uint16_t nlf = eflags & 0x0fffu;
@@ -2486,23 +5230,35 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
                             p2 = es + pl;
                         }
                         uint16_t estage = (eflags >> 12) & 0x3u;
-                        if (estage == 0 && (eext & 0x2000u) == 0 && ep != nullptr) {
-                            idx_stage_map_insert(&imap, ep, eplen, emode, eoid);
+                        if (estage != 0 || (eext & 0x2000u) != 0 || ep == nullptr) {
+                            continue;
+                        }
+                        if (is_under_matched_cache_tree(&ctm, ep, eplen, &skip_pfx, &skip_len)) {
+                            continue;
+                        }
+                        head_blob_slot_t *hs = head_blob_map_find(&hmap, ep, eplen);
+                        if (hs == nullptr) {
+                            staged++; // staged addition
+                        } else {
+                            hs->seen_in_index = true;
+                            if (memcmp(hs->oid, eoid, 20u) != 0 || hs->mode != emode) {
+                                staged++; // staged modification
+                            }
                         }
                     }
 
-                    uint64_t staged = 0;
-                    if (walk_head_tree_diff(common_fd, head_tree_oid, "", 0, &imap, &staged, 0)) {
-                        for (size_t si = 0; si <= imap.mask; ++si) {
-                            if (imap.slots[si].path != nullptr && !imap.slots[si].seen_in_head) {
-                                staged++; // staged addition
-                            }
+                    for (size_t si = 0; si < hmap.cap; ++si) {
+                        if (hmap.slots[si].path != nullptr && !hmap.slots[si].seen_in_index) {
+                            staged++; // staged deletion
                         }
-                        out->staged_count = staged;
-                    } else if (tree_ext == -1) {
-                        out->staged_count = 1;
                     }
+                    out->staged_count = staged;
+                } else if (tree_ext == -1) {
+                    out->staged_count = 1;
                 }
+
+                head_blob_map_destroy(&hmap);
+                cache_tree_map_destroy(&ctm);
             } else if (tree_ext == -1) {
                 // Fallback if HEAD commit object could not be read
                 out->staged_count = 1;
@@ -2512,16 +5268,35 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, const cwt_confi
 
     if (cfg->check_untracked && build_tracked) {
         ignore_list_t ignores = {nullptr, 0, 0};
-        load_gitignore_file(common_fd, "info/exclude", "", 0, scratch, &ignores);
+        load_exclude_cached(common_fd, ce, scratch, &ignores);
         load_gitignore_file(wt_fd, ".gitignore", "", 0, scratch, &ignores);
-        walk_untracked(wt_fd, "", 0, &tracked, &ignores, scratch, 0, &out->untracked_count);
+        walk_untracked(wt_fd, &tracked, &ignores, scratch, io_buf,
+#if defined(__APPLE__)
+                       use_bulk_cache ? &bulk_cache : nullptr,
+#endif
+                       &out->untracked_count);
         ignore_list_destroy(&ignores);
     }
+
+#if defined(__APPLE__)
+    if (par_dirs != nullptr) {
+        for (size_t di = 0; di < par_dir_count; ++di) {
+            free(par_dirs[di].out_files);
+            free(par_dirs[di].out_names);
+        }
+    }
+    if (use_bulk_cache) {
+        bulk_cache_destroy(&bulk_cache);
+    }
+    if (use_bulk_single) {
+        bulk_single_destroy(&bulk_single);
+    }
+#endif
+    free(par_dirs);
 
     if (mapped != nullptr) {
         munmap(mapped, fsz);
     }
-    free(heap_buf);
     return parse_ok;
 }
 
@@ -2550,15 +5325,21 @@ static void extract_basename(const char *path, char *out, size_t out_cap) {
     out[blen] = '\0';
 }
 
-bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
-                     ag_arena_t *scratch) {
+bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
+                         ag_arena_t *scratch, cwt_common_cache_t *cache, int intra_threads) {
     if (wt_path == nullptr || cfg == nullptr || out == nullptr) {
         return false;
     }
 
     char *saved_path = out->path;
+    const char *hint_git = out->hint_git_dir;
+    const char *hint_common = out->hint_common_dir;
+    bool hint_linked = out->hint_is_linked;
     memset(out, 0, sizeof(*out));
     out->path = saved_path;
+    out->hint_git_dir = hint_git;
+    out->hint_common_dir = hint_common;
+    out->hint_is_linked = hint_linked;
     out->state = CWT_STATE_NORMAL;
     out->upstream = CWT_UPSTREAM_UNKNOWN;
     extract_basename(wt_path, out->name, sizeof(out->name));
@@ -2566,24 +5347,46 @@ bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *
     char git_dir[CWT_MAX_PATH];
     char common_dir[CWT_MAX_PATH];
     bool is_linked = false;
-    if (!cwt_git_resolve_dirs(wt_path, git_dir, sizeof(git_dir), common_dir, sizeof(common_dir),
-                              &is_linked)) {
-        return false;
+    int wt_fd = -1;
+    int git_fd = -1;
+    bool resolved_via_hint = false;
+
+    if (hint_git != nullptr && hint_common != nullptr) {
+        size_t hglen = strlen(hint_git);
+        size_t hclen = strlen(hint_common);
+        if (hglen < sizeof(git_dir) && hclen < sizeof(common_dir)) {
+            wt_fd = open(wt_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (wt_fd >= 0) {
+                git_fd = open(hint_git, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (git_fd >= 0) {
+                    memcpy(git_dir, hint_git, hglen + 1);
+                    memcpy(common_dir, hint_common, hclen + 1);
+                    is_linked = hint_linked;
+                    resolved_via_hint = true;
+                } else {
+                    close(wt_fd);
+                    wt_fd = -1;
+                }
+            }
+        }
+    }
+
+    if (!resolved_via_hint) {
+        if (!resolve_dirs_keep_fds(wt_path, git_dir, sizeof(git_dir), common_dir,
+                                   sizeof(common_dir), &is_linked, &wt_fd, &git_fd)) {
+            return false;
+        }
     }
     out->is_linked = is_linked;
 
-    int wt_fd = open(wt_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (wt_fd < 0) {
-        return false;
-    }
-    int git_fd = open(git_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (git_fd < 0) {
-        close(wt_fd);
-        return false;
-    }
-    int common_fd = git_fd;
+    cwt_common_entry_t *ce = cwt_common_cache_get(cache, common_dir);
+    int common_fd = -1;
     bool close_common = false;
-    if (strcmp(git_dir, common_dir) != 0) {
+    if (ce != nullptr) {
+        common_fd = ce->common_fd;
+    } else if (strcmp(git_dir, common_dir) == 0) {
+        common_fd = git_fd;
+    } else {
         common_fd = open(common_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (common_fd < 0) {
             close(git_fd);
@@ -2625,8 +5428,8 @@ bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *
             out->branch[blen] = '\0';
             out->is_detached = false;
 
-            (void)resolve_ref(git_fd, common_fd, ref_name, out->sha, sizeof(out->sha), &max_mtime,
-                              0);
+            (void)resolve_ref(git_fd, common_fd, ce, ref_name, out->sha, sizeof(out->sha),
+                              &max_mtime, 0);
         } else if (is_hex_str(head_buf, head_len)) {
             out->is_detached = true;
             if (head_len < sizeof(out->sha)) {
@@ -2644,7 +5447,7 @@ bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *
     bool check_filemode = true;
     char configured_upstream[CWT_MAX_BRANCH + 64];
     configured_upstream[0] = '\0';
-    read_repo_config_hints(common_fd, out->is_detached ? nullptr : out->branch, &check_filemode,
+    read_repo_config_hints(common_fd, ce, out->is_detached ? nullptr : out->branch, &check_filemode,
                            cfg->check_ahead_behind ? configured_upstream : nullptr,
                            sizeof(configured_upstream));
 
@@ -2661,7 +5464,7 @@ bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *
             }
             char up_sha[CWT_MAX_SHA];
             up_sha[0] = '\0';
-            if (resolve_ref(git_fd, common_fd, up_ref, up_sha, sizeof(up_sha), nullptr, 0)) {
+            if (resolve_ref(git_fd, common_fd, ce, up_ref, up_sha, sizeof(up_sha), nullptr, 0)) {
                 out->upstream =
                     (strcmp(up_sha, out->sha) == 0) ? CWT_UPSTREAM_SYNCED : CWT_UPSTREAM_DIVERGED;
             } else {
@@ -2675,12 +5478,12 @@ bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *
     ag_arena_t local_arena;
     ag_arena_t *use_arena = scratch;
     if (use_arena == nullptr) {
-        ag_arena_init(&local_arena, 65536);
+        ag_arena_init(&local_arena, 131072);
         use_arena = &local_arena;
     }
 
-    (void)scan_git_index(wt_fd, git_fd, common_fd, cfg, oid_len, check_filemode, out, &max_mtime,
-                         use_arena);
+    (void)scan_git_index(wt_fd, git_fd, common_fd, ce, cfg, oid_len, check_filemode, out,
+                         &max_mtime, use_arena, intra_threads);
 
     if (scratch == nullptr) {
         ag_arena_destroy(&local_arena);
@@ -2697,4 +5500,14 @@ bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *
     close(git_fd);
     close(wt_fd);
     return true;
+}
+
+bool cwt_git_inspect_cached(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
+                            ag_arena_t *scratch, cwt_common_cache_t *cache) {
+    return cwt_git_inspect_ext(wt_path, cfg, out, scratch, cache, 1);
+}
+
+bool cwt_git_inspect(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
+                     ag_arena_t *scratch) {
+    return cwt_git_inspect_ext(wt_path, cfg, out, scratch, nullptr, 1);
 }

@@ -1,4 +1,5 @@
 #include "cyq.h"
+#include "cyq_simd.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -100,7 +101,13 @@ static bool tp_skip_ws_nl_comments(toml_p_t *p) {
     return true;
 }
 
-static bool tp_expect_eol_or_eof(toml_p_t *p) {
+static inline bool tp_expect_eol_or_eof(toml_p_t *p) {
+    if (AG_LIKELY(p->pos < p->len && p->src[p->pos] == '\n')) {
+        p->pos++;
+        p->line++;
+        p->line_start = p->pos;
+        return true;
+    }
     tp_skip_ws(p);
     if (!tp_skip_comment(p)) return false;
     if (p->pos >= p->len) return true;
@@ -214,8 +221,8 @@ static bool tp_parse_basic_escape(toml_p_t *p, ag_buf_t *buf, bool multiline) {
 
 static bool tp_parse_basic_str(toml_p_t *p, bool allow_ml, const char **out_ptr, size_t *out_len) {
     bool ml = false;
-    if (allow_ml && p->pos + 3 <= p->len && p->src[p->pos] == '"' && p->src[p->pos + 1] == '"' &&
-        p->src[p->pos + 2] == '"') {
+    if (AG_UNLIKELY(allow_ml && p->pos + 3 <= p->len && p->src[p->pos + 1] == '"' &&
+                    p->src[p->pos + 2] == '"')) {
         ml = true;
         p->pos += 3;
         if (p->pos < p->len && p->src[p->pos] == '\r' && p->pos + 1 < p->len &&
@@ -230,23 +237,24 @@ static bool tp_parse_basic_str(toml_p_t *p, bool allow_ml, const char **out_ptr,
         }
     } else {
         p->pos++; // skip '"'
-        // Fast path: single-line basic string with no escapes
+        // Fast path: SIMD scan for single-line basic string with no escapes (zero-copy slice)
         size_t fstart = p->pos;
         while (p->pos < p->len) {
+            p->pos += cyq_simd_find_json_escape(p->src + p->pos, p->len - p->pos);
+            if (p->pos >= p->len) break;
             unsigned char fc = (unsigned char)p->src[p->pos];
             if (fc == '"') {
                 size_t flen = p->pos - fstart;
-                char *copy = ag_arena_strndup(p->arena, p->src + fstart, flen);
-                if (copy == nullptr) return false;
                 p->pos++;
-                *out_ptr = copy;
+                *out_ptr = p->src + fstart;
                 *out_len = flen;
                 return true;
             }
-            if (fc == '\\' || fc == '\n' || fc == '\r' || (fc < 0x20 && fc != '\t') || fc == 0x7F) {
-                break;
+            if (fc == '\t') {
+                p->pos++;
+                continue;
             }
-            p->pos++;
+            break;
         }
         p->pos = fstart;
     }
@@ -385,21 +393,22 @@ static bool tp_parse_literal_str(toml_p_t *p, bool allow_ml, const char **out_pt
     if (!ml) {
         size_t start = p->pos;
         while (p->pos < p->len) {
+            p->pos += cyq_simd_find_toml_lit_stop(p->src + p->pos, p->len - p->pos);
+            if (p->pos >= p->len) break;
             unsigned char c = (unsigned char)p->src[p->pos];
             if (c == '\'') {
                 size_t slen = p->pos - start;
-                char *copy = ag_arena_strndup(p->arena, p->src + start, slen);
-                if (copy == nullptr) return false;
                 p->pos++;
-                *out_ptr = copy;
+                *out_ptr = p->src + start;
                 *out_len = slen;
                 return true;
             }
-            if (c == '\n' || c == '\r' || (c < 0x20 && c != '\t') || c == 0x7F) {
-                cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid char in literal string");
-                return false;
+            if (c == '\t') {
+                p->pos++;
+                continue;
             }
-            p->pos++;
+            cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid char in literal string");
+            return false;
         }
         cyq_err_set(p->err, p->line, tp_col(p), "toml: unterminated literal string");
         return false;
@@ -486,9 +495,7 @@ static bool tp_parse_key_segment(toml_p_t *p, toml_key_seg_t *out) {
     }
     if (is_bare_key_ch(c)) {
         size_t start = p->pos;
-        while (p->pos < p->len && is_bare_key_ch(p->src[p->pos])) {
-            p->pos++;
-        }
+        p->pos += cyq_simd_scan_toml_bare_key(p->src + p->pos, p->len - p->pos);
         out->ptr = p->src + start;
         out->len = p->pos - start;
         return true;
@@ -590,69 +597,136 @@ static bool looks_like_datetime(const char *s, size_t len) {
     return false;
 }
 
-static bool is_val_delim(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#' || c == ',' || c == ']' ||
+static inline bool is_toml_delim_ch(char c) {
+    return c == '\n' || c == ' ' || c == '\r' || c == '\t' || c == '#' || c == ',' || c == ']' ||
            c == '}';
 }
 
 static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
     size_t start = p->pos;
-    while (p->pos < p->len && !is_val_delim(p->src[p->pos])) {
-        p->pos++;
+    if (AG_UNLIKELY(start >= p->len)) {
+        cyq_err_set(p->err, p->line, tp_col(p), "toml: expected value");
+        return nullptr;
     }
+    const char *s = p->src + start;
+    char c0 = s[0];
+
+    // Fast path 1: booleans (zero SIMD LUT overhead)
+    if (c0 == 't' && start + 4 <= p->len && memcmp(s, "true", 4) == 0 &&
+        (start + 4 == p->len || is_toml_delim_ch(s[4]))) {
+        p->pos = start + 4;
+        return cyq_val_bool(p->arena, true);
+    }
+    if (c0 == 'f' && start + 5 <= p->len && memcmp(s, "false", 5) == 0 &&
+        (start + 5 == p->len || is_toml_delim_ch(s[5]))) {
+        p->pos = start + 5;
+        return cyq_val_bool(p->arena, false);
+    }
+
+    // Fast path 2: positive decimal integers & simple floats (single pass, zero SIMD LUT)
+    if (AG_LIKELY(c0 >= '1' && c0 <= '9')) {
+        size_t q = start + 1;
+        uint64_t mant = (uint64_t)(c0 - '0');
+        bool overflow = false;
+        while (q < p->len) {
+            unsigned char d = (unsigned char)(p->src[q] - '0');
+            if (d <= 9) {
+                if (!overflow) {
+                    if (mant <= ((uint64_t)INT64_MAX - d) / 10ULL) {
+                        mant = mant * 10ULL + d;
+                    } else {
+                        overflow = true;
+                    }
+                }
+                q++;
+            } else {
+                break;
+            }
+        }
+        if (q == p->len || is_toml_delim_ch(p->src[q])) {
+            if (!overflow) {
+                p->pos = q;
+                return cyq_val_int(p->arena, (int64_t)mant);
+            }
+        } else if (p->src[q] == '.' && q + 1 < p->len && is_digit(p->src[q + 1])) {
+            q++;
+            int frac_exp = 0;
+            bool mant_ovf = overflow || (mant > 9007199254740991ULL);
+            while (q < p->len) {
+                unsigned char d = (unsigned char)(p->src[q] - '0');
+                if (d <= 9) {
+                    if (!mant_ovf) {
+                        if (mant <= (9007199254740991ULL - d) / 10ULL) {
+                            mant = mant * 10ULL + d;
+                            frac_exp--;
+                        } else {
+                            mant_ovf = true;
+                        }
+                    }
+                    q++;
+                } else {
+                    break;
+                }
+            }
+            if ((q == p->len || is_toml_delim_ch(p->src[q])) && !mant_ovf) {
+                double dv = 0.0;
+                if (cyq_clinger_double(mant, frac_exp, false, &dv)) {
+                    p->pos = q;
+                    return cyq_val_float(p->arena, dv);
+                }
+            }
+        }
+        // Any underscore, exponent, datetime ('-' or ':'), or error falls through to full validator
+    }
+
+    p->pos += cyq_simd_find_toml_val_delim(p->src + p->pos, p->len - p->pos);
     size_t slen = p->pos - start;
     if (slen == 0) {
         cyq_err_set(p->err, p->line, tp_col(p), "toml: expected value");
         return nullptr;
     }
-    const char *s = p->src + start;
+
+    // Special floats
+    if (c0 == 'i' && slen == 3 && memcmp(s, "inf", 3) == 0) return cyq_val_float(p->arena, INFINITY);
+    if (c0 == 'n' && slen == 3 && memcmp(s, "nan", 3) == 0) return cyq_val_float(p->arena, NAN);
 
     // Handle space-separated datetime: "YYYY-MM-DD HH:MM:SS..."
-    if (slen == 10 && looks_like_datetime(s, slen) && p->pos < p->len && p->src[p->pos] == ' ') {
-        size_t save = p->pos;
-        p->pos++;
-        if (p->pos + 8 <= p->len && is_digit(p->src[p->pos]) && is_digit(p->src[p->pos + 1]) &&
-            p->src[p->pos + 2] == ':') {
-            while (p->pos < p->len && !is_val_delim(p->src[p->pos])) {
-                p->pos++;
+    if (AG_UNLIKELY(slen >= 8 && looks_like_datetime(s, slen))) {
+        if (slen == 10 && p->pos < p->len && p->src[p->pos] == ' ') {
+            size_t save = p->pos;
+            p->pos++;
+            if (p->pos + 8 <= p->len && is_digit(p->src[p->pos]) && is_digit(p->src[p->pos + 1]) &&
+                p->src[p->pos + 2] == ':') {
+                p->pos += cyq_simd_find_toml_val_delim(p->src + p->pos, p->len - p->pos);
+                slen = p->pos - start;
+                if (!validate_datetime_str(s, slen)) {
+                    cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid datetime '%.*s'",
+                                (int)slen, s);
+                    return nullptr;
+                }
+                return cyq_val_datetime_owned(p->arena, s, slen);
             }
-            slen = p->pos - start;
-            if (!validate_datetime_str(s, slen)) {
-                cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid datetime '%.*s'", (int)slen,
-                            s);
-                return nullptr;
-            }
-            return cyq_val_datetime(p->arena, s, slen);
+            p->pos = save;
         }
-        p->pos = save;
-    }
-
-    if (looks_like_datetime(s, slen)) {
         if (!validate_datetime_str(s, slen)) {
             cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid datetime '%.*s'", (int)slen, s);
             return nullptr;
         }
-        return cyq_val_datetime(p->arena, s, slen);
+        return cyq_val_datetime_owned(p->arena, s, slen);
     }
 
-    // Booleans
-    if (slen == 4 && memcmp(s, "true", 4) == 0) return cyq_val_bool(p->arena, true);
-    if (slen == 5 && memcmp(s, "false", 5) == 0) return cyq_val_bool(p->arena, false);
-
-    // Special floats
-    if ((slen == 3 && memcmp(s, "inf", 3) == 0) || (slen == 4 && memcmp(s, "+inf", 4) == 0)) {
-        return cyq_val_float(p->arena, INFINITY);
-    }
-    if (slen == 4 && memcmp(s, "-inf", 4) == 0) {
-        return cyq_val_float(p->arena, -INFINITY);
-    }
-    if ((slen == 3 && memcmp(s, "nan", 3) == 0) || (slen == 4 && memcmp(s, "+nan", 4) == 0) ||
-        (slen == 4 && memcmp(s, "-nan", 4) == 0)) {
-        return cyq_val_float(p->arena, NAN);
+    // Signed special floats
+    if (slen == 4 && (c0 == '+' || c0 == '-')) {
+        if (memcmp(s + 1, "inf", 3) == 0) {
+            return cyq_val_float(p->arena, c0 == '-' ? -INFINITY : INFINITY);
+        }
+        if (memcmp(s + 1, "nan", 3) == 0) {
+            return cyq_val_float(p->arena, NAN);
+        }
     }
 
     // Base-prefixed integers (0x, 0o, 0b)
-    if (slen >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'o' || s[1] == 'b')) {
+    if (slen >= 3 && c0 == '0' && (s[1] == 'x' || s[1] == 'o' || s[1] == 'b')) {
         uint64_t base = s[1] == 'x' ? 16ULL : (s[1] == 'o' ? 8ULL : 2ULL);
         uint64_t acc = 0;
         bool prev_us = true;
@@ -682,13 +756,13 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
         return cyq_val_int(p->arena, (int64_t)acc);
     }
 
-    // Decimal integer or float (strip valid underscores)
+    // Decimal integer or float (inline int64 + Clinger double fast path, strtod fallback)
     bool is_float = false;
-    char clean[128];
-    size_t clen = 0;
+    bool neg = false;
     size_t i = 0;
-    if (s[i] == '+' || s[i] == '-') {
-        clean[clen++] = s[i++];
+    if (c0 == '+' || c0 == '-') {
+        neg = (c0 == '-');
+        i++;
     }
     if (i >= slen || !is_digit(s[i])) {
         cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid value '%.*s'", (int)slen, s);
@@ -700,6 +774,13 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
         return nullptr;
     }
 
+    uint64_t mant = 0;
+    uint64_t int_limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    bool int_overflow = false;
+    bool mant_overflow = false;
+    int frac_exp = 0;
+    int explicit_exp = 0;
+    bool exp_neg = false;
     bool prev_digit = false;
     bool seen_dot = false;
     bool seen_exp = false;
@@ -721,7 +802,9 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
             seen_dot = true;
             is_float = true;
             prev_digit = false;
-        } else if (ch == 'e' || ch == 'E') {
+            continue;
+        }
+        if (ch == 'e' || ch == 'E') {
             if (seen_exp || !prev_digit) {
                 cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid exponent in float");
                 return nullptr;
@@ -729,49 +812,78 @@ static cyq_val_t *tp_parse_scalar(toml_p_t *p) {
             seen_exp = true;
             is_float = true;
             prev_digit = false;
-            if (clen + 1 >= sizeof(clean)) {
-                cyq_err_set(p->err, p->line, tp_col(p), "toml: number too long");
-                return nullptr;
-            }
-            clean[clen++] = ch;
             if (i + 1 < slen && (s[i + 1] == '+' || s[i + 1] == '-')) {
+                exp_neg = (s[i + 1] == '-');
                 i++;
-                if (clen + 1 >= sizeof(clean)) {
-                    cyq_err_set(p->err, p->line, tp_col(p), "toml: number too long");
-                    return nullptr;
-                }
-                clean[clen++] = s[i];
             }
             if (i + 1 >= slen || !is_digit(s[i + 1])) {
                 cyq_err_set(p->err, p->line, tp_col(p), "toml: missing exponent digits");
                 return nullptr;
             }
             continue;
-        } else if (is_digit(ch)) {
+        }
+        if (is_digit(ch)) {
+            uint64_t d = (uint64_t)(ch - '0');
             prev_digit = true;
-        } else {
-            cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid character '%c' in number", ch);
+            if (!is_float) {
+                if (!int_overflow) {
+                    if (mant > (int_limit - d) / 10ULL) {
+                        int_overflow = true;
+                        mant_overflow = true;
+                    } else {
+                        mant = mant * 10ULL + d;
+                    }
+                }
+            } else if (!seen_exp) {
+                if (!mant_overflow) {
+                    if (mant <= (9007199254740991ULL - d) / 10ULL) {
+                        mant = mant * 10ULL + d;
+                        frac_exp--;
+                    } else {
+                        mant_overflow = true;
+                    }
+                }
+            } else {
+                if (explicit_exp < 10000) {
+                    explicit_exp = explicit_exp * 10 + (int)d;
+                }
+            }
+            continue;
+        }
+        cyq_err_set(p->err, p->line, tp_col(p), "toml: invalid character '%c' in number", ch);
+        return nullptr;
+    }
+
+    if (!is_float) {
+        if (int_overflow) {
+            cyq_err_set(p->err, p->line, tp_col(p), "toml: integer out of range");
             return nullptr;
         }
+        int64_t iv = neg ? (mant == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)mant)
+                         : (int64_t)mant;
+        return cyq_val_int(p->arena, iv);
+    }
+
+    if (!mant_overflow) {
+        int total_exp = frac_exp + (exp_neg ? -explicit_exp : explicit_exp);
+        double dv = 0.0;
+        if (cyq_clinger_double(mant, total_exp, neg, &dv)) {
+            return cyq_val_float(p->arena, dv);
+        }
+    }
+
+    // Slow path fallback for >15-digit or extreme-exponent floats: strip underscores and call strtod
+    char clean[128];
+    size_t clen = 0;
+    for (size_t k = 0; k < slen; ++k) {
+        if (s[k] == '_') continue;
         if (clen + 1 >= sizeof(clean)) {
             cyq_err_set(p->err, p->line, tp_col(p), "toml: number too long");
             return nullptr;
         }
-        clean[clen++] = ch;
+        clean[clen++] = s[k];
     }
     clean[clen] = '\0';
-
-    if (!is_float) {
-        errno = 0;
-        char *endp = nullptr;
-        long long iv = strtoll(clean, &endp, 10);
-        if (errno == 0 && endp == clean + clen) {
-            return cyq_val_int(p->arena, (int64_t)iv);
-        }
-        cyq_err_set(p->err, p->line, tp_col(p), "toml: integer out of range");
-        return nullptr;
-    }
-
     errno = 0;
     char *endp = nullptr;
     double dv = strtod(clean, &endp);
@@ -829,7 +941,7 @@ static bool tp_assign_dotted(toml_p_t *p, cyq_val_t *table, const toml_key_seg_t
             next = cyq_val_map(p->arena);
             if (next == nullptr) return false;
             next->flags |= CYQ_FLAG_TOML_DOTTED;
-            if (!cyq_map_set(p->arena, cur, segs[i].ptr, segs[i].len, next)) return false;
+            if (!cyq_map_set_owned(p->arena, cur, segs[i].ptr, segs[i].len, next)) return false;
         } else if (next->type != CYQ_MAP ||
                    (next->flags & (CYQ_FLAG_TOML_INLINE | CYQ_FLAG_TOML_EXPLICIT)) != 0) {
             cyq_err_set(p->err, p->line, tp_col(p), "toml: cannot extend non-table key '%.*s'",
@@ -839,12 +951,15 @@ static bool tp_assign_dotted(toml_p_t *p, cyq_val_t *table, const toml_key_seg_t
         cur = next;
     }
     const toml_key_seg_t *last = &segs[n - 1];
-    if (cyq_map_find(cur, last->ptr, last->len) != nullptr) {
-        cyq_err_set(p->err, p->line, tp_col(p), "toml: duplicate key '%.*s'", (int)last->len,
-                    last->ptr);
+    bool dup = false;
+    if (!cyq_map_insert_unique_owned(p->arena, cur, last->ptr, last->len, val, &dup)) {
+        if (dup) {
+            cyq_err_set(p->err, p->line, tp_col(p), "toml: duplicate key '%.*s'", (int)last->len,
+                        last->ptr);
+        }
         return false;
     }
-    return cyq_map_set(p->arena, cur, last->ptr, last->len, val);
+    return true;
 }
 
 static cyq_val_t *tp_parse_inline_table(toml_p_t *p, int depth) {
@@ -930,7 +1045,7 @@ static cyq_val_t *tp_open_table(toml_p_t *p, cyq_val_t *root, const toml_key_seg
         if (next == nullptr) {
             next = cyq_val_map(p->arena);
             if (next == nullptr) return nullptr;
-            if (!cyq_map_set(p->arena, cur, segs[i].ptr, segs[i].len, next)) return nullptr;
+            if (!cyq_map_set_owned(p->arena, cur, segs[i].ptr, segs[i].len, next)) return nullptr;
             cur = next;
         } else if (next->type == CYQ_MAP) {
             if ((next->flags & CYQ_FLAG_TOML_INLINE) != 0) {
@@ -958,7 +1073,7 @@ static cyq_val_t *tp_open_table(toml_p_t *p, cyq_val_t *root, const toml_key_seg
             arr = cyq_val_array(p->arena);
             if (arr == nullptr) return nullptr;
             arr->flags |= CYQ_FLAG_TOML_AOT;
-            if (!cyq_map_set(p->arena, cur, last->ptr, last->len, arr)) return nullptr;
+            if (!cyq_map_set_owned(p->arena, cur, last->ptr, last->len, arr)) return nullptr;
         } else if (existing->type == CYQ_ARRAY && (existing->flags & CYQ_FLAG_TOML_AOT) != 0) {
             arr = existing;
         } else {
@@ -967,7 +1082,7 @@ static cyq_val_t *tp_open_table(toml_p_t *p, cyq_val_t *root, const toml_key_seg
                         last->ptr);
             return nullptr;
         }
-        cyq_val_t *elem = cyq_val_map(p->arena);
+        cyq_val_t *elem = cyq_val_map_cap(p->arena, 8);
         if (elem == nullptr) return nullptr;
         elem->flags |= CYQ_FLAG_TOML_EXPLICIT;
         if (!cyq_arr_push(p->arena, arr, elem)) return nullptr;
@@ -975,10 +1090,10 @@ static cyq_val_t *tp_open_table(toml_p_t *p, cyq_val_t *root, const toml_key_seg
     }
 
     if (existing == nullptr) {
-        cyq_val_t *tbl = cyq_val_map(p->arena);
+        cyq_val_t *tbl = cyq_val_map_cap(p->arena, 8);
         if (tbl == nullptr) return nullptr;
         tbl->flags |= CYQ_FLAG_TOML_EXPLICIT;
-        if (!cyq_map_set(p->arena, cur, last->ptr, last->len, tbl)) return nullptr;
+        if (!cyq_map_set_owned(p->arena, cur, last->ptr, last->len, tbl)) return nullptr;
         return tbl;
     }
     if (existing->type == CYQ_MAP &&
@@ -1046,6 +1161,33 @@ cyq_val_t *cyq_parse_toml(ag_arena_t *a, const char *src, size_t len, cyq_err_t 
             cur_table = tp_open_table(&p, root, segs, nsegs, is_aot);
             if (cur_table == nullptr) return nullptr;
         } else {
+            // Fast path: single bare key `key = val` (avoids segs[64] + dotted traversal)
+            char kc = p.src[p.pos];
+            if (AG_LIKELY(is_bare_key_ch(kc))) {
+                size_t kstart = p.pos;
+                p.pos += cyq_simd_scan_toml_bare_key(p.src + p.pos, p.len - p.pos);
+                size_t klen = p.pos - kstart;
+                tp_skip_ws(&p);
+                if (AG_LIKELY(p.pos < p.len && p.src[p.pos] == '=')) {
+                    p.pos++;
+                    tp_skip_ws(&p);
+                    cyq_val_t *val = tp_parse_value(&p, 0);
+                    if (val == nullptr) return nullptr;
+                    if (!tp_expect_eol_or_eof(&p)) return nullptr;
+                    bool dup = false;
+                    if (!cyq_map_insert_unique_owned(p.arena, cur_table, p.src + kstart, klen, val,
+                                                     &dup)) {
+                        if (dup) {
+                            cyq_err_set(err, p.line, tp_col(&p), "toml: duplicate key '%.*s'",
+                                        (int)klen, p.src + kstart);
+                        }
+                        return nullptr;
+                    }
+                    continue;
+                }
+                // Dotted key or syntax error: rewind to kstart and take general path
+                p.pos = kstart;
+            }
             toml_key_seg_t segs[64];
             size_t nsegs = 0;
             if (!tp_parse_key_path(&p, segs, 64, &nsegs)) return nullptr;

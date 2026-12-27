@@ -57,6 +57,7 @@ typedef struct {
     size_t threads;          // 0 = auto, >=1 = explicit -j
     const char *output_path; // -o FILE (nullptr = stdout)
     const char *tmp_dir;     // -T DIR (nullptr = $TMPDIR or /tmp)
+    bool fast_exit;          // CLI release-only _exit(0) after stdout flush (off in tests/sanitizers)
 } csort_cfg_t;
 
 // Compact 16-byte line descriptor (used for all buffers <= 4 GiB)
@@ -118,6 +119,31 @@ uint64_t csort_pack_whole_lex_at(const char *line, size_t len, size_t depth, boo
 bool csort_check_lex_and_pack_next(const csort_plan_t *plan, size_t cur_key_idx, size_t ref_len,
                                    const char *line, size_t len, uint64_t *next_key_out,
                                    bool *next_exact_out);
+
+// Compound 2-key descriptor: packs key0 (LEX suffix after prefix, 1..4 NUL-free bytes) +
+// key1 (NUM or LEX) into a single 64-bit radix key during sequential Pass 2.
+typedef struct {
+    bool active;
+    const char *k0_ref;
+    size_t k0_prefix;
+    size_t k0_bytes;       // 1..4 bytes reserved in top bits for key0 suffix
+    size_t k1_bits;        // (8 - k0_bytes) * 8 bits in bottom for key1
+    csort_fast_mode_t k1_mode; // CSORT_FAST_NUM or CSORT_FAST_LEX
+    bool k0_rev;
+    bool k1_rev;
+    bool k1_fold;
+    bool fast_sep_pair;    // true when single-char sep, simple single-field k0 < k1
+} csort_compound_t;
+
+// Pack key0 LEX at known common prefix (verifies prefix match; sets *prefix_ok = false on mismatch).
+uint64_t csort_pack_key0_prefix(const csort_plan_t *plan, const char *line, size_t len,
+                                const char *ref_prefix, size_t prefix_len, bool *prefix_ok);
+
+// Pack compound (key0 suffix + key1) in one sequential pass over `line`.
+// Sets *ok = false if line violates k0_prefix, exceeds k0_bytes, or contains embedded NUL in key0.
+uint64_t csort_pack_compound(const csort_plan_t *plan, const csort_compound_t *cp,
+                             const char *line, size_t len, bool *ok, bool *k1_exact_out);
+
 int csort_cmp_key_n(const csort_plan_t *plan, size_t key_idx, const char *a, size_t alen,
                     const char *b, size_t blen);
 
@@ -127,6 +153,10 @@ int csort_cmp_gnumeric(const char *a, size_t alen, const char *b, size_t blen);
 int csort_cmp_human(const char *a, size_t alen, const char *b, size_t blen);
 int csort_cmp_version(const char *a, size_t alen, const char *b, size_t blen);
 int csort_cmp_text(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts);
+
+// Last-resort whole-line compare skipping `skip` already-verified equal prefix bytes.
+int csort_cmp_last_resort_at(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                             size_t blen, size_t skip);
 
 // Full line comparators
 // csort_cmp_keys: compares configured keys ONLY (no last-resort). Used for -u, -s, -c -u.
@@ -150,6 +180,14 @@ void csort_pool_destroy(csort_pool_t *pool);
 // Executes fn(args_base + t * arg_stride) for t in 0..count-1 (t=0 runs on caller thread).
 void csort_pool_run(csort_pool_t *pool, csort_task_fn fn, void *args_base, size_t arg_stride,
                     size_t count);
+// Async worker-only dispatch: launches count (<= worker_count) tasks on background workers
+// so caller can overlap I/O before calling csort_pool_wait().
+size_t csort_pool_worker_count(const csort_pool_t *pool);
+void csort_pool_start_workers(csort_pool_t *pool, csort_task_fn fn, void *args_base,
+                              size_t arg_stride, size_t count);
+void csort_pool_wait(csort_pool_t *pool);
+// Shared page-aligned scratch buffer owned by pool (reused across sort and output slabs).
+void *csort_pool_scratch(csort_pool_t *pool, size_t min_bytes);
 
 // ---- SIMD Indexing & Parallel Radix/Introsort Engine (radix.c) ----
 size_t csort_simd_count_delim(const char *buf, size_t len, unsigned char delim);

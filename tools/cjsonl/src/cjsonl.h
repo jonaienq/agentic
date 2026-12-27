@@ -61,6 +61,7 @@ typedef struct {
     uint16_t required_slots;    // Slots required for early-exit (excluding auto-ts candidates)
     bool auto_ts;               // Auto-detect ts/timestamp/time/@timestamp
     uint16_t auto_ts_slots[4];  // Slot IDs for ts, timestamp, time, @timestamp
+    uint16_t slot_edge[CJSONL_MAX_SLOTS];  // Edge index for top-level flat slots
     uint8_t slot_is_required[CJSONL_MAX_SLOTS];
     uint8_t slot_is_auto_ts[CJSONL_MAX_SLOTS];
     ag_arena_t arena;
@@ -89,7 +90,9 @@ typedef struct {
     const char *rhs;
     size_t rhs_len;
     double rhs_num;
+    int64_t rhs_i64;
     bool rhs_is_num;
+    bool rhs_is_i64;
     bool rhs_is_null;
     bool can_prefilter;  // Safe to use SIMD raw-line substring prefilter
 } cjsonl_pred_t;
@@ -114,6 +117,7 @@ typedef struct {
     cjsonl_pred_t preds[CJSONL_MAX_PREDS];
     size_t pred_count;
     uint64_t pred_slot_mask[2];  // 128-bit bitset of slots referenced by preds
+    bool has_prefilter;          // True if at least one pred has can_prefilter == true
 
     // Timestamp filtering
     bool has_since;
@@ -220,13 +224,42 @@ bool cjsonl_line_prefilter(const cjsonl_cfg_t *cfg, const char *line, size_t len
 bool cjsonl_eval_row(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row);
 bool cjsonl_extract_and_filter(const cjsonl_cfg_t *cfg, const char *line, size_t len,
                                cjsonl_row_t *row);
+bool cjsonl_extract_single_number(const cjsonl_cfg_t *cfg, uint16_t slot_id, const char *line,
+                                  size_t len, double *out_val);
+
+// Single-pass buffer scanners for flat top-level NDJSON slices (return false only on OOM)
+bool cjsonl_can_fast_flat_count_num(const cjsonl_cfg_t *cfg);
+uint64_t cjsonl_scan_buf_count_flat_num(const cjsonl_cfg_t *cfg, const char *buf, size_t len);
+bool cjsonl_can_fast_flat_stats(const cjsonl_cfg_t *cfg);
+bool cjsonl_scan_buf_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
+                                cjsonl_dvec_t *samples, uint64_t *count_io, double *sum_io,
+                                double *min_io, double *max_io);
+bool cjsonl_can_fast_flat_groupby_stats(const cjsonl_cfg_t *cfg);
+bool cjsonl_scan_buf_groupby_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
+                                        cjsonl_ht_t *ht, uint64_t *count_io);
+// Single-pass line filter for flat 1-pred raw slice: sets *nl_out and returns match bool
+bool cjsonl_filter_flat_num_line_in_buf(const cjsonl_cfg_t *cfg, const char *line,
+                                        const char *buf_end, const char **nl_out);
+bool cjsonl_can_fast_flat_filter_proj(const cjsonl_cfg_t *cfg);
+bool cjsonl_filter_flat_proj_line_in_buf(const cjsonl_cfg_t *cfg, const char *line,
+                                         const char *buf_end, cjsonl_row_t *row,
+                                         const char **nl_out);
 
 // --- stats.c ---
 void cjsonl_dvec_init(cjsonl_dvec_t *v);
 void cjsonl_dvec_destroy(cjsonl_dvec_t *v);
 bool cjsonl_dvec_reserve(cjsonl_dvec_t *v, size_t extra);
-bool cjsonl_dvec_push(cjsonl_dvec_t *v, double val);
+bool cjsonl_dvec_reserve_exact(cjsonl_dvec_t *v, size_t extra);
+bool cjsonl_dvec_push_slow(cjsonl_dvec_t *v, double val);
 bool cjsonl_dvec_append(cjsonl_dvec_t *dst, const cjsonl_dvec_t *src);
+
+AG_INLINE bool cjsonl_dvec_push(cjsonl_dvec_t *v, double val) {
+    if (AG_LIKELY(v->len < v->cap)) {
+        v->data[v->len++] = val;
+        return true;
+    }
+    return cjsonl_dvec_push_slow(v, val);
+}
 
 void cjsonl_compute_stats(double *vals, size_t n, cjsonl_stats_t *out);
 void cjsonl_compute_stats_with_bounds(double *vals, size_t n, double sum, double min_v,

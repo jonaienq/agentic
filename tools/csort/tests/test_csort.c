@@ -677,6 +677,193 @@ static void test_fuzz_regressions(void) {
     ag_buf_destroy(&uout);
 }
 
+static void test_inplace_partition_compound_and_slabs(void) {
+    char err[128];
+    uint64_t rng = 0xfeedfacecafebeefULL;
+
+    // 1. All-256-bucket (K == 256) in-place parallel partition regression test (NUL-terminated -z
+    //    so all 255 non-NUL bytes + empty line cover K == 256 in the top radix byte!)
+    ag_buf_t all256;
+    ag_buf_init(&all256);
+    constexpr size_t k_all256_n = 70000u;
+    for (size_t i = 0; i < k_all256_n; ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint64_t v = rng * 0x2545F4914F6CDD1DULL;
+        unsigned char b0 = (unsigned char)(i & 0xFFu);
+        if (b0 == 0u) {
+            // Empty NUL-terminated line -> top key byte is 0x00
+            CHECK(ag_buf_append_ch(&all256, '\0'));
+        } else {
+            char rec[10];
+            rec[0] = (char)b0;
+            rec[1] = (char)('A' + (v % 26u));
+            rec[2] = (char)('0' + ((v >> 8) % 10u));
+            rec[3] = (char)('0' + ((v >> 16) % 10u));
+            rec[4] = '\0';
+            CHECK(ag_buf_append(&all256, rec, 5u));
+        }
+    }
+    csort_cfg_t z1, z4;
+    csort_cfg_init(&z1);
+    z1.delim = '\0';
+    z1.threads = 1u;
+    csort_cfg_init(&z4);
+    z4.delim = '\0';
+    z4.threads = 4u;
+    ag_buf_t zo1, zo4;
+    ag_buf_init(&zo1);
+    ag_buf_init(&zo4);
+    CHECK(run_mem_input(&z1, all256.data, all256.len, &zo1) == 0);
+    CHECK(run_mem_input(&z4, all256.data, all256.len, &zo4) == 0);
+    CHECK(zo1.len == all256.len && zo4.len == all256.len &&
+          memcmp(zo1.data, zo4.data, zo1.len) == 0);
+    ag_buf_destroy(&all256);
+    ag_buf_destroy(&zo1);
+    ag_buf_destroy(&zo4);
+
+    // 2. Compound 2-key (-k2,2 -k4,4nr), compound outlier fallback, stability (-s), and -u dedup
+    ag_buf_t tsv;
+    ag_buf_init(&tsv);
+    for (size_t i = 0; i < 30000u; ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        uint64_t v = rng * 0x2545F4914F6CDD1DULL;
+        char line[96];
+        int n = snprintf(line, sizeof(line), "2026-04-12T12:00:%02uZ\tsvc-prod-%02u\t%s\t%u\tr%zu\n",
+                         (unsigned)(v % 60u), (unsigned)((v >> 8) % 32u),
+                         (v & 1u) ? "INFO" : "WARN", (unsigned)((v >> 16) % 500u), i);
+        CHECK(ag_buf_append(&tsv, line, (size_t)n));
+    }
+    // Missing trailing newline + empty line edge case
+    CHECK(ag_buf_append_str(&tsv, "\n2026-04-12T12:00:00Z\tsvc-prod-00\tINFO\t42\tlast_no_nl"));
+
+    for (int mode = 0; mode < 4; ++mode) {
+        csort_cfg_t c1, c4;
+        csort_cfg_init(&c1);
+        c1.has_sep = true;
+        c1.sep = '\t';
+        c1.threads = 1u;
+        CHECK(csort_parse_keydef("2,2", &c1.keys[c1.key_count++], err, sizeof(err)));
+        CHECK(csort_parse_keydef("4,4nr", &c1.keys[c1.key_count++], err, sizeof(err)));
+        if (mode == 1) c1.stable = true;
+        if (mode == 2) c1.unique = true;
+        if (mode == 3) {
+            // Single numeric key with heavy ties (exercises last-resort prefix tie packing!)
+            c1.key_count = 0;
+            CHECK(csort_parse_keydef("4,4n", &c1.keys[c1.key_count++], err, sizeof(err)));
+        }
+        c4 = c1;
+        c4.threads = 4u;
+
+        ag_buf_t o1, o4;
+        ag_buf_init(&o1);
+        ag_buf_init(&o4);
+        CHECK(run_mem_input(&c1, tsv.data, tsv.len, &o1) == 0);
+        CHECK(run_mem_input(&c4, tsv.data, tsv.len, &o4) == 0);
+        CHECK(o1.len == o4.len && memcmp(o1.data, o4.data, o1.len) == 0);
+
+        csort_cfg_t chk = c4;
+        chk.check = true;
+        chk.check_silent = true;
+        ag_buf_t dummy;
+        ag_buf_init(&dummy);
+        CHECK(run_mem_input(&chk, o4.data, o4.len, &dummy) == 0);
+        ag_buf_destroy(&dummy);
+        ag_buf_destroy(&o1);
+        ag_buf_destroy(&o4);
+    }
+
+    // 3. Compound outlier fallback: unsampled >4-byte suffix in key0 + high-precision decimal in key1
+    ag_buf_t out_tsv;
+    ag_buf_init(&out_tsv);
+    for (size_t i = 0; i < 25000u; ++i) {
+        char line[96];
+        int n = snprintf(line, sizeof(line), "pfx\tsvc-%02u\t%u\n", (unsigned)(i % 16u),
+                         (unsigned)((i * 37u) % 1000u));
+        CHECK(ag_buf_append(&out_tsv, line, (size_t)n));
+    }
+    CHECK(ag_buf_append_str(&out_tsv,
+                            "pfx\tsvc-05-very-long-outlier\t123456789012345678901\n"
+                            "other\tzzz\t123456789012345678902\n"));
+
+    csort_cfg_t oc1, oc4;
+    csort_cfg_init(&oc1);
+    oc1.has_sep = true;
+    oc1.sep = '\t';
+    oc1.threads = 1u;
+    CHECK(csort_parse_keydef("2,2", &oc1.keys[oc1.key_count++], err, sizeof(err)));
+    CHECK(csort_parse_keydef("3,3nr", &oc1.keys[oc1.key_count++], err, sizeof(err)));
+    oc4 = oc1;
+    oc4.threads = 4u;
+    ag_buf_t oo1, oo4;
+    ag_buf_init(&oo1);
+    ag_buf_init(&oo4);
+    CHECK(run_mem_input(&oc1, out_tsv.data, out_tsv.len, &oo1) == 0);
+    CHECK(run_mem_input(&oc4, out_tsv.data, out_tsv.len, &oo4) == 0);
+    CHECK(oo1.len == oo4.len && memcmp(oo1.data, oo4.data, oo1.len) == 0);
+    ag_buf_destroy(&out_tsv);
+    ag_buf_destroy(&oo1);
+    ag_buf_destroy(&oo4);
+
+    // 4. Pipelined 1 MiB slab writer edge cases: high-duplication -u (> 2.5 MiB input, 99% dup)
+    //    and a gigantic > 1.3 MiB single line mixed with 20,000 short lines!
+    ag_buf_t slab_in;
+    ag_buf_init(&slab_in);
+    for (size_t i = 0; i < 40000u; ++i) {
+        char line[80];
+        int n = snprintf(line, sizeof(line), "dup-line-bucket-%02u-padding-0123456789abcdef\n",
+                         (unsigned)(i % 20u));
+        CHECK(ag_buf_append(&slab_in, line, (size_t)n));
+    }
+    csort_cfg_t u1, u4;
+    csort_cfg_init(&u1);
+    u1.unique = true;
+    u1.threads = 1u;
+    u4 = u1;
+    u4.threads = 4u;
+    ag_buf_t uo1, uo4;
+    ag_buf_init(&uo1);
+    ag_buf_init(&uo4);
+    CHECK(run_mem_input(&u1, slab_in.data, slab_in.len, &uo1) == 0);
+    CHECK(run_mem_input(&u4, slab_in.data, slab_in.len, &uo4) == 0);
+    CHECK(uo1.len == uo4.len && memcmp(uo1.data, uo4.data, uo1.len) == 0);
+    CHECK(csort_simd_count_delim(uo4.data, uo4.len, '\n') == 20u);
+
+    // Append a gigantic 1.3 MiB line (exceeds k_slab_cap = 1.125 MiB!) and verify exact sort
+    size_t giant_len = 1350u * 1024u;
+    char *giant = (char *)malloc(giant_len + 1u);
+    CHECK(giant != nullptr);
+    if (giant != nullptr) {
+        memset(giant, 'm', giant_len);
+        giant[0] = 'd';
+        giant[1] = 'u';
+        giant[2] = 'p';
+        giant[3] = '-';
+        giant[giant_len] = '\n';
+        CHECK(ag_buf_append(&slab_in, giant, giant_len + 1u));
+        free(giant);
+
+        csort_cfg_t g1, g4;
+        csort_cfg_init(&g1);
+        g1.threads = 1u;
+        g4 = g1;
+        g4.threads = 4u;
+        uo1.len = 0;
+        uo4.len = 0;
+        CHECK(run_mem_input(&g1, slab_in.data, slab_in.len, &uo1) == 0);
+        CHECK(run_mem_input(&g4, slab_in.data, slab_in.len, &uo4) == 0);
+        CHECK(uo1.len == uo4.len && memcmp(uo1.data, uo4.data, uo1.len) == 0);
+    }
+
+    ag_buf_destroy(&tsv);
+    ag_buf_destroy(&slab_in);
+    ag_buf_destroy(&uo1);
+    ag_buf_destroy(&uo4);
+}
+
 int main(void) {
     test_parse_keydef_and_size();
     test_simd_count_delim();
@@ -686,6 +873,7 @@ int main(void) {
     test_check_merge_inplace_and_external();
     test_parallel_radix_stress_and_rec64();
     test_fuzz_regressions();
+    test_inplace_partition_compound_and_slabs();
 
     printf("csort_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

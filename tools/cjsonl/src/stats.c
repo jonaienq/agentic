@@ -108,10 +108,21 @@ bool cjsonl_dvec_reserve(cjsonl_dvec_t *v, size_t extra) {
     return true;
 }
 
-bool cjsonl_dvec_push(cjsonl_dvec_t *v, double val) {
-    if (AG_UNLIKELY(v->len == v->cap)) {
-        if (!cjsonl_dvec_reserve(v, 1u)) return false;
-    }
+bool cjsonl_dvec_reserve_exact(cjsonl_dvec_t *v, size_t extra) {
+    size_t need = 0;
+    if (ckd_add(&need, v->len, extra)) return false;
+    if (need <= v->cap) return true;
+    size_t bytes = 0;
+    if (ckd_mul(&bytes, need, sizeof(double))) return false;
+    double *nd = (double *)realloc(v->data, bytes);
+    if (AG_UNLIKELY(nd == nullptr)) return false;
+    v->data = nd;
+    v->cap = need;
+    return true;
+}
+
+bool cjsonl_dvec_push_slow(cjsonl_dvec_t *v, double val) {
+    if (!cjsonl_dvec_reserve(v, 1u)) return false;
     v->data[v->len++] = val;
     return true;
 }
@@ -125,7 +136,7 @@ bool cjsonl_dvec_append(cjsonl_dvec_t *dst, const cjsonl_dvec_t *src) {
 }
 
 // ---------------------------------------------------------------------------
-// Exact Percentiles via 3-way Introselect (Quickselect + Heapsort fallback)
+// Exact Percentiles via Branchless Block-Hoare Multi-Introselect
 // ---------------------------------------------------------------------------
 
 AG_INLINE void dswap(double *a, double *b) {
@@ -175,128 +186,188 @@ static void heapsort_range(double *a, size_t lo, size_t hi) {
     }
 }
 
-AG_INLINE double median3(double x, double y, double z) {
-    if (x < y) {
-        if (y < z) return y;
-        return (x < z) ? z : x;
+AG_INLINE void sort3_idx(double *a, size_t i, size_t j, size_t k) {
+    if (a[j] < a[i]) dswap(&a[i], &a[j]);
+    if (a[k] < a[j]) {
+        dswap(&a[j], &a[k]);
+        if (a[j] < a[i]) dswap(&a[i], &a[j]);
     }
-    if (x < z) return x;
-    return (y < z) ? z : y;
 }
 
-// Places the exact k-th smallest element of a[lo..hi] at a[k], with
-// a[lo..k-1] <= a[k] <= a[k+1..hi].
-static void introselect(double *a, size_t lo, size_t hi, size_t k) {
-    if (lo >= hi) return;
-    size_t len = hi - lo + 1u;
-    unsigned depth_limit = 2u * (64u - (unsigned)__builtin_clzll(len));
+// Branchless Block-Hoare partition on a[lo..hi] with sentinels a[lo] <= pivot <= a[hi].
+// Returns j such that lo <= j < hi, a[lo..j] <= pivot, and a[j+1..hi] >= pivot.
+static size_t block_hoare_partition(double *restrict a, size_t lo, size_t hi, double pivot) {
+    constexpr size_t B = 64u;
+    uint8_t off_l[B];
+    uint8_t off_r[B];
+    size_t start_l = 0, num_l = 0;
+    size_t start_r = 0, num_r = 0;
 
-    while (hi > lo) {
-        // Fast edge cases: min or max of active subrange
-        if (k == hi) {
-            size_t best = lo;
-            double best_v = a[lo];
-            for (size_t i = lo + 1u; i <= hi; ++i) {
-                if (a[i] > best_v) {
-                    best_v = a[i];
-                    best = i;
-                }
+    size_t l = lo + 1u;
+    size_t r = hi - 1u;
+
+    while (r >= l && (r - l + 1u) >= 2u * B) {
+        if (num_l == 0u) {
+            start_l = 0;
+            size_t cnt = 0;
+            for (size_t t = 0; t < B; ++t) {
+                off_l[cnt] = (uint8_t)t;
+                cnt += (size_t)(a[l + t] >= pivot);
             }
-            dswap(&a[best], &a[hi]);
-            return;
+            num_l = cnt;
         }
-        if (k == lo) {
-            size_t best = lo;
-            double best_v = a[lo];
-            for (size_t i = lo + 1u; i <= hi; ++i) {
-                if (a[i] < best_v) {
-                    best_v = a[i];
-                    best = i;
-                }
+        if (num_r == 0u) {
+            start_r = 0;
+            size_t cnt = 0;
+            for (size_t t = 0; t < B; ++t) {
+                off_r[cnt] = (uint8_t)t;
+                cnt += (size_t)(a[r - t] <= pivot);
             }
-            dswap(&a[best], &a[lo]);
-            return;
+            num_r = cnt;
         }
 
+        size_t m = (num_l < num_r) ? num_l : num_r;
+        for (size_t k = 0; k < m; ++k) {
+            size_t il = l + off_l[start_l + k];
+            size_t ir = r - off_r[start_r + k];
+            double tmp = a[il];
+            a[il] = a[ir];
+            a[ir] = tmp;
+        }
+        num_l -= m;
+        num_r -= m;
+        start_l += m;
+        start_r += m;
+        if (num_l == 0u) l += B;
+        if (num_r == 0u) r -= B;
+    }
+
+    // Reconcile any unconsumed buffered block offsets before scalar Hoare finish
+    if (num_l > 0u) {
+        // Elements before l are <= pivot; elements in [l..l+B-1] not in off_l are < pivot.
+        // Simply let scalar Hoare start from l (already a valid partition boundary!).
+    }
+    if (num_r > 0u) {
+        // Same: r + 1..hi are already >= pivot; scalar Hoare starts from r.
+    }
+
+    // Scalar Hoare cleanup on remaining elements (guaranteed sentinels: a[l-1] <= pivot <= a[r+1])
+    size_t i = l - 1u;
+    size_t j = r + 1u;
+    for (;;) {
+        do {
+            i++;
+        } while (a[i] < pivot);
+        do {
+            j--;
+        } while (a[j] > pivot);
+        if (i >= j) return j;
+        double tmp = a[i];
+        a[i] = a[j];
+        a[j] = tmp;
+    }
+}
+
+// Simultaneously places every target index in targets[0..nt-1] (strictly ascending,
+// all within [lo..hi]) at its exact sorted position in a[lo..hi].
+static void multi_introselect(double *a, size_t lo, size_t hi, const size_t *targets, size_t nt,
+                              unsigned depth_limit) {
+    while (nt > 0u && lo < hi) {
         if (hi - lo <= 32u) {
             insertion_sort(a, lo, hi);
             return;
         }
+        if (nt == 1u) {
+            size_t k = targets[0];
+            if (k == lo) {
+                size_t best = lo;
+                double bv = a[lo];
+                for (size_t i = lo + 1u; i <= hi; ++i) {
+                    if (a[i] < bv) {
+                        bv = a[i];
+                        best = i;
+                    }
+                }
+                dswap(&a[best], &a[lo]);
+                return;
+            }
+            if (k == hi) {
+                size_t best = lo;
+                double bv = a[lo];
+                for (size_t i = lo + 1u; i <= hi; ++i) {
+                    if (a[i] > bv) {
+                        bv = a[i];
+                        best = i;
+                    }
+                }
+                dswap(&a[best], &a[hi]);
+                return;
+            }
+        }
+
         if (depth_limit == 0u) {
             heapsort_range(a, lo, hi);
             return;
         }
         depth_limit--;
 
-        // Median-of-3 pivot (ninther for large ranges)
+        // Median-of-3 / ninther pivot with in-place sentinels a[lo] <= pivot <= a[hi]
         size_t mid = lo + ((hi - lo) >> 1);
-        double pivot;
         if (hi - lo >= 256u) {
             size_t step = (hi - lo) >> 3;
-            double m1 = median3(a[lo], a[lo + step], a[lo + 2u * step]);
-            double m2 = median3(a[mid - step], a[mid], a[mid + step]);
-            double m3 = median3(a[hi - 2u * step], a[hi - step], a[hi]);
-            pivot = median3(m1, m2, m3);
+            sort3_idx(a, lo, lo + step, lo + 2u * step);
+            sort3_idx(a, mid - step, mid, mid + step);
+            sort3_idx(a, hi - 2u * step, hi - step, hi);
+            sort3_idx(a, lo + step, mid, hi - step);
+            // Place sentinels at lo and hi without disturbing mid
+            if (a[lo] > a[mid]) dswap(&a[lo], &a[mid]);
+            if (a[hi] < a[mid]) dswap(&a[hi], &a[mid]);
+            if (a[lo] > a[mid]) dswap(&a[lo], &a[mid]);
         } else {
-            pivot = median3(a[lo], a[mid], a[hi]);
+            sort3_idx(a, lo, mid, hi);
+        }
+        double pivot = a[mid];
+
+        size_t j = block_hoare_partition(a, lo, hi, pivot);
+
+        // Split targets into left (<= j) and right (> j)
+        size_t split = 0;
+        while (split < nt && targets[split] <= j) {
+            split++;
         }
 
-        // 3-way Dutch National Flag partition:
-        // a[lo..lt-1] < pivot, a[lt..gt] == pivot, a[gt+1..hi] > pivot
-        size_t lt = lo;
-        size_t i = lo;
-        size_t gt = hi;
-        while (i <= gt) {
-            double v = a[i];
-            if (v < pivot) {
-                dswap(&a[lt], &a[i]);
-                lt++;
-                i++;
-            } else if (v > pivot) {
-                dswap(&a[i], &a[gt]);
-                if (gt == 0) break;
-                gt--;
+        size_t left_n = split;
+        size_t right_n = nt - split;
+        if (left_n == 0u) {
+            lo = j + 1u;
+        } else if (right_n == 0u) {
+            hi = j;
+        } else {
+            // Recurse on smaller range, tail-iterate on larger range to bound stack depth O(log N)
+            if (j - lo < hi - (j + 1u)) {
+                multi_introselect(a, lo, j, targets, left_n, depth_limit);
+                lo = j + 1u;
+                targets += left_n;
+                nt = right_n;
             } else {
-                i++;
+                multi_introselect(a, j + 1u, hi, targets + left_n, right_n, depth_limit);
+                hi = j;
+                nt = left_n;
             }
-        }
-
-        if (k < lt) {
-            if (lt == 0) return;
-            hi = lt - 1u;
-        } else if (k > gt) {
-            lo = gt + 1u;
-        } else {
-            // k lies inside the equal-to-pivot band!
-            return;
         }
     }
 }
 
-static double select_percentile_desc(double *vals, size_t n, double p, size_t *active_len) {
-    if (n == 0) return 0.0;
-    if (n == 1u) return vals[0];
+AG_INLINE double interp_r7(const double *vals, size_t n, double p) {
     double pos = p * (double)(n - 1u);
     size_t lo_idx = (size_t)pos;
     size_t hi_idx = (pos > (double)lo_idx && lo_idx + 1u < n) ? (lo_idx + 1u) : lo_idx;
-
-    if (hi_idx < *active_len) {
-        introselect(vals, 0, *active_len - 1u, hi_idx);
-        *active_len = hi_idx;
-    }
-    double v_hi = vals[hi_idx];
-    if (lo_idx == hi_idx) {
-        return v_hi;
-    }
-
-    if (lo_idx < *active_len) {
-        introselect(vals, 0, *active_len - 1u, lo_idx);
-        *active_len = lo_idx;
-    }
     double v_lo = vals[lo_idx];
+    if (lo_idx == hi_idx) return v_lo;
+    double v_hi = vals[hi_idx];
     double t = pos - (double)lo_idx;
     double interp = v_lo + t * (v_hi - v_lo);
-    if (!isfinite(interp)) {
+    if (AG_UNLIKELY(!isfinite(interp))) {
         interp = (1.0 - t) * v_lo + t * v_hi;
     }
     return interp;
@@ -340,13 +411,30 @@ void cjsonl_compute_stats_with_bounds(double *vals, size_t n, double sum, double
         return;
     }
 
-    // Select percentiles in strictly descending order to shrink the active partition
-    size_t active_len = n;
-    out->p999 = select_percentile_desc(vals, n, 0.999, &active_len);
-    out->p99 = select_percentile_desc(vals, n, 0.99, &active_len);
-    out->p95 = select_percentile_desc(vals, n, 0.95, &active_len);
-    out->p90 = select_percentile_desc(vals, n, 0.90, &active_len);
-    out->p50 = select_percentile_desc(vals, n, 0.50, &active_len);
+    // Collect all unique sorted target indices for p50, p90, p95, p99, p999
+    static const double k_pcts[5] = {0.50, 0.90, 0.95, 0.99, 0.999};
+    size_t targets[10];
+    size_t nt = 0;
+    for (size_t k = 0; k < 5u; ++k) {
+        double pos = k_pcts[k] * (double)(n - 1u);
+        size_t lo_idx = (size_t)pos;
+        size_t hi_idx = (pos > (double)lo_idx && lo_idx + 1u < n) ? (lo_idx + 1u) : lo_idx;
+        if (nt == 0u || targets[nt - 1u] < lo_idx) {
+            targets[nt++] = lo_idx;
+        }
+        if (hi_idx > lo_idx && targets[nt - 1u] < hi_idx) {
+            targets[nt++] = hi_idx;
+        }
+    }
+
+    unsigned depth_limit = 2u * (64u - (unsigned)__builtin_clzll(n));
+    multi_introselect(vals, 0, n - 1u, targets, nt, depth_limit);
+
+    out->p50 = interp_r7(vals, n, 0.50);
+    out->p90 = interp_r7(vals, n, 0.90);
+    out->p95 = interp_r7(vals, n, 0.95);
+    out->p99 = interp_r7(vals, n, 0.99);
+    out->p999 = interp_r7(vals, n, 0.999);
 }
 
 void cjsonl_compute_stats(double *vals, size_t n, cjsonl_stats_t *out) {
@@ -629,6 +717,55 @@ CJSONL_HT_TARGET_AVX2 static cjsonl_ht_slot_t *ht_probe_avx2(const uint8_t *ctrl
 }
 #endif
 
+AG_INLINE uint64_t cjsonl_hash_key(const char *data, size_t len) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
+    if (AG_LIKELY(len <= 16u)) {
+        if (len >= 8u) {
+            uint64_t a = 0, b = 0;
+            memcpy(&a, data, 8u);
+            memcpy(&b, data + len - 8u, 8u);
+            h ^= a * 0xbf58476d1ce4e5b9ULL;
+            h = (h ^ (h >> 30)) * 0x94d049bb133111ebULL;
+            h ^= b * 0xff51afd7ed558ccdULL;
+        } else if (len >= 4u) {
+            uint32_t a = 0, b = 0;
+            memcpy(&a, data, 4u);
+            memcpy(&b, data + len - 4u, 4u);
+            h ^= ((uint64_t)a << 32) | (uint64_t)b;
+        } else if (len > 0u) {
+            uint64_t v = ((uint64_t)(uint8_t)data[0] << 16) |
+                         ((uint64_t)(uint8_t)data[len >> 1] << 8) |
+                         (uint64_t)(uint8_t)data[len - 1u];
+            h ^= v;
+        }
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53ULL;
+        h ^= h >> 33;
+        return h;
+    }
+    const char *p = data;
+    size_t rem = len;
+    while (rem >= 8u) {
+        uint64_t w = 0;
+        memcpy(&w, p, 8u);
+        h ^= w * 0xbf58476d1ce4e5b9ULL;
+        h = (h ^ (h >> 30)) * 0x94d049bb133111ebULL;
+        p += 8;
+        rem -= 8u;
+    }
+    if (rem > 0u) {
+        uint64_t tail = 0;
+        memcpy(&tail, data + len - 8u, 8u);
+        h ^= tail;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
 static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, size_t key_len,
                                            bool *is_new) {
     if (AG_UNLIKELY(ht->cap == 0 || (ht->len + 1u) * 8u >= ht->cap * 7u)) {
@@ -636,7 +773,7 @@ static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, siz
         if (!ht_grow(ht, ncap)) return nullptr;
     }
 
-    uint64_t h = ag_hash_bytes(key, key_len);
+    uint64_t h = cjsonl_hash_key(key, key_len);
     uint8_t h2 = swisstable_h2(h);
     size_t cap = ht->cap;
     uint8_t *ctrl = ht->ctrl;
