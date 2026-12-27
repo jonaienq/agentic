@@ -4341,9 +4341,10 @@ static inline bool is_racy_git_mtime(int64_t f_sec, uint32_t f_nsec, uint32_t id
 }
 
 // Check if the next v2/v3 index entry shares the exact same parent directory prefix.
-static inline bool peek_next_v23_same_dir(const uint8_t *data, size_t next_pos, size_t data_end,
-                                          uint32_t version, size_t oid_len, const char *dir_path,
-                                          size_t dlen) {
+[[maybe_unused]] static inline bool peek_next_v23_same_dir(const uint8_t *data, size_t next_pos,
+                                                           size_t data_end, uint32_t version,
+                                                           size_t oid_len, const char *dir_path,
+                                                           size_t dlen) {
     size_t fh = 40u + oid_len + 2u;
     if (next_pos + fh >= data_end) return false;
     uint16_t nflags = read_be16(data + next_pos + 40u + oid_len);

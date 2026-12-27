@@ -1637,7 +1637,8 @@ static uint64_t ct_tmp_nonce(void) {
 #else
     int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (ufd >= 0) {
-        (void)read(ufd, &r, sizeof(r));
+        ssize_t nr = read(ufd, &r, sizeof(r));
+        (void)nr;
         close(ufd);
     }
 #endif

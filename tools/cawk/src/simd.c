@@ -3397,7 +3397,9 @@ const char *cawk_simd_char_fields_2(const char *p, const char *end, char sep, ui
         }
     }
 #endif
+#if defined(__aarch64__) || defined(_M_ARM64)
 char2_done:
+#endif
 
     if (k < m) {
         *out_ks = s1;

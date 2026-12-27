@@ -650,7 +650,8 @@ static uint64_t cache_random_u64(void) {
 #else
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        (void)read(fd, &r, sizeof(r));
+        ssize_t nr = read(fd, &r, sizeof(r));
+        (void)nr;
         close(fd);
     }
 #endif

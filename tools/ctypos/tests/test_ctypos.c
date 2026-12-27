@@ -80,7 +80,8 @@ static void rm_rf_tmp(const char *dir) {
     char cmd[1024];
     int n = snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (n > 0 && (size_t)n < sizeof(cmd)) {
-        (void)system(cmd);
+        int rc = system(cmd);
+        (void)rc;
     }
 }
 

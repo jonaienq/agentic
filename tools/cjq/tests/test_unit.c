@@ -1793,12 +1793,14 @@ static void test_round3_security_and_guard_pages(void) {
     CHECK(ps > 0);
     if (ps > 0) {
         size_t page_size = (size_t)ps;
-        char *mem = (char *)mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE,
+        // Ensure at least 4100 writable bytes precede the PROT_NONE page even on 4 KiB-page Linux
+        size_t data_bytes = ((4100u + page_size - 1u) / page_size) * page_size;
+        char *mem = (char *)mmap(nullptr, data_bytes + page_size, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANON, -1, 0);
         CHECK(mem != MAP_FAILED);
         if (mem != MAP_FAILED) {
-            CHECK(mprotect(mem + page_size, page_size, PROT_NONE) == 0);
-            char *page2 = mem + page_size;
+            CHECK(mprotect(mem + data_bytes, page_size, PROT_NONE) == 0);
+            char *page2 = mem + data_bytes;
             uint16_t *toks = (uint16_t *)malloc((4200 + 64) * sizeof(uint16_t));
             CHECK(toks != nullptr);
             cjq_arena_t pa;
@@ -1859,7 +1861,7 @@ static void test_round3_security_and_guard_pages(void) {
             }
             cjq_arena_destroy(&pa);
             free(toks);
-            (void)munmap(mem, page_size * 2);
+            (void)munmap(mem, data_bytes + page_size);
         }
     }
 }
