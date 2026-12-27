@@ -282,6 +282,7 @@ typedef struct {
 
     crg_uring_item_t items[CRG_URING_BATCH];
     uint32_t count;
+    uint32_t files_seen;
     char *str_buf;
     size_t str_len;
     size_t str_cap;
@@ -1018,21 +1019,17 @@ static void uring_flush_batch(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd) {
     _Atomic uint8_t local_stop = 0;
     _Atomic uint8_t *sf = cfg->stats ? &local_stop : ctx->stop_flag;
 
-    // Single-file directory: direct openat+read+close avoids io_uring setup/enter overhead.
-    if (batch == 1u) {
-        const char *name = u->str_buf + u->items[0].name_off;
-        const char *full_path = u->str_buf + u->items[0].path_off;
-        crg_search_file_at(cfg, ctx->pat, ctx->out, &w->sw, dirfd, name, full_path,
-                           u->items[0].path_len, false, sf);
-        u->count = 0;
-        u->str_len = 0;
-        return;
-    }
+    u->files_seen += batch;
 
+    // Defer io_uring setup (3 mmaps + 1 MiB slab) until a worker genuinely enters a large tree
+    // (>= 1,024 files per worker with full 16-file batches); for smaller repos and small batches
+    // (< 4 files), direct openat+read+close is faster and uses ~3.5x less RAM.
     if (CRG_UNLIKELY(u->state == CRG_URING_UNINIT)) {
-        (void)uring_try_init(ctx, u);
+        if (u->files_seen >= 1024u && batch == CRG_URING_BATCH) {
+            (void)uring_try_init(ctx, u);
+        }
     }
-    if (CRG_UNLIKELY(u->state != CRG_URING_READY)) {
+    if (u->state != CRG_URING_READY || batch < 4u) {
         for (uint32_t i = 0; i < batch; ++i) {
             if (CRG_UNLIKELY(atomic_load_explicit(sf, memory_order_relaxed) != 0)) {
                 break;
@@ -2976,8 +2973,11 @@ CRG_COLD static void linux_detect_hybrid_topology(crg_walk_ctx_t *ctx, uint32_t 
         ctx->linux_hybrid_affinity = true;
         ctx->linux_pcore_mask = pcore_mask;
         ctx->linux_orig_mask = orig_mask;
-        *base_out = (pcore_count > 12u) ? 12u : pcore_count;
-        *max_out = (allowed_cpus > 18u) ? 18u : allowed_cpus;
+        uint32_t pbase = (pcore_count > 12u) ? 12u : pcore_count;
+        bool vfs_bound = !ctx->cfg->search_zip &&
+                         (ctx->pat == nullptr || crg_pattern_kind(ctx->pat) <= CRG_PAT_REGEX_PREFILTER);
+        *base_out = pbase;
+        *max_out = vfs_bound ? pbase : ((allowed_cpus > 16u) ? 16u : allowed_cpus);
         if (*max_out < *base_out) {
             *max_out = *base_out;
         }
