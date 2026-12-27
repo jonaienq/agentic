@@ -559,6 +559,186 @@ def suite_round5_upstream(binary, tmp):
     assert data[0] == 1 and data[1] == 0
 
 
+def suite_wishlist_features(binary, tmp):
+    # 1. --shared-blocks APFS clone / reflink extent deduplication (dust#645)
+    sb_root = Path(tmp) / "shared_blocks"
+    sb_root.mkdir()
+    orig = sb_root / "orig.bin"
+    orig.write_bytes(b"A" * (256 * 1024))
+    uniq = sb_root / "unique.bin"
+    uniq.write_bytes(b"B" * (256 * 1024))
+    sub = sb_root / "sub"
+    sub.mkdir()
+    clone1 = sb_root / "clone1.bin"
+    clone2 = sb_root / "clone2.bin"
+    clone3 = sub / "clone3.bin"
+
+    cloned = False
+    if sys.platform == "darwin":
+        c_res = subprocess.run(["cp", "-c", str(orig), str(clone1)], capture_output=True)
+        if c_res.returncode == 0:
+            subprocess.check_call(["cp", "-c", str(orig), str(clone2)])
+            subprocess.check_call(["cp", "-c", str(orig), str(clone3)])
+            cloned = True
+    elif sys.platform.startswith("linux"):
+        c_res = subprocess.run(["cp", "--reflink=always", str(orig), str(clone1)], capture_output=True)
+        if c_res.returncode == 0:
+            subprocess.check_call(["cp", "--reflink=always", str(orig), str(clone2)])
+            subprocess.check_call(["cp", "--reflink=always", str(orig), str(clone3)])
+            cloned = True
+
+    if cloned:
+        # Without --shared-blocks: all 5 files (~1280 KiB) counted
+        rc_plain, out_plain, _ = run_cmd(binary, ["-sk", str(sb_root)])
+        assert rc_plain == 0
+        kib_plain = int(out_plain.decode().split()[0])
+
+        # With --shared-blocks: 3 clones deduplicated -> ~512 KiB (orig + unique)
+        rc_sb, out_sb, _ = run_cmd(binary, ["--shared-blocks", "-sk", str(sb_root)])
+        assert rc_sb == 0
+        kib_sb = int(out_sb.decode().split()[0])
+        assert kib_plain >= 5 * 256, f"expected >=1280 KiB without --shared-blocks, got {kib_plain}"
+        assert kib_sb <= 2 * 256 + 32, (
+            f"expected ~512 KiB with --shared-blocks, got {kib_sb} (plain={kib_plain})"
+        )
+        assert kib_sb >= 2 * 256, f"expected >=512 KiB with --shared-blocks, got {kib_sb}"
+
+        # JSON mode: disk_bytes deduplicated, apparent_bytes preserves full logical sum
+        rc_j, out_j, _ = run_cmd(binary, ["--shared-blocks", "--json", str(sb_root)])
+        assert rc_j == 0
+        j = json.loads(out_j.decode())
+        assert j["disk_bytes"] <= 2 * 256 * 1024 + 32768, f"json disk_bytes not deduped: {j}"
+        assert j["apparent_bytes"] == 5 * 256 * 1024, f"json apparent_bytes wrong: {j}"
+
+        # Direct file operands deduplicated too
+        rc_ops, out_ops, _ = run_cmd(binary, ["--shared-blocks", "-skc", str(orig), str(clone1)])
+        assert rc_ops == 0
+        op_lines = out_ops.decode().strip().splitlines()
+        total_kib = int(op_lines[-1].split()[0])
+        assert total_kib == 256, f"expected 256 KiB total for orig+clone1, got {op_lines}"
+    else:
+        # Fallback smoke test on non-reflink filesystems
+        rc_sb, _, _ = run_cmd(binary, ["--shared-blocks", "-sk", str(sb_root)])
+        assert rc_sb == 0
+
+    # 2. Standalone --exclude-firmlinks (ncdu)
+    rc_ef, out_ef, _ = run_cmd(binary, ["--exclude-firmlinks", "-sk", str(sb_root)])
+    rc_noef, out_noef, _ = run_cmd(binary, ["-sk", str(sb_root)])
+    assert rc_ef == 0 and rc_noef == 0 and out_ef == out_noef
+    rc_help, out_help, _ = run_cmd(binary, ["--help"])
+    assert rc_help == 0 and b"--exclude-firmlinks" in out_help and b"--shared-blocks" in out_help
+
+    # 3. TUI 't' key (Move to Trash) PTY test with temp HOME (dua#460)
+    trash_home = Path(tmp) / "tui_trash_home"
+    trash_work = Path(tmp) / "tui_trash_work"
+    trash_work.mkdir()
+    target_file = trash_work / "trash_me.bin"
+    target_file.write_bytes(b"T" * 8192)
+    if sys.platform == "darwin":
+        trash_files = trash_home / ".Trash"
+    else:
+        trash_files = trash_home / ".local" / "share" / "Trash" / "files"
+    trash_files.mkdir(parents=True)
+
+    master, slave = pty.openpty()
+    proc = None
+    chunks = []
+    try:
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env["HOME"] = str(trash_home)
+        env.pop("XDG_DATA_HOME", None)
+        proc = subprocess.Popen(
+            [binary, str(trash_work)],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave)
+        slave = -1
+
+        # Wait until scan finishes and target_file is rendered with 't:trash' in footer
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    data = os.read(master, 4096)
+                    if data:
+                        chunks.append(data)
+                        if b"trash_me.bin" in b"".join(chunks):
+                            break
+                except OSError:
+                    break
+        screen_before = b"".join(chunks)
+        assert b"t:trash" in screen_before, f"missing t:trash in TUI help bar: {screen_before!r}"
+
+        # Press 't' and wait for Trash confirmation prompt, then press 'y'
+        os.write(master, b"t")
+        prompt_deadline = time.monotonic() + 3.0
+        while time.monotonic() < prompt_deadline:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 4096)
+                    if data:
+                        chunks.append(data)
+                        if b"Trash 'trash_me.bin'" in b"".join(chunks):
+                            break
+                except OSError:
+                    break
+
+        os.write(master, b"y")
+
+        # Wait for file to arrive in trash_files while draining PTY output
+        move_deadline = time.monotonic() + 3.0
+        while time.monotonic() < move_deadline and not (trash_files / "trash_me.bin").exists():
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 4096)
+                    if data:
+                        chunks.append(data)
+                except OSError:
+                    break
+
+        os.write(master, b"q")
+        exit_deadline = time.monotonic() + 5.0
+        next_q = time.monotonic() + 0.3
+        while proc.poll() is None and time.monotonic() < exit_deadline:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    data = os.read(master, 4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                except OSError:
+                    break
+            elif time.monotonic() >= next_q:
+                try:
+                    os.write(master, b"q")
+                except OSError:
+                    pass
+                next_q = time.monotonic() + 0.3
+
+        rc_tui = proc.wait(timeout=3)
+        assert rc_tui == 0, f"TUI trash exited with rc={rc_tui}"
+        assert not target_file.exists(), (
+            f"trash_me.bin still exists in work dir after t+y; screen={b''.join(chunks)!r}"
+        )
+        assert (trash_files / "trash_me.bin").exists(), "trash_me.bin not moved to Trash"
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def suite_differential_vs_bdu_and_du(binary, tmp):
     root = Path(tmp) / "diff_parity"
     root.mkdir()
@@ -629,6 +809,7 @@ def main():
         ("ncdu_roundtrip_and_interop", suite_ncdu_roundtrip_and_interop),
         ("tui_pty", suite_tui_pty),
         ("round5_upstream", suite_round5_upstream),
+        ("wishlist_features", suite_wishlist_features),
         ("differential_vs_bdu_and_du", suite_differential_vs_bdu_and_du),
     ]
     failures = []

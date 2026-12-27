@@ -112,6 +112,41 @@ static bool parse_tristate(const char *val, cfd_tristate_t *out) {
     return false;
 }
 
+static bool parse_sort_spec(const char *val, cfd_sort_key_t *key_out, bool *desc_out) {
+    if (val == nullptr || val[0] == '\0') {
+        return false;
+    }
+    const char *colon = strchr(val, ':');
+    size_t klen = colon ? (size_t)(colon - val) : strlen(val);
+    cfd_sort_key_t key = CFD_SORT_NONE;
+    if (klen == 4 && memcmp(val, "path", 4) == 0) {
+        key = CFD_SORT_PATH;
+    } else if (klen == 4 && memcmp(val, "size", 4) == 0) {
+        key = CFD_SORT_SIZE;
+    } else if (klen == 5 && memcmp(val, "mtime", 5) == 0) {
+        key = CFD_SORT_MTIME;
+    } else if (klen == 4 && memcmp(val, "none", 4) == 0) {
+        key = CFD_SORT_NONE;
+    } else {
+        return false;
+    }
+
+    bool desc = false;
+    if (colon != nullptr) {
+        const char *dir = colon + 1;
+        if (strcmp(dir, "asc") == 0) {
+            desc = false;
+        } else if (strcmp(dir, "desc") == 0) {
+            desc = true;
+        } else {
+            return false;
+        }
+    }
+    *key_out = key;
+    *desc_out = desc;
+    return true;
+}
+
 static bool parse_type_flag(const char *val, uint16_t *mask) {
     if (strcmp(val, "f") == 0 || strcmp(val, "file") == 0) {
         *mask |= CFD_TYPE_FILE;
@@ -565,6 +600,10 @@ static bool cli_tpl_has_placeholder(const char *tpl) {
                 tok_len = 3;
             } else if (p[1] == '/' && (p[2] == '/' || p[2] == '.') && p[3] == '}') {
                 tok_len = 4;
+            } else if (strncmp(p, "{.ext}", 6) == 0) {
+                tok_len = 6;
+            } else if (strncmp(p, "{/.ext}", 7) == 0) {
+                tok_len = 7;
             }
             if (tok_len > 0) {
                 if (p[tok_len] == '}') {
@@ -698,6 +737,7 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
     bool saw_one_result = false;
     bool saw_batch_size = false;
     bool saw_search_path = false;
+    bool saw_reverse = false;
 
     int err_rc = 2;
 
@@ -933,6 +973,43 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
                 }
                 cfg->has_changed_before = true;
                 cfg->changed_before_sec = ts;
+            } else if (OPT_IS("ctime")) {
+                PARSE_BOOL("ctime", bval);
+                cfg->use_ctime = bval;
+            } else if (OPT_IS("changed-within-ctime") || OPT_IS("created-within") ||
+                       OPT_IS("created-after")) {
+                REQUIRE_VAL("changed-within-ctime");
+                int64_t ts = 0;
+                if (!parse_time_spec(val, &ts)) {
+                    set_err(err_buf, err_cap, "'%s' is not a valid date or duration", val);
+                    err_rc = 1;
+                    goto fail;
+                }
+                cfg->has_created_within = true;
+                cfg->created_within_sec = ts;
+            } else if (OPT_IS("changed-before-ctime") || OPT_IS("created-before")) {
+                REQUIRE_VAL("changed-before-ctime");
+                int64_t ts = 0;
+                if (!parse_time_spec(val, &ts)) {
+                    set_err(err_buf, err_cap, "'%s' is not a valid date or duration", val);
+                    err_rc = 1;
+                    goto fail;
+                }
+                cfg->has_created_before = true;
+                cfg->created_before_sec = ts;
+            } else if (OPT_IS("invert-match")) {
+                PARSE_BOOL("invert-match", bval);
+                cfg->invert_match = bval;
+            } else if (OPT_IS("sort")) {
+                REQUIRE_VAL_NO_FLAG("sort");
+                if (!parse_sort_spec(val, &cfg->sort_key, &cfg->sort_desc)) {
+                    set_err(err_buf, err_cap,
+                            "invalid --sort value '%s' (expected path|size|mtime[:asc|desc])", val);
+                    goto fail;
+                }
+            } else if (OPT_IS("reverse")) {
+                PARSE_BOOL("reverse", bval);
+                saw_reverse = bval;
             } else if (OPT_IS("owner")) {
                 REQUIRE_VAL_NO_FLAG("owner");
                 if (!parse_owner_spec(val, &cfg->owner, err_buf, err_cap)) {
@@ -1176,6 +1253,9 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
             case 'q':
                 cfg->quiet = true;
                 break;
+            case 'v':
+                cfg->invert_match = true;
+                break;
             case '1':
                 cfg->max_results = 1;
                 saw_one_result = true;
@@ -1298,6 +1378,16 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
     // Resolve final hidden / no_ignore flags (last flag in argument order wins)
     cfg->hidden = (hidden_explicit > 0);
     cfg->no_ignore = (no_ignore_explicit > 0);
+
+    // Apply --reverse (standalone implies --sort path:desc; with --sort flips order)
+    if (saw_reverse) {
+        if (cfg->sort_key == CFD_SORT_NONE) {
+            cfg->sort_key = CFD_SORT_PATH;
+            cfg->sort_desc = true;
+        } else {
+            cfg->sort_desc = !cfg->sort_desc;
+        }
+    }
 
     // Enforce CLI flag conflicts (all exit 2)
     if (saw_exact_depth && (saw_max_depth || saw_min_depth)) {
@@ -1495,9 +1585,16 @@ void cfd_print_help(void) {
           "    -t, --type <filetype>          Filter by type: f, d, l, x, e, s, p, b, c\n"
           "    -e, --extension <ext>          Filter by file extension\n"
           "    -E, --exclude <pattern>        Exclude entries matching glob pattern\n"
-          "    -S, --size <size>              Limit results based on file size (+|-N[bkmgt][i])\n"
-          "        --changed-within <date>    Filter by modification time (newer than)\n"
+          "    -S, --size <size>              Limit results based on file size (+|-N[bkmgt][i])\n",
+          stdout);
+    fputs("        --changed-within <date>    Filter by modification time (newer than)\n"
           "        --changed-before <date>    Filter by modification time (older than)\n"
+          "        --ctime                    Use creation/birth time for --changed-* filters\n"
+          "        --changed-within-ctime <d> Filter by creation/birth time (newer than)\n"
+          "        --changed-before-ctime <d> Filter by creation/birth time (older than)\n"
+          "    -v, --invert-match             Invert pattern match (keep other filters)\n"
+          "        --sort <key>[:asc|desc]    Sort results by path, size, or mtime\n"
+          "        --reverse                  Reverse sort order (implies --sort path:desc)\n"
           "    -o, --owner <[!]user[:group]>  Filter by owning user and/or group\n"
           "    -C, --base-directory <dir>     Change working directory before searching\n"
           "        --search-path <path>       Specify search root path\n"

@@ -1148,6 +1148,68 @@ bool cyq_emit_val(const cyq_val_t *v, const cyq_emit_opts_t *opts, ag_buf_t *out
     return ok;
 }
 
+bool cyq_emit_yaml_scalar_styled(const cyq_val_t *v, cyq_quote_style_t style, ag_buf_t *out) {
+    bool ok = false;
+    if (v == nullptr || v->type == CYQ_NULL) {
+        ok = emit_raw(out, "null", 4);
+    } else {
+        switch (v->type) {
+        case CYQ_NULL:
+            ok = emit_raw(out, "null", 4);
+            break;
+        case CYQ_BOOL:
+            ok = v->u.b ? emit_raw(out, "true", 4) : emit_raw(out, "false", 5);
+            break;
+        case CYQ_INT:
+            ok = emit_i64_fast(out, v->u.i);
+            break;
+        case CYQ_FLOAT:
+            ok = append_double_fmt(out, v->u.f, CYQ_FMT_YAML);
+            break;
+        case CYQ_STR:
+        case CYQ_DATETIME: {
+            const char *s = v->u.s.ptr;
+            size_t len = v->u.s.len;
+            if (style == CYQ_QUOTE_DOUBLE) {
+                ok = emit_json_str(out, s, len);
+            } else if (style == CYQ_QUOTE_SINGLE) {
+                bool can_sq = true;
+                for (size_t i = 0; i < len; ++i) {
+                    unsigned char c = (unsigned char)s[i];
+                    if ((c < 0x20 && c != '\t') || c == 0x7F) {
+                        can_sq = false;
+                        break;
+                    }
+                }
+                if (!can_sq) {
+                    ok = emit_json_str(out, s, len);
+                } else {
+                    ok = emit_ch(out, '\'');
+                    for (size_t i = 0; ok && i < len; ++i) {
+                        if (s[i] == '\'') {
+                            ok = emit_raw(out, "''", 2);
+                        } else {
+                            ok = emit_ch(out, s[i]);
+                        }
+                    }
+                    if (ok) ok = emit_ch(out, '\'');
+                }
+            } else {
+                ok = emit_yaml_str(s, len, 2, false, out);
+            }
+            break;
+        }
+        case CYQ_ARRAY:
+        case CYQ_MAP:
+            return false;
+        }
+    }
+    if (ok && out->data != nullptr) {
+        out->data[out->len] = '\0';
+    }
+    return ok;
+}
+
 bool cyq_emit_docs(const cyq_val_list_t *docs, const cyq_emit_opts_t *opts, ag_buf_t *out,
                    cyq_err_t *err) {
     for (size_t i = 0; i < docs->len; ++i) {

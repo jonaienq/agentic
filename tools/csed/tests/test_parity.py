@@ -472,6 +472,80 @@ def main():
         check_sed("gnu49_0r_prepend", [f"0r {hdr_file}"], b"one\ntwo\n", b"HDR_A\nHDR_B\none\ntwo\n")
         check_sed("gnu49_0r_empty", [f"0r {hdr_file}"], b"", b"")
 
+        # 17. Wishlist: --sandbox security hardening
+        sb_out = os.path.join(td, "sb_should_not_exist.txt")
+        for sname, sscript in [
+            ("sandbox_r", f"r {hdr_file}"),
+            ("sandbox_R", f"R {hdr_file}"),
+            ("sandbox_w", f"w {sb_out}"),
+            ("sandbox_W", f"W {sb_out}"),
+            ("sandbox_sw", f"s/one/ONE/w {sb_out}"),
+            ("sandbox_sgw", f"s/one/ONE/gw {sb_out}"),
+        ]:
+            rc, out, err = run_cmd([csed_bin, "--sandbox", sscript], stdin_bytes=b"one\n")
+            check(
+                sname,
+                rc != 0 and b"command disabled in --sandbox mode" in err and not os.path.exists(sb_out),
+                f"rc={rc} out={out!r} err={err!r}",
+            )
+        # Safe commands succeed under --sandbox (and match gsed --sandbox)
+        check_sed("sandbox_safe_s", ["--sandbox", "s/foo/bar/g"], "foo baz foo\n", "bar baz bar\n")
+        check_sed("sandbox_safe_d", ["--sandbox", "/drop/d"], "keep\ndrop\nkeep2\n", "keep\nkeep2\n")
+        check_sed("sandbox_safe_y", ["--sandbox", "y/abc/ABC/"], "abc\n", "ABC\n")
+
+        # 18. Wishlist: -s / --separate multi-file line-number & $ reset (live diff vs gsed -s!)
+        sf1 = os.path.join(td, "sep1.txt")
+        sf2 = os.path.join(td, "sep2.txt")
+        sfe = os.path.join(td, "sep_empty.txt")
+        sfn = os.path.join(td, "sep_nonl.txt")
+        with open(sf1, "w", encoding="utf-8") as f:
+            f.write("a1\na2\na3\n")
+        with open(sf2, "w", encoding="utf-8") as f:
+            f.write("b1\nb2\nb3\n")
+        with open(sfe, "w", encoding="utf-8") as f:
+            f.write("")
+        with open(sfn, "w", encoding="utf-8") as f:
+            f.write("x1\nx2")
+
+        sep_cases = [
+            ("sep_1p", ["-s", "-n", "1p", sf1, sf2], b"a1\nb1\n", 0),
+            ("sep_long_dollar_p", ["--separate", "-n", "$p", sf1, sf2], b"a3\nb3\n", 0),
+            ("sep_1_2d", ["-s", "1,2d", sf1, sf2], b"a3\nb3\n", 0),
+            ("sep_1i_hdr", ["-s", "1i\\header", sf1, sf2], b"header\na1\na2\na3\nheader\nb1\nb2\nb3\n", 0),
+            ("sep_eq", ["-s", "-n", "=", sf1, sf2], b"1\n2\n3\n1\n2\n3\n", 0),
+            ("sep_open_range", ["-s", "-n", "2,10p", sf1, sf2], b"a2\na3\nb2\nb3\n", 0),
+            ("sep_open_re_range", ["-s", "-n", "/a2/,/ZZZ/p", sf1, sf2], b"a2\na3\n", 0),
+            ("sep_hold_reset", ["-s", "-n", "1{x;p;x;h}", sf1, sf2], b"\n\n", 0),
+            ("sep_N_boundary", ["-s", "N;s/\\n/+/", sf1, sf2], b"a1+a2\na3\nb1+b2\nb3\n", 0),
+            ("sep_empty_mid", ["-s", "-n", "$p", sf1, sfe, sf2], b"a3\nb3\n", 0),
+            ("sep_0_re", ["-s", "-n", "0,/1/p", sf1, sf2], b"a1\nb1\n", 0),
+            ("sep_2q_exit", ["-s", "2q 7", sf1, sf2], b"a1\na2\n", 7),
+            ("sep_2Q", ["-s", "2Q", sf1, sf2], b"a1\n", 0),
+            ("sep_nonl_dollar_p", ["-s", "-n", "$p", sfn, sf2], b"x2\nb3\n", 0),
+            ("sep_nonl_subst", ["-s", "s/$/!/", sfn, sf2], b"x1!\nx2!\nb1!\nb2!\nb3!\n", 0),
+            ("sep_nonl_empty", ["-s", "-n", "p", sfn, sfe], b"x1\nx2", 0),
+        ]
+        for cname, cargs, exp_b, exp_rc in sep_cases:
+            rc, out, err = run_cmd([csed_bin] + cargs)
+            check(f"{cname}:csed", rc == exp_rc and out == exp_b, f"rc={rc} (want {exp_rc}) got={out!r} want={exp_b!r} err={err!r}")
+            if gsed_bin:
+                g_rc, g_out, g_err = run_cmd([gsed_bin] + cargs)
+                check(f"{cname}:diff_gsed", g_rc == rc and g_out == out, f"csed=({rc}, {out!r}) vs gsed=({g_rc}, {g_out!r}) gerr={g_err!r}")
+
+        # Verify -i implies -s across multiple files (line 1 & $ reset per file)
+        si1 = os.path.join(td, "inpl_sep1.txt")
+        si2 = os.path.join(td, "inpl_sep2.txt")
+        with open(si1, "w", encoding="utf-8") as f:
+            f.write("a1\na2\n")
+        with open(si2, "w", encoding="utf-8") as f:
+            f.write("b1\nb2\n")
+        rc, out, err = run_cmd([csed_bin, "-i", "1s/^/FIRST:/;$s/$/:LAST/", si1, si2])
+        check("inplace_implies_s_rc", rc == 0 and out == b"", f"rc={rc} err={err!r}")
+        with open(si1, "r", encoding="utf-8") as f:
+            check("inplace_implies_s_f1", f.read() == "FIRST:a1\na2:LAST\n", "si1 mismatch")
+        with open(si2, "r", encoding="utf-8") as f:
+            check("inplace_implies_s_f2", f.read() == "FIRST:b1\nb2:LAST\n", "si2 mismatch")
+
     gsed_note = f" (diff vs {gsed_bin})" if gsed_bin else " (standalone)"
     print(f"csed_parity_tests{gsed_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

@@ -1239,6 +1239,137 @@ static void test_round5_upstream_regressions(void) {
     }
 }
 
+static void test_wishlist_features(void) {
+    cfd_config_t cfg;
+    char err[256];
+
+    // 1. --sort <path|size|mtime>[:asc|desc] and --reverse CLI parsing (fd#1875)
+    {
+        char *a1[] = {"cfd", "--sort", "path", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a1, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.sort_key == CFD_SORT_PATH && !cfg.sort_desc);
+        cfd_config_destroy(&cfg);
+
+        char *a2[] = {"cfd", "--sort=size:desc", nullptr};
+        TEST_CHECK(cfd_cli_parse(2, a2, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.sort_key == CFD_SORT_SIZE && cfg.sort_desc);
+        cfd_config_destroy(&cfg);
+
+        char *a3[] = {"cfd", "--sort", "mtime:asc", "--reverse", nullptr};
+        TEST_CHECK(cfd_cli_parse(4, a3, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.sort_key == CFD_SORT_MTIME && cfg.sort_desc);
+        cfd_config_destroy(&cfg);
+
+        char *a4[] = {"cfd", "--reverse", nullptr};
+        TEST_CHECK(cfd_cli_parse(2, a4, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.sort_key == CFD_SORT_PATH && cfg.sort_desc);
+        cfd_config_destroy(&cfg);
+
+        char *a5[] = {"cfd", "--sort", "size:desc", "--reverse", nullptr};
+        TEST_CHECK(cfd_cli_parse(4, a5, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.sort_key == CFD_SORT_SIZE && !cfg.sort_desc);
+        cfd_config_destroy(&cfg);
+
+        char *bad1[] = {"cfd", "--sort", "bogus", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, bad1, &cfg, err, sizeof(err)) == 2);
+
+        char *bad2[] = {"cfd", "--sort", "size:up", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, bad2, &cfg, err, sizeof(err)) == 2);
+    }
+
+    // 2. -v / --invert-match CLI parsing (fd#1207)
+    {
+        char *a1[] = {"cfd", "-v", "foo", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a1, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.invert_match && cfg.num_patterns == 1);
+        cfd_config_destroy(&cfg);
+
+        char *a2[] = {"cfd", "--invert-match", "bar", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a2, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.invert_match);
+        cfd_config_destroy(&cfg);
+
+        char *a3[] = {"cfd", "-v", "--invert-match=false", "bar", nullptr};
+        TEST_CHECK(cfd_cli_parse(4, a3, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(!cfg.invert_match);
+        cfd_config_destroy(&cfg);
+    }
+
+    // 3. --ctime / --changed-within-ctime / --changed-before-ctime (fd#1437)
+    {
+        char *a1[] = {"cfd", "--ctime", "--changed-within", "1h", nullptr};
+        TEST_CHECK(cfd_cli_parse(4, a1, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.use_ctime && cfg.has_changed_within && !cfg.has_created_within);
+        cfd_config_destroy(&cfg);
+
+        char *a2[] = {"cfd", "--changed-within-ctime", "@1700000000", "--changed-before-ctime",
+                      "@1800000000", nullptr};
+        TEST_CHECK(cfd_cli_parse(5, a2, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.has_created_within && cfg.created_within_sec == 1700000000LL);
+        TEST_CHECK(cfg.has_created_before && cfg.created_before_sec == 1800000000LL);
+        cfd_config_destroy(&cfg);
+
+        char *a3[] = {"cfd", "--created-within", "10min", "--created-before", "1s", nullptr};
+        TEST_CHECK(cfd_cli_parse(5, a3, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.has_created_within && cfg.has_created_before);
+        cfd_config_destroy(&cfg);
+
+        char *bad[] = {"cfd", "--changed-within-ctime", "not-a-date", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, bad, &cfg, err, sizeof(err)) == 1);
+    }
+
+    // 4. {.ext} & {/.ext} template placeholders and -X batch placeholder validation (fd#1818)
+    {
+        cfd_config_t fcfg;
+        memset(&fcfg, 0, sizeof(fcfg));
+        fcfg.color = CFD_TRI_NEVER;
+        fcfg.hyperlink = CFD_TRI_NEVER;
+        fcfg.format_tpl = "{.ext}|{/.ext}|{{.ext}}|{.ext}}|{{/.ext}}|{/.ext}}";
+
+        cfd_output_t out;
+        _Atomic int stop = 0;
+        TEST_CHECK(cfd_output_init(&out, &fcfg, nullptr, &stop));
+        cfd_outbuf_t ob;
+        TEST_CHECK(cfd_outbuf_init(&ob));
+        cfd_match_scratch_t sc;
+        cfd_match_scratch_init(&sc);
+
+        const char *exp1 = "gz|.gz|{.ext}|{.ext}|{/.ext}|{/.ext}\n";
+        cfd_output_emit_slow(&out, &ob, -1, "foo", 3, "bar.tar.gz", 10, false, &sc);
+        TEST_CHECK(ob.len == strlen(exp1) && memcmp(ob.buf, exp1, ob.len) == 0);
+
+        ob.len = 0;
+        const char *exp2 = "||{.ext}|{.ext}|{/.ext}|{/.ext}\n";
+        cfd_output_emit_slow(&out, &ob, -1, "foo", 3, ".bashrc", 7, false, &sc);
+        TEST_CHECK(ob.len == strlen(exp2) && memcmp(ob.buf, exp2, ob.len) == 0);
+
+        ob.len = 0;
+        cfd_output_emit_slow(&out, &ob, -1, "foo", 3, "Makefile", 8, false, &sc);
+        TEST_CHECK(ob.len == strlen(exp2) && memcmp(ob.buf, exp2, ob.len) == 0);
+
+        ob.len = 0;
+        const char *exp3 = "local|.local|{.ext}|{.ext}|{/.ext}|{/.ext}\n";
+        cfd_output_emit_slow(&out, &ob, -1, "foo", 3, ".env.local", 10, false, &sc);
+        TEST_CHECK(ob.len == strlen(exp3) && memcmp(ob.buf, exp3, ob.len) == 0);
+
+        ob.len = 0;
+        cfd_output_emit_slow(&out, &ob, -1, "foo", 3, "trailing.", 9, false, &sc);
+        TEST_CHECK(ob.len == strlen(exp2) && memcmp(ob.buf, exp2, ob.len) == 0);
+
+        cfd_match_scratch_destroy(&sc);
+        cfd_outbuf_destroy(&ob);
+        cfd_output_destroy(&out);
+
+        // -X allows 1 {.ext} or {/.ext} placeholder and rejects 2
+        char *xb1[] = {"cfd", "-X", "echo", "{.ext}", ";", nullptr};
+        TEST_CHECK(cfd_cli_parse(5, xb1, &cfg, err, sizeof(err)) == 0);
+        cfd_config_destroy(&cfg);
+
+        char *xb2[] = {"cfd", "-X", "echo", "{.ext}", "{/.ext}", ";", nullptr};
+        TEST_CHECK(cfd_cli_parse(6, xb2, &cfg, err, sizeof(err)) == 2);
+    }
+}
+
 int main(void) {
     printf("Running cfd unit tests...\n");
 
@@ -1252,6 +1383,7 @@ int main(void) {
     test_fuzz_regressions();
     test_round4_cli_and_template_regressions();
     test_round5_upstream_regressions();
+    test_wishlist_features();
 
     if (g_failures == 0) {
         printf("ALL PASS (%d checks)\n", g_checks);

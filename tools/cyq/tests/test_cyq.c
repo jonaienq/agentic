@@ -1386,6 +1386,334 @@ static void test_round5_upstream_cve_regressions(void) {
     ag_arena_destroy(&a);
 }
 
+static void test_wishlist_indent_and_vars(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 32768);
+    cyq_err_t err = {};
+
+    // 1. Custom indent widths (1..16) for YAML and JSON
+    {
+        const char *json = "{\"a\":{\"b\":1,\"c\":[{\"name\":\"x\",\"val\":2}]}}";
+        cyq_val_t *doc = cyq_parse_json(&a, json, strlen(json), &err);
+        ASSERT_TRUE(doc != nullptr);
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+
+        cyq_emit_opts_t eo_y4 = {.format = CYQ_FMT_YAML, .indent = 4};
+        ASSERT_TRUE(cyq_emit_val(doc, &eo_y4, &out, &err));
+        ASSERT_STREQ(out.data,
+                     "a:\n"
+                     "    b: 1\n"
+                     "    c:\n"
+                     "        - name: x\n"
+                     "          val: 2\n");
+
+        out.len = 0;
+        cyq_emit_opts_t eo_j4 = {.format = CYQ_FMT_JSON, .indent = 4};
+        ASSERT_TRUE(cyq_emit_val(doc, &eo_j4, &out, &err));
+        ASSERT_STREQ(out.data,
+                     "{\n"
+                     "    \"a\": {\n"
+                     "        \"b\": 1,\n"
+                     "        \"c\": [\n"
+                     "            {\n"
+                     "                \"name\": \"x\",\n"
+                     "                \"val\": 2\n"
+                     "            }\n"
+                     "        ]\n"
+                     "    }\n"
+                     "}\n");
+
+        out.len = 0;
+        cyq_emit_opts_t eo_j1 = {.format = CYQ_FMT_JSON, .indent = 1};
+        ASSERT_TRUE(cyq_emit_val(doc, &eo_j1, &out, &err));
+        ASSERT_STREQ(out.data,
+                     "{\n"
+                     " \"a\": {\n"
+                     "  \"b\": 1,\n"
+                     "  \"c\": [\n"
+                     "   {\n"
+                     "    \"name\": \"x\",\n"
+                     "    \"val\": 2\n"
+                     "   }\n"
+                     "  ]\n"
+                     " }\n"
+                     "}\n");
+
+        ag_buf_destroy(&out);
+    }
+
+    // 2. --arg / --argjson variable bindings ($var) in queries, indexing, assignments & errors
+    {
+        const char *doc_json = "{\"foo\":\"bar\",\"version\":\"1.0\",\"replicas\":1}";
+        cyq_val_t *doc = cyq_parse_json(&a, doc_json, strlen(doc_json), &err);
+        ASSERT_TRUE(doc != nullptr);
+
+        cyq_val_t *v_ver = cyq_val_str_cstr(&a, "2.0");
+        cyq_val_t *v_n = cyq_val_int(&a, 42);
+        cyq_val_t *v_k = cyq_val_str_cstr(&a, "foo");
+        const char *obj_json = "{\"items\":[10,20]}";
+        cyq_val_t *v_obj = cyq_parse_json(&a, obj_json, strlen(obj_json), &err);
+        ASSERT_TRUE(v_obj != nullptr);
+
+        cyq_var_t vars[4] = {
+            {.name = "ver", .name_len = 3, .val = v_ver},
+            {.name = "n", .name_len = 1, .val = v_n},
+            {.name = "k", .name_len = 1, .val = v_k},
+            {.name = "obj", .name_len = 3, .val = v_obj},
+        };
+
+        cyq_val_list_t out;
+        cyq_list_init(&out);
+
+        // Dynamic key lookup .[$k]
+        cyq_expr_t *e1 = cyq_query_compile(&a, ".[$k]", 5, &err);
+        ASSERT_TRUE(e1 != nullptr);
+        ASSERT_TRUE(cyq_query_eval_vars(&a, e1, doc, vars, 4, &out, &err));
+        ASSERT_EQ_I64((int64_t)out.len, 1);
+        ASSERT_VAL_STREQ(out.items[0], "bar");
+        out.len = 0;
+
+        // Assignments using $ver and $n, plus postfix access $obj.items[1]
+        const char *q2 = ".version = $ver | .replicas = $n | .extra = $obj.items[1]";
+        cyq_expr_t *e2 = cyq_query_compile(&a, q2, strlen(q2), &err);
+        ASSERT_TRUE(e2 != nullptr);
+        ASSERT_TRUE(cyq_query_eval_vars(&a, e2, doc, vars, 4, &out, &err));
+        ASSERT_EQ_I64((int64_t)out.len, 1);
+        ASSERT_VAL_STREQ(cyq_map_get(out.items[0], "version", 7), "2.0");
+        ASSERT_EQ_I64(cyq_map_get(out.items[0], "replicas", 8)->u.i, 42);
+        ASSERT_EQ_I64(cyq_map_get(out.items[0], "extra", 5)->u.i, 20);
+        out.len = 0;
+
+        // Object shorthand {$ver, $n}
+        cyq_expr_t *e3 = cyq_query_compile(&a, "{$ver, $n}", 10, &err);
+        ASSERT_TRUE(e3 != nullptr);
+        ASSERT_TRUE(cyq_query_eval_vars(&a, e3, doc, vars, 4, &out, &err));
+        ASSERT_EQ_I64((int64_t)out.len, 1);
+        ASSERT_VAL_STREQ(cyq_map_get(out.items[0], "ver", 3), "2.0");
+        ASSERT_EQ_I64(cyq_map_get(out.items[0], "n", 1)->u.i, 42);
+        out.len = 0;
+
+        // Undefined variable must fail with clear message
+        cyq_expr_t *e_miss = cyq_query_compile(&a, "$missing", 8, &err);
+        ASSERT_TRUE(e_miss != nullptr);
+        ASSERT_TRUE(!cyq_query_eval_vars(&a, e_miss, doc, vars, 4, &out, &err));
+        ASSERT_TRUE(strstr(err.msg, "undefined variable") != nullptr);
+        out.len = 0;
+
+        // Invalid variable syntax '$' and '$1abc' rejected at compile time
+        ASSERT_TRUE(cyq_query_compile(&a, "$", 1, &err) == nullptr);
+        ASSERT_TRUE(cyq_query_compile(&a, "$1abc", 5, &err) == nullptr);
+
+        cyq_list_destroy(&out);
+    }
+
+    ag_arena_destroy(&a);
+}
+
+static void test_wishlist_inplace_yaml_patch(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 32768);
+    cyq_err_t err = {};
+
+    const char *orig =
+        "# Top header comment\n"
+        "\n"
+        "name: demo-app # plain inline\n"
+        "version: \"1.0.0\"  # double quoted\n"
+        "env: 'prod' # single quoted\n"
+        "empty_val: # unset\n"
+        "\n"
+        "server:\n"
+        "    host: localhost\n"
+        "    ports:\n"
+        "    - 80\n"
+        "    - 443\n"
+        "    replicas: 3 # scale target\n"
+        "    tls:\n"
+        "        enabled: true\n"
+        "        # nested tls comment\n"
+        "        cert: /etc/cert.pem\n"
+        "\n"
+        "    # comment before timeout\n"
+        "    timeout: 30\n";
+
+    // 1. Plain scalar replacement preserves comments, blank lines, 4-space indent, same-indent seq
+    {
+        cyq_expr_t *ex = cyq_query_compile(&a, ".server.replicas = 7", 20, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_simple_edit_t ed = {};
+        ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex, nullptr, 0, &ed));
+        ASSERT_TRUE(ed.kind == CYQ_EDIT_SET_SCALAR);
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        cyq_fp_status_t st =
+            cyq_fast_path_yaml_inplace_patch(orig, strlen(orig), &ed, -1, &out, &err);
+        ASSERT_TRUE(st == CYQ_FP_HANDLED);
+        ASSERT_TRUE(strstr(out.data, "# Top header comment\n\n") != nullptr);
+        ASSERT_TRUE(strstr(out.data, "    replicas: 7 # scale target\n") != nullptr);
+        ASSERT_TRUE(strstr(out.data, "    # comment before timeout\n    timeout: 30\n") != nullptr);
+        ag_buf_destroy(&out);
+    }
+
+    // 2. Double-quoted and single-quoted scalar replacement preserves quote style & inline comments
+    {
+        cyq_var_t v = {.name = "ver", .name_len = 3, .val = cyq_val_str_cstr(&a, "2.0.0")};
+        cyq_expr_t *ex = cyq_query_compile(&a, ".version = $ver", 15, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_simple_edit_t ed = {};
+        ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex, &v, 1, &ed));
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        ASSERT_TRUE(cyq_fast_path_yaml_inplace_patch(orig, strlen(orig), &ed, -1, &out, &err) ==
+                    CYQ_FP_HANDLED);
+        ASSERT_TRUE(strstr(out.data, "version: \"2.0.0\"  # double quoted\n") != nullptr);
+        ag_buf_destroy(&out);
+
+        cyq_var_t v2 = {.name = "e", .name_len = 1, .val = cyq_val_str_cstr(&a, "it's staging")};
+        cyq_expr_t *ex2 = cyq_query_compile(&a, ".env = $e", 9, &err);
+        ASSERT_TRUE(ex2 != nullptr);
+        ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex2, &v2, 1, &ed));
+        ag_buf_init(&out);
+        ASSERT_TRUE(cyq_fast_path_yaml_inplace_patch(orig, strlen(orig), &ed, -1, &out, &err) ==
+                    CYQ_FP_HANDLED);
+        ASSERT_TRUE(strstr(out.data, "env: 'it''s staging' # single quoted\n") != nullptr);
+        ag_buf_destroy(&out);
+    }
+
+    // 3. Empty/null scalar assigned a value preserves inline comment
+    {
+        cyq_expr_t *ex = cyq_query_compile(&a, ".empty_val = -42", 16, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_simple_edit_t ed = {};
+        ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex, nullptr, 0, &ed));
+        ag_buf_t out;
+        ag_buf_init(&out);
+        ASSERT_TRUE(cyq_fast_path_yaml_inplace_patch(orig, strlen(orig), &ed, -1, &out, &err) ==
+                    CYQ_FP_HANDLED);
+        ASSERT_TRUE(strstr(out.data, "empty_val: -42 # unset\n") != nullptr);
+        ag_buf_destroy(&out);
+    }
+
+    // 4. del(.server.tls) deletes entire nested block while keeping blank line & next comment
+    {
+        cyq_expr_t *ex = cyq_query_compile(&a, "del(.server.tls)", 16, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_simple_edit_t ed = {};
+        ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex, nullptr, 0, &ed));
+        ASSERT_TRUE(ed.kind == CYQ_EDIT_DEL_KEY);
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        ASSERT_TRUE(cyq_fast_path_yaml_inplace_patch(orig, strlen(orig), &ed, -1, &out, &err) ==
+                    CYQ_FP_HANDLED);
+        ASSERT_TRUE(strstr(out.data, "tls:") == nullptr);
+        ASSERT_TRUE(strstr(out.data, "cert:") == nullptr);
+        ASSERT_TRUE(strstr(out.data, "    replicas: 3 # scale target\n\n    # comment before timeout\n") !=
+                    nullptr);
+        ag_buf_destroy(&out);
+    }
+
+    // 5. Fallback cases MUST cleanly return CYQ_FP_FALLBACK
+    {
+        const struct {
+            const char *yaml;
+            const char *expr;
+        } fallbacks[] = {
+            {"a:\n  b: 1\n", ".a.new_key = 2"},                    // adds new key
+            {"a: &anc\n  b: 1\n", ".a.b = 2"},                     // anchor on ancestor
+            {"a:\n  b: &anc 1\n", ".a.b = 2"},                     // anchor on target
+            {"x: &x 1\na:\n  b: *x\n", ".a.b = 2"},                // alias on target
+            {"base: &b\n  k: 1\na:\n  <<: *b\n  k: 2\n", ".a.k = 3"}, // merge key on path
+            {"a: {b: 1}\n", ".a.b = 2"},                           // flow map on path
+            {"a:\n  b: 1\n  b: 2\n", ".a.b = 3"},                  // duplicate target key
+            {"a:\n  b: 1\na:\n  c: 2\n", ".a.b = 3"},              // duplicate ancestor key
+            {"a:\n  b: |\n    line1\n    line2\n", ".a.b = \"x\""}, // block scalar target
+            {"a:\n  b:\n    c: 1\n", ".a.b = 99"},                 // replacing map with scalar
+            {"a:\n  only: 1\n", "del(.a.only)"},                   // deleting only key in map
+            {"only: 1\n", "del(.only)"},                           // deleting only key in root
+            {"a:\n  b:\n    x: &anc 1\n  c: *anc\n", "del(.a.b)"}, // anchor inside deleted block
+        };
+        for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); ++i) {
+            cyq_expr_t *ex = cyq_query_compile(&a, fallbacks[i].expr, strlen(fallbacks[i].expr), &err);
+            ASSERT_TRUE(ex != nullptr);
+            cyq_simple_edit_t ed = {};
+            ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex, nullptr, 0, &ed));
+            ag_buf_t out;
+            ag_buf_init(&out);
+            cyq_fp_status_t st = cyq_fast_path_yaml_inplace_patch(
+                fallbacks[i].yaml, strlen(fallbacks[i].yaml), &ed, -1, &out, &err);
+            ASSERT_TRUE(st == CYQ_FP_FALLBACK);
+            ag_buf_destroy(&out);
+        }
+
+        // Multiline string assignment and complex expressions must not extract as simple edit
+        cyq_simple_edit_t ed = {};
+        const char *q_ml = ".a = \"line1\\nline2\"";
+        cyq_expr_t *ex_ml = cyq_query_compile(&a, q_ml, strlen(q_ml), &err);
+        ASSERT_TRUE(ex_ml != nullptr);
+        ASSERT_TRUE(!cyq_query_extract_simple_edit(&a, ex_ml, nullptr, 0, &ed));
+        const char *q_add = ".a += 1";
+        cyq_expr_t *ex_add = cyq_query_compile(&a, q_add, strlen(q_add), &err);
+        ASSERT_TRUE(ex_add != nullptr);
+        ASSERT_TRUE(!cyq_query_extract_simple_edit(&a, ex_add, nullptr, 0, &ed));
+    }
+
+    // 6. v0.4.0 fuzz regressions: exact-sized non-NUL buffers, multi-doc doc_idx, EOF no-newline
+    {
+        const char *raw_md = "---\na: 1 # doc0\nb: 2\n---\na: 3 # doc1\nb: 4";
+        size_t rlen = strlen(raw_md);
+        char *ebuf = (char *)malloc(rlen);
+        ASSERT_TRUE(ebuf != nullptr);
+        memcpy(ebuf, raw_md, rlen);
+
+        // Patch doc_idx=1 only
+        cyq_var_t v = {.name = "v", .name_len = 1, .val = cyq_val_int(&a, 99)};
+        cyq_expr_t *ex = cyq_query_compile(&a, ".a = $v", 7, &err);
+        ASSERT_TRUE(ex != nullptr);
+        cyq_simple_edit_t ed = {};
+        ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex, &v, 1, &ed));
+
+        ag_buf_t out;
+        ag_buf_init(&out);
+        ASSERT_TRUE(cyq_fast_path_yaml_inplace_patch(ebuf, rlen, &ed, 1, &out, &err) ==
+                    CYQ_FP_HANDLED);
+        ASSERT_TRUE(strstr(out.data, "a: 1 # doc0\n") != nullptr);
+        ASSERT_TRUE(strstr(out.data, "a: 99 # doc1\n") != nullptr);
+
+        // Verify patched multi-doc YAML matches DOM eval
+        cyq_val_list_t pdocs;
+        cyq_list_init(&pdocs);
+        ASSERT_TRUE(cyq_parse_yaml(&a, out.data, out.len, &pdocs, &err));
+        ASSERT_EQ_I64((int64_t)pdocs.len, 2);
+        ASSERT_EQ_I64(cyq_map_get(pdocs.items[0], "a", 1)->u.i, 1);
+        ASSERT_EQ_I64(cyq_map_get(pdocs.items[1], "a", 1)->u.i, 99);
+        cyq_list_destroy(&pdocs);
+        ag_buf_destroy(&out);
+
+        // del(.b) on last line with no trailing newline
+        cyq_expr_t *ex_del = cyq_query_compile(&a, "del(.b)", 7, &err);
+        ASSERT_TRUE(ex_del != nullptr);
+        ASSERT_TRUE(cyq_query_extract_simple_edit(&a, ex_del, nullptr, 0, &ed));
+        ag_buf_init(&out);
+        ASSERT_TRUE(cyq_fast_path_yaml_inplace_patch(ebuf, rlen, &ed, 1, &out, &err) ==
+                    CYQ_FP_HANDLED);
+        cyq_list_init(&pdocs);
+        ASSERT_TRUE(cyq_parse_yaml(&a, out.data, out.len, &pdocs, &err));
+        ASSERT_EQ_I64((int64_t)pdocs.len, 2);
+        ASSERT_TRUE(cyq_map_get(pdocs.items[0], "b", 1) != nullptr);
+        ASSERT_TRUE(cyq_map_get(pdocs.items[1], "b", 1) == nullptr);
+        cyq_list_destroy(&pdocs);
+        ag_buf_destroy(&out);
+        free(ebuf);
+    }
+
+    ag_arena_destroy(&a);
+}
+
 int main(void) {
     RUN_TEST(test_json_basic);
     RUN_TEST(test_json_multidoc);
@@ -1405,6 +1733,8 @@ int main(void) {
     RUN_TEST(test_round3_security_dos_and_guard_pages);
     RUN_TEST(test_round4_query_uninit_and_edge_regressions);
     RUN_TEST(test_round5_upstream_cve_regressions);
+    RUN_TEST(test_wishlist_indent_and_vars);
+    RUN_TEST(test_wishlist_inplace_yaml_patch);
 
     printf("\nRan %d tests, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

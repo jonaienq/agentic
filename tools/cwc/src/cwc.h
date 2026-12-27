@@ -70,6 +70,7 @@ typedef struct {
     uint32_t threads; // 0 = auto
     const char *files0_from;
     bool c_locale;
+    bool json_output;
 } cwc_cfg_t;
 
 // Initialize a running fold state

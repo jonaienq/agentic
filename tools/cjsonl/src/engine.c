@@ -39,9 +39,11 @@ void cjsonl_cfg_init(cjsonl_cfg_t *cfg) {
     cfg->ts_slot = CJSONL_INVALID_SLOT;
     cfg->stats_slot = CJSONL_INVALID_SLOT;
     cfg->group_slot = CJSONL_INVALID_SLOT;
+    cfg->distinct_slot = CJSONL_INVALID_SLOT;
 }
 
 void cjsonl_cfg_destroy(cjsonl_cfg_t *cfg) {
+    cjsonl_free_pred_regexes(cfg);
     cjsonl_plan_destroy(&cfg->plan);
 }
 
@@ -168,6 +170,63 @@ static bool append_tsv_str(ag_buf_t *out, const cjsonl_val_t *v) {
     return ok;
 }
 
+static bool append_csv_field(ag_buf_t *out, const char *s, size_t len) {
+    bool needs_quote = false;
+    for (size_t i = 0; i < len; ++i) {
+        char c = s[i];
+        if (c == ',' || c == '"' || c == '\n' || c == '\r') {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        return ag_buf_append(out, s, len);
+    }
+    if (!ag_buf_append_ch(out, '"')) return false;
+    size_t start = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '"') {
+            if (i > start && !ag_buf_append(out, s + start, i - start)) return false;
+            if (!ag_buf_append(out, "\"\"", 2u)) return false;
+            start = i + 1u;
+        }
+    }
+    if (start < len && !ag_buf_append(out, s + start, len - start)) return false;
+    return ag_buf_append_ch(out, '"');
+}
+
+static bool append_csv_str(ag_buf_t *out, const cjsonl_val_t *v) {
+    if (v->raw_len < 2u) return true;
+    const char *s = v->raw + 1;
+    size_t slen = v->raw_len - 2u;
+    if (AG_LIKELY(!v->has_escapes)) {
+        return append_csv_field(out, s, slen);
+    }
+    char sbuf[1024];
+    char *dst = sbuf;
+    char *heap = nullptr;
+    size_t cap = sizeof(sbuf);
+    if (slen > cap) {
+        heap = (char *)malloc(slen);
+        if (heap == nullptr) return false;
+        dst = heap;
+        cap = slen;
+    }
+    size_t ulen = cjsonl_unescape_json_str(s, slen, dst, cap);
+    bool ok = append_csv_field(out, dst, ulen);
+    free(heap);
+    return ok;
+}
+
+bool cjsonl_format_csv_header(const cjsonl_cfg_t *cfg, ag_buf_t *out) {
+    for (size_t i = 0; i < cfg->field_count; ++i) {
+        if (i > 0 && !ag_buf_append_ch(out, ',')) return false;
+        const char *fname = cfg->field_names[i];
+        if (!append_csv_field(out, fname, strlen(fname))) return false;
+    }
+    return ag_buf_append_ch(out, '\n');
+}
+
 static bool append_unescaped_str(ag_buf_t *out, const cjsonl_val_t *v) {
     if (v->raw_len < 2u) return true;
     const char *s = v->raw + 1;
@@ -284,6 +343,22 @@ static bool format_projected_line_cached(const cjsonl_cfg_t *cfg, const proj_cac
             }
         }
         return ag_buf_append(out, "}\n", 2u);
+    }
+
+    if (cfg->out_fmt == CJSONL_OUT_CSV) {
+        for (size_t i = 0; i < cfg->field_count; ++i) {
+            if (i > 0 && !ag_buf_append_ch(out, ',')) return false;
+            const cjsonl_val_t *v = &row->vals[cfg->field_slots[i]];
+            if (v->kind == CJSONL_VAL_MISSING || v->kind == CJSONL_VAL_NULL) {
+                continue;
+            }
+            if (v->kind == CJSONL_VAL_STRING) {
+                if (!append_csv_str(out, v)) return false;
+            } else {
+                if (!append_csv_field(out, v->raw, v->raw_len)) return false;
+            }
+        }
+        return ag_buf_append_ch(out, '\n');
     }
 
     // TSV or raw output
@@ -424,24 +499,31 @@ static bool tail_ring_flush(const tail_ring_t *r, int out_fd) {
 
 typedef struct {
     uint64_t count;
+    uint64_t nulls;
+    uint64_t missing;
     cjsonl_dvec_t samples;
     double sum;
     double min_v;
     double max_v;
     cjsonl_ht_t ht;
     bool has_ht;
+    cjsonl_schema_t *schema;
 } agg_state_t;
 
 static void agg_init(agg_state_t *a, const cjsonl_cfg_t *cfg) {
     a->count = 0;
+    a->nulls = 0;
+    a->missing = 0;
     cjsonl_dvec_init(&a->samples);
     a->sum = 0.0;
     a->min_v = DBL_MAX;
     a->max_v = -DBL_MAX;
-    a->has_ht = (cfg->group_field != nullptr);
+    a->has_ht = (cfg->group_field != nullptr) ||
+                (cfg->distinct_mode && cfg->mode == CJSONL_MODE_COUNT);
     if (a->has_ht) {
         cjsonl_ht_init(&a->ht, cfg->mode == CJSONL_MODE_STATS);
     }
+    a->schema = (cfg->mode == CJSONL_MODE_SCHEMA) ? cjsonl_schema_create() : nullptr;
 }
 
 static void agg_destroy(agg_state_t *a) {
@@ -449,6 +531,8 @@ static void agg_destroy(agg_state_t *a) {
     if (a->has_ht) {
         cjsonl_ht_destroy(&a->ht);
     }
+    cjsonl_schema_destroy(a->schema);
+    a->schema = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +557,19 @@ static bool process_line_agg(const cjsonl_cfg_t *cfg, agg_state_t *agg, const ch
                              size_t len) {
     if (!trim_and_check_line(line, &len)) return true;
 
+    // Schema inference mode (supports optional -w / --since / --until filters)
+    if (cfg->mode == CJSONL_MODE_SCHEMA) {
+        if (agg->schema == nullptr) return false;
+        if (cfg->pred_count > 0 || cfg->has_since || cfg->has_until) {
+            if (cfg->has_prefilter && !cjsonl_line_prefilter(cfg, line, len)) {
+                return true;
+            }
+            cjsonl_row_t row;
+            if (!cjsonl_extract_and_filter(cfg, line, len, &row)) return true;
+        }
+        return cjsonl_schema_ingest_line(agg->schema, line, len);
+    }
+
     // Fast path: pure ungrouped --count with no filters
     if (cfg->mode == CJSONL_MODE_COUNT && !agg->has_ht && cfg->pred_count == 0 &&
         !cfg->has_since && !cfg->has_until) {
@@ -484,12 +581,24 @@ static bool process_line_agg(const cjsonl_cfg_t *cfg, agg_state_t *agg, const ch
     if (cfg->mode == CJSONL_MODE_STATS && !agg->has_ht && cfg->pred_count == 0 &&
         !cfg->has_since && !cfg->has_until) {
         double dv = 0.0;
-        if (!cjsonl_extract_single_number(cfg, cfg->stats_slot, line, len, &dv)) return true;
-        if (!cjsonl_dvec_push(&agg->samples, dv)) return false;
-        agg->count++;
-        agg->sum += dv;
-        if (dv < agg->min_v) agg->min_v = dv;
-        if (dv > agg->max_v) agg->max_v = dv;
+        if (AG_LIKELY(cjsonl_extract_single_number(cfg, cfg->stats_slot, line, len, &dv))) {
+            if (!cjsonl_dvec_push(&agg->samples, dv)) return false;
+            agg->count++;
+            agg->sum += dv;
+            if (dv < agg->min_v) agg->min_v = dv;
+            if (dv > agg->max_v) agg->max_v = dv;
+            return true;
+        }
+        cjsonl_row_t row;
+        cjsonl_extract_line(&cfg->plan, line, len, &row);
+        const cjsonl_val_t *sv = &row.vals[cfg->stats_slot];
+        if (sv->kind == CJSONL_VAL_NULL) {
+            agg->nulls++;
+        } else if (sv->kind == CJSONL_VAL_MISSING) {
+            const char *s = line;
+            while (s < line + len && (unsigned char)*s <= ' ') s++;
+            if (s < line + len && *s == '{') agg->missing++;
+        }
         return true;
     }
 
@@ -498,26 +607,65 @@ static bool process_line_agg(const cjsonl_cfg_t *cfg, agg_state_t *agg, const ch
     }
 
     cjsonl_row_t row;
-    if (!cjsonl_extract_and_filter(cfg, line, len, &row)) return true;
+    bool need_extract = (cfg->pred_count > 0 || cfg->has_since || cfg->has_until ||
+                         cfg->group_field != nullptr || cfg->stats_field != nullptr ||
+                         cfg->distinct_field != nullptr || cfg->field_count > 0);
+    if (need_extract) {
+        if (!cjsonl_extract_and_filter(cfg, line, len, &row)) return true;
+    }
 
     if (cfg->mode == CJSONL_MODE_COUNT) {
         agg->count++;
         if (agg->has_ht) {
-            char kbuf[256];
-            char *heap = nullptr;
-            size_t klen = 0;
-            const char *k = extract_group_key(&row.vals[cfg->group_slot], kbuf, sizeof(kbuf),
-                                              &heap, &klen);
-            bool ok = cjsonl_ht_add_count(&agg->ht, k, klen, 1u);
-            free(heap);
-            return ok;
+            if (cfg->group_field != nullptr) {
+                char kbuf[256];
+                char *heap = nullptr;
+                size_t klen = 0;
+                const char *k = extract_group_key(&row.vals[cfg->group_slot], kbuf, sizeof(kbuf),
+                                                  &heap, &klen);
+                bool ok = cjsonl_ht_add_count(&agg->ht, k, klen, 1u);
+                free(heap);
+                return ok;
+            }
+            if (cfg->distinct_field != nullptr) {
+                char kbuf[256];
+                char *heap = nullptr;
+                size_t klen = 0;
+                const char *k = extract_group_key(&row.vals[cfg->distinct_slot], kbuf, sizeof(kbuf),
+                                                  &heap, &klen);
+                bool ok = cjsonl_ht_add_count(&agg->ht, k, klen, 1u);
+                free(heap);
+                return ok;
+            }
+            if (cfg->field_count > 0) {
+                ag_buf_t tmp;
+                ag_buf_init(&tmp);
+                bool ok = format_projected_line_cached(cfg, nullptr, &row, line, len, &tmp);
+                if (ok) {
+                    size_t kl = tmp.len;
+                    if (kl > 0 && tmp.data[kl - 1u] == '\n') kl--;
+                    ok = cjsonl_ht_add_count(&agg->ht, tmp.data, kl, 1u);
+                }
+                ag_buf_destroy(&tmp);
+                return ok;
+            }
+            return cjsonl_ht_add_count(&agg->ht, line, len, 1u);
         }
         return true;
     }
 
     // CJSONL_MODE_STATS
     const cjsonl_val_t *sv = &row.vals[cfg->stats_slot];
-    if (sv->kind != CJSONL_VAL_NUMBER) return true;
+    if (sv->kind != CJSONL_VAL_NUMBER) {
+        if (sv->kind == CJSONL_VAL_NULL) {
+            agg->nulls++;
+        } else if (sv->kind == CJSONL_VAL_MISSING) {
+            const char *s = line;
+            while (s < line + len && (unsigned char)*s <= ' ') s++;
+            if (s < line + len && *s == '{') agg->missing++;
+        }
+        return true;
+    }
     double dv = 0.0;
     if (!cjsonl_parse_double(sv->raw, sv->raw_len, &dv)) return true;
 
@@ -541,19 +689,51 @@ static bool process_line_agg(const cjsonl_cfg_t *cfg, agg_state_t *agg, const ch
 }
 
 static bool process_line_slice_to_buf(const cjsonl_cfg_t *cfg, const proj_cache_t *pc,
-                                      const char *line, size_t len, ag_buf_t *out,
-                                      uint64_t *match_count) {
+                                      cjsonl_ht_t *distinct_ht, const char *line, size_t len,
+                                      ag_buf_t *out, uint64_t *match_count) {
     if (!trim_and_check_line(line, &len)) return true;
 
     if (cfg->has_prefilter && !cjsonl_line_prefilter(cfg, line, len)) {
         return true;
     }
 
-    bool need_extract =
-        (cfg->pred_count > 0 || cfg->has_since || cfg->has_until || cfg->field_count > 0);
+    bool need_extract = (cfg->pred_count > 0 || cfg->has_since || cfg->has_until ||
+                         cfg->field_count > 0 || cfg->distinct_field != nullptr);
     cjsonl_row_t row;
     if (need_extract) {
         if (!cjsonl_extract_and_filter(cfg, line, len, &row)) return true;
+    }
+
+    if (distinct_ht != nullptr) {
+        bool is_new = false;
+        if (cfg->distinct_field != nullptr) {
+            char kbuf[256];
+            char *heap = nullptr;
+            size_t klen = 0;
+            const char *k = extract_group_key(&row.vals[cfg->distinct_slot], kbuf, sizeof(kbuf),
+                                              &heap, &klen);
+            bool ok = cjsonl_ht_insert_if_absent(distinct_ht, k, klen, &is_new);
+            free(heap);
+            if (!ok) return false;
+            if (!is_new) return true;
+        } else if (cfg->field_count > 0) {
+            size_t prev_len = out->len;
+            if (!format_projected_line_cached(cfg, pc, &row, line, len, out)) return false;
+            size_t added = out->len - prev_len;
+            size_t klen = (added > 0 && out->data[out->len - 1u] == '\n') ? (added - 1u) : added;
+            if (!cjsonl_ht_insert_if_absent(distinct_ht, out->data + prev_len, klen, &is_new)) {
+                return false;
+            }
+            if (!is_new) {
+                out->len = prev_len;
+                return true;
+            }
+            (*match_count)++;
+            return true;
+        } else {
+            if (!cjsonl_ht_insert_if_absent(distinct_ht, line, len, &is_new)) return false;
+            if (!is_new) return true;
+        }
     }
 
     (*match_count)++;
@@ -706,6 +886,8 @@ typedef struct {
     slice_out_t writer;
     ag_buf_t line_tmp;
     tail_ring_t ring;
+    cjsonl_ht_t distinct_ht;
+    bool has_distinct;
 } slice_sink_t;
 
 static bool slice_sink_init(slice_sink_t *s, const cjsonl_cfg_t *cfg, int out_fd) {
@@ -716,10 +898,20 @@ static bool slice_sink_init(slice_sink_t *s, const cjsonl_cfg_t *cfg, int out_fd
     s->head_n = cfg->head_n;
     s->stopped = (cfg->has_head && cfg->head_n == 0);
     ag_buf_init(&s->line_tmp);
+    s->has_distinct = cfg->distinct_mode;
+    if (s->has_distinct) {
+        cjsonl_ht_init(&s->distinct_ht, false);
+    }
     if (!cfg->has_tail) {
-        if (!slice_out_init(&s->writer, out_fd)) return false;
+        if (!slice_out_init(&s->writer, out_fd)) {
+            if (s->has_distinct) cjsonl_ht_destroy(&s->distinct_ht);
+            return false;
+        }
     } else {
-        if (!tail_ring_init(&s->ring, cfg->tail_n)) return false;
+        if (!tail_ring_init(&s->ring, cfg->tail_n)) {
+            if (s->has_distinct) cjsonl_ht_destroy(&s->distinct_ht);
+            return false;
+        }
     }
     return true;
 }
@@ -728,6 +920,10 @@ static void slice_sink_destroy(slice_sink_t *s) {
     slice_out_destroy(&s->writer);
     ag_buf_destroy(&s->line_tmp);
     tail_ring_destroy(&s->ring);
+    if (s->has_distinct) {
+        cjsonl_ht_destroy(&s->distinct_ht);
+        s->has_distinct = false;
+    }
 }
 
 static bool slice_sink_emit_formatted_line(slice_sink_t *s, const char *data, size_t len) {
@@ -800,16 +996,20 @@ static bool slice_sink_finish(slice_sink_t *s) {
 // Single-Threaded 256 KiB Streaming Engine
 // ---------------------------------------------------------------------------
 
-static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
+static bool stream_io_agg(int fd, cjsonl_reader_t *reader, const cjsonl_cfg_t *cfg,
+                          agg_state_t *agg, char *err_buf, size_t err_cap) {
     size_t cap = CJSONL_STREAM_BUF_SIZE;
     char *buf = (char *)malloc(cap);
-    if (buf == nullptr) return false;
+    if (buf == nullptr) {
+        if (err_buf != nullptr && err_cap > 0) snprintf(err_buf, err_cap, "out of memory");
+        return false;
+    }
 
     size_t carry = 0;
     bool ok = true;
 
     const bool fast_count_num =
-        (cfg->mode == CJSONL_MODE_COUNT && cjsonl_can_fast_flat_count_num(cfg));
+        (cfg->mode == CJSONL_MODE_COUNT && !agg->has_ht && cjsonl_can_fast_flat_count_num(cfg));
     const bool fast_stats = cjsonl_can_fast_flat_stats(cfg);
     const bool fast_groupby_stats = cjsonl_can_fast_flat_groupby_stats(cfg);
 
@@ -828,11 +1028,23 @@ static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
             buf = nb;
             cap = ncap;
         }
-        ssize_t n = read(fd, buf + carry, cap - carry);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
+        ssize_t n;
+        if (reader != nullptr) {
+            n = cjsonl_reader_read(reader, buf + carry, cap - carry, err_buf, err_cap);
+            if (n < 0) {
+                ok = false;
+                break;
+            }
+        } else {
+            n = read(fd, buf + carry, cap - carry);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (err_buf != nullptr && err_cap > 0) {
+                    snprintf(err_buf, err_cap, "%s", strerror(errno));
+                }
+                ok = false;
+                break;
+            }
         }
         if (n == 0) break;
 
@@ -849,8 +1061,9 @@ static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
                 if (fast_count_num) {
                     agg->count += cjsonl_scan_buf_count_flat_num(cfg, p, full_len);
                 } else if (fast_stats) {
-                    if (!cjsonl_scan_buf_stats_flat(cfg, p, full_len, &agg->samples, &agg->count,
-                                                    &agg->sum, &agg->min_v, &agg->max_v)) {
+                    if (!cjsonl_scan_buf_stats_flat_ex(cfg, p, full_len, &agg->samples,
+                                                       &agg->count, &agg->nulls, &agg->missing,
+                                                       &agg->sum, &agg->min_v, &agg->max_v)) {
                         ok = false;
                         break;
                     }
@@ -890,13 +1103,24 @@ static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
     return ok;
 }
 
-static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t *pc,
-                            slice_sink_t *sink) {
+static bool stream_fd_agg(int fd, const cjsonl_cfg_t *cfg, agg_state_t *agg) {
+    char dummy[128];
+    dummy[0] = '\0';
+    return stream_io_agg(fd, nullptr, cfg, agg, dummy, sizeof(dummy));
+}
+
+static bool stream_io_slice(int fd, cjsonl_reader_t *reader, const cjsonl_cfg_t *cfg,
+                            const proj_cache_t *pc, slice_sink_t *sink, char *err_buf,
+                            size_t err_cap) {
     if (sink->stopped) return true;
     size_t cap = CJSONL_STREAM_BUF_SIZE;
     char *buf = (char *)malloc(cap);
-    if (buf == nullptr) return false;
+    if (buf == nullptr) {
+        if (err_buf != nullptr && err_cap > 0) snprintf(err_buf, err_cap, "out of memory");
+        return false;
+    }
 
+    cjsonl_ht_t *dht = sink->has_distinct ? &sink->distinct_ht : nullptr;
     size_t carry = 0;
     bool ok = true;
 
@@ -916,11 +1140,23 @@ static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t 
             buf = nb;
             cap = ncap;
         }
-        ssize_t n = read(fd, buf + carry, cap - carry);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
+        ssize_t n;
+        if (reader != nullptr) {
+            n = cjsonl_reader_read(reader, buf + carry, cap - carry, err_buf, err_cap);
+            if (n < 0) {
+                ok = false;
+                break;
+            }
+        } else {
+            n = read(fd, buf + carry, cap - carry);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (err_buf != nullptr && err_cap > 0) {
+                    snprintf(err_buf, err_cap, "%s", strerror(errno));
+                }
+                ok = false;
+                break;
+            }
         }
         if (n == 0) break;
 
@@ -932,7 +1168,8 @@ static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t 
             if (nl == nullptr) break;
             sink->line_tmp.len = 0;
             uint64_t m = 0;
-            if (!process_line_slice_to_buf(cfg, pc, p, (size_t)(nl - p), &sink->line_tmp, &m)) {
+            if (!process_line_slice_to_buf(cfg, pc, dht, p, (size_t)(nl - p), &sink->line_tmp,
+                                           &m)) {
                 ok = false;
                 break;
             }
@@ -955,7 +1192,7 @@ static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t 
     if (ok && !sink->stopped && carry > 0) {
         sink->line_tmp.len = 0;
         uint64_t m = 0;
-        if (process_line_slice_to_buf(cfg, pc, buf, carry, &sink->line_tmp, &m)) {
+        if (process_line_slice_to_buf(cfg, pc, dht, buf, carry, &sink->line_tmp, &m)) {
             if (m > 0) {
                 ok = slice_sink_emit_formatted_line(sink, sink->line_tmp.data, sink->line_tmp.len);
             }
@@ -966,6 +1203,13 @@ static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t 
 
     free(buf);
     return ok;
+}
+
+static bool stream_fd_slice(int fd, const cjsonl_cfg_t *cfg, const proj_cache_t *pc,
+                            slice_sink_t *sink) {
+    char dummy[128];
+    dummy[0] = '\0';
+    return stream_io_slice(fd, nullptr, cfg, pc, sink, dummy, sizeof(dummy));
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,7 +1374,7 @@ static void run_agg_worker(agg_worker_t *w) {
     w->ok = true;
 
     const bool fast_count_num =
-        (cfg->mode == CJSONL_MODE_COUNT && cjsonl_can_fast_flat_count_num(cfg));
+        (cfg->mode == CJSONL_MODE_COUNT && !w->agg.has_ht && cjsonl_can_fast_flat_count_num(cfg));
     const bool fast_stats = cjsonl_can_fast_flat_stats(cfg);
     const bool fast_groupby_stats = cjsonl_can_fast_flat_groupby_stats(cfg);
 
@@ -1153,11 +1397,15 @@ static void run_agg_worker(agg_worker_t *w) {
 
         const char *p = buf + start_off;
         size_t slen = end_off - start_off;
+        if (w->agg.schema != nullptr) {
+            cjsonl_schema_set_slice(w->agg.schema, (uint64_t)idx);
+        }
         if (fast_count_num) {
             w->agg.count += cjsonl_scan_buf_count_flat_num(cfg, p, slen);
         } else if (fast_stats) {
-            if (!cjsonl_scan_buf_stats_flat(cfg, p, slen, &w->agg.samples, &w->agg.count,
-                                            &w->agg.sum, &w->agg.min_v, &w->agg.max_v)) {
+            if (!cjsonl_scan_buf_stats_flat_ex(cfg, p, slen, &w->agg.samples, &w->agg.count,
+                                               &w->agg.nulls, &w->agg.missing, &w->agg.sum,
+                                               &w->agg.min_v, &w->agg.max_v)) {
                 w->ok = false;
                 break;
             }
@@ -1307,7 +1555,13 @@ static bool parallel_fd_agg(int fd, off_t fsize, const cjsonl_cfg_t *cfg, agg_st
     for (size_t t = 0; ok && t < nt; ++t) {
         agg_state_t *wa = &workers[t].agg;
         global_agg->count += wa->count;
-        if (global_agg->has_ht) {
+        global_agg->nulls += wa->nulls;
+        global_agg->missing += wa->missing;
+        if (cfg->mode == CJSONL_MODE_SCHEMA) {
+            ok = cjsonl_schema_merge(global_agg->schema, wa->schema);
+            cjsonl_schema_destroy(wa->schema);
+            wa->schema = nullptr;
+        } else if (global_agg->has_ht) {
             bool was_empty = (global_agg->ht.len == 0);
             ok = cjsonl_ht_merge(&global_agg->ht, &wa->ht);
             if (ok && was_empty && nt > 1u && total_ht_keys > global_agg->ht.len) {
@@ -1811,6 +2065,26 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
             return 1;
         }
 
+        // Emit RFC-4180 CSV header row once before data rows
+        bool csv_header_deferred = false;
+        if (cfg->out_fmt == CJSONL_OUT_CSV && cfg->field_count > 0) {
+            if (cfg->has_tail) {
+                csv_header_deferred = true;
+            } else {
+                ag_buf_t hdr;
+                ag_buf_init(&hdr);
+                bool hok = cjsonl_format_csv_header(cfg, &hdr) &&
+                           slice_out_write_bytes(&sink.writer, hdr.data, hdr.len);
+                ag_buf_destroy(&hdr);
+                if (!hok) {
+                    int rc_hdr = sink.writer.epipe ? 0 : 1;
+                    slice_sink_destroy(&sink);
+                    proj_cache_destroy(&pc);
+                    return rc_hdr;
+                }
+            }
+        }
+
         int rc = 0;
         for (size_t i = 0; i < path_count && !sink.stopped; ++i) {
             const char *path = paths[i];
@@ -1827,12 +2101,33 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
             }
 
             struct stat st;
-            bool ok;
-            if (nt > 1u && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-                st.st_size >= (off_t)CJSONL_PARALLEL_THRESHOLD) {
-                ok = parallel_fd_slice(fd, st.st_size, cfg, &pc, &sink, nt);
+            bool is_reg = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+            char rerr[256];
+            rerr[0] = '\0';
+            bool ok = false;
+
+            if (is_reg) {
+                cjsonl_comp_t comp = cjsonl_detect_magic_fd(fd);
+                if (comp == CJSONL_COMP_NONE) {
+                    if (nt > 1u && !cfg->distinct_mode &&
+                        st.st_size >= (off_t)CJSONL_PARALLEL_THRESHOLD) {
+                        ok = parallel_fd_slice(fd, st.st_size, cfg, &pc, &sink, nt);
+                    } else {
+                        ok = stream_fd_slice(fd, cfg, &pc, &sink);
+                    }
+                } else {
+                    cjsonl_reader_t *reader = cjsonl_reader_create(fd, rerr, sizeof(rerr));
+                    if (reader != nullptr) {
+                        ok = stream_io_slice(fd, reader, cfg, &pc, &sink, rerr, sizeof(rerr));
+                        cjsonl_reader_destroy(reader);
+                    }
+                }
             } else {
-                ok = stream_fd_slice(fd, cfg, &pc, &sink);
+                cjsonl_reader_t *reader = cjsonl_reader_create(fd, rerr, sizeof(rerr));
+                if (reader != nullptr) {
+                    ok = stream_io_slice(fd, reader, cfg, &pc, &sink, rerr, sizeof(rerr));
+                    cjsonl_reader_destroy(reader);
+                }
             }
 
             if (close_fd) close(fd);
@@ -1841,11 +2136,22 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
                     break;
                 }
                 if (!sink.io_err) {
-                    fprintf(stderr, "cjsonl: error reading %s: %s\n", path, strerror(errno));
+                    fprintf(stderr, "cjsonl: error reading %s: %s\n", path,
+                            rerr[0] != '\0' ? rerr : strerror(errno));
                 }
                 rc = 1;
                 break;
             }
+        }
+
+        if (rc == 0 && csv_header_deferred) {
+            ag_buf_t hdr;
+            ag_buf_init(&hdr);
+            if (!cjsonl_format_csv_header(cfg, &hdr) ||
+                !ag_write_all_fd(out_fd, hdr.data, hdr.len)) {
+                if (errno != EPIPE) rc = 1;
+            }
+            ag_buf_destroy(&hdr);
         }
 
         if (!slice_sink_finish(&sink)) {
@@ -1856,9 +2162,14 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
         return rc;
     }
 
-    // Aggregation mode: CJSONL_MODE_COUNT or CJSONL_MODE_STATS
+    // Aggregation mode: CJSONL_MODE_COUNT, CJSONL_MODE_STATS, or CJSONL_MODE_SCHEMA
     agg_state_t agg;
     agg_init(&agg, cfg);
+    if (cfg->mode == CJSONL_MODE_SCHEMA && agg.schema == nullptr) {
+        fprintf(stderr, "cjsonl: out of memory\n");
+        agg_destroy(&agg);
+        return 1;
+    }
     int rc = 0;
 
     for (size_t i = 0; i < path_count; ++i) {
@@ -1876,17 +2187,38 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
         }
 
         struct stat st;
-        bool ok;
-        if (nt > 1u && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-            st.st_size >= (off_t)CJSONL_PARALLEL_THRESHOLD) {
-            ok = parallel_fd_agg(fd, st.st_size, cfg, &agg, nt);
+        bool is_reg = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+        char rerr[256];
+        rerr[0] = '\0';
+        bool ok = false;
+
+        if (is_reg) {
+            cjsonl_comp_t comp = cjsonl_detect_magic_fd(fd);
+            if (comp == CJSONL_COMP_NONE) {
+                if (nt > 1u && st.st_size >= (off_t)CJSONL_PARALLEL_THRESHOLD) {
+                    ok = parallel_fd_agg(fd, st.st_size, cfg, &agg, nt);
+                } else {
+                    ok = stream_fd_agg(fd, cfg, &agg);
+                }
+            } else {
+                cjsonl_reader_t *reader = cjsonl_reader_create(fd, rerr, sizeof(rerr));
+                if (reader != nullptr) {
+                    ok = stream_io_agg(fd, reader, cfg, &agg, rerr, sizeof(rerr));
+                    cjsonl_reader_destroy(reader);
+                }
+            }
         } else {
-            ok = stream_fd_agg(fd, cfg, &agg);
+            cjsonl_reader_t *reader = cjsonl_reader_create(fd, rerr, sizeof(rerr));
+            if (reader != nullptr) {
+                ok = stream_io_agg(fd, reader, cfg, &agg, rerr, sizeof(rerr));
+                cjsonl_reader_destroy(reader);
+            }
         }
 
         if (close_fd) close(fd);
         if (!ok) {
-            fprintf(stderr, "cjsonl: error reading %s: %s\n", path, strerror(errno));
+            fprintf(stderr, "cjsonl: error reading %s: %s\n", path,
+                    rerr[0] != '\0' ? rerr : strerror(errno));
             rc = 1;
             break;
         }
@@ -1896,23 +2228,46 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
     ag_buf_init(&out);
     bool fmt_ok = true;
 
-    if (agg.has_ht) {
-        bool has_stats = (cfg->mode == CJSONL_MODE_STATS);
-        size_t ngroups = 0;
-        cjsonl_group_result_t *rows = cjsonl_ht_finalize(&agg.ht, has_stats, &ngroups);
-        if (agg.ht.len > 0 && rows == nullptr) {
-            fmt_ok = false;
+    if (rc != 0) {
+        ag_buf_destroy(&out);
+        agg_destroy(&agg);
+        return rc;
+    }
+
+    if (cfg->mode == CJSONL_MODE_SCHEMA) {
+        fmt_ok = cjsonl_schema_format(agg.schema, cfg->json_output, &out);
+    } else if (agg.has_ht) {
+        if (cfg->distinct_mode && !cfg->has_top && cfg->group_field == nullptr) {
+            // `cjsonl --distinct -c` -> distinct cardinality count
+            fmt_ok = cjsonl_format_count(&out, (uint64_t)agg.ht.len, cfg->json_output);
         } else {
-            fmt_ok = cjsonl_format_groups(&out, cfg->group_field, cfg->stats_field, rows, ngroups,
-                                          has_stats, cfg->json_output);
+            bool has_stats = (cfg->mode == CJSONL_MODE_STATS);
+            bool sort_by_p99 = (has_stats && !cfg->has_top);
+            size_t ngroups = 0;
+            cjsonl_group_result_t *rows = cjsonl_ht_finalize(&agg.ht, sort_by_p99, &ngroups);
+            if (agg.ht.len > 0 && rows == nullptr) {
+                fmt_ok = false;
+            } else {
+                if (cfg->has_top && ngroups > cfg->top_n) {
+                    ngroups = (size_t)cfg->top_n;
+                }
+                const char *ghdr = (cfg->group_field != nullptr)
+                                       ? cfg->group_field
+                                       : ((cfg->distinct_field != nullptr) ? cfg->distinct_field
+                                                                           : "value");
+                fmt_ok = cjsonl_format_groups(&out, ghdr, cfg->stats_field, rows, ngroups,
+                                              has_stats, cfg->json_output);
+            }
+            free(rows);
         }
-        free(rows);
     } else if (cfg->mode == CJSONL_MODE_COUNT) {
         fmt_ok = cjsonl_format_count(&out, agg.count, cfg->json_output);
     } else {
         cjsonl_stats_t st;
         cjsonl_compute_stats_with_bounds(agg.samples.data, agg.samples.len, agg.sum, agg.min_v,
                                          agg.max_v, &st);
+        st.nulls = agg.nulls;
+        st.missing = agg.missing;
         fmt_ok = cjsonl_format_stats(&out, cfg->stats_field, &st, cfg->json_output);
     }
 

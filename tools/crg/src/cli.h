@@ -45,6 +45,11 @@ typedef struct {
     size_t pattern_count;
     size_t pattern_cap;
 
+    // File-level boolean AND patterns (--and, repeatable)
+    char **and_patterns;
+    size_t and_pattern_count;
+    size_t and_pattern_cap;
+
     // Search paths (default: "." or stdin if piped with no paths)
     char **paths;
     size_t path_count;
@@ -78,6 +83,8 @@ typedef struct {
     bool one_file_system;       // --one-file-system
     uint32_t max_depth;         // -d / --max-depth (UINT32_MAX = unlimited)
     uint64_t max_filesize;      // --max-filesize (0 = unlimited)
+    uint64_t max_bytes;         // --max-bytes (active when has_max_bytes == true)
+    bool has_max_bytes;         // true if --max-bytes was explicitly given
 
     char **ignore_files;
     size_t ignore_file_count;
@@ -97,6 +104,7 @@ typedef struct {
     crg_binary_mode_t binary_mode;
     crg_mmap_mode_t mmap_mode;
     uint32_t threads;      // -j / --threads (0 = auto)
+    bool search_zip;       // -z / --search-zip (transparent .gz / .zst decompression)
     bool use_cache;        // --cache / CRG_CACHE=1 (opt-in trigram index cache)
     bool cache_set;        // true if --cache / --no-cache was explicitly given on CLI
 
@@ -137,6 +145,8 @@ typedef struct {
     bool column_set;            // true if --column / --no-column was explicitly given
     bool max_columns_preview;   // --max-columns-preview
     uint64_t max_columns;       // -M / --max-columns (0 = unlimited)
+    bool excerpt;               // --excerpt / --excerpt=N (centered match excerpt on long lines)
+    uint64_t excerpt_len;       // explicit excerpt width (0 = use max_columns or default 80)
 
     char *replacement;            // -r / --replace
     char *context_separator;      // --context-separator (nullptr = "--")

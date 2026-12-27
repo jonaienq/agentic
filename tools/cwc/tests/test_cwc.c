@@ -681,6 +681,114 @@ static void test_fuzz_regressions(void) {
     }
 }
 
+static void test_json_output(void) {
+    char f1[] = "/tmp/cwc_json1_XXXXXX";
+    char f2[] = "/tmp/cwc_json2_XXXXXX";
+    int fd1 = mkstemp(f1);
+    int fd2 = mkstemp(f2);
+    CHECK(fd1 >= 0 && fd2 >= 0);
+    if (fd1 < 0 || fd2 < 0) {
+        if (fd1 >= 0) close(fd1);
+        if (fd2 >= 0) close(fd2);
+        return;
+    }
+    const char *d1 = "one two\nthree\n";
+    const char *d2 = "alpha\tbeta\n";
+    CHECK(ag_write_all_fd(fd1, d1, strlen(d1)));
+    CHECK(ag_write_all_fd(fd2, d2, strlen(d2)));
+    close(fd1);
+    close(fd2);
+
+    // 1. Single file default metrics (--total=auto -> no total)
+    {
+        cwc_cfg_t cfg = {.flags = 0u, .total_mode = CWC_TOTAL_AUTO, .threads = 1u, .json_output = true};
+        const char *paths[1] = {f1};
+        ag_buf_t out, err;
+        ag_buf_init(&out);
+        ag_buf_init(&err);
+        CHECK(run_cwc_capture(&cfg, paths, 1u, &out, &err) == 0 && err.len == 0);
+        char exp[512];
+        snprintf(exp, sizeof(exp), "{\"files\":[{\"path\":\"%s\",\"lines\":2,\"words\":3,\"bytes\":14}]}\n", f1);
+        CHECK(out.data != nullptr && strcmp(out.data, exp) == 0);
+        ag_buf_destroy(&out);
+        ag_buf_destroy(&err);
+    }
+
+    // 2. Multi-file with all metrics (--total=auto -> includes total)
+    {
+        cwc_cfg_t cfg = {.flags = CWC_FLAG_METRICS,
+                         .total_mode = CWC_TOTAL_AUTO,
+                         .threads = 2u,
+                         .json_output = true};
+        const char *paths[2] = {f1, f2};
+        ag_buf_t out, err;
+        ag_buf_init(&out);
+        ag_buf_init(&err);
+        CHECK(run_cwc_capture(&cfg, paths, 2u, &out, &err) == 0 && err.len == 0);
+        CHECK(out.data != nullptr && strstr(out.data, "\"max_line_length\":7") != nullptr);
+        CHECK(out.data != nullptr && strstr(out.data, "\"max_line_length\":12") != nullptr);
+        CHECK(out.data != nullptr &&
+              strstr(out.data, "\"total\":{\"lines\":3,\"words\":5,\"chars\":25,\"bytes\":25,\"max_line_length\":12}") != nullptr);
+        ag_buf_destroy(&out);
+        ag_buf_destroy(&err);
+    }
+
+    // 3. --total=only and --total=never
+    {
+        cwc_cfg_t cfg = {.flags = CWC_FLAG_LINES | CWC_FLAG_BYTES,
+                         .total_mode = CWC_TOTAL_ONLY,
+                         .threads = 1u,
+                         .json_output = true};
+        const char *paths[2] = {f1, f2};
+        ag_buf_t out, err;
+        ag_buf_init(&out);
+        ag_buf_init(&err);
+        CHECK(run_cwc_capture(&cfg, paths, 2u, &out, &err) == 0);
+        CHECK(out.data != nullptr && strcmp(out.data, "{\"total\":{\"lines\":3,\"bytes\":25}}\n") == 0);
+        ag_buf_destroy(&out);
+        ag_buf_destroy(&err);
+
+        cfg.total_mode = CWC_TOTAL_NEVER;
+        ag_buf_init(&out);
+        ag_buf_init(&err);
+        CHECK(run_cwc_capture(&cfg, paths, 2u, &out, &err) == 0);
+        CHECK(out.data != nullptr && strstr(out.data, "\"total\"") == nullptr);
+        ag_buf_destroy(&out);
+        ag_buf_destroy(&err);
+    }
+
+    // 4. Special characters & raw non-UTF-8 bytes in filename (via directory path / escaping check)
+    {
+        char dir_tmpl[] = "/tmp/cwc_jsondir_XXXXXX";
+        CHECK(mkdtemp(dir_tmpl) != nullptr);
+        char weird[512];
+        snprintf(weird, sizeof(weird), "%s/a\"b\\c\td.txt", dir_tmpl);
+        int wfd = open(weird, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(wfd >= 0);
+        if (wfd >= 0) {
+            CHECK(ag_write_all_fd(wfd, "hi\n", 3u));
+            close(wfd);
+            cwc_cfg_t cfg = {.flags = CWC_FLAG_LINES,
+                             .total_mode = CWC_TOTAL_AUTO,
+                             .threads = 1u,
+                             .json_output = true};
+            const char *paths[1] = {weird};
+            ag_buf_t out, err;
+            ag_buf_init(&out);
+            ag_buf_init(&err);
+            CHECK(run_cwc_capture(&cfg, paths, 1u, &out, &err) == 0);
+            CHECK(out.data != nullptr && strstr(out.data, "a\\\"b\\\\c\\td.txt") != nullptr);
+            ag_buf_destroy(&out);
+            ag_buf_destroy(&err);
+            unlink(weird);
+        }
+        rmdir(dir_tmpl);
+    }
+
+    unlink(f1);
+    unlink(f2);
+}
+
 int main(void) {
     test_basic_edge_cases();
     test_utf8_and_max_line();
@@ -690,6 +798,7 @@ int main(void) {
     test_parallel_mmap_large_file();
     test_cli_engine_features();
     test_fuzz_regressions();
+    test_json_output();
 
     printf("cwc_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

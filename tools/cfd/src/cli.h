@@ -18,6 +18,13 @@ typedef enum : uint8_t {
     CFD_SIZE_LT = 2,
 } cfd_size_op_t;
 
+typedef enum : uint8_t {
+    CFD_SORT_NONE = 0,
+    CFD_SORT_PATH = 1,
+    CFD_SORT_SIZE = 2,
+    CFD_SORT_MTIME = 3,
+} cfd_sort_key_t;
+
 typedef struct {
     cfd_size_op_t op;
     uint64_t bytes;
@@ -57,6 +64,11 @@ typedef struct {
     int64_t changed_within_sec;
     bool has_changed_before;
     int64_t changed_before_sec;
+    bool use_ctime;
+    bool has_created_within;
+    int64_t created_within_sec;
+    bool has_created_before;
+    int64_t created_before_sec;
     bool has_owner;
     cfd_owner_filter_t owner;
     uint16_t type_mask; // CFD_TYPE_* bits
@@ -75,6 +87,9 @@ typedef struct {
     bool tracked;
     cfd_pat_mode_t pat_mode;
     cfd_case_mode_t case_mode;
+    bool invert_match;
+    cfd_sort_key_t sort_key;
+    bool sort_desc;
     bool full_path;
     bool print0;
     bool absolute_path;

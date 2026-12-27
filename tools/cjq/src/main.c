@@ -13,7 +13,12 @@
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 
 extern char **environ;
 
@@ -22,7 +27,7 @@ constexpr size_t CJQ_MMAP_MADVISE_MIN = 4ULL * 1024ULL * 1024ULL;
 constexpr size_t CJQ_PARALLEL_THRESHOLD = 2ULL * 1024ULL * 1024ULL;
 
 // ============================================================================
-// Buffered Stdout Emitter
+// Buffered Output Emitter (stdout or in-place temp file)
 // ============================================================================
 
 typedef struct {
@@ -30,8 +35,10 @@ typedef struct {
     const cjq_fmt_opts_t *fmt;
     const char *line_term;
     size_t line_term_len;
+    int out_fd;
     bool unbuffered;
     bool raw_output0;
+    bool quiet;
     bool emitted_any;
     bool last_truthy;
     bool pipe_broken;
@@ -39,18 +46,25 @@ typedef struct {
     char err_msg[256];
 } emit_state_t;
 
-static bool write_all_stdout(const char *data, size_t len, bool *pipe_broken) {
+static void print_parse_error(const char *path, const char *perr) {
+    const char *msg = (perr != nullptr && perr[0] != '\0') ? perr : "invalid JSON";
+    if (path != nullptr && strcmp(path, "-") != 0) {
+        fprintf(stderr, "cjq: parse error in %s: %s\n", path, msg);
+    } else {
+        fprintf(stderr, "cjq: parse error: %s\n", msg);
+    }
+}
+
+static bool write_all_fd(int fd, const char *data, size_t len, bool *pipe_broken) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write(STDOUT_FILENO, data + off, len - off);
+        ssize_t n = write(fd, data + off, len - off);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            if (errno == EPIPE) {
-                if (pipe_broken != nullptr) {
-                    *pipe_broken = true;
-                }
+            if (errno == EPIPE && pipe_broken != nullptr) {
+                *pipe_broken = true;
                 return true;
             }
             return false;
@@ -61,10 +75,15 @@ static bool write_all_stdout(const char *data, size_t len, bool *pipe_broken) {
 }
 
 static bool emit_flush(emit_state_t *es) {
+    if (es->quiet) {
+        es->out.len = 0;
+        return true;
+    }
     if (es->out.len == 0) {
         return !es->pipe_broken;
     }
-    if (!write_all_stdout(es->out.data, es->out.len, &es->pipe_broken)) {
+    bool *pb = (es->out_fd == STDOUT_FILENO) ? &es->pipe_broken : nullptr;
+    if (!write_all_fd(es->out_fd, es->out.data, es->out.len, pb)) {
         snprintf(es->err_msg, sizeof(es->err_msg), "write error: %s", strerror(errno));
         es->had_error = true;
         return false;
@@ -88,6 +107,11 @@ static bool emit_callback(cjq_val_t val, void *udata) {
                  "Cannot dump a string containing NUL with --raw-output0");
         es->had_error = true;
         return false;
+    }
+    if (es->quiet) {
+        es->emitted_any = true;
+        es->last_truthy = cjq_val_truthy(val);
+        return true;
     }
     if (!cjq_val_fmt(&es->out, val, es->fmt)) {
         snprintf(es->err_msg, sizeof(es->err_msg), "out of memory");
@@ -562,16 +586,28 @@ static bool build_globals(cjq_arena_t *a, const cjq_config_t *cfg, cjq_var_bind_
             strip_leading_bom(&p, &plen);
             const char *end = p + plen;
             char perr[256] = {};
-            cjq_parse_status_t pst = cjq_json_parse_one(a, &p, end, &v, perr, sizeof(perr));
+            cjq_parse_status_t pst =
+                cjq_json_parse_one_ex(a, &p, end, cfg->jsonc, &v, perr, sizeof(perr));
             if (pst != CJQ_PARSE_OK) {
                 fprintf(stderr, "cjq: invalid JSON text passed to --argjson: %s\n",
                         perr[0] ? perr : "parse error");
                 return false;
             }
-            p = cjq_simd_skip_ws(p, end);
-            if (p < end) {
-                fprintf(stderr, "cjq: invalid JSON text passed to --argjson: trailing data\n");
-                return false;
+            if (cfg->jsonc) {
+                cjq_val_t extra;
+                cjq_parse_status_t tail =
+                    cjq_json_parse_one_ex(a, &p, end, true, &extra, perr, sizeof(perr));
+                if (tail != CJQ_PARSE_EOF) {
+                    fprintf(stderr, "cjq: invalid JSON text passed to --argjson: %s\n",
+                            (tail == CJQ_PARSE_ERR && perr[0]) ? perr : "trailing data");
+                    return false;
+                }
+            } else {
+                p = cjq_simd_skip_ws(p, end);
+                if (p < end) {
+                    fprintf(stderr, "cjq: invalid JSON text passed to --argjson: trailing data\n");
+                    return false;
+                }
             }
             break;
         }
@@ -602,7 +638,8 @@ static bool build_globals(cjq_arena_t *a, const cjq_config_t *cfg, cjq_var_bind_
             char perr[256] = {};
             while (p < end) {
                 cjq_val_t elem;
-                cjq_parse_status_t pst = cjq_json_parse_one(a, &p, end, &elem, perr, sizeof(perr));
+                cjq_parse_status_t pst =
+                    cjq_json_parse_one_ex(a, &p, end, cfg->jsonc, &elem, perr, sizeof(perr));
                 if (pst == CJQ_PARSE_EOF) {
                     break;
                 }
@@ -638,16 +675,29 @@ static bool build_globals(cjq_arena_t *a, const cjq_config_t *cfg, cjq_var_bind_
             strip_leading_bom(&p, &plen);
             const char *end = p + plen;
             char perr[256] = {};
-            cjq_parse_status_t pst = cjq_json_parse_one(a, &p, end, &v, perr, sizeof(perr));
+            cjq_parse_status_t pst =
+                cjq_json_parse_one_ex(a, &p, end, cfg->jsonc, &v, perr, sizeof(perr));
             if (pst != CJQ_PARSE_OK) {
                 fprintf(stderr, "cjq: invalid JSON text passed to --jsonargs: %s\n",
                         perr[0] ? perr : "parse error");
                 return false;
             }
-            p = cjq_simd_skip_ws(p, end);
-            if (p < end) {
-                fprintf(stderr, "cjq: invalid JSON text passed to --jsonargs: trailing data\n");
-                return false;
+            if (cfg->jsonc) {
+                cjq_val_t extra;
+                cjq_parse_status_t tail =
+                    cjq_json_parse_one_ex(a, &p, end, true, &extra, perr, sizeof(perr));
+                if (tail != CJQ_PARSE_EOF) {
+                    fprintf(stderr, "cjq: invalid JSON text passed to --jsonargs: %s\n",
+                            (tail == CJQ_PARSE_ERR && perr[0]) ? perr : "trailing data");
+                    return false;
+                }
+            } else {
+                p = cjq_simd_skip_ws(p, end);
+                if (p < end) {
+                    fprintf(stderr,
+                            "cjq: invalid JSON text passed to --jsonargs: trailing data\n");
+                    return false;
+                }
             }
         } else {
             v = cjq_str_view(a, s, strlen(s));
@@ -770,6 +820,7 @@ typedef struct {
     int *halt_code;
     int *last_doc_rc;
     int fatal_rc;
+    bool stop_on_err;
 } stream_eval_cb_ctx_t;
 
 static bool stream_eval_cb(cjq_val_t ev, void *udata) {
@@ -782,7 +833,7 @@ static bool stream_eval_cb(cjq_val_t ev, void *udata) {
     if (*sc->halted || sc->es->pipe_broken) {
         return false;
     }
-    if (sc->es->had_error) {
+    if (sc->es->had_error || (rc != 0 && sc->stop_on_err)) {
         sc->fatal_rc = (rc != 0) ? rc : 5;
         return false;
     }
@@ -812,9 +863,9 @@ static bool stream_collect_cb(cjq_val_t ev, void *udata) {
 }
 
 static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast_plan,
-                               const cjq_config_t *cfg, const char *buf, size_t len,
-                               cjq_arena_t *doc_arena, cjq_var_bind_t *globals, emit_state_t *es,
-                               bool *halted, int *halt_code, int *last_doc_rc) {
+                               const cjq_config_t *cfg, const char *filename, const char *buf,
+                               size_t len, cjq_arena_t *doc_arena, cjq_var_bind_t *globals,
+                               emit_state_t *es, bool *halted, int *halt_code, int *last_doc_rc) {
     strip_leading_bom(&buf, &len);
     if (len == 0) {
         return 0;
@@ -848,7 +899,7 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
             if (pst == CJQ_PARSE_ERR) {
                 cjq_arena_reset(doc_arena);
                 (void)emit_flush(es);
-                fprintf(stderr, "cjq: parse error: %s\n", perr[0] ? perr : "invalid JSON");
+                print_parse_error(filename, perr);
                 return 5;
             }
         }
@@ -868,8 +919,13 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
                 es->last_truthy = fres.last_truthy;
             }
             if (!fres.ok) {
-                fprintf(stderr, "cjq: error: %s\n",
-                        fres.err_msg[0] ? fres.err_msg : "runtime error");
+                if (filename != nullptr && strcmp(filename, "-") != 0) {
+                    fprintf(stderr, "cjq: error in %s: %s\n", filename,
+                            fres.err_msg[0] ? fres.err_msg : "runtime error");
+                } else {
+                    fprintf(stderr, "cjq: error: %s\n",
+                            fres.err_msg[0] ? fres.err_msg : "runtime error");
+                }
                 *last_doc_rc = 5;
                 return 0;
             }
@@ -879,7 +935,8 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
     }
 
     // 2. Parallel General-VM NDJSON Path for >= 2 MiB NDJSON
-    if (!cfg->unbuffered && cfg->threads != 1 && len >= CJQ_PARALLEL_THRESHOLD) {
+    if (!cfg->unbuffered && !cfg->quiet && !cfg->jsonc && !cfg->inplace && cfg->threads != 1 &&
+        len >= CJQ_PARALLEL_THRESHOLD) {
         if (!emit_flush(es)) {
             return es->had_error ? 5 : 0;
         }
@@ -891,8 +948,13 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
                 es->last_truthy = pres.last_truthy;
             }
             if (!pres.ok) {
-                fprintf(stderr, "cjq: error: %s\n",
-                        pres.err_msg[0] ? pres.err_msg : "runtime error");
+                if (filename != nullptr && strcmp(filename, "-") != 0) {
+                    fprintf(stderr, "cjq: error in %s: %s\n", filename,
+                            pres.err_msg[0] ? pres.err_msg : "runtime error");
+                } else {
+                    fprintf(stderr, "cjq: error: %s\n",
+                            pres.err_msg[0] ? pres.err_msg : "runtime error");
+                }
                 *last_doc_rc = 5;
                 return 0;
             }
@@ -912,13 +974,14 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
             need_reset = false;
         }
         cjq_val_t doc;
-        cjq_parse_status_t pst = cjq_json_parse_one(doc_arena, &p, end, &doc, perr, sizeof(perr));
+        cjq_parse_status_t pst =
+            cjq_json_parse_one_ex(doc_arena, &p, end, cfg->jsonc, &doc, perr, sizeof(perr));
         if (pst == CJQ_PARSE_EOF) {
             break;
         }
         if (pst == CJQ_PARSE_ERR) {
             (void)emit_flush(es);
-            fprintf(stderr, "cjq: parse error: %s\n", perr[0] ? perr : "invalid JSON");
+            print_parse_error(filename, perr);
             return 5;
         }
         bool prev_emitted = es->emitted_any;
@@ -942,7 +1005,7 @@ static int run_json_stream_buf(const cjq_ast_t *ast, const cjq_fast_plan_t *fast
     return 0;
 }
 
-static int run_json_stream_fd(int fd, bool is_reg, const cjq_ast_t *ast,
+static int run_json_stream_fd(int fd, bool is_reg, const char *filename, const cjq_ast_t *ast,
                               const cjq_stream_fast_plan_t *stream_plan, cjq_arena_t *doc_arena,
                               cjq_var_bind_t *globals, emit_state_t *es, bool *halted,
                               int *halt_code, int *last_doc_rc, bool *had_read_err) {
@@ -996,7 +1059,7 @@ static int run_json_stream_fd(int fd, bool is_reg, const cjq_ast_t *ast,
                 }
                 return 0;
             }
-            fprintf(stderr, "cjq: parse error: %s\n", perr[0] ? perr : "invalid JSON");
+            print_parse_error(filename, perr);
             return 5;
         }
         *last_doc_rc = 0;
@@ -1028,16 +1091,17 @@ static int run_json_stream_fd(int fd, bool is_reg, const cjq_ast_t *ast,
             }
             return 0;
         }
-        fprintf(stderr, "cjq: parse error: %s\n", perr[0] ? perr : "invalid JSON");
+        print_parse_error(filename, perr);
         return 5;
     }
     return 0;
 }
 
 // Incremental unbuffered pipe streaming for `--unbuffered` on stdin/FIFOs
-static int run_unbuffered_stream_fd(int fd, const cjq_ast_t *ast, const cjq_config_t *cfg,
-                                    cjq_arena_t *doc_arena, cjq_var_bind_t *globals,
-                                    emit_state_t *es, bool *halted, int *halt_code) {
+static int run_unbuffered_stream_fd(int fd, const char *filename, const cjq_ast_t *ast,
+                                    const cjq_config_t *cfg, cjq_arena_t *doc_arena,
+                                    cjq_var_bind_t *globals, emit_state_t *es, bool *halted,
+                                    int *halt_code) {
     cjq_buf_t staging;
     cjq_buf_init(&staging);
     (void)cjq_buf_reserve(&staging, 16384);
@@ -1128,8 +1192,8 @@ static int run_unbuffered_stream_fd(int fd, const cjq_ast_t *ast, const cjq_conf
                     }
                     const char *try_p = ws_p;
                     cjq_val_t doc;
-                    cjq_parse_status_t pst =
-                        cjq_json_parse_one(doc_arena, &try_p, end, &doc, perr, sizeof(perr));
+                    cjq_parse_status_t pst = cjq_json_parse_one_ex(
+                        doc_arena, &try_p, end, cfg->jsonc, &doc, perr, sizeof(perr));
                     if (pst == CJQ_PARSE_EOF) {
                         p = end;
                         break;
@@ -1141,8 +1205,7 @@ static int run_unbuffered_stream_fd(int fd, const cjq_ast_t *ast, const cjq_conf
                             break;
                         }
                         (void)emit_flush(es);
-                        fprintf(stderr, "cjq: parse error: %s\n",
-                                perr[0] ? perr : "invalid JSON");
+                        print_parse_error(filename, perr);
                         rc = 5;
                         break;
                     }
@@ -1172,6 +1235,426 @@ static int run_unbuffered_stream_fd(int fd, const cjq_ast_t *ast, const cjq_conf
 
     cjq_buf_destroy(&staging);
     return rc;
+}
+
+// ============================================================================
+// Atomic In-Place File Editing (`-i` / `--inplace`)
+// ============================================================================
+
+static uint64_t cjq_tmp_nonce(void) {
+    uint64_t nonce = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&nonce, sizeof(nonce));
+#else
+    bool ok = false;
+#if defined(__linux__)
+    if (getrandom(&nonce, sizeof(nonce), 0) == (ssize_t)sizeof(nonce)) {
+        ok = true;
+    }
+#endif
+    if (!ok) {
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, &nonce, sizeof(nonce)) == (ssize_t)sizeof(nonce)) {
+                ok = true;
+            }
+            close(fd);
+        }
+    }
+    if (!ok) {
+        static _Atomic uint64_t s_counter = 0;
+        uint64_t c = atomic_fetch_add_explicit(&s_counter, 1, memory_order_relaxed);
+        nonce = ((uint64_t)getpid() << 32) ^ (uint64_t)time(nullptr) ^
+                (c * 0x9e3779b97f4a7c15ULL);
+    }
+#endif
+    return nonce;
+}
+
+static bool open_inplace_input(const char *path, struct stat *st_out, int *fd_out) {
+    *fd_out = -1;
+    if (lstat(path, st_out) != 0) {
+        fprintf(stderr, "cjq: Could not stat %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    if (S_ISLNK(st_out->st_mode)) {
+        fprintf(stderr, "cjq: refusing to edit symlink '%s' in-place\n", path);
+        return false;
+    }
+    if (!S_ISREG(st_out->st_mode)) {
+        fprintf(stderr, "cjq: cannot edit non-regular file '%s' in-place\n", path);
+        return false;
+    }
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ELOOP) {
+            fprintf(stderr, "cjq: refusing to edit symlink '%s' in-place\n", path);
+        } else {
+            fprintf(stderr, "cjq: Could not open %s: %s\n", path, strerror(errno));
+        }
+        return false;
+    }
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0) {
+        fprintf(stderr, "cjq: Could not fstat %s: %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    if (!S_ISREG(fst.st_mode) || fst.st_dev != st_out->st_dev || fst.st_ino != st_out->st_ino) {
+        fprintf(stderr, "cjq: target file '%s' changed during open\n", path);
+        close(fd);
+        return false;
+    }
+
+    *fd_out = fd;
+    return true;
+}
+
+static bool create_inplace_temp(const char *path, char **tmp_path_out, int *tmp_fd_out) {
+    *tmp_path_out = nullptr;
+    *tmp_fd_out = -1;
+
+    const char *slash = strrchr(path, '/');
+    size_t dir_len = (slash != nullptr) ? (size_t)(slash - path + 1) : 0;
+    unsigned long pid = (unsigned long)getpid();
+
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        uint64_t nonce = cjq_tmp_nonce();
+        char suffix[64];
+        int sn = snprintf(suffix, sizeof(suffix), ".cjq.tmp.%lu.%016llx", pid,
+                          (unsigned long long)nonce);
+        if (sn <= 0 || (size_t)sn >= sizeof(suffix)) {
+            fprintf(stderr, "cjq: failed to format temp path for '%s'\n", path);
+            return false;
+        }
+        size_t tmp_cap = 0;
+        size_t suffix_sz = (size_t)sn + 1u;
+        if (ckd_add(&tmp_cap, dir_len, suffix_sz)) {
+            fprintf(stderr, "cjq: temp path too long for '%s'\n", path);
+            return false;
+        }
+        char *tmp_path = (char *)malloc(tmp_cap);
+        if (tmp_path == nullptr) {
+            fprintf(stderr, "cjq: out of memory\n");
+            return false;
+        }
+        if (dir_len > 0) {
+            memcpy(tmp_path, path, dir_len);
+        }
+        memcpy(tmp_path + dir_len, suffix, suffix_sz);
+
+        int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            *tmp_path_out = tmp_path;
+            *tmp_fd_out = fd;
+            return true;
+        }
+        int saved = errno;
+        free(tmp_path);
+        if (saved != EEXIST) {
+            fprintf(stderr, "cjq: Could not create temp file for '%s': %s\n", path,
+                    strerror(saved));
+            return false;
+        }
+    }
+    fprintf(stderr, "cjq: Could not create unique temp file for '%s'\n", path);
+    return false;
+}
+
+static int commit_inplace_temp(const char *path, const struct stat *orig_st, char *tmp_path,
+                               int *tmp_fd) {
+    int fd = *tmp_fd;
+    *tmp_fd = -1;
+
+    // Best-effort ownership preservation (may fail with EPERM for non-root)
+    (void)fchown(fd, orig_st->st_uid, orig_st->st_gid);
+
+    // Deferred fchmod: strip SUID/SGID/sticky bits (07000), preserve rwxrwxrwx (0777)
+    mode_t safe_mode = orig_st->st_mode & (mode_t)0777u;
+    if (fchmod(fd, safe_mode) != 0) {
+        int saved = errno;
+        (void)close(fd);
+        (void)unlink(tmp_path);
+        fprintf(stderr, "cjq: chmod failed for '%s': %s\n", path, strerror(saved));
+        return 2;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+        (void)unlink(tmp_path);
+        fprintf(stderr, "cjq: close failed for '%s': %s\n", path, strerror(saved));
+        return 5;
+    }
+
+    // Re-verify target (st_dev, st_ino) right before rename to narrow TOCTOU window
+    struct stat post_st;
+    if (lstat(path, &post_st) != 0 || !S_ISREG(post_st.st_mode) ||
+        post_st.st_dev != orig_st->st_dev || post_st.st_ino != orig_st->st_ino) {
+        (void)unlink(tmp_path);
+        fprintf(stderr, "cjq: refusing to replace '%s': target changed during edit\n", path);
+        return 2;
+    }
+    if (rename(tmp_path, path) != 0) {
+        int saved = errno;
+        (void)unlink(tmp_path);
+        fprintf(stderr, "cjq: rename failed for '%s': %s\n", path, strerror(saved));
+        return 2;
+    }
+    return 0;
+}
+
+static int run_inplace_file(const char *path, const cjq_ast_t *ast, const cjq_config_t *cfg,
+                            bool uses_inputs, cjq_arena_t *doc_arena, cjq_var_bind_t *globals,
+                            emit_state_t *es, bool *halted, int *halt_code, bool *had_open_err) {
+    struct stat orig_st = {};
+    int in_fd = -1;
+    if (!open_inplace_input(path, &orig_st, &in_fd)) {
+        *had_open_err = true;
+        return 0;
+    }
+
+    input_buf_t ib = {};
+    if (!(cfg->null_input && !uses_inputs)) {
+        int open_rc = 0;
+        bool ok = load_input_fd(in_fd, path, &ib, &open_rc);
+        close(in_fd);
+        if (!ok) {
+            *had_open_err = true;
+            return 0;
+        }
+    } else {
+        close(in_fd);
+    }
+
+    char *tmp_path = nullptr;
+    int tmp_fd = -1;
+    if (!create_inplace_temp(path, &tmp_path, &tmp_fd)) {
+        input_buf_destroy(&ib);
+        *had_open_err = true;
+        return 0;
+    }
+
+    es->out_fd = tmp_fd;
+    es->out.len = 0;
+    es->had_error = false;
+    es->pipe_broken = false;
+
+    int file_rc = 0;
+    int file_last_doc_rc = 0;
+
+    if (cfg->null_input && !uses_inputs) {
+        file_rc = run_eval_one(ast, doc_arena, globals, cjq_null(), nullptr, nullptr, 0, es,
+                               halted, halt_code);
+        cjq_arena_reset(doc_arena);
+    } else if (cfg->raw_input && cfg->slurp) {
+        cjq_val_t whole = make_raw_str_val(doc_arena, ib.data ? ib.data : "", ib.len);
+        file_rc =
+            run_eval_one(ast, doc_arena, globals, whole, nullptr, nullptr, 0, es, halted, halt_code);
+        cjq_arena_reset(doc_arena);
+    } else if (cfg->slurp || uses_inputs) {
+        cjq_val_t all = cjq_arr_new(doc_arena, 64);
+        bool parse_ok = true;
+        char perr[256] = {};
+        const char *p = ib.data;
+        size_t slen = ib.len;
+        if (p != nullptr && slen > 0) {
+            if (!cfg->raw_input) {
+                strip_leading_bom(&p, &slen);
+            }
+            const char *end = p + slen;
+            if (cfg->raw_input) {
+                while (p < end) {
+                    const char *nl = cjq_simd_memchr(p, '\n', (size_t)(end - p));
+                    size_t llen = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
+                    if (!cjq_arr_push(doc_arena, all, make_raw_str_val(doc_arena, p, llen))) {
+                        parse_ok = false;
+                        file_rc = 5;
+                        break;
+                    }
+                    p = (nl != nullptr) ? (nl + 1) : end;
+                }
+            } else if (cfg->stream) {
+                stream_collect_ctx_t cctx = {
+                    .arena = doc_arena,
+                    .arr = all,
+                    .oom = false,
+                };
+                while (p < end) {
+                    cjq_parse_status_t pst = cjq_json_stream_parse_one(
+                        doc_arena, &p, end, stream_collect_cb, &cctx, perr, sizeof(perr));
+                    if (pst == CJQ_PARSE_EOF) {
+                        break;
+                    }
+                    if (pst == CJQ_PARSE_STOPPED || cctx.oom) {
+                        fprintf(stderr, "cjq: out of memory\n");
+                        parse_ok = false;
+                        file_rc = 5;
+                        break;
+                    }
+                    if (pst == CJQ_PARSE_ERR) {
+                        print_parse_error(path, perr);
+                        parse_ok = false;
+                        file_rc = 5;
+                        break;
+                    }
+                }
+            } else {
+                while (p < end) {
+                    cjq_val_t doc;
+                    cjq_parse_status_t pst = cjq_json_parse_one_ex(
+                        doc_arena, &p, end, cfg->jsonc, &doc, perr, sizeof(perr));
+                    if (pst == CJQ_PARSE_EOF) {
+                        break;
+                    }
+                    if (pst == CJQ_PARSE_ERR) {
+                        print_parse_error(path, perr);
+                        parse_ok = false;
+                        file_rc = 5;
+                        break;
+                    }
+                    if (!cjq_arr_push(doc_arena, all, doc)) {
+                        fprintf(stderr, "cjq: out of memory\n");
+                        parse_ok = false;
+                        file_rc = 5;
+                        break;
+                    }
+                }
+            }
+        }
+        if (parse_ok) {
+            if (cfg->slurp) {
+                file_rc = run_eval_one(ast, doc_arena, globals, all, nullptr, nullptr, 0, es,
+                                       halted, halt_code);
+            } else if (cfg->null_input) {
+                size_t idx = 0;
+                file_rc = run_eval_one(ast, doc_arena, globals, cjq_null(), all.u.arr->items, &idx,
+                                       all.u.arr->len, es, halted, halt_code);
+            } else {
+                size_t idx = 0;
+                while (idx < all.u.arr->len && !(*halted) && file_rc == 0) {
+                    cjq_val_t cur = all.u.arr->items[idx++];
+                    file_rc = run_eval_one(ast, doc_arena, globals, cur, all.u.arr->items, &idx,
+                                           all.u.arr->len, es, halted, halt_code);
+                }
+            }
+        }
+        cjq_arena_reset(doc_arena);
+    } else if (cfg->raw_input) {
+        const char *p = ib.data;
+        if (p != nullptr && ib.len > 0) {
+            const char *end = p + ib.len;
+            while (p < end && file_rc == 0 && !(*halted)) {
+                const char *nl = cjq_simd_memchr(p, '\n', (size_t)(end - p));
+                size_t llen = (nl != nullptr) ? (size_t)(nl - p) : (size_t)(end - p);
+                cjq_val_t lv = make_raw_str_val(doc_arena, p, llen);
+                file_rc = run_eval_one(ast, doc_arena, globals, lv, nullptr, nullptr, 0, es, halted,
+                                       halt_code);
+                cjq_arena_reset(doc_arena);
+                p = (nl != nullptr) ? (nl + 1) : end;
+            }
+        }
+    } else if (cfg->stream) {
+        const char *p = ib.data;
+        size_t slen = ib.len;
+        if (p != nullptr && slen > 0) {
+            strip_leading_bom(&p, &slen);
+            const char *end = p + slen;
+            char perr[256] = {};
+            stream_eval_cb_ctx_t sctx = {
+                .ast = ast,
+                .doc_arena = doc_arena,
+                .globals = globals,
+                .es = es,
+                .halted = halted,
+                .halt_code = halt_code,
+                .last_doc_rc = &file_last_doc_rc,
+                .fatal_rc = 0,
+                .stop_on_err = true,
+            };
+            while (p < end && !(*halted)) {
+                cjq_parse_status_t pst = cjq_json_stream_parse_one(
+                    doc_arena, &p, end, stream_eval_cb, &sctx, perr, sizeof(perr));
+                if (pst == CJQ_PARSE_EOF) {
+                    break;
+                }
+                if (pst == CJQ_PARSE_STOPPED) {
+                    file_rc = sctx.fatal_rc;
+                    break;
+                }
+                if (pst == CJQ_PARSE_ERR) {
+                    print_parse_error(path, perr);
+                    file_rc = 5;
+                    break;
+                }
+            }
+            cjq_arena_reset(doc_arena);
+        }
+    } else {
+        const char *p = ib.data;
+        size_t slen = ib.len;
+        if (p != nullptr && slen > 0) {
+            strip_leading_bom(&p, &slen);
+            const char *end = p + slen;
+            char perr[256] = {};
+            while (p < end && file_rc == 0 && !(*halted)) {
+                cjq_val_t doc;
+                cjq_parse_status_t pst = cjq_json_parse_one_ex(
+                    doc_arena, &p, end, cfg->jsonc, &doc, perr, sizeof(perr));
+                if (pst == CJQ_PARSE_EOF) {
+                    break;
+                }
+                if (pst == CJQ_PARSE_ERR) {
+                    print_parse_error(path, perr);
+                    file_rc = 5;
+                    break;
+                }
+                file_rc = run_eval_one(ast, doc_arena, globals, doc, nullptr, nullptr, 0, es,
+                                       halted, halt_code);
+                cjq_arena_reset(doc_arena);
+                p = cjq_simd_skip_ws(p, end);
+            }
+        }
+    }
+
+    input_buf_destroy(&ib);
+
+    bool ok_to_commit = (file_rc == 0 && file_last_doc_rc == 0 && !es->had_error &&
+                         !(*halted && *halt_code != 0));
+    if (ok_to_commit) {
+        if (!emit_flush(es)) {
+            fprintf(stderr, "cjq: error: %s\n", es->err_msg[0] ? es->err_msg : "write error");
+            ok_to_commit = false;
+            file_rc = 5;
+        }
+    } else {
+        es->out.len = 0;
+    }
+
+    if (ok_to_commit) {
+        int crc = commit_inplace_temp(path, &orig_st, tmp_path, &tmp_fd);
+        free(tmp_path);
+        es->out_fd = STDOUT_FILENO;
+        if (crc == 2) {
+            *had_open_err = true;
+            return 0;
+        }
+        return crc;
+    }
+
+    if (tmp_fd >= 0) {
+        (void)close(tmp_fd);
+    }
+    (void)unlink(tmp_path);
+    free(tmp_path);
+    es->out_fd = STDOUT_FILENO;
+    if (file_rc == 0 && file_last_doc_rc != 0) {
+        file_rc = file_last_doc_rc;
+    }
+    if (file_rc == 0 && es->had_error) {
+        file_rc = 5;
+    }
+    return file_rc;
 }
 
 // ============================================================================
@@ -1230,8 +1713,10 @@ int main(int argc, char **argv) {
     cjq_buf_init(&es.out);
     (void)cjq_buf_reserve(&es.out, CJQ_STDOUT_BUF_SIZE);
     es.fmt = &cfg.fmt;
+    es.out_fd = STDOUT_FILENO;
     es.unbuffered = cfg.unbuffered;
     es.raw_output0 = cfg.raw_output0;
+    es.quiet = cfg.quiet && !cfg.inplace;
     if (cfg.raw_output0) {
         es.line_term = "\0";
         es.line_term_len = 1;
@@ -1264,17 +1749,24 @@ int main(int argc, char **argv) {
     bool uses_inputs = ast_uses_input_builtin(ast);
 
     // 3. Compile Zero-DOM SIMD Fast Plan when applicable
-    if (!cfg.slurp && !cfg.raw_input && !cfg.null_input && !cfg.stream && !uses_inputs) {
+    if (!cfg.inplace && !cfg.quiet && !cfg.jsonc && !cfg.slurp && !cfg.raw_input &&
+        !cfg.null_input && !cfg.stream && !uses_inputs) {
         bool has_user_globals = (cfg.arg_count > 0 || cfg.pos_arg_count > 0);
         fast_plan = cjq_fast_plan_compile(ast, &cfg.fmt, has_user_globals);
-    } else if (cfg.stream && !cfg.slurp && !cfg.raw_input && !cfg.null_input && !uses_inputs) {
+    } else if (!cfg.inplace && !cfg.quiet && !cfg.jsonc && cfg.stream && !cfg.slurp &&
+               !cfg.raw_input && !cfg.null_input && !uses_inputs) {
         if (cjq_stream_fast_plan_compile(ast, &cfg.fmt, &stream_fast_plan)) {
             stream_plan_ptr = &stream_fast_plan;
         }
     }
 
     // 4. Execute according to input mode
-    if (cfg.null_input && !uses_inputs) {
+    if (cfg.inplace) {
+        for (size_t i = 0; i < cfg.file_count && exit_code == 0 && !halted; ++i) {
+            exit_code = run_inplace_file(cfg.files[i], ast, &cfg, uses_inputs, &doc_arena, globals,
+                                         &es, &halted, &halt_code, &had_open_err);
+        }
+    } else if (cfg.null_input && !uses_inputs) {
         exit_code = run_eval_one(ast, &doc_arena, globals, cjq_null(), nullptr, nullptr, 0, &es,
                                  &halted, &halt_code);
     } else if (cfg.slurp || uses_inputs) {
@@ -1331,6 +1823,7 @@ int main(int argc, char **argv) {
                 cjq_buf_t slurp_carry;
                 cjq_buf_init(&slurp_carry);
                 for (size_t i = 0; i < nfiles && parse_ok; ++i) {
+                    const char *path = (cfg.file_count == 0) ? "-" : cfg.files[i];
                     const char *p = srcs[i].data;
                     size_t slen = srcs[i].len;
                     if (p == nullptr || slen == 0) {
@@ -1382,8 +1875,7 @@ int main(int argc, char **argv) {
                                 break;
                             }
                             if (pst == CJQ_PARSE_ERR) {
-                                fprintf(stderr, "cjq: parse error: %s\n",
-                                        perr[0] ? perr : "invalid JSON");
+                                print_parse_error(path, perr);
                                 parse_ok = false;
                                 exit_code = 5;
                                 break;
@@ -1392,14 +1884,13 @@ int main(int argc, char **argv) {
                     } else {
                         while (p < end) {
                             cjq_val_t doc;
-                            cjq_parse_status_t pst =
-                                cjq_json_parse_one(&doc_arena, &p, end, &doc, perr, sizeof(perr));
+                            cjq_parse_status_t pst = cjq_json_parse_one_ex(
+                                &doc_arena, &p, end, cfg.jsonc, &doc, perr, sizeof(perr));
                             if (pst == CJQ_PARSE_EOF) {
                                 break;
                             }
                             if (pst == CJQ_PARSE_ERR) {
-                                fprintf(stderr, "cjq: parse error: %s\n",
-                                        perr[0] ? perr : "invalid JSON");
+                                print_parse_error(path, perr);
                                 parse_ok = false;
                                 exit_code = 5;
                                 break;
@@ -1476,9 +1967,9 @@ int main(int argc, char **argv) {
             size_t file_size = is_reg && st.st_size > 0 ? (size_t)st.st_size : 0;
             if (cfg.stream && !cfg.raw_input) {
                 if (!is_reg || file_size > 0) {
-                    exit_code = run_json_stream_fd(fd, is_reg, ast, stream_plan_ptr, &doc_arena,
-                                                   globals, &es, &halted, &halt_code, &last_doc_rc,
-                                                   &had_open_err);
+                    exit_code = run_json_stream_fd(fd, is_reg, path, ast, stream_plan_ptr,
+                                                   &doc_arena, globals, &es, &halted, &halt_code,
+                                                   &last_doc_rc, &had_open_err);
                 }
                 if (close_fd) {
                     close(fd);
@@ -1486,7 +1977,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (cfg.unbuffered && !is_reg) {
-                exit_code = run_unbuffered_stream_fd(fd, ast, &cfg, &doc_arena, globals, &es,
+                exit_code = run_unbuffered_stream_fd(fd, path, ast, &cfg, &doc_arena, globals, &es,
                                                      &halted, &halt_code);
                 if (close_fd) {
                     close(fd);
@@ -1531,8 +2022,13 @@ int main(int argc, char **argv) {
                         es.last_truthy = fres.last_truthy;
                     }
                     if (!fres.ok) {
-                        fprintf(stderr, "cjq: error: %s\n",
-                                fres.err_msg[0] ? fres.err_msg : "runtime error");
+                        if (path != nullptr && strcmp(path, "-") != 0) {
+                            fprintf(stderr, "cjq: error in %s: %s\n", path,
+                                    fres.err_msg[0] ? fres.err_msg : "runtime error");
+                        } else {
+                            fprintf(stderr, "cjq: error: %s\n",
+                                    fres.err_msg[0] ? fres.err_msg : "runtime error");
+                        }
                         last_doc_rc = 5;
                     } else {
                         last_doc_rc = 0;
@@ -1543,7 +2039,7 @@ int main(int argc, char **argv) {
 
             // Single-threaded general VM 256 KiB streaming read() for large regular NDJSON files
             // (keeps single-threaded RSS ~3 MiB even when filter uses full VM!)
-            if (!cfg.raw_input && !cfg.stream && fast_plan == nullptr && is_reg &&
+            if (!cfg.raw_input && !cfg.stream && !cfg.jsonc && fast_plan == nullptr && is_reg &&
                 file_size > 262144 && cfg.threads == 1) {
 #ifdef __APPLE__
                 (void)fcntl(fd, F_RDAHEAD, 1);
@@ -1645,8 +2141,7 @@ int main(int argc, char **argv) {
                                         break;
                                     }
                                     (void)emit_flush(&es);
-                                    fprintf(stderr, "cjq: parse error: %s\n",
-                                            perr[0] ? perr : "invalid JSON");
+                                    print_parse_error(path, perr);
                                     exit_code = 5;
                                     break;
                                 }
@@ -1737,8 +2232,9 @@ int main(int argc, char **argv) {
                 if (i > 0) {
                     cjq_arena_reset(&doc_arena);
                 }
-                exit_code = run_json_stream_buf(ast, fast_plan, &cfg, ib.data, ib.len, &doc_arena,
-                                                globals, &es, &halted, &halt_code, &last_doc_rc);
+                exit_code = run_json_stream_buf(ast, fast_plan, &cfg, path, ib.data, ib.len,
+                                                &doc_arena, globals, &es, &halted, &halt_code,
+                                                &last_doc_rc);
             }
 #if CJQ_FAST_EXIT_ALLOWED
             if (nfiles > 1 || cfg.raw_input) {

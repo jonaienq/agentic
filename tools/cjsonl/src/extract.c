@@ -1,9 +1,18 @@
 #include "cjsonl.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+#include <pcre2.h>
+#if defined(AGENTIC_PCRE2_DLOPEN) && AGENTIC_PCRE2_DLOPEN
+#include <dlfcn.h>
+#endif
+#endif
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -2628,6 +2637,297 @@ void cjsonl_extract_line(const cjsonl_plan_t *plan, const char *line, size_t len
 }
 
 // ---------------------------------------------------------------------------
+// Regex Engine: Lazy dlopen PCRE2 (match_limit=250000, depth_limit=2000) + POSIX ERE fallback
+// ---------------------------------------------------------------------------
+
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+
+#if defined(AGENTIC_PCRE2_DLOPEN) && AGENTIC_PCRE2_DLOPEN
+
+typedef pcre2_code *(*fn_p2_compile_t)(PCRE2_SPTR, PCRE2_SIZE, uint32_t, int *, PCRE2_SIZE *,
+                                       pcre2_compile_context *);
+typedef void (*fn_p2_code_free_t)(pcre2_code *);
+typedef int (*fn_p2_jit_compile_t)(pcre2_code *, uint32_t);
+typedef pcre2_match_data *(*fn_p2_md_create_t)(const pcre2_code *, pcre2_general_context *);
+typedef void (*fn_p2_md_free_t)(pcre2_match_data *);
+typedef int (*fn_p2_match_t)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE2_SIZE, uint32_t,
+                             pcre2_match_data *, pcre2_match_context *);
+typedef int (*fn_p2_jit_match_t)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE2_SIZE, uint32_t,
+                                 pcre2_match_data *, pcre2_match_context *);
+typedef int (*fn_p2_get_error_t)(int, PCRE2_UCHAR *, PCRE2_SIZE);
+typedef pcre2_match_context *(*fn_p2_mctx_create_t)(pcre2_general_context *);
+typedef int (*fn_p2_set_match_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_p2_set_depth_limit_t)(pcre2_match_context *, uint32_t);
+typedef int (*fn_p2_set_heap_limit_t)(pcre2_match_context *, uint32_t);
+
+typedef struct {
+    bool available;
+    void *handle;
+    fn_p2_compile_t compile;
+    fn_p2_code_free_t code_free;
+    fn_p2_jit_compile_t jit_compile;
+    fn_p2_md_create_t md_create;
+    fn_p2_md_free_t md_free;
+    fn_p2_match_t match;
+    fn_p2_jit_match_t jit_match;
+    fn_p2_get_error_t get_error;
+    fn_p2_mctx_create_t mctx_create;
+    fn_p2_set_match_limit_t set_match_limit;
+    fn_p2_set_depth_limit_t set_depth_limit;
+    fn_p2_set_heap_limit_t set_heap_limit;
+    pcre2_match_context *mctx;
+} cjsonl_pcre2_api_t;
+
+static cjsonl_pcre2_api_t g_cjsonl_p2 = {};
+static pthread_once_t g_cjsonl_p2_once = PTHREAD_ONCE_INIT;
+
+static bool p2_load_sym(void *h, const char *name, void *out_fn, size_t sz) {
+    void *sym = dlsym(h, name);
+    if (sym == nullptr) return false;
+    memcpy(out_fn, &sym, sz);
+    return true;
+}
+
+static void cjsonl_p2_load_once(void) {
+    static const char *const k_cands[] = {
+#ifdef AGENTIC_PCRE2_LIB_PATH
+        AGENTIC_PCRE2_LIB_PATH,
+#endif
+#if defined(__APPLE__)
+        "libpcre2-8.0.dylib",
+        "/opt/homebrew/lib/libpcre2-8.0.dylib",
+        "/usr/local/lib/libpcre2-8.0.dylib",
+#else
+        "libpcre2-8.so.0",
+        "libpcre2-8.so",
+#endif
+    };
+    void *h = nullptr;
+    for (size_t i = 0; i < sizeof(k_cands) / sizeof(k_cands[0]); ++i) {
+        h = dlopen(k_cands[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h != nullptr) break;
+    }
+    if (h == nullptr) {
+        g_cjsonl_p2.available = false;
+        return;
+    }
+
+    bool ok = true;
+    ok &= p2_load_sym(h, "pcre2_compile_8", &g_cjsonl_p2.compile, sizeof(g_cjsonl_p2.compile));
+    ok &= p2_load_sym(h, "pcre2_code_free_8", &g_cjsonl_p2.code_free,
+                      sizeof(g_cjsonl_p2.code_free));
+    ok &= p2_load_sym(h, "pcre2_match_data_create_from_pattern_8", &g_cjsonl_p2.md_create,
+                      sizeof(g_cjsonl_p2.md_create));
+    ok &= p2_load_sym(h, "pcre2_match_data_free_8", &g_cjsonl_p2.md_free,
+                      sizeof(g_cjsonl_p2.md_free));
+    ok &= p2_load_sym(h, "pcre2_match_8", &g_cjsonl_p2.match, sizeof(g_cjsonl_p2.match));
+    ok &= p2_load_sym(h, "pcre2_get_error_message_8", &g_cjsonl_p2.get_error,
+                      sizeof(g_cjsonl_p2.get_error));
+    (void)p2_load_sym(h, "pcre2_jit_compile_8", &g_cjsonl_p2.jit_compile,
+                      sizeof(g_cjsonl_p2.jit_compile));
+    (void)p2_load_sym(h, "pcre2_jit_match_8", &g_cjsonl_p2.jit_match,
+                      sizeof(g_cjsonl_p2.jit_match));
+    (void)p2_load_sym(h, "pcre2_match_context_create_8", &g_cjsonl_p2.mctx_create,
+                      sizeof(g_cjsonl_p2.mctx_create));
+    (void)p2_load_sym(h, "pcre2_set_match_limit_8", &g_cjsonl_p2.set_match_limit,
+                      sizeof(g_cjsonl_p2.set_match_limit));
+    (void)p2_load_sym(h, "pcre2_set_depth_limit_8", &g_cjsonl_p2.set_depth_limit,
+                      sizeof(g_cjsonl_p2.set_depth_limit));
+    (void)p2_load_sym(h, "pcre2_set_heap_limit_8", &g_cjsonl_p2.set_heap_limit,
+                      sizeof(g_cjsonl_p2.set_heap_limit));
+    if (!ok) {
+        dlclose(h);
+        memset(&g_cjsonl_p2, 0, sizeof(g_cjsonl_p2));
+        return;
+    }
+    if (g_cjsonl_p2.mctx_create != nullptr) {
+        g_cjsonl_p2.mctx = g_cjsonl_p2.mctx_create(nullptr);
+        if (g_cjsonl_p2.mctx != nullptr) {
+            if (g_cjsonl_p2.set_match_limit != nullptr) {
+                (void)g_cjsonl_p2.set_match_limit(g_cjsonl_p2.mctx, 250000u);
+            }
+            if (g_cjsonl_p2.set_depth_limit != nullptr) {
+                (void)g_cjsonl_p2.set_depth_limit(g_cjsonl_p2.mctx, 2000u);
+            }
+            if (g_cjsonl_p2.set_heap_limit != nullptr) {
+                (void)g_cjsonl_p2.set_heap_limit(g_cjsonl_p2.mctx, 16384u);
+            }
+        }
+    }
+    g_cjsonl_p2.handle = h;
+    g_cjsonl_p2.available = true;
+}
+
+static bool cjsonl_p2_ensure(void) {
+    (void)pthread_once(&g_cjsonl_p2_once, cjsonl_p2_load_once);
+    return g_cjsonl_p2.available;
+}
+
+static pcre2_match_context *cjsonl_p2_mctx(void) { return g_cjsonl_p2.mctx; }
+
+#define CJSONL_P2_COMPILE g_cjsonl_p2.compile
+#define CJSONL_P2_CODE_FREE g_cjsonl_p2.code_free
+#define CJSONL_P2_JIT_COMPILE g_cjsonl_p2.jit_compile
+#define CJSONL_P2_MD_CREATE g_cjsonl_p2.md_create
+#define CJSONL_P2_MD_FREE g_cjsonl_p2.md_free
+#define CJSONL_P2_MATCH g_cjsonl_p2.match
+#define CJSONL_P2_JIT_MATCH g_cjsonl_p2.jit_match
+#define CJSONL_P2_GET_ERROR g_cjsonl_p2.get_error
+
+#else // Static PCRE2
+
+static pcre2_match_context *g_cjsonl_p2_static_mctx = nullptr;
+static pthread_once_t g_cjsonl_p2_static_once = PTHREAD_ONCE_INIT;
+
+static void cjsonl_p2_static_init(void) {
+    g_cjsonl_p2_static_mctx = pcre2_match_context_create_8(nullptr);
+    if (g_cjsonl_p2_static_mctx != nullptr) {
+        (void)pcre2_set_match_limit_8(g_cjsonl_p2_static_mctx, 250000u);
+        (void)pcre2_set_depth_limit_8(g_cjsonl_p2_static_mctx, 2000u);
+        (void)pcre2_set_heap_limit_8(g_cjsonl_p2_static_mctx, 16384u);
+    }
+}
+
+static bool cjsonl_p2_ensure(void) {
+    (void)pthread_once(&g_cjsonl_p2_static_once, cjsonl_p2_static_init);
+    return true;
+}
+
+static pcre2_match_context *cjsonl_p2_mctx(void) { return g_cjsonl_p2_static_mctx; }
+
+#define CJSONL_P2_COMPILE pcre2_compile_8
+#define CJSONL_P2_CODE_FREE pcre2_code_free_8
+#define CJSONL_P2_JIT_COMPILE pcre2_jit_compile_8
+#define CJSONL_P2_MD_CREATE pcre2_match_data_create_from_pattern_8
+#define CJSONL_P2_MD_FREE pcre2_match_data_free_8
+#define CJSONL_P2_MATCH pcre2_match_8
+#define CJSONL_P2_JIT_MATCH pcre2_jit_match_8
+#define CJSONL_P2_GET_ERROR pcre2_get_error_message_8
+
+#endif // AGENTIC_PCRE2_DLOPEN
+
+#endif // AGENTIC_HAVE_PCRE2
+
+typedef struct {
+    bool is_pcre2;
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+    pcre2_code *p2_code;
+    bool p2_jit;
+#endif
+    regex_t posix_re;
+} cjsonl_regex_t;
+
+static cjsonl_regex_t *cjsonl_regex_compile(const char *pat, size_t plen, char *err_buf,
+                                            size_t err_cap) {
+    cjsonl_regex_t *re = (cjsonl_regex_t *)calloc(1, sizeof(cjsonl_regex_t));
+    if (re == nullptr) {
+        snprintf(err_buf, err_cap, "out of memory");
+        return nullptr;
+    }
+
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+    if (cjsonl_p2_ensure()) {
+        int errcode = 0;
+        PCRE2_SIZE erroff = 0;
+        pcre2_code *code = CJSONL_P2_COMPILE((PCRE2_SPTR)pat, plen, PCRE2_UTF, &errcode, &erroff,
+                                             nullptr);
+        if (code == nullptr) {
+            PCRE2_UCHAR pmsg[128] = {};
+#if defined(AGENTIC_PCRE2_DLOPEN) && AGENTIC_PCRE2_DLOPEN
+            if (CJSONL_P2_GET_ERROR != nullptr) {
+                (void)CJSONL_P2_GET_ERROR(errcode, pmsg, sizeof(pmsg));
+            }
+#else
+            (void)CJSONL_P2_GET_ERROR(errcode, pmsg, sizeof(pmsg));
+#endif
+            snprintf(err_buf, err_cap, "invalid regex '%s': %s", pat, (const char *)pmsg);
+            free(re);
+            return nullptr;
+        }
+        re->is_pcre2 = true;
+        re->p2_code = code;
+#if defined(AGENTIC_PCRE2_DLOPEN) && AGENTIC_PCRE2_DLOPEN
+        if (CJSONL_P2_JIT_COMPILE != nullptr && CJSONL_P2_JIT_MATCH != nullptr) {
+            re->p2_jit = (CJSONL_P2_JIT_COMPILE(code, PCRE2_JIT_COMPLETE) == 0);
+        }
+#else
+        re->p2_jit = (CJSONL_P2_JIT_COMPILE(code, PCRE2_JIT_COMPLETE) == 0);
+#endif
+        return re;
+    }
+#endif
+
+    // POSIX ERE fallback (requires NUL-terminated pattern)
+    (void)plen;
+    int rc = regcomp(&re->posix_re, pat, REG_EXTENDED | REG_NOSUB);
+    if (rc != 0) {
+        char pmsg[128] = {};
+        regerror(rc, &re->posix_re, pmsg, sizeof(pmsg));
+        snprintf(err_buf, err_cap, "invalid regex '%s': %s", pat, pmsg);
+        free(re);
+        return nullptr;
+    }
+    re->is_pcre2 = false;
+    return re;
+}
+
+static void cjsonl_regex_free(cjsonl_regex_t *re) {
+    if (re == nullptr) return;
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+    if (re->is_pcre2) {
+        if (re->p2_code != nullptr) {
+            CJSONL_P2_CODE_FREE(re->p2_code);
+        }
+        free(re);
+        return;
+    }
+#endif
+    regfree(&re->posix_re);
+    free(re);
+}
+
+static bool cjsonl_regex_match_buf(const cjsonl_regex_t *re, const char *s, size_t len) {
+    if (re == nullptr) return false;
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+    if (re->is_pcre2) {
+        pcre2_match_data *md = CJSONL_P2_MD_CREATE(re->p2_code, nullptr);
+        if (md == nullptr) return false;
+        int rc;
+        if (re->p2_jit) {
+            rc = CJSONL_P2_JIT_MATCH(re->p2_code, (PCRE2_SPTR)s, len, 0, 0, md, cjsonl_p2_mctx());
+        } else {
+            rc = CJSONL_P2_MATCH(re->p2_code, (PCRE2_SPTR)s, len, 0, 0, md, cjsonl_p2_mctx());
+        }
+        CJSONL_P2_MD_FREE(md);
+        return rc >= 0;
+    }
+#endif
+    char sbuf[1024];
+    char *tmp = sbuf;
+    char *heap = nullptr;
+    if (len >= sizeof(sbuf)) {
+        heap = (char *)malloc(len + 1u);
+        if (heap == nullptr) return false;
+        tmp = heap;
+    }
+    if (len > 0u) memcpy(tmp, s, len);
+    tmp[len] = '\0';
+    bool matched = (regexec(&re->posix_re, tmp, 0, nullptr, 0) == 0);
+    free(heap);
+    return matched;
+}
+
+void cjsonl_free_pred_regexes(cjsonl_cfg_t *cfg) {
+    if (cfg == nullptr) return;
+    for (size_t i = 0; i < cfg->pred_count; ++i) {
+        if (cfg->preds[i].re_handle != nullptr) {
+            cjsonl_regex_free((cjsonl_regex_t *)cfg->preds[i].re_handle);
+            cfg->preds[i].re_handle = nullptr;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Predicate Compilation & Evaluation
 // ---------------------------------------------------------------------------
 
@@ -2668,12 +2968,19 @@ bool cjsonl_parse_pred(cjsonl_cfg_t *cfg, const char *expr, char *err_buf, size_
 
     cjsonl_pred_op_t op;
     const char *rhs = nullptr;
-    if (op_p[0] == '=' && op_p[1] == '=') {
+    if (op_p[0] == '=' && op_p[1] == '~') {
+        op = CJSONL_OP_REGEX;
+        rhs = op_p + 2;
+    } else if (op_p[0] == '=' && op_p[1] == '=') {
         op = CJSONL_OP_EQ;
         rhs = op_p + 2;
     } else if (op_p[0] == '=') {
         op = CJSONL_OP_EQ;
         rhs = op_p + 1;
+    } else if (op_p[0] == '!' &&
+               ((op_p[1] == '~' && op_p[2] == '=') || (op_p[1] == '=' && op_p[2] == '~'))) {
+        op = CJSONL_OP_NOT_REGEX;
+        rhs = op_p + 3;
     } else if (op_p[0] == '!' && op_p[1] == '=') {
         op = CJSONL_OP_NE;
         rhs = op_p + 2;
@@ -2749,6 +3056,14 @@ bool cjsonl_parse_pred(cjsonl_cfg_t *cfg, const char *expr, char *err_buf, size_
         }
     }
 
+    void *re_handle = nullptr;
+    if (op == CJSONL_OP_REGEX || op == CJSONL_OP_NOT_REGEX) {
+        re_handle = cjsonl_regex_compile(rcopy, rlen, err_buf, err_cap);
+        if (re_handle == nullptr) {
+            return false;
+        }
+    }
+
     cfg->preds[cfg->pred_count++] = (cjsonl_pred_t){
         .slot_id = sid,
         .op = op,
@@ -2760,6 +3075,7 @@ bool cjsonl_parse_pred(cjsonl_cfg_t *cfg, const char *expr, char *err_buf, size_
         .rhs_is_i64 = ris_i64,
         .rhs_is_null = ris_null,
         .can_prefilter = prefilter,
+        .re_handle = re_handle,
     };
     if (prefilter) {
         cfg->has_prefilter = true;
@@ -2908,6 +3224,34 @@ AG_INLINE bool eval_num_cmp_fast(const cjsonl_pred_t *pr, const cjsonl_val_t *v)
     return dv <= pr->rhs_num;
 }
 
+static bool val_regex_pred(const cjsonl_val_t *v, const cjsonl_pred_t *pr) {
+    if (v->kind == CJSONL_VAL_MISSING || v->kind == CJSONL_VAL_NULL) return false;
+    const cjsonl_regex_t *re = (const cjsonl_regex_t *)pr->re_handle;
+    if (v->kind == CJSONL_VAL_STRING) {
+        if (v->raw_len < 2u) return cjsonl_regex_match_buf(re, "", 0u);
+        const char *s = v->raw + 1;
+        size_t slen = v->raw_len - 2u;
+        if (AG_LIKELY(!v->has_escapes)) {
+            return cjsonl_regex_match_buf(re, s, slen);
+        }
+        char sbuf[1024];
+        char *dst = sbuf;
+        char *heap = nullptr;
+        size_t cap = sizeof(sbuf);
+        if (slen > cap) {
+            heap = (char *)malloc(slen);
+            if (heap == nullptr) return false;
+            dst = heap;
+            cap = slen;
+        }
+        size_t ulen = cjsonl_unescape_json_str(s, slen, dst, cap);
+        bool matched = cjsonl_regex_match_buf(re, dst, ulen);
+        free(heap);
+        return matched;
+    }
+    return cjsonl_regex_match_buf(re, v->raw, v->raw_len);
+}
+
 static bool eval_single_pred(const cjsonl_pred_t *pr, const cjsonl_val_t *v) {
     switch (pr->op) {
         case CJSONL_OP_EQ:
@@ -2928,6 +3272,10 @@ static bool eval_single_pred(const cjsonl_pred_t *pr, const cjsonl_val_t *v) {
             return !val_contains_pred(v, pr);
         case CJSONL_OP_EXISTS:
             return v->kind != CJSONL_VAL_MISSING && v->kind != CJSONL_VAL_NULL;
+        case CJSONL_OP_REGEX:
+            return val_regex_pred(v, pr);
+        case CJSONL_OP_NOT_REGEX:
+            return !val_regex_pred(v, pr);
     }
     return false;
 }
@@ -3347,14 +3695,17 @@ bool cjsonl_can_fast_flat_stats(const cjsonl_cfg_t *cfg) {
     return ei != CJSONL_INVALID_NODE && is_flat_clean_key(&cfg->plan.edges[ei]);
 }
 
-bool cjsonl_scan_buf_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
-                                cjsonl_dvec_t *samples, uint64_t *count_io, double *sum_io,
-                                double *min_io, double *max_io) {
+bool cjsonl_scan_buf_stats_flat_ex(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
+                                   cjsonl_dvec_t *samples, uint64_t *count_io,
+                                   uint64_t *nulls_io, uint64_t *missing_io, double *sum_io,
+                                   double *min_io, double *max_io) {
     const cjsonl_trie_edge_t *e = &cfg->plan.edges[cfg->plan.slot_edge[cfg->stats_slot]];
     const char *key = e->key;
     size_t klen = e->key_len;
 
     uint64_t cnt = *count_io;
+    uint64_t nulls = (nulls_io != nullptr) ? *nulls_io : 0u;
+    uint64_t missing = (missing_io != nullptr) ? *missing_io : 0u;
     double sum = *sum_io;
     double min_v = *min_io;
     double max_v = *max_io;
@@ -3378,11 +3729,16 @@ bool cjsonl_scan_buf_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t
                     sum += dv;
                     if (dv < min_v) min_v = dv;
                     if (dv > max_v) max_v = dv;
+                } else if ((size_t)(end - val_p) >= 4u && memcmp(val_p, "null", 4u) == 0 &&
+                           (val_p + 4 == end || (unsigned char)val_p[4] <= ' ' ||
+                            val_p[4] == ',' || val_p[4] == '}')) {
+                    nulls++;
                 }
                 p = (eol != nullptr) ? (eol + 1) : end;
                 continue;
             }
             if (fr == FLAT_KEY_MISSING) {
+                missing++;
                 p = (nl < end) ? (nl + 1) : end;
                 continue;
             }
@@ -3402,16 +3758,32 @@ bool cjsonl_scan_buf_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t
                 sum += dv;
                 if (dv < min_v) min_v = dv;
                 if (dv > max_v) max_v = dv;
+            } else if (sv->kind == CJSONL_VAL_NULL) {
+                nulls++;
+            } else if (sv->kind == CJSONL_VAL_MISSING) {
+                const char *s = skip_ws(p, p + llen);
+                if (s < p + llen && *s == '{') {
+                    missing++;
+                }
             }
         }
         p = (eol != nullptr) ? (eol + 1) : end;
     }
 
     *count_io = cnt;
+    if (nulls_io != nullptr) *nulls_io = nulls;
+    if (missing_io != nullptr) *missing_io = missing;
     *sum_io = sum;
     *min_io = min_v;
     *max_io = max_v;
     return true;
+}
+
+bool cjsonl_scan_buf_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
+                                cjsonl_dvec_t *samples, uint64_t *count_io, double *sum_io,
+                                double *min_io, double *max_io) {
+    return cjsonl_scan_buf_stats_flat_ex(cfg, buf, len, samples, count_io, nullptr, nullptr, sum_io,
+                                         min_io, max_io);
 }
 
 bool cjsonl_can_fast_flat_groupby_stats(const cjsonl_cfg_t *cfg) {

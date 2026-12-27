@@ -7,7 +7,10 @@ _crg() {
 
     _arguments -s -S \
         '*'{-e,--regexp}'[Pattern to search for]:pattern:' \
+        '*--and[Additional pattern that must also match in file]:pattern:' \
         '*'{-f,--file}'[Read patterns from file]:file:_files' \
+        '*--in[Read newline-delimited target paths from file]:file:_files' \
+        '*--in0[Read NUL-delimited target paths from file]:file:_files' \
         '(-F --fixed-strings)'{-F,--fixed-strings}'[Treat pattern as literal string]' \
         '(-i --ignore-case)'{-i,--ignore-case}'[Case-insensitive search]' \
         '(-s --case-sensitive)'{-s,--case-sensitive}'[Case-sensitive search]' \
@@ -30,6 +33,7 @@ _crg() {
         '(-L --follow)'{-L,--follow}'[Follow symbolic links]' \
         '(-d --max-depth)'{-d,--max-depth}'[Maximum search depth]:depth:' \
         '--max-filesize[Skip files larger than SIZE]:size:' \
+        '--max-bytes[Search at most SIZE bytes of each file]:size:' \
         '--one-file-system[Do not cross filesystem boundaries]' \
         '*'{-g,--glob}'[Include or exclude files matching glob]:glob:' \
         '*--iglob[Case-insensitive glob filter]:glob:' \
@@ -38,6 +42,7 @@ _crg() {
         '*--type-add[Add glob for a file type]:spec:' \
         '*--type-clear[Clear globs for a file type]:type:' \
         '--type-list[Print all built-in file types]' \
+        '(-z --search-zip)'{-z,--search-zip}'[Search inside compressed .gz/.zst files]' \
         '(-a --text)'{-a,--text}'[Search binary files as text]' \
         '--binary[Search binary files and report notice on match]' \
         '--mmap[Search using memory maps when possible]' \
@@ -64,6 +69,7 @@ _crg() {
         '(-C --context)'{-C,--context}'[Show NUM lines before and after match]:num:' \
         '(-M --max-columns)'{-M,--max-columns}'[Omit lines longer than NUM bytes]:num:' \
         '--max-columns-preview[Print preview for lines exceeding --max-columns]' \
+        '--excerpt[Show centered match excerpt on long lines]' \
         '(-m --max-count)'{-m,--max-count}'[Limit matching lines per file]:num:' \
         '(-q --quiet)'{-q,--quiet}'[Suppress output]' \
         '(-p --pretty)'{-p,--pretty}'[Shorthand for --color always --heading -n]' \

@@ -288,10 +288,29 @@ static bool check_stat_filters(const cfd_config_t *cfg, int repo_fd, const char 
         }
     }
 
-    if (cfg->has_changed_within && (int64_t)st->st_mtime < cfg->changed_within_sec) {
+    int64_t btime = 0;
+#if defined(__APPLE__)
+    btime = (st->st_birthtimespec.tv_sec > 0) ? (int64_t)st->st_birthtimespec.tv_sec
+                                              : (int64_t)st->st_ctime;
+#else
+    btime = (int64_t)st->st_ctime;
+#endif
+    if (cfg->has_changed_within) {
+        int64_t ts = cfg->use_ctime ? btime : (int64_t)st->st_mtime;
+        if (ts < cfg->changed_within_sec) {
+            return false;
+        }
+    }
+    if (cfg->has_changed_before) {
+        int64_t ts = cfg->use_ctime ? btime : (int64_t)st->st_mtime;
+        if (ts > cfg->changed_before_sec) {
+            return false;
+        }
+    }
+    if (cfg->has_created_within && btime < cfg->created_within_sec) {
         return false;
     }
-    if (cfg->has_changed_before && (int64_t)st->st_mtime > cfg->changed_before_sec) {
+    if (cfg->has_created_before && btime > cfg->created_before_sec) {
         return false;
     }
 
@@ -433,7 +452,9 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
     }
 
     bool need_stat = (cfg->num_size_filters > 0) || cfg->has_changed_within ||
-                     cfg->has_changed_before || cfg->has_owner || want_empty ||
+                     cfg->has_changed_before || cfg->has_created_within || cfg->has_created_before ||
+                     (cfg->sort_key == CFD_SORT_SIZE) || (cfg->sort_key == CFD_SORT_MTIME) ||
+                     cfg->has_owner || want_empty ||
                      ((base_type_mask & (CFD_TYPE_SOCKET | CFD_TYPE_PIPE | CFD_TYPE_BLOCK |
                                          CFD_TYPE_CHAR)) != 0);
     bool need_repo_fd = need_stat || want_exec;
@@ -809,32 +830,36 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
                 }
             }
 
-            // Pattern match (basename or full absolute path when -p is set)
-            if (!matcher->match_all) {
-                const char *target = name;
-                size_t tlen = name_len;
-                if (CFD_UNLIKELY(cfg->full_path)) {
-                    bool sep = (subj_abs_len > 0 && subj_abs[subj_abs_len - 1] != '/');
-                    size_t need = subj_abs_len + (sep ? 1u : 0u) + rel_len + 1u;
-                    if (CFD_LIKELY(ensure_buf(&tmp_path, &tmp_path_cap, need))) {
-                        char *p = tmp_path;
-                        if (subj_abs_len > 0) {
-                            memcpy(p, subj_abs, subj_abs_len);
-                            p += subj_abs_len;
-                            if (sep) {
-                                *p++ = '/';
+            // Pattern match (basename or full absolute path when -p is set), with -v/--invert-match
+            if (!matcher->match_all || cfg->invert_match) {
+                bool pat_hit = true;
+                if (!matcher->match_all) {
+                    const char *target = name;
+                    size_t tlen = name_len;
+                    if (CFD_UNLIKELY(cfg->full_path)) {
+                        bool sep = (subj_abs_len > 0 && subj_abs[subj_abs_len - 1] != '/');
+                        size_t need = subj_abs_len + (sep ? 1u : 0u) + rel_len + 1u;
+                        if (CFD_LIKELY(ensure_buf(&tmp_path, &tmp_path_cap, need))) {
+                            char *p = tmp_path;
+                            if (subj_abs_len > 0) {
+                                memcpy(p, subj_abs, subj_abs_len);
+                                p += subj_abs_len;
+                                if (sep) {
+                                    *p++ = '/';
+                                }
                             }
+                            memcpy(p, rel, rel_len);
+                            p[rel_len] = '\0';
+                            target = tmp_path;
+                            tlen = (size_t)((p + rel_len) - tmp_path);
+                        } else {
+                            target = rel;
+                            tlen = rel_len;
                         }
-                        memcpy(p, rel, rel_len);
-                        p[rel_len] = '\0';
-                        target = tmp_path;
-                        tlen = (size_t)((p + rel_len) - tmp_path);
-                    } else {
-                        target = rel;
-                        tlen = rel_len;
                     }
+                    pat_hit = cfd_matcher_match(matcher, target, tlen, &scratch);
                 }
-                if (!cfd_matcher_match(matcher, target, tlen, &scratch)) {
+                if (cfg->invert_match ? pat_hit : !pat_hit) {
                     continue;
                 }
             }
@@ -846,12 +871,14 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
             }
 
             // Stat / exec / empty / size / mtime / owner probes against worktree
+            bool have_st = false;
+            struct stat st = {0};
             if (need_stat) {
-                struct stat st;
                 int sflags = cfg->follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
                 if (fstatat(repo_fd, entry_path, &st, sflags) != 0) {
                     continue;
                 }
+                have_st = true;
                 if (!check_stat_filters(cfg, repo_fd, entry_path, &st, base_type_mask, want_exec,
                                         want_empty)) {
                     continue;
@@ -903,8 +930,15 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
                 }
             }
 
-            cfd_output_emit(out, &ob, -1, emit_pfx, (uint32_t)emit_pfx_len, name, (uint32_t)name_len,
-                            is_dir, &scratch);
+            if (CFD_UNLIKELY(cfg->sort_key != CFD_SORT_NONE)) {
+                uint64_t sz = (have_st && st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+                cfd_output_emit_meta(out, &ob, -1, emit_pfx, (uint32_t)emit_pfx_len, name,
+                                     (uint32_t)name_len, is_dir, have_st, sz, have_st,
+                                     have_st ? (int64_t)st.st_mtime : 0, &scratch);
+            } else {
+                cfd_output_emit(out, &ob, -1, emit_pfx, (uint32_t)emit_pfx_len, name,
+                                (uint32_t)name_len, is_dir, &scratch);
+            }
         }
 
         if (v4_heap) {

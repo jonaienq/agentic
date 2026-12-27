@@ -34,6 +34,45 @@ static int mode_to_flock_op(cflock_mode_t mode) {
     }
 }
 
+static short mode_to_fcntl_type(cflock_mode_t mode) {
+    switch (mode) {
+    case CFLOCK_MODE_SH:
+        return F_RDLCK;
+    case CFLOCK_MODE_UN:
+        return F_UNLCK;
+    case CFLOCK_MODE_EX:
+    default:
+        return F_WRLCK;
+    }
+}
+
+static int do_lock_call(int fd, cflock_mode_t mode, bool use_fcntl, bool nonblock) {
+    if (!use_fcntl) {
+        int op = mode_to_flock_op(mode);
+        if (mode != CFLOCK_MODE_UN && nonblock) {
+            op |= LOCK_NB;
+        }
+        return flock(fd, op);
+    }
+
+    struct flock fl = {
+        .l_start = 0,
+        .l_len = 0,
+        .l_pid = 0,
+        .l_type = mode_to_fcntl_type(mode),
+        .l_whence = SEEK_SET,
+    };
+#if defined(F_OFD_SETLK) && defined(F_OFD_SETLKW)
+    int ofd_cmd = (nonblock || mode == CFLOCK_MODE_UN) ? F_OFD_SETLK : F_OFD_SETLKW;
+    int rc = fcntl(fd, ofd_cmd, &fl);
+    if (rc == 0 || errno != EINVAL) {
+        return rc;
+    }
+#endif
+    int posix_cmd = (nonblock || mode == CFLOCK_MODE_UN) ? F_SETLK : F_SETLKW;
+    return fcntl(fd, posix_cmd, &fl);
+}
+
 int64_t cflock_now_monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -296,6 +335,8 @@ enum {
     LOPT_CLOSE,
     LOPT_NO_FORK,
     LOPT_NO_META,
+    LOPT_FCNTL,
+    LOPT_FD,
     LOPT_STATUS,
     LOPT_JSON,
     LOPT_VERBOSE,
@@ -321,6 +362,8 @@ static int match_long_opt(const char *opt, size_t klen) {
         {"close", LOPT_CLOSE},
         {"no-fork", LOPT_NO_FORK},
         {"no-meta", LOPT_NO_META},
+        {"fcntl", LOPT_FCNTL},
+        {"fd", LOPT_FD},
         {"status", LOPT_STATUS},
         {"json", LOPT_JSON},
         {"verbose", LOPT_VERBOSE},
@@ -338,7 +381,8 @@ static int match_long_opt(const char *opt, size_t klen) {
 }
 
 static bool opt_takes_val(int id) {
-    return id == LOPT_TIMEOUT || id == LOPT_CONFLICT || id == LOPT_LABEL || id == LOPT_COMMAND;
+    return id == LOPT_TIMEOUT || id == LOPT_CONFLICT || id == LOPT_LABEL || id == LOPT_COMMAND ||
+           id == LOPT_FD;
 }
 
 static bool apply_opt(int id, const char *val, cflock_opts_t *opts, ag_buf_t *err_msg) {
@@ -368,6 +412,19 @@ static bool apply_opt(int id, const char *val, cflock_opts_t *opts, ag_buf_t *er
     case LOPT_NO_META:
         opts->no_meta = true;
         return true;
+    case LOPT_FCNTL:
+        opts->use_fcntl = true;
+        return true;
+    case LOPT_FD: {
+        int fd_num = -1;
+        if (!cflock_parse_nonneg_int(val, &fd_num)) {
+            return set_err2(err_msg, "invalid file descriptor: ", val);
+        }
+        opts->fd_mode = true;
+        opts->explicit_fd = true;
+        opts->target_fd = fd_num;
+        return true;
+    }
     case LOPT_STATUS:
         opts->status_mode = true;
         return true;
@@ -497,6 +554,18 @@ bool cflock_parse_args(int argc, char **argv, cflock_opts_t *opts, ag_buf_t *err
             continue;
         }
 
+        if (opts->explicit_fd) {
+            if (opts->status_mode) {
+                return set_err(err_msg, "--status cannot be combined with --fd");
+            }
+            if (opts->shell_cmd != nullptr) {
+                return set_err(err_msg, "cannot specify both -c and command arguments");
+            }
+            opts->cmd_argv = &argv[i];
+            opts->cmd_argc = argc - i;
+            break;
+        }
+
         if (opts->target_path == nullptr) {
             opts->target_path = arg;
             ++i;
@@ -506,8 +575,13 @@ bool cflock_parse_args(int argc, char **argv, cflock_opts_t *opts, ag_buf_t *err
     }
 
     if (opts->show_help || opts->show_version) return true;
-    if (opts->target_path == nullptr) return set_err(err_msg, "missing lock target");
+    if (!opts->explicit_fd && opts->target_path == nullptr) {
+        return set_err(err_msg, "missing lock target");
+    }
     if (opts->status_mode) {
+        if (opts->explicit_fd) {
+            return set_err(err_msg, "--status cannot be combined with --fd");
+        }
         if (opts->cmd_argv != nullptr || opts->shell_cmd != nullptr) {
             return set_err(err_msg, "--status cannot be combined with a command");
         }
@@ -515,6 +589,13 @@ bool cflock_parse_args(int argc, char **argv, cflock_opts_t *opts, ag_buf_t *err
     }
     if (opts->close_before_exec && opts->no_fork) {
         return set_err(err_msg, "cannot use --close with --no-fork");
+    }
+    if (opts->explicit_fd) {
+        if (opts->mode == CFLOCK_MODE_UN &&
+            (opts->cmd_argv != nullptr || opts->shell_cmd != nullptr)) {
+            return set_err(err_msg, "--unlock cannot be combined with a command");
+        }
+        return true;
     }
     if (opts->cmd_argv == nullptr && opts->shell_cmd == nullptr) {
         int fd_num = -1;
@@ -895,8 +976,8 @@ fail:
     *out = (cflock_meta_t){0};
 }
 
-bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta, bool cloexec,
-                        int *out_fd, bool *out_can_meta) {
+bool cflock_open_target_ex(const char *path, cflock_mode_t mode, bool want_meta, bool cloexec,
+                           bool use_fcntl, int *out_fd, bool *out_can_meta) {
     *out_fd = -1;
     *out_can_meta = false;
 
@@ -911,7 +992,23 @@ bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta, bo
         if (fd >= 0) {
             opened_rw = true;
         } else if (errno == EISDIR || errno == EACCES || errno == EROFS || errno == EPERM) {
-            fd = open(path, O_RDONLY | O_NOFOLLOW | extra);
+            if (use_fcntl) {
+                fd = open(path, O_WRONLY | O_NOFOLLOW | extra);
+            }
+            if (fd < 0) {
+                fd = open(path, O_RDONLY | O_NOFOLLOW | extra);
+            }
+        }
+    } else if (mode == CFLOCK_MODE_EX && use_fcntl) {
+        // POSIX fcntl(F_WRLCK) requires a writable file descriptor even with --no-meta.
+        fd = open(path, O_RDWR | extra);
+        if (fd < 0 && errno == ENOENT) {
+            fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | extra, 0666);
+        } else if (fd < 0 && (errno == EACCES || errno == EPERM)) {
+            fd = open(path, O_WRONLY | extra);
+            if (fd < 0 && errno == ENOENT) {
+                fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | extra, 0666);
+            }
         }
     } else {
         fd = open(path, O_RDONLY | extra);
@@ -937,17 +1034,22 @@ bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta, bo
     return true;
 }
 
-cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonblock,
-                                          int64_t timeout_ns, cflock_contended_cb on_contended,
-                                          void *cb_ctx, int *out_term_sig, int64_t *out_waited_ns) {
+bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta, bool cloexec,
+                        int *out_fd, bool *out_can_meta) {
+    return cflock_open_target_ex(path, mode, want_meta, cloexec, false, out_fd, out_can_meta);
+}
+
+cflock_acquire_result_t cflock_acquire_backend(int fd, cflock_mode_t mode, bool use_fcntl,
+                                               bool nonblock, int64_t timeout_ns,
+                                               cflock_contended_cb on_contended, void *cb_ctx,
+                                               int *out_term_sig, int64_t *out_waited_ns) {
     int64_t start_ns = (out_waited_ns != nullptr) ? cflock_now_monotonic_ns() : 0;
     if (out_term_sig != nullptr) *out_term_sig = 0;
     if (out_waited_ns != nullptr) *out_waited_ns = 0;
 
-    int op = mode_to_flock_op(mode);
     if (mode == CFLOCK_MODE_UN) {
         for (;;) {
-            if (flock(fd, LOCK_UN) == 0) {
+            if (do_lock_call(fd, CFLOCK_MODE_UN, use_fcntl, true) == 0) {
                 if (out_waited_ns != nullptr) {
                     *out_waited_ns = cflock_now_monotonic_ns() - start_ns;
                 }
@@ -960,14 +1062,14 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
 
     // Fast path: nonblocking probe first (zero signal/timer/clock overhead when uncontended).
     for (;;) {
-        if (flock(fd, op | LOCK_NB) == 0) {
+        if (do_lock_call(fd, mode, use_fcntl, true) == 0) {
             if (out_waited_ns != nullptr) {
                 *out_waited_ns = cflock_now_monotonic_ns() - start_ns;
             }
             return CFLOCK_ACQ_OK;
         }
         if (errno == EINTR) continue;
-        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN || (use_fcntl && errno == EACCES)) {
             break;
         }
         return CFLOCK_ACQ_ERR;
@@ -1001,7 +1103,7 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
     struct sigaction sa_term = {0};
     sa_term.sa_handler = on_wait_term;
     sigemptyset(&sa_term.sa_mask);
-    sa_term.sa_flags = 0; // Explicitly NO SA_RESTART so flock(2) wakes up immediately!
+    sa_term.sa_flags = 0; // Explicitly NO SA_RESTART so blocking lock wakes up immediately!
 
     struct sigaction old_int = {0};
     struct sigaction old_term = {0};
@@ -1051,7 +1153,7 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
             struct itimerval it = {0};
             it.it_value.tv_sec = (time_t)sec;
             it.it_value.tv_usec = (suseconds_t)usec;
-            // Safety re-poke interval prevents deadlock if SIGALRM fires before entering flock(2).
+            // Safety re-poke interval prevents deadlock if SIGALRM fires before entering lock syscall.
             it.it_interval.tv_sec = 0;
             it.it_interval.tv_usec = 5000;
 
@@ -1072,7 +1174,7 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
             break;
         }
 
-        int rc = flock(fd, op);
+        int rc = do_lock_call(fd, mode, use_fcntl, false);
         saved_errno = errno;
 
         if (timed) {
@@ -1123,6 +1225,13 @@ cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonbl
         errno = saved_errno;
     }
     return res;
+}
+
+cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonblock,
+                                          int64_t timeout_ns, cflock_contended_cb on_contended,
+                                          void *cb_ctx, int *out_term_sig, int64_t *out_waited_ns) {
+    return cflock_acquire_backend(fd, mode, false, nonblock, timeout_ns, on_contended, cb_ctx,
+                                  out_term_sig, out_waited_ns);
 }
 
 cflock_acquire_result_t cflock_acquire(int fd, cflock_mode_t mode, bool nonblock,
@@ -1199,7 +1308,8 @@ bool cflock_read_meta(int fd, cflock_meta_t *out) {
     return out->valid;
 }
 
-bool cflock_probe_status(const char *path, bool *out_locked, cflock_meta_t *out_meta) {
+bool cflock_probe_status_ex(const char *path, bool use_fcntl, bool *out_locked,
+                            cflock_meta_t *out_meta) {
     *out_locked = false;
     *out_meta = (cflock_meta_t){0};
 
@@ -1222,6 +1332,45 @@ bool cflock_probe_status(const char *path, bool *out_locked, cflock_meta_t *out_
     if (S_ISFIFO(st.st_mode)) {
         close(fd);
         errno = EINVAL;
+        return false;
+    }
+
+    if (use_fcntl) {
+        struct flock fl = {
+            .l_start = 0,
+            .l_len = 0,
+            .l_pid = 0,
+            .l_type = F_WRLCK,
+            .l_whence = SEEK_SET,
+        };
+        int rc = -1;
+        for (;;) {
+#if defined(F_OFD_GETLK)
+            rc = fcntl(fd, F_OFD_GETLK, &fl);
+            if (rc < 0 && errno == EINVAL) {
+                rc = fcntl(fd, F_GETLK, &fl);
+            }
+#else
+            rc = fcntl(fd, F_GETLK, &fl);
+#endif
+            if (rc == 0) break;
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) {
+            if (fl.l_type == F_UNLCK) {
+                close(fd);
+                *out_locked = false;
+                return true;
+            }
+            *out_locked = true;
+            (void)cflock_read_meta(fd, out_meta);
+            close(fd);
+            return true;
+        }
+        int saved = errno;
+        close(fd);
+        errno = saved;
         return false;
     }
 
@@ -1253,6 +1402,10 @@ bool cflock_probe_status(const char *path, bool *out_locked, cflock_meta_t *out_
     close(fd);
     errno = saved;
     return false;
+}
+
+bool cflock_probe_status(const char *path, bool *out_locked, cflock_meta_t *out_meta) {
+    return cflock_probe_status_ex(path, false, out_locked, out_meta);
 }
 
 static bool append_status_token(ag_buf_t *b, const char *s) {

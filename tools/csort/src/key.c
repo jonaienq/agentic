@@ -2,11 +2,13 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -195,8 +197,16 @@ static bool parse_key_opts(const char **pp, uint32_t *opts, bool *skip_blanks, b
                 *opts |= CSORT_OPT_HNUMERIC;
                 *has_local = true;
                 break;
+            case 'M':
+                *opts |= CSORT_OPT_MONTH;
+                *has_local = true;
+                break;
             case 'n':
                 *opts |= CSORT_OPT_NUMERIC;
+                *has_local = true;
+                break;
+            case 'R':
+                *opts |= CSORT_OPT_RANDOM;
                 *has_local = true;
                 break;
             case 'r':
@@ -283,9 +293,56 @@ bool csort_parse_keydef(const char *spec, csort_key_t *out, char *err, size_t er
     return true;
 }
 
+#if !(defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
+static uint64_t splitmix64_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+#endif
+
+static void fill_csprng_seed(uint64_t seed[2]) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(seed, 2u * sizeof(uint64_t));
+    return;
+#else
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        unsigned char *dst = (unsigned char *)seed;
+        size_t got = 0;
+        size_t want = 2u * sizeof(uint64_t);
+        while (got < want) {
+            ssize_t n = read(fd, dst + got, want - got);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            got += (size_t)n;
+        }
+        close(fd);
+        if (got == want) {
+            return;
+        }
+    }
+    struct timespec ts_rt = {0};
+    struct timespec ts_mo = {0};
+    (void)clock_gettime(CLOCK_REALTIME, &ts_rt);
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts_mo);
+    uint64_t st = ((uint64_t)ts_rt.tv_sec << 32) ^ (uint64_t)ts_rt.tv_nsec ^
+                  ((uint64_t)ts_mo.tv_nsec << 17) ^ ((uint64_t)(uintptr_t)seed) ^
+                  ((uint64_t)getpid() * 0x9e3779b97f4a7c15ULL);
+    seed[0] = splitmix64_next(&st);
+    seed[1] = splitmix64_next(&st);
+#endif
+}
+
 void csort_plan_init(csort_plan_t *plan, const csort_cfg_t *cfg) {
     memset(plan, 0, sizeof(*plan));
     plan->cfg = *cfg;
+
+    bool need_rand_seed = (plan->cfg.global_opts & CSORT_OPT_RANDOM) != 0;
 
     // Resolve global option inheritance for each explicit -k key
     for (size_t i = 0; i < plan->cfg.key_count; ++i) {
@@ -296,6 +353,13 @@ void csort_plan_init(csort_plan_t *plan, const csort_cfg_t *cfg) {
             k->skip_blanks_start = b;
             k->skip_blanks_end = b;
         }
+        if ((k->opts & CSORT_OPT_RANDOM) != 0) {
+            need_rand_seed = true;
+        }
+    }
+
+    if (need_rand_seed) {
+        fill_csprng_seed(plan->rand_seed);
     }
 
     plan->no_last_resort = plan->cfg.stable || plan->cfg.unique;
@@ -327,6 +391,11 @@ void csort_plan_init(csort_plan_t *plan, const csort_cfg_t *cfg) {
         plan->fast_mode = CSORT_FAST_HNUM;
     } else if ((k0_opts & CSORT_OPT_NUMERIC) != 0) {
         plan->fast_mode = CSORT_FAST_NUM;
+    } else if ((k0_opts & CSORT_OPT_MONTH) != 0) {
+        plan->fast_mode = CSORT_FAST_MONTH;
+        plan->key0_exact_u64 = (plan->cfg.key_count <= 1u);
+    } else if ((k0_opts & CSORT_OPT_RANDOM) != 0) {
+        plan->fast_mode = CSORT_FAST_RANDOM;
     } else if ((k0_opts & CSORT_OPT_DICT) != 0) {
         plan->fast_mode = CSORT_FAST_DICT;
     } else {
@@ -1111,11 +1180,174 @@ static uint64_t pack_dict_prefix(const char *s, size_t len, bool fold, bool rev)
     return rev ? ~w : w;
 }
 
+// ---- Month sort (-M / --month-sort) ----
+// Matches LC_ALL=C GNU sort -M: skip leading blanks (' ' and '\t'), match 3-letter
+// ASCII case-insensitive prefix JAN..DEC (1..12); unknown / shorter returns 0.
+int csort_parse_month(const char *s, size_t len) {
+    size_t i = 0;
+    while (i < len && is_blank_byte((unsigned char)s[i])) {
+        i++;
+    }
+    if (len - i < 3u) {
+        return 0;
+    }
+    uint32_t tag = ((uint32_t)fold_upper((unsigned char)s[i]) << 16) |
+                   ((uint32_t)fold_upper((unsigned char)s[i + 1u]) << 8) |
+                   (uint32_t)fold_upper((unsigned char)s[i + 2u]);
+    switch (tag) {
+        case ((uint32_t)'J' << 16) | ((uint32_t)'A' << 8) | (uint32_t)'N': return 1;
+        case ((uint32_t)'F' << 16) | ((uint32_t)'E' << 8) | (uint32_t)'B': return 2;
+        case ((uint32_t)'M' << 16) | ((uint32_t)'A' << 8) | (uint32_t)'R': return 3;
+        case ((uint32_t)'A' << 16) | ((uint32_t)'P' << 8) | (uint32_t)'R': return 4;
+        case ((uint32_t)'M' << 16) | ((uint32_t)'A' << 8) | (uint32_t)'Y': return 5;
+        case ((uint32_t)'J' << 16) | ((uint32_t)'U' << 8) | (uint32_t)'N': return 6;
+        case ((uint32_t)'J' << 16) | ((uint32_t)'U' << 8) | (uint32_t)'L': return 7;
+        case ((uint32_t)'A' << 16) | ((uint32_t)'U' << 8) | (uint32_t)'G': return 8;
+        case ((uint32_t)'S' << 16) | ((uint32_t)'E' << 8) | (uint32_t)'P': return 9;
+        case ((uint32_t)'O' << 16) | ((uint32_t)'C' << 8) | (uint32_t)'T': return 10;
+        case ((uint32_t)'N' << 16) | ((uint32_t)'O' << 8) | (uint32_t)'V': return 11;
+        case ((uint32_t)'D' << 16) | ((uint32_t)'E' << 8) | (uint32_t)'C': return 12;
+        default: return 0;
+    }
+}
+
+int csort_cmp_month(const char *a, size_t alen, const char *b, size_t blen) {
+    int ma = csort_parse_month(a, alen);
+    int mb = csort_parse_month(b, blen);
+    if (ma < mb) return -1;
+    if (ma > mb) return 1;
+    return 0;
+}
+
+// ---- Random sort (-R / --random-sort) via keyed SipHash-2-4-128 ----
+AG_INLINE uint64_t sip_rotl64(uint64_t x, unsigned b) {
+    return (x << b) | (x >> (64u - b));
+}
+
+#define CSORT_SIPROUND(v0, v1, v2, v3)                                                             \
+    do {                                                                                           \
+        (v0) += (v1);                                                                              \
+        (v1) = sip_rotl64((v1), 13u);                                                              \
+        (v1) ^= (v0);                                                                              \
+        (v0) = sip_rotl64((v0), 32u);                                                              \
+        (v2) += (v3);                                                                              \
+        (v3) = sip_rotl64((v3), 16u);                                                              \
+        (v3) ^= (v2);                                                                              \
+        (v0) += (v3);                                                                              \
+        (v3) = sip_rotl64((v3), 21u);                                                              \
+        (v3) ^= (v0);                                                                              \
+        (v2) += (v1);                                                                              \
+        (v1) = sip_rotl64((v1), 17u);                                                              \
+        (v1) ^= (v2);                                                                              \
+        (v2) = sip_rotl64((v2), 32u);                                                              \
+    } while (0)
+
+static void siphash24_128(const uint64_t seed[2], const char *s, size_t len, uint32_t opts,
+                          uint64_t *h0_out, uint64_t *h1_out) {
+    uint64_t v0 = seed[0] ^ 0x736f6d6570736575ULL;
+    uint64_t v1 = seed[1] ^ 0x646f72616e646f6dULL ^ 0xeeULL;
+    uint64_t v2 = seed[0] ^ 0x6c7967656e657261ULL;
+    uint64_t v3 = seed[1] ^ 0x7465646279746573ULL;
+
+    bool fold = (opts & CSORT_OPT_FOLD) != 0;
+    bool dict = (opts & CSORT_OPT_DICT) != 0;
+    uint64_t b = 0ULL;
+
+    if (AG_LIKELY(!fold && !dict)) {
+        const unsigned char *p = (const unsigned char *)s;
+        size_t blocks = len >> 3;
+        for (size_t i = 0; i < blocks; ++i) {
+            uint64_t m = 0;
+            memcpy(&m, p + (i << 3), sizeof(m));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            m = __builtin_bswap64(m);
+#endif
+            v3 ^= m;
+            CSORT_SIPROUND(v0, v1, v2, v3);
+            CSORT_SIPROUND(v0, v1, v2, v3);
+            v0 ^= m;
+        }
+        b = ((uint64_t)len & 0xffULL) << 56;
+        const unsigned char *tail = p + (blocks << 3);
+        switch (len & 7u) {
+            case 7: b |= (uint64_t)tail[6] << 48; [[fallthrough]];
+            case 6: b |= (uint64_t)tail[5] << 40; [[fallthrough]];
+            case 5: b |= (uint64_t)tail[4] << 32; [[fallthrough]];
+            case 4: b |= (uint64_t)tail[3] << 24; [[fallthrough]];
+            case 3: b |= (uint64_t)tail[2] << 16; [[fallthrough]];
+            case 2: b |= (uint64_t)tail[1] << 8; [[fallthrough]];
+            case 1: b |= (uint64_t)tail[0]; break;
+            default: break;
+        }
+    } else {
+        uint64_t acc = 0ULL;
+        size_t acc_bytes = 0;
+        size_t norm_len = 0;
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char c = (unsigned char)s[i];
+            if (dict && !is_blank_byte(c) && !is_alnum_byte(c)) continue;
+            if (fold) c = fold_upper(c);
+            acc |= (uint64_t)c << (acc_bytes << 3);
+            acc_bytes++;
+            norm_len++;
+            if (acc_bytes == 8u) {
+                v3 ^= acc;
+                CSORT_SIPROUND(v0, v1, v2, v3);
+                CSORT_SIPROUND(v0, v1, v2, v3);
+                v0 ^= acc;
+                acc = 0ULL;
+                acc_bytes = 0;
+            }
+        }
+        b = (((uint64_t)norm_len & 0xffULL) << 56) | acc;
+    }
+
+    v3 ^= b;
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xeeULL;
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    *h0_out = v0 ^ v1 ^ v2 ^ v3;
+
+    v1 ^= 0xddULL;
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    CSORT_SIPROUND(v0, v1, v2, v3);
+    *h1_out = v0 ^ v1 ^ v2 ^ v3;
+}
+
+static int cmp_random(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                      size_t blen, uint32_t opts) {
+    // Identical keys MUST compare equal so -R groups identical keys and works with -u / -s.
+    if (AG_LIKELY((opts & (CSORT_OPT_FOLD | CSORT_OPT_DICT)) == 0u)) {
+        if (alen == blen && (alen == 0u || memcmp(a, b, alen) == 0)) {
+            return 0;
+        }
+    } else if (csort_cmp_text(a, alen, b, blen, opts) == 0) {
+        return 0;
+    }
+
+    uint64_t ha0 = 0, ha1 = 0, hb0 = 0, hb1 = 0;
+    siphash24_128(plan->rand_seed, a, alen, opts, &ha0, &ha1);
+    siphash24_128(plan->rand_seed, b, blen, opts, &hb0, &hb1);
+    if (ha0 != hb0) return (ha0 < hb0) ? -1 : 1;
+    if (ha1 != hb1) return (ha1 < hb1) ? -1 : 1;
+    return csort_cmp_text(a, alen, b, blen, opts);
+}
+
 static csort_fast_mode_t classify_opts_mode(uint32_t opts) {
     if ((opts & CSORT_OPT_VERSION) != 0) return CSORT_FAST_NONE;
     if ((opts & CSORT_OPT_GNUMERIC) != 0) return CSORT_FAST_GNUM;
     if ((opts & CSORT_OPT_HNUMERIC) != 0) return CSORT_FAST_HNUM;
     if ((opts & CSORT_OPT_NUMERIC) != 0) return CSORT_FAST_NUM;
+    if ((opts & CSORT_OPT_MONTH) != 0) return CSORT_FAST_MONTH;
+    if ((opts & CSORT_OPT_RANDOM) != 0) return CSORT_FAST_RANDOM;
     if ((opts & CSORT_OPT_DICT) != 0) return CSORT_FAST_DICT;
     return CSORT_FAST_LEX;
 }
@@ -1128,8 +1360,9 @@ csort_fast_mode_t csort_key_fast_mode(const csort_plan_t *plan, size_t key_idx) 
     return classify_opts_mode(plan->cfg.keys[key_idx].opts);
 }
 
-static uint64_t pack_slice_mode(csort_fast_mode_t mode, const char *kp, size_t klen, bool fold,
-                                bool rev, bool *exact_out) {
+static uint64_t pack_slice_mode(const csort_plan_t *plan, csort_fast_mode_t mode, const char *kp,
+                                size_t klen, uint32_t slice_opts, bool rev, bool *exact_out) {
+    bool fold = (slice_opts & CSORT_OPT_FOLD) != 0;
     if (exact_out != nullptr) *exact_out = false;
     switch (mode) {
         case CSORT_FAST_LEX:
@@ -1143,6 +1376,16 @@ static uint64_t pack_slice_mode(csort_fast_mode_t mode, const char *kp, size_t k
             return encode_gnum_u64(kp, klen, rev);
         case CSORT_FAST_HNUM:
             return encode_dec_u64(kp, klen, true, rev, exact_out);
+        case CSORT_FAST_MONTH: {
+            if (exact_out != nullptr) *exact_out = true;
+            uint64_t m = (uint64_t)csort_parse_month(kp, klen);
+            return rev ? ~m : m;
+        }
+        case CSORT_FAST_RANDOM: {
+            uint64_t h0 = 0, h1 = 0;
+            siphash24_128(plan->rand_seed, kp, klen, slice_opts, &h0, &h1);
+            return rev ? ~h0 : h0;
+        }
         case CSORT_FAST_NONE:
         default:
             return 0ULL;
@@ -1158,16 +1401,17 @@ uint64_t csort_pack_key0_ex(const csort_plan_t *plan, const char *line, size_t l
 
     const char *kp = line;
     size_t klen = len;
+    uint32_t k0_opts = plan->cfg.global_opts;
     if (!plan->whole_line_fast) {
         csort_extract_key(&plan->cfg, &plan->cfg.keys[0], line, len, &kp, &klen);
+        k0_opts = plan->cfg.keys[0].opts;
     } else if (plan->key0_blanks) {
         while (klen > 0u && is_blank_byte((unsigned char)*kp)) {
             kp++;
             klen--;
         }
     }
-    return pack_slice_mode(plan->fast_mode, kp, klen, plan->key0_fold, plan->key0_reverse,
-                           exact_out);
+    return pack_slice_mode(plan, plan->fast_mode, kp, klen, k0_opts, plan->key0_reverse, exact_out);
 }
 
 uint64_t csort_pack_key0(const csort_plan_t *plan, const char *line, size_t len) {
@@ -1188,8 +1432,8 @@ uint64_t csort_pack_key_n_ex(const csort_plan_t *plan, size_t key_idx, const cha
     size_t klen = 0;
     csort_extract_key(&plan->cfg, k, line, len, &kp, &klen);
     csort_fast_mode_t mode = classify_opts_mode(k->opts);
-    return pack_slice_mode(mode, kp, klen, (k->opts & CSORT_OPT_FOLD) != 0,
-                           (k->opts & CSORT_OPT_REVERSE) != 0, exact_out);
+    return pack_slice_mode(plan, mode, kp, klen, k->opts, (k->opts & CSORT_OPT_REVERSE) != 0,
+                           exact_out);
 }
 
 uint64_t csort_pack_key_n(const csort_plan_t *plan, size_t key_idx, const char *line, size_t len) {
@@ -1396,7 +1640,7 @@ bool csort_check_lex_and_pack_next(const csort_plan_t *plan, size_t cur_key_idx,
             k1_len = k1_end - pos;
         }
         csort_fast_mode_t mode = classify_opts_mode(k1->opts);
-        *next_key_out = pack_slice_mode(mode, kp1, k1_len, (k1->opts & CSORT_OPT_FOLD) != 0,
+        *next_key_out = pack_slice_mode(plan, mode, kp1, k1_len, k1->opts,
                                         (k1->opts & CSORT_OPT_REVERSE) != 0, next_exact_out);
         return true;
     }
@@ -1438,7 +1682,8 @@ uint64_t csort_pack_lex_at(const csort_plan_t *plan, size_t key_idx, const char 
     return pack_lex_prefix(kp + depth, klen - depth, fold, rev);
 }
 
-static int cmp_single_slice(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts);
+static int cmp_single_slice(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                            size_t blen, uint32_t opts);
 
 int csort_cmp_key_n(const csort_plan_t *plan, size_t key_idx, const char *a, size_t alen,
                     const char *b, size_t blen) {
@@ -1452,7 +1697,7 @@ int csort_cmp_key_n(const csort_plan_t *plan, size_t key_idx, const char *a, siz
     size_t bl = 0;
     csort_extract_key(&plan->cfg, k, a, alen, &ap, &al);
     csort_extract_key(&plan->cfg, k, b, blen, &bp, &bl);
-    return cmp_single_slice(ap, al, bp, bl, k->opts);
+    return cmp_single_slice(plan, ap, al, bp, bl, k->opts);
 }
 
 static int cmp_version_opts(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts) {
@@ -1495,7 +1740,8 @@ static int cmp_version_opts(const char *a, size_t alen, const char *b, size_t bl
     return cmp;
 }
 
-static int cmp_single_slice(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts) {
+static int cmp_single_slice(const csort_plan_t *plan, const char *a, size_t alen, const char *b,
+                            size_t blen, uint32_t opts) {
     int cmp = 0;
     if ((opts & CSORT_OPT_VERSION) != 0) {
         cmp = cmp_version_opts(a, alen, b, blen, opts);
@@ -1505,6 +1751,10 @@ static int cmp_single_slice(const char *a, size_t alen, const char *b, size_t bl
         cmp = csort_cmp_human(a, alen, b, blen);
     } else if ((opts & CSORT_OPT_NUMERIC) != 0) {
         cmp = csort_cmp_numeric(a, alen, b, blen);
+    } else if ((opts & CSORT_OPT_MONTH) != 0) {
+        cmp = csort_cmp_month(a, alen, b, blen);
+    } else if ((opts & CSORT_OPT_RANDOM) != 0) {
+        cmp = cmp_random(plan, a, alen, b, blen, opts);
     } else {
         cmp = csort_cmp_text(a, alen, b, blen, opts);
     }
@@ -1528,7 +1778,7 @@ int csort_cmp_keys(const csort_plan_t *plan, const char *a, size_t alen, const c
                 bl--;
             }
         }
-        return cmp_single_slice(ap, al, bp, bl, plan->cfg.global_opts);
+        return cmp_single_slice(plan, ap, al, bp, bl, plan->cfg.global_opts);
     }
 
     for (size_t i = 0; i < plan->cfg.key_count; ++i) {
@@ -1539,7 +1789,7 @@ int csort_cmp_keys(const csort_plan_t *plan, const char *a, size_t alen, const c
         size_t bl = 0;
         csort_extract_key(&plan->cfg, k, a, alen, &ap, &al);
         csort_extract_key(&plan->cfg, k, b, blen, &bp, &bl);
-        int c = cmp_single_slice(ap, al, bp, bl, k->opts);
+        int c = cmp_single_slice(plan, ap, al, bp, bl, k->opts);
         if (c != 0) return c;
     }
     return 0;
@@ -1611,7 +1861,7 @@ int csort_cmp_lines_tie(const csort_plan_t *plan, const char *a, size_t alen, co
         size_t bl = 0;
         csort_extract_key(&plan->cfg, k, a, alen, &ap, &al);
         csort_extract_key(&plan->cfg, k, b, blen, &bp, &bl);
-        int c = cmp_single_slice(ap, al, bp, bl, k->opts);
+        int c = cmp_single_slice(plan, ap, al, bp, bl, k->opts);
         if (c != 0) return c;
     }
     if (plan->no_last_resort) return 0;

@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -348,6 +349,105 @@ def run_large_parallel_pread_tests(r: Runner) -> None:
         os.unlink(fpath)
 
 
+def run_json_output_tests(r: Runner) -> None:
+    """Validate --output-format=json and --json alias via Python json.loads."""
+    with tempfile.TemporaryDirectory() as d:
+        f1 = os.path.join(d, "f1.txt")
+        f2 = os.path.join(d, "f2.txt")
+        weird = os.path.join(d, 'quote"slash\\tab\t_café.txt')
+        with open(f1, "wb") as f:
+            f.write(b"one two\nthree\n")  # 2 lines, 3 words, 14 bytes, L=7
+        with open(f2, "wb") as f:
+            f.write("café\t日本\n".encode("utf-8"))  # 1 line, 2 words, 8 chars, 13 bytes, L=12
+        with open(weird, "wb") as f:
+            f.write(b"a b\n")
+
+        # 1. Stdin default metrics via --output-format=json
+        res = r._run(r.cwc, ["--output-format=json"], b"alpha beta\ngamma\n", r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(
+            res.returncode == 0
+            and obj == {"files": [{"path": None, "lines": 2, "words": 3, "bytes": 17}]},
+            "json_stdin_default",
+            f"rc={res.returncode} obj={obj!r}",
+        )
+
+        # 2. Single file --json alias (--total=auto -> no total)
+        res = r._run(r.cwc, ["--json", f1], None, r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(
+            res.returncode == 0
+            and obj == {"files": [{"path": f1, "lines": 2, "words": 3, "bytes": 14}]},
+            "json_single_file_auto",
+            f"obj={obj!r}",
+        )
+
+        # 3. Multi-file with all metrics -lwcmL (--total=auto -> includes total)
+        res = r._run(r.cwc, ["--output-format", "json", "-lwcmL", f1, f2], None, r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(
+            res.returncode == 0
+            and obj
+            == {
+                "files": [
+                    {"path": f1, "lines": 2, "words": 3, "chars": 14, "bytes": 14, "max_line_length": 7},
+                    {"path": f2, "lines": 1, "words": 2, "chars": 8, "bytes": 13, "max_line_length": 12},
+                ],
+                "total": {"lines": 3, "words": 5, "chars": 22, "bytes": 27, "max_line_length": 12},
+            },
+            "json_multi_all_metrics",
+            f"obj={obj!r}",
+        )
+
+        # 4. --total=always (single file), --total=only, --total=never
+        res = r._run(r.cwc, ["--json", "--total=always", "-l", f1], None, r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(
+            res.returncode == 0 and obj == {"files": [{"path": f1, "lines": 2}], "total": {"lines": 2}},
+            "json_total_always_single",
+            f"obj={obj!r}",
+        )
+
+        res = r._run(r.cwc, ["--json", "--total=only", "-l", "-L", f1, f2], None, r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(
+            res.returncode == 0 and obj == {"total": {"lines": 3, "max_line_length": 12}},
+            "json_total_only",
+            f"obj={obj!r}",
+        )
+
+        res = r._run(r.cwc, ["--json", "--total=never", "-w", f1, f2], None, r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(
+            res.returncode == 0
+            and obj == {"files": [{"path": f1, "words": 3}, {"path": f2, "words": 2}]},
+            "json_total_never",
+            f"obj={obj!r}",
+        )
+
+        # 5. Filename JSON escaping (quotes, backslashes, tab, UTF-8)
+        res = r._run(r.cwc, ["--json", "-l", weird], None, r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(
+            res.returncode == 0 and obj == {"files": [{"path": weird, "lines": 1}]},
+            "json_weird_filename_escaping",
+            f"raw={res.stdout!r} obj={obj!r}",
+        )
+
+        # 6. Empty --files0-from with --json
+        f0_empty = os.path.join(d, "empty0.bin")
+        open(f0_empty, "wb").close()
+        res = r._run(r.cwc, ["--json", f"--files0-from={f0_empty}"], None, r.utf8_loc)
+        obj = json.loads(res.stdout.decode("utf-8"))
+        r.check(res.returncode == 0 and obj == {"files": []}, "json_files0_empty", f"obj={obj!r}")
+
+        # 7. --output-format=text and invalid --output-format rejection
+        res_txt = r._run(r.cwc, ["--output-format=text", "-l"], b"a\nb\n", r.utf8_loc)
+        r.check(res_txt.returncode == 0 and res_txt.stdout == b"2\n", "output_format_text", f"out={res_txt.stdout!r}")
+        res_bad = r._run(r.cwc, ["--output-format=xml", f1], None, r.utf8_loc)
+        r.check(res_bad.returncode == 2 and len(res_bad.stderr) > 0, "output_format_invalid", f"rc={res_bad.returncode}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="GNU coreutils wc parity test suite for cwc")
     ap.add_argument("cwc", help="Path to cwc binary")
@@ -367,6 +467,7 @@ def main() -> int:
     run_max_line_length_tests(runner)
     run_multifile_total_and_files0_tests(runner)
     run_large_parallel_pread_tests(runner)
+    run_json_output_tests(runner)
 
     print(
         f"cwc_parity_tests: {runner.passed} passed, {runner.failed} failed"

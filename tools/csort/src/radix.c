@@ -2636,7 +2636,8 @@ static void idx32_fill_sse2(idx32_worker_t *w) {
     bool all_exact = (compound != nullptr)
                          ? (compound->k1_mode == CSORT_FAST_NUM)
                          : (plan->fast_mode == CSORT_FAST_NUM ||
-                            plan->fast_mode == CSORT_FAST_GNUM);
+                            plan->fast_mode == CSORT_FAST_GNUM ||
+                            plan->fast_mode == CSORT_FAST_MONTH);
     size_t line_start = pos;
 
     __m128i vd = _mm_set1_epi8((char)delim);
@@ -2705,7 +2706,8 @@ CSORT_TARGET_AVX2 static void idx32_fill_avx2(idx32_worker_t *w) {
     bool all_exact = (compound != nullptr)
                          ? (compound->k1_mode == CSORT_FAST_NUM)
                          : (plan->fast_mode == CSORT_FAST_NUM ||
-                            plan->fast_mode == CSORT_FAST_GNUM);
+                            plan->fast_mode == CSORT_FAST_GNUM ||
+                            plan->fast_mode == CSORT_FAST_MONTH);
     size_t line_start = pos;
 
     __m256i vd = _mm256_set1_epi8((char)delim);
@@ -2774,7 +2776,8 @@ CSORT_TARGET_AVX512 static void idx32_fill_avx512(idx32_worker_t *w) {
     bool all_exact = (compound != nullptr)
                          ? (compound->k1_mode == CSORT_FAST_NUM)
                          : (plan->fast_mode == CSORT_FAST_NUM ||
-                            plan->fast_mode == CSORT_FAST_GNUM);
+                            plan->fast_mode == CSORT_FAST_GNUM ||
+                            plan->fast_mode == CSORT_FAST_MONTH);
     size_t line_start = pos;
 
     __m512i vd = _mm512_set1_epi8((char)delim);
@@ -2860,7 +2863,8 @@ static void idx32_fill_fn(void *arg) {
     bool all_exact = (compound != nullptr)
                          ? (compound->k1_mode == CSORT_FAST_NUM)
                          : (plan->fast_mode == CSORT_FAST_NUM ||
-                            plan->fast_mode == CSORT_FAST_GNUM);
+                            plan->fast_mode == CSORT_FAST_GNUM ||
+                            plan->fast_mode == CSORT_FAST_MONTH);
     size_t line_start = pos;
 
 #if defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -3013,7 +3017,8 @@ bool csort_index_and_sort32_pool(const csort_plan_t *plan, csort_pool_t *pool, c
     bool all_exact = (active_compound != nullptr)
                          ? (active_compound->k1_mode == CSORT_FAST_NUM)
                          : (plan->fast_mode == CSORT_FAST_NUM ||
-                            plan->fast_mode == CSORT_FAST_GNUM);
+                            plan->fast_mode == CSORT_FAST_GNUM ||
+                            plan->fast_mode == CSORT_FAST_MONTH);
     uint64_t k_or = 0ULL;
     uint64_t k_and = ~0ULL;
     for (size_t t = 0; t < actual_nt; ++t) {

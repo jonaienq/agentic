@@ -4,6 +4,7 @@
 
 #include "search.h"
 
+#include "decompress.h"
 #include "simd.h"
 
 #include <errno.h>
@@ -197,11 +198,14 @@ static bool handle_binary_buffer_from_start(const crg_config_t *cfg, const crg_p
 
     bool effective_count_matches = cfg->count_matches || (cfg->count_only && cfg->only_matching);
 
+    bool and_ok = (crg_pattern_and_count(pat) == 0) ||
+                  crg_pattern_and_check(pat, sw->pat_scratch, buf, len, cfg->crlf);
+
     if (cfg->count_only || effective_count_matches) {
         // Count matches in explicit/--binary file (treating '\0' and '\n' as line breaks)
         uint64_t matched_lines = 0;
         uint64_t total_matches = 0;
-        size_t pos = 0;
+        size_t pos = and_ok ? 0 : len;
         while (pos < len) {
             const char *sep = crg_simd_memchr2(buf + pos, '\n', '\0', len - pos);
             size_t raw_end = (sep != nullptr) ? (size_t)(sep - buf) : len;
@@ -257,8 +261,9 @@ static bool handle_binary_buffer_from_start(const crg_config_t *cfg, const crg_p
     // Explicit binary file (AUTO) or --binary mode: check whether a match exists
     crg_match_span_t sp;
     bool has_match =
-        crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, len, 0, cfg->crlf, false, &sp);
-    if (cfg->invert_match) {
+        and_ok && crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, len, 0, cfg->crlf, false,
+                                           &sp);
+    if (cfg->invert_match && and_ok) {
         has_match = !has_match;
     }
 
@@ -1477,7 +1482,8 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
                 }
             }
             // Fast paths for -l and -q: we already have probe_sp!
-            if ((cfg->quiet && !cfg->files_without_match) || cfg->files_with_matches) {
+            if (crg_pattern_and_count(pat) == 0 &&
+                ((cfg->quiet && !cfg->files_without_match) || cfg->files_with_matches)) {
                 if (probe_sp.start >= CRG_BINARY_CHUNK_SIZE) {
                     size_t chk_end =
                         ((probe_sp.start / CRG_BINARY_CHUNK_SIZE) + 1) * CRG_BINARY_CHUNK_SIZE;
@@ -1537,6 +1543,16 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
                 }
             }
         }
+    }
+
+    // File-level boolean AND pre-check (--and): short-circuit on first missing pattern
+    if (CRG_UNLIKELY(crg_pattern_and_count(pat) > 0 &&
+                     !crg_pattern_and_check(pat, sw->pat_scratch, buf, search_len, cfg->crlf))) {
+        crg_buf_reset(&sw->out_buf);
+        finalize_search_result(cfg, pat, out, sw, buf, len, search_len, display_path, display_len,
+                               false, is_streaming_chunk, track_stats, false, 0, search_len,
+                               binary_quit, 0, 0, false, stop_flag);
+        return;
     }
 
     // Line-by-line path for -v (--invert-match), --passthru, and --null-data
@@ -1771,8 +1787,148 @@ void crg_search_buffer(const crg_config_t *cfg, const crg_pattern_t *pat, crg_ou
                        crg_search_worker_t *sw, const char *buf, size_t len,
                        const char *display_path, size_t display_len, bool is_explicit,
                        _Atomic uint8_t *stop_flag) {
+    if (CRG_UNLIKELY(cfg->has_max_bytes && (uint64_t)len > cfg->max_bytes)) {
+        len = (size_t)cfg->max_bytes;
+    }
     search_buffer_impl(cfg, pat, out, sw, buf, len, display_path, display_len, is_explicit, 1, 0,
                        true, true, false, true, stop_flag);
+}
+
+// -----------------------------------------------------------------------------
+// Compressed stream / file decompression helper (-z / --search-zip)
+// -----------------------------------------------------------------------------
+
+constexpr size_t CRG_COMP_MAX_IN = 256ULL * 1024ULL * 1024ULL; // 256 MiB compressed input cap
+
+static void search_compressed_fd(const crg_config_t *cfg, const crg_pattern_t *pat,
+                                 crg_output_t *out, crg_search_worker_t *sw, int fd,
+                                 size_t already_read, const char *display_path, size_t display_len,
+                                 bool is_explicit, crg_comp_kind_t kind,
+                                 _Atomic uint8_t *stop_flag) {
+    size_t max_in = CRG_COMP_MAX_IN;
+    if (cfg->max_filesize > 0 && cfg->max_filesize < (uint64_t)max_in) {
+        max_in = (size_t)cfg->max_filesize;
+    }
+
+    size_t cap = (already_read > 4096u) ? already_read : 4096u;
+    if (cap > max_in) {
+        cap = max_in;
+    }
+    uint8_t *comp = (uint8_t *)malloc(cap);
+    if (CRG_UNLIKELY(comp == nullptr)) {
+        if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+            fprintf(stderr, "crg: %s: out of memory\n", display_path);
+        }
+        if (is_explicit) {
+            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+        }
+        return;
+    }
+
+    size_t comp_len = already_read;
+    if (comp_len > cap) {
+        free(comp);
+        if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+            fprintf(stderr, "crg: %s: compressed input exceeded size limit\n", display_path);
+        }
+        if (is_explicit) {
+            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+        }
+        return;
+    }
+    if (already_read > 0 && sw->read_buf != nullptr) {
+        memcpy(comp, sw->read_buf, already_read);
+    }
+
+    for (;;) {
+        if (CRG_UNLIKELY(atomic_load_explicit(stop_flag, memory_order_relaxed) != 0)) {
+            free(comp);
+            return;
+        }
+        if (comp_len == cap) {
+            if (cap >= max_in) {
+                uint8_t extra_probe = 0;
+                ssize_t pn = read(fd, &extra_probe, 1);
+                if (pn > 0) {
+                    free(comp);
+                    if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+                        fprintf(stderr, "crg: %s: compressed input exceeded size limit\n",
+                                display_path);
+                    }
+                    if (is_explicit) {
+                        atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+                    }
+                    return;
+                }
+                break;
+            }
+            size_t ncap = 0;
+            if (ckd_mul(&ncap, cap, (size_t)2) || ncap > max_in) {
+                ncap = max_in;
+            }
+            uint8_t *nc = (uint8_t *)realloc(comp, ncap);
+            if (CRG_UNLIKELY(nc == nullptr)) {
+                free(comp);
+                if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+                    fprintf(stderr, "crg: %s: out of memory\n", display_path);
+                }
+                if (is_explicit) {
+                    atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+                }
+                return;
+            }
+            comp = nc;
+            cap = ncap;
+        }
+
+        ssize_t n = read(fd, comp + comp_len, cap - comp_len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int saved = errno;
+            free(comp);
+            if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+                fprintf(stderr, "crg: %s: %s\n", display_path, strerror(saved));
+            }
+            if (is_explicit) {
+                atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+            }
+            return;
+        }
+        if (n == 0) {
+            break;
+        }
+        comp_len += (size_t)n;
+    }
+
+    crg_decomp_opts_t dopts = {
+        .max_output = CRG_DECOMP_DEFAULT_MAX_OUT,
+        .max_ratio = CRG_DECOMP_DEFAULT_MAX_RATIO,
+        .ratio_grace = CRG_DECOMP_DEFAULT_RATIO_GRACE,
+        .has_stop_after = cfg->has_max_bytes,
+        .stop_after = (cfg->max_bytes > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)cfg->max_bytes,
+    };
+
+    uint8_t *decomp = nullptr;
+    size_t decomp_len = 0;
+    crg_decomp_status_t st = crg_decompress(kind, comp, comp_len, &dopts, &decomp, &decomp_len);
+    free(comp);
+
+    if (CRG_UNLIKELY(st != CRG_DECOMP_OK)) {
+        if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+            fprintf(stderr, "crg: %s: %s\n", display_path, crg_decomp_strerror(st));
+        }
+        if (is_explicit) {
+            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+        }
+        return;
+    }
+
+    const char *text = (decomp != nullptr) ? (const char *)decomp : "";
+    crg_search_buffer(cfg, pat, out, sw, text, decomp_len, display_path, display_len, is_explicit,
+                      stop_flag);
+    free(decomp);
 }
 
 // -----------------------------------------------------------------------------
@@ -1787,14 +1943,52 @@ static void search_fd_with_prefix(const crg_config_t *cfg, const crg_pattern_t *
         return;
     }
 
+    size_t total = already_read;
+
+    // -z / --search-zip: sniff magic bytes on stdin / pipes before applying --max-bytes or streaming
+    if (CRG_UNLIKELY(cfg->search_zip)) {
+        while (total < 4u) {
+            ssize_t n = read(fd, sw->read_buf + total, CRG_READ_INIT_CAP - total);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+                    fprintf(stderr, "crg: %s: %s\n", display_path, strerror(errno));
+                }
+                if (is_explicit) {
+                    atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+                }
+                return;
+            }
+            if (n == 0) {
+                break;
+            }
+            total += (size_t)n;
+        }
+        crg_comp_kind_t ckind = crg_detect_compression(sw->read_buf, total);
+        if (ckind != CRG_COMP_NONE) {
+            search_compressed_fd(cfg, pat, out, sw, fd, total, display_path, display_len,
+                                 is_explicit, ckind, stop_flag);
+            return;
+        }
+    }
+
     const bool is_multiline = cfg->multiline || crg_pattern_is_multiline(pat);
     const bool can_stream = !is_multiline && !cfg->count_only && !cfg->count_matches &&
                             !cfg->files_with_matches && !cfg->files_without_match &&
                             !cfg->json_output && !cfg->heading && cfg->before_ctx == 0 &&
                             cfg->after_ctx == 0 && cfg->max_count == 0 && !cfg->stop_on_nonmatch &&
-                            !cfg->null_data;
+                            !cfg->null_data && crg_pattern_and_count(pat) == 0;
 
-    size_t total = already_read;
+    uint64_t total_read = (uint64_t)total;
+    if (CRG_UNLIKELY(cfg->has_max_bytes && total_read >= cfg->max_bytes)) {
+        total = (size_t)cfg->max_bytes;
+        search_buffer_impl(cfg, pat, out, sw, sw->read_buf, total, display_path, display_len,
+                           is_explicit, 1, 0, true, true, false, true, stop_flag);
+        return;
+    }
+
     uint64_t base_line_no = 1;
     uint64_t base_byte_off = 0;
     bool first_chunk = true;
@@ -1804,12 +1998,21 @@ static void search_fd_with_prefix(const crg_config_t *cfg, const crg_pattern_t *
         if (CRG_UNLIKELY(atomic_load_explicit(stop_flag, memory_order_relaxed) != 0)) {
             return;
         }
+        if (CRG_UNLIKELY(cfg->has_max_bytes && total_read >= cfg->max_bytes)) {
+            break;
+        }
         if (total == sw->read_cap) {
             if (!ensure_read_buf(sw, sw->read_cap + CRG_READ_INIT_CAP, total)) {
                 return;
             }
         }
         size_t to_read = sw->read_cap - total;
+        if (CRG_UNLIKELY(cfg->has_max_bytes)) {
+            uint64_t rem_bytes = cfg->max_bytes - total_read;
+            if ((uint64_t)to_read > rem_bytes) {
+                to_read = (size_t)rem_bytes;
+            }
+        }
         ssize_t n = read(fd, sw->read_buf + total, to_read);
         if (n < 0) {
             if (errno == EINTR) {
@@ -1827,6 +2030,7 @@ static void search_fd_with_prefix(const crg_config_t *cfg, const crg_pattern_t *
             break;
         }
         total += (size_t)n;
+        total_read += (uint64_t)n;
 
         if (can_stream && total >= CRG_STREAM_FLUSH_SIZE) {
             const char *last_nl = crg_simd_memrchr(sw->read_buf, '\n', total);
@@ -1964,7 +2168,8 @@ static bool can_parallel_huge_file(const crg_config_t *cfg, const crg_pattern_t 
            !cfg->multiline && !crg_pattern_is_multiline(pat) && !cfg->has_max_count &&
            cfg->max_count == 0 && !cfg->stop_on_nonmatch && !cfg->null_data && !cfg->json_output &&
            cfg->before_ctx == 0 && cfg->after_ctx == 0 && !cfg->files_without_match &&
-           !cfg->heading && cfg->binary_mode != CRG_BINARY_SEARCH;
+           !cfg->heading && cfg->binary_mode != CRG_BINARY_SEARCH &&
+           crg_pattern_and_count(pat) == 0;
 }
 
 static uint32_t huge_file_thread_count(const crg_config_t *cfg, size_t len) {
@@ -3277,7 +3482,7 @@ static bool can_stream_large_file(const crg_config_t *cfg, const crg_pattern_t *
     if (cfg->multiline || crg_pattern_is_multiline(pat) || cfg->null_data || cfg->json_output ||
         cfg->before_ctx > 0 || cfg->after_ctx > 0 || cfg->stop_on_nonmatch || cfg->heading ||
         cfg->has_max_count || cfg->max_count > 0 || cfg->stats || cfg->passthru ||
-        cfg->binary_mode == CRG_BINARY_SEARCH) {
+        cfg->binary_mode == CRG_BINARY_SEARCH || crg_pattern_and_count(pat) > 0) {
         return false;
     }
     if (cfg->binary_mode != CRG_BINARY_TEXT && crg_pattern_may_match_nul(pat)) {
@@ -3341,10 +3546,12 @@ static uint64_t stream_count_chunk(const crg_config_t *cfg, const crg_pattern_t 
 
 static bool search_large_file_stream(const crg_config_t *cfg, const crg_pattern_t *pat,
                                      crg_output_t *out, crg_search_worker_t *sw, int fd,
-                                     size_t *already_read_io, const char *display_path,
-                                     size_t display_len, bool is_explicit,
+                                     size_t *already_read_io, size_t byte_limit,
+                                     const char *display_path, size_t display_len, bool is_explicit,
                                      _Atomic uint8_t *stop_flag) {
     size_t total = *already_read_io;
+    size_t fd_read_total = total;
+    const bool has_limit = cfg->has_max_bytes;
     if (CRG_UNLIKELY(!ensure_read_buf(sw, CRG_READ_MAX_PERSISTENT_CAP, total))) {
         return false;
     }
@@ -3368,16 +3575,27 @@ static bool search_large_file_stream(const crg_config_t *cfg, const crg_pattern_
     uint64_t total_count = 0;
     bool any_matched = false;
     bool first_chunk = true;
-    bool eof = false;
+    bool eof = (has_limit && fd_read_total >= byte_limit);
 
     for (;;) {
         if (CRG_UNLIKELY(atomic_load_explicit(stop_flag, memory_order_relaxed) != 0)) {
             goto done_close;
         }
 
-        // Fill buffer up to current capacity (or until EOF)
+        // Fill buffer up to current capacity (or until EOF / byte_limit)
         while (total < sw->read_cap && !eof) {
-            ssize_t n = read(fd, sw->read_buf + total, sw->read_cap - total);
+            size_t want = sw->read_cap - total;
+            if (CRG_UNLIKELY(has_limit)) {
+                if (fd_read_total >= byte_limit) {
+                    eof = true;
+                    break;
+                }
+                size_t rem_lim = byte_limit - fd_read_total;
+                if (want > rem_lim) {
+                    want = rem_lim;
+                }
+            }
+            ssize_t n = read(fd, sw->read_buf + total, want);
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -3396,6 +3614,11 @@ static bool search_large_file_stream(const crg_config_t *cfg, const crg_pattern_
                 break;
             }
             total += (size_t)n;
+            fd_read_total += (size_t)n;
+            if (CRG_UNLIKELY(has_limit && fd_read_total >= byte_limit)) {
+                eof = true;
+                break;
+            }
         }
 
         if (first_chunk) {
@@ -3612,7 +3835,7 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
         if (cfg->max_filesize > 0 && known_size > cfg->max_filesize) {
             return;
         }
-        if (known_size == 0) {
+        if (known_size == 0 || (cfg->has_max_bytes && cfg->max_bytes == 0)) {
             crg_search_buffer(cfg, pat, out, sw, "", 0, display_path, display_len, is_explicit,
                               stop_flag);
             return;
@@ -3630,22 +3853,42 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
         return;
     }
 
+    if (CRG_UNLIKELY(cfg->has_max_bytes && cfg->max_bytes == 0)) {
+        if (cfg->max_filesize > 0 && !has_known_size) {
+            struct stat st0;
+            if (fstat(fd, &st0) == 0 && S_ISREG(st0.st_mode) && st0.st_size >= 0 &&
+                (uint64_t)st0.st_size > cfg->max_filesize) {
+                close(fd);
+                return;
+            }
+        }
+        close(fd);
+        crg_search_buffer(cfg, pat, out, sw, "", 0, display_path, display_len, is_explicit,
+                          stop_flag);
+        return;
+    }
+
     size_t already_read = 0;
 
     // Fast path: zero fstat() for ~95% of source files (< 64 KiB)
     bool try_small_fast_read =
-        (cfg->mmap_mode != CRG_MMAP_ALWAYS) &&
+        (cfg->mmap_mode != CRG_MMAP_ALWAYS || cfg->search_zip) &&
         ((!has_known_size && cfg->max_filesize == 0) ||
-         (has_known_size && known_size < CRG_READ_INIT_CAP));
+         (has_known_size && known_size < CRG_READ_INIT_CAP) || cfg->search_zip);
 
     if (CRG_LIKELY(try_small_fast_read)) {
         if (CRG_UNLIKELY(!ensure_read_buf(sw, CRG_READ_INIT_CAP, 0))) {
             close(fd);
             return;
         }
+        size_t want_init = CRG_READ_INIT_CAP;
+        if (CRG_UNLIKELY(!cfg->search_zip && cfg->has_max_bytes &&
+                         cfg->max_bytes < (uint64_t)CRG_READ_INIT_CAP)) {
+            want_init = (size_t)cfg->max_bytes;
+        }
         ssize_t n;
         do {
-            n = read(fd, sw->read_buf, CRG_READ_INIT_CAP);
+            n = read(fd, sw->read_buf, want_init);
         } while (n < 0 && errno == EINTR);
 
         if (CRG_UNLIKELY(n < 0)) {
@@ -3660,10 +3903,54 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
             return;
         }
 
+        if (CRG_UNLIKELY(cfg->search_zip)) {
+            crg_comp_kind_t ckind = crg_detect_compression(sw->read_buf, (size_t)n);
+            if (ckind != CRG_COMP_NONE) {
+                if (cfg->max_filesize > 0 && !has_known_size) {
+                    struct stat stz;
+                    if (fstat(fd, &stz) == 0 && S_ISREG(stz.st_mode) && stz.st_size >= 0 &&
+                        (uint64_t)stz.st_size > cfg->max_filesize) {
+                        close(fd);
+                        return;
+                    }
+                }
+                search_compressed_fd(cfg, pat, out, sw, fd, (size_t)n, display_path, display_len,
+                                     is_explicit, ckind, stop_flag);
+                close(fd);
+                return;
+            }
+        }
+
+        if (CRG_UNLIKELY(!cfg->search_zip && cfg->has_max_bytes &&
+                         cfg->max_bytes < (uint64_t)CRG_READ_INIT_CAP)) {
+            size_t got = (size_t)n;
+            while (got < want_init && n > 0) {
+                do {
+                    n = read(fd, sw->read_buf + got, want_init - got);
+                } while (n < 0 && errno == EINTR);
+                if (n <= 0) {
+                    break;
+                }
+                got += (size_t)n;
+            }
+            close(fd);
+            crg_search_buffer(cfg, pat, out, sw, sw->read_buf, got, display_path, display_len,
+                              is_explicit, stop_flag);
+            return;
+        }
+
         if (CRG_LIKELY((size_t)n < CRG_READ_INIT_CAP)) {
             // Entire file fit in a single 64 KiB read -> close immediately, zero fstat!
+            if (cfg->max_filesize > 0 && !has_known_size && (uint64_t)n > cfg->max_filesize) {
+                close(fd);
+                return;
+            }
             close(fd);
-            crg_search_buffer(cfg, pat, out, sw, sw->read_buf, (size_t)n, display_path, display_len,
+            size_t search_n = (size_t)n;
+            if (CRG_UNLIKELY(cfg->has_max_bytes && (uint64_t)search_n > cfg->max_bytes)) {
+                search_n = (size_t)cfg->max_bytes;
+            }
+            crg_search_buffer(cfg, pat, out, sw, sw->read_buf, search_n, display_path, display_len,
                               is_explicit, stop_flag);
             return;
         }
@@ -3725,7 +4012,17 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
         }
     }
 
+    if (CRG_UNLIKELY(cfg->has_max_bytes && fsize_u64 > cfg->max_bytes)) {
+        fsize_u64 = cfg->max_bytes;
+    }
+
     size_t fsize = (size_t)fsize_u64;
+    if (CRG_UNLIKELY(already_read >= fsize)) {
+        close(fd);
+        crg_search_buffer(cfg, pat, out, sw, sw->read_buf, fsize, display_path, display_len,
+                          is_explicit, stop_flag);
+        return;
+    }
 
     // Parallel single-huge-file pread() search (>= 4 MiB explicit single file)
     if (CRG_UNLIKELY(can_parallel_huge_file(cfg, pat, fsize, is_explicit))) {
@@ -3740,7 +4037,7 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
     // keeps peak RSS ~3.5 MiB (even on multi-GB files under -j1 / --no-mmap) and avoids
     // mmap/munmap page-table churn.
     if (can_stream_large_file(cfg, pat, fsize)) {
-        if (search_large_file_stream(cfg, pat, out, sw, fd, &already_read, display_path,
+        if (search_large_file_stream(cfg, pat, out, sw, fd, &already_read, fsize, display_path,
                                      display_len, is_explicit, stop_flag)) {
             return;
         }
@@ -3813,6 +4110,9 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
         }
         size_t total = already_read;
         for (;;) {
+            if (CRG_UNLIKELY(cfg->has_max_bytes && total >= fsize)) {
+                break;
+            }
             if (total == tmp_cap) {
                 if (cfg->max_filesize > 0 && (uint64_t)total >= cfg->max_filesize) {
                     break;
@@ -3832,7 +4132,11 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
                 tmp_buf = nb;
                 tmp_cap = ncap;
             }
-            ssize_t n = read(fd, tmp_buf + total, tmp_cap - total);
+            size_t want = tmp_cap - total;
+            if (CRG_UNLIKELY(cfg->has_max_bytes && want > fsize - total)) {
+                want = fsize - total;
+            }
+            ssize_t n = read(fd, tmp_buf + total, want);
             if (n < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -3868,6 +4172,9 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
 
     size_t total = already_read;
     for (;;) {
+        if (CRG_UNLIKELY(cfg->has_max_bytes && total >= fsize)) {
+            break;
+        }
         if (total == sw->read_cap) {
             if (cfg->max_filesize > 0 && (uint64_t)total >= cfg->max_filesize) {
                 break;
@@ -3877,7 +4184,11 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
                 return;
             }
         }
-        ssize_t n = read(fd, sw->read_buf + total, sw->read_cap - total);
+        size_t want = sw->read_cap - total;
+        if (CRG_UNLIKELY(cfg->has_max_bytes && want > fsize - total)) {
+            want = fsize - total;
+        }
+        ssize_t n = read(fd, sw->read_buf + total, want);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;

@@ -1,6 +1,7 @@
 #include "cache.h"
 #include "cli.h"
 #include "common.h"
+#include "decompress.h"
 #include "ignore.h"
 #include "output.h"
 #include "pattern.h"
@@ -1198,6 +1199,383 @@ static void test_round5_upstream_regressions(void) {
     }
 }
 
+static size_t build_stored_gzip(uint8_t *dst, const uint8_t *payload, size_t plen, bool with_extras) {
+    size_t p = 0;
+    dst[p++] = 0x1Fu;
+    dst[p++] = 0x8Bu;
+    dst[p++] = 8u;
+    dst[p++] = with_extras ? (0x04u | 0x08u | 0x10u | 0x02u) : 0u;
+    dst[p++] = 0u;
+    dst[p++] = 0u;
+    dst[p++] = 0u;
+    dst[p++] = 0u;
+    dst[p++] = 0u;
+    dst[p++] = 0xFFu;
+    if (with_extras) {
+        // FEXTRA: 3 bytes
+        dst[p++] = 3u;
+        dst[p++] = 0u;
+        dst[p++] = 'X';
+        dst[p++] = 'Y';
+        dst[p++] = 'Z';
+        // FNAME: "a.txt\0"
+        memcpy(dst + p, "a.txt", 6);
+        p += 6;
+        // FCOMMENT: "hi\0"
+        memcpy(dst + p, "hi", 3);
+        p += 3;
+        // FHCRC: low 16 bits of header CRC32
+        uint32_t hcrc = crg_crc32(0, dst, p);
+        dst[p++] = (uint8_t)(hcrc & 0xFFu);
+        dst[p++] = (uint8_t)((hcrc >> 8u) & 0xFFu);
+    }
+    // Single stored DEFLATE block (BFINAL=1, BTYPE=0)
+    dst[p++] = 0x01u;
+    uint16_t len16 = (uint16_t)plen;
+    uint16_t nlen16 = (uint16_t)(~len16);
+    dst[p++] = (uint8_t)(len16 & 0xFFu);
+    dst[p++] = (uint8_t)((len16 >> 8u) & 0xFFu);
+    dst[p++] = (uint8_t)(nlen16 & 0xFFu);
+    dst[p++] = (uint8_t)((nlen16 >> 8u) & 0xFFu);
+    if (plen > 0) {
+        memcpy(dst + p, payload, plen);
+        p += plen;
+    }
+    uint32_t crc = (plen > 0) ? crg_crc32(0, payload, plen) : 0u;
+    dst[p++] = (uint8_t)(crc & 0xFFu);
+    dst[p++] = (uint8_t)((crc >> 8u) & 0xFFu);
+    dst[p++] = (uint8_t)((crc >> 16u) & 0xFFu);
+    dst[p++] = (uint8_t)((crc >> 24u) & 0xFFu);
+    uint32_t isz = (uint32_t)plen;
+    dst[p++] = (uint8_t)(isz & 0xFFu);
+    dst[p++] = (uint8_t)((isz >> 8u) & 0xFFu);
+    dst[p++] = (uint8_t)((isz >> 16u) & 0xFFu);
+    dst[p++] = (uint8_t)((isz >> 24u) & 0xFFu);
+    return p;
+}
+
+static void test_wishlist_features(void) {
+    // 1. CRC-32 standard check vector & magic detection
+    {
+        const uint8_t chk[] = "123456789";
+        CHECK(crg_crc32(0, chk, 9) == 0xCBF43926u);
+        const uint8_t gz_magic[2] = {0x1Fu, 0x8Bu};
+        const uint8_t zst_magic[4] = {0x28u, 0xB5u, 0x2Fu, 0xFDu};
+        const uint8_t plain[4] = {'h', 'e', 'l', 'l'};
+        CHECK(crg_detect_compression(gz_magic, 2) == CRG_COMP_GZIP);
+        CHECK(crg_detect_compression(zst_magic, 4) == CRG_COMP_ZSTD);
+        CHECK(crg_detect_compression(zst_magic, 3) == CRG_COMP_NONE);
+        CHECK(crg_detect_compression(plain, 4) == CRG_COMP_NONE);
+        CHECK(crg_detect_compression(nullptr, 0) == CRG_COMP_NONE);
+    }
+
+    // 2. Stored block gzip (empty, plain, and with FEXTRA+FNAME+FCOMMENT+FHCRC)
+    {
+        uint8_t gz_buf[256];
+        const char *msg = "hello stored deflate block!\n";
+        size_t glen = build_stored_gzip(gz_buf, (const uint8_t *)msg, strlen(msg), true);
+        uint8_t *out = nullptr;
+        size_t olen = 0;
+        CHECK(crg_gzip_decompress(gz_buf, glen, nullptr, &out, &olen) == CRG_DECOMP_OK);
+        CHECK(olen == strlen(msg));
+        CHECK(out != nullptr && memcmp(out, msg, olen) == 0);
+        free(out);
+
+        // Empty stored member
+        size_t elen = build_stored_gzip(gz_buf, nullptr, 0, false);
+        CHECK(crg_gzip_decompress(gz_buf, elen, nullptr, &out, &olen) == CRG_DECOMP_OK);
+        CHECK(olen == 0);
+        free(out);
+
+        // Corrupt FHCRC rejected
+        uint8_t bad_hcrc[256];
+        memcpy(bad_hcrc, gz_buf, glen);
+        glen = build_stored_gzip(bad_hcrc, (const uint8_t *)msg, strlen(msg), true);
+        bad_hcrc[10 + 2 + 3 + 6 + 3] ^= 0x01u; // flip FHCRC bit
+        CHECK(crg_gzip_decompress(bad_hcrc, glen, nullptr, &out, &olen) == CRG_DECOMP_ERR_CORRUPT);
+
+        // Corrupt stored LEN^NLEN rejected
+        glen = build_stored_gzip(bad_hcrc, (const uint8_t *)msg, strlen(msg), false);
+        bad_hcrc[13] ^= 0xFFu;
+        CHECK(crg_gzip_decompress(bad_hcrc, glen, nullptr, &out, &olen) == CRG_DECOMP_ERR_CORRUPT);
+
+        // Corrupt trailer CRC32 rejected
+        glen = build_stored_gzip(bad_hcrc, (const uint8_t *)msg, strlen(msg), false);
+        bad_hcrc[glen - 8] ^= 0x01u;
+        CHECK(crg_gzip_decompress(bad_hcrc, glen, nullptr, &out, &olen) == CRG_DECOMP_ERR_CORRUPT);
+
+        // Corrupt trailer ISIZE rejected
+        glen = build_stored_gzip(bad_hcrc, (const uint8_t *)msg, strlen(msg), false);
+        bad_hcrc[glen - 4] ^= 0x01u;
+        CHECK(crg_gzip_decompress(bad_hcrc, glen, nullptr, &out, &olen) == CRG_DECOMP_ERR_CORRUPT);
+
+        // Truncated streams rejected
+        glen = build_stored_gzip(bad_hcrc, (const uint8_t *)msg, strlen(msg), false);
+        CHECK(crg_gzip_decompress(bad_hcrc, 5, nullptr, &out, &olen) == CRG_DECOMP_ERR_TRUNCATED);
+        CHECK(crg_gzip_decompress(bad_hcrc, glen - 3, nullptr, &out, &olen) ==
+              CRG_DECOMP_ERR_TRUNCATED);
+    }
+
+    // 3. Fixed Huffman (BTYPE=1) + Dynamic Huffman (BTYPE=2) + Multi-member .gz
+    {
+        static const uint8_t GZ_FIXED[] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0x0Bu, 0xC9u,
+            0x48u, 0x55u, 0x28u, 0x2Cu, 0xCDu, 0x4Cu, 0xCEu, 0x56u, 0x48u, 0x2Au, 0xCAu, 0x2Fu,
+            0xCFu, 0x53u, 0x48u, 0xCBu, 0xAFu, 0x50u, 0xC8u, 0x2Au, 0xCDu, 0x2Du, 0x28u, 0x56u,
+            0xC8u, 0x2Fu, 0x4Bu, 0x2Du, 0x52u, 0x28u, 0x01u, 0x4Au, 0xE7u, 0x24u, 0x56u, 0x55u,
+            0x2Au, 0xA4u, 0xE4u, 0xA7u, 0x2Bu, 0x2Au, 0x18u, 0x18u, 0x1Au, 0x19u, 0x9Bu, 0x98u,
+            0x9Au, 0x99u, 0x5Bu, 0x58u, 0x2Au, 0x38u, 0x3Au, 0x39u, 0xBBu, 0xB8u, 0xBAu, 0xB9u,
+            0x7Bu, 0x78u, 0x7Au, 0x79u, 0xFBu, 0xF8u, 0xFAu, 0xF9u, 0x07u, 0x04u, 0x06u, 0x05u,
+            0x87u, 0x84u, 0x86u, 0x85u, 0x47u, 0x44u, 0x46u, 0xE9u, 0x71u, 0x85u, 0x8Cu, 0x9Au,
+            0x39u, 0xE8u, 0xCDu, 0x04u, 0x00u, 0xA7u, 0xA5u, 0x99u, 0x73u, 0xF8u, 0x01u, 0x00u,
+            0x00u,
+        };
+        static const uint8_t GZ_DYNAMIC[] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0x95u, 0xD5u,
+            0x4Bu, 0x6Au, 0x03u, 0x31u, 0x10u, 0x84u, 0xE1u, 0xBDu, 0x4Fu, 0xA1u, 0x23u, 0xA8u,
+            0xAAu, 0xF5u, 0xCCu, 0x6Du, 0x26u, 0x64u, 0xB0u, 0x0Du, 0xF2u, 0x03u, 0xE2u, 0x55u,
+            0x4Eu, 0x9Fu, 0x0Cu, 0x4Eu, 0x1Du, 0xA0u, 0x16u, 0x12u, 0x02u, 0xF1u, 0xEFu, 0x3Eu,
+            0xBAu, 0xD7u, 0xF5u, 0xBEu, 0xA7u, 0x9Cu, 0xF3u, 0x47u, 0xDAu, 0xD6u, 0xF3u, 0xB2u,
+            0xA5u, 0xCFu, 0xFDu, 0xB5u, 0xA5u, 0xF3u, 0x76u, 0xBBu, 0x6Du, 0xE9u, 0x6Bu, 0x5Fu,
+            0x7Fu, 0xEFu, 0xFDu, 0xF9u, 0x7Du, 0x5Du, 0x8Fu, 0x7Bu, 0xFAu, 0x39u, 0x3Eu, 0x8Eu,
+            0xF3u, 0xBAu, 0x1Cu, 0x77u, 0x3Eu, 0xADu, 0x77u, 0x09u, 0xB7u, 0xECu, 0x2Au, 0xE9u,
+            0x96u, 0x28u, 0x4Au, 0xC3u, 0x4Du, 0x09u, 0xA5u, 0xC5u, 0x4Eu, 0x87u, 0xD2u, 0xEAu,
+            0xA6u, 0x51u, 0x95u, 0x36u, 0x37u, 0x2Du, 0x54u, 0xDAu, 0xEDu, 0x74u, 0x2Au, 0x1Du,
+            0x6Eu, 0x5Au, 0x9Bu, 0xD2u, 0xE9u, 0xA6u, 0x2Du, 0xFEu, 0x53u, 0xD8u, 0x96u, 0xBAu,
+            0x30u, 0xC1u, 0xC7u, 0x24u, 0x4Du, 0xB0u, 0x35u, 0x0Du, 0x69u, 0x82u, 0xADu, 0x69u,
+            0x4Au, 0x13u, 0x6Cu, 0x4Du, 0x53u, 0x9Au, 0x60u, 0x6Bu, 0x42u, 0x16u, 0x27u, 0xD8u,
+            0x9Cu, 0x00u, 0x79u, 0x42u, 0xF7u, 0x5Bu, 0x81u, 0x82u, 0x0Du, 0x0Au, 0x94u, 0x28u,
+            0xD8u, 0xA2u, 0x10u, 0x22u, 0xC5u, 0xECu, 0x8Fu, 0x0Au, 0x99u, 0x22u, 0xFCu, 0x56u,
+            0xA8u, 0xE8u, 0x8Fu, 0xA8u, 0x2Au, 0x55u, 0xB4u, 0x55u, 0xA1u, 0x89u, 0x15u, 0x8Bu,
+            0xDFu, 0xCAu, 0x15u, 0x7Du, 0x57u, 0x5Du, 0xAEu, 0xE8u, 0xBBu, 0x1Au, 0x72u, 0x45u,
+            0xDFu, 0xD5u, 0x90u, 0x2Bu, 0xFAu, 0xAEu, 0xA6u, 0x5Cu, 0xD1u, 0x76u, 0xC5u, 0x2Cu,
+            0x57u, 0x91u, 0xFDu, 0x3Du, 0x22u, 0x57u, 0x01u, 0xBFu, 0x95u, 0xABu, 0xB0u, 0x5Du,
+            0x91u, 0x72u, 0x15u, 0xFEu, 0xEEu, 0x0Bu, 0xB9u, 0x0Au, 0x7Fu, 0xF9u, 0x85u, 0x5Cu,
+            0x85u, 0xEDu, 0x8Au, 0x45u, 0xAEu, 0xC2u, 0x76u, 0xC5u, 0x2Au, 0x57u, 0xD1u, 0xFDu,
+            0x56u, 0xAEu, 0xC2u, 0x76u, 0xC5u, 0x26u, 0x57u, 0xE1u, 0xBBu, 0xEAu, 0x71u, 0xFAu,
+            0x05u, 0x12u, 0xD8u, 0xD0u, 0xA7u, 0x4Fu, 0x09u, 0x00u, 0x00u,
+        };
+        static const uint8_t GZ_BOMB[] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0xFFu, 0xEDu, 0xC1u,
+            0x31u, 0x01u, 0x00u, 0x00u, 0x00u, 0xC2u, 0xA0u, 0xF5u, 0x4Fu, 0xEDu, 0x61u, 0x0Du,
+            0xA0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+            0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x6Eu, 0xCDu, 0xCDu, 0xE8u,
+            0x7Eu, 0x00u, 0x00u, 0x02u, 0x00u,
+        };
+
+        uint8_t *out = nullptr;
+        size_t olen = 0;
+
+        // Fixed Huffman
+        CHECK(crg_gzip_decompress(GZ_FIXED, sizeof(GZ_FIXED), nullptr, &out, &olen) ==
+              CRG_DECOMP_OK);
+        CHECK(olen == 504u);
+        CHECK(out != nullptr && memcmp(out, "The quick brown fox", 19) == 0);
+        free(out);
+
+        // Dynamic Huffman
+        CHECK(crg_gzip_decompress(GZ_DYNAMIC, sizeof(GZ_DYNAMIC), nullptr, &out, &olen) ==
+              CRG_DECOMP_OK);
+        CHECK(olen == 2383u);
+        CHECK(out != nullptr && memcmp(out, "line 000: alpha beta", 20) == 0);
+        free(out);
+
+        // Multi-member .gz (fixed + dynamic)
+        uint8_t multi[sizeof(GZ_FIXED) + sizeof(GZ_DYNAMIC)];
+        memcpy(multi, GZ_FIXED, sizeof(GZ_FIXED));
+        memcpy(multi + sizeof(GZ_FIXED), GZ_DYNAMIC, sizeof(GZ_DYNAMIC));
+        CHECK(crg_gzip_decompress(multi, sizeof(multi), nullptr, &out, &olen) == CRG_DECOMP_OK);
+        CHECK(olen == 504u + 2383u);
+        CHECK(out != nullptr && memcmp(out + 504u, "line 000: alpha beta", 20) == 0);
+        free(out);
+
+        // Truncated dynamic Huffman at every prefix fails cleanly without OOB
+        for (size_t cut = 0; cut < sizeof(GZ_DYNAMIC); cut += 17) {
+            crg_decomp_status_t st = crg_gzip_decompress(GZ_DYNAMIC, cut, nullptr, &out, &olen);
+            CHECK(st != CRG_DECOMP_OK);
+            CHECK(out == nullptr);
+        }
+
+        // Zip-bomb max_output cap
+        crg_decomp_opts_t cap_opts = {.max_output = 16384u, .max_ratio = 100000u, .ratio_grace = 65536u};
+        CHECK(crg_gzip_decompress(GZ_BOMB, sizeof(GZ_BOMB), &cap_opts, &out, &olen) ==
+              CRG_DECOMP_ERR_LIMIT);
+        CHECK(out == nullptr);
+
+        // Zip-bomb expansion ratio cap (128 KiB from 161 bytes = ~814x > 100x)
+        crg_decomp_opts_t bomb_opts = {.max_output = 1024u * 1024u, .max_ratio = 100u, .ratio_grace = 4096u};
+        CHECK(crg_gzip_decompress(GZ_BOMB, sizeof(GZ_BOMB), &bomb_opts, &out, &olen) ==
+              CRG_DECOMP_ERR_BOMB);
+        CHECK(out == nullptr);
+
+        // Early stop_after (--max-bytes on .gz)
+        crg_decomp_opts_t stop_opts = {.has_stop_after = true, .stop_after = 32u};
+        CHECK(crg_gzip_decompress(GZ_DYNAMIC, sizeof(GZ_DYNAMIC), &stop_opts, &out, &olen) ==
+              CRG_DECOMP_OK);
+        CHECK(olen == 32u);
+        CHECK(out != nullptr && memcmp(out, "line 000: alpha beta", 20) == 0);
+        free(out);
+    }
+
+    // 4. File-level boolean AND (--and) pattern evaluation
+    {
+        const char *prim[1] = {"alpha"};
+        const char *ands[2] = {"beta", "gamma"};
+        crg_pattern_opts_t opts = {
+            .patterns = prim,
+            .pattern_count = 1,
+            .and_patterns = ands,
+            .and_pattern_count = 2,
+            .case_mode = CRG_CASE_INSENSITIVE,
+        };
+        char err[128] = {0};
+        crg_pattern_t *pat = crg_pattern_compile(&opts, err, sizeof(err));
+        CHECK(pat != nullptr);
+        CHECK(crg_pattern_and_count(pat) == 2u);
+        crg_pat_scratch_t *sc = crg_pat_scratch_new(pat);
+        CHECK(sc != nullptr);
+
+        const char *all3 = "first ALPHA\nsecond Beta\nthird gAmMa\n";
+        const char *miss_gamma = "first ALPHA\nsecond Beta\n";
+        const char *miss_beta = "first ALPHA\nthird gamma\n";
+        CHECK(crg_pattern_and_check(pat, sc, all3, strlen(all3), false));
+        CHECK(!crg_pattern_and_check(pat, sc, miss_gamma, strlen(miss_gamma), false));
+        CHECK(!crg_pattern_and_check(pat, sc, miss_beta, strlen(miss_beta), false));
+
+        crg_pat_scratch_free(sc);
+        crg_pattern_destroy(pat);
+    }
+
+    // 5. Centered --excerpt formatting (middle, start, end, short, UTF-8, ANSI color)
+    {
+        crg_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.excerpt = true;
+        cfg.excerpt_len = 20;
+
+        crg_buf_t b;
+        crg_buf_init(&b);
+
+        // Middle match -> both leading and trailing "..."
+        const char *mid = "0123456789abcdefghijNEEDLEklmnopqrstuvwxyz0123456789";
+        crg_match_span_t sp_mid = {20, 26};
+        crg_fmt_match_line(&b, &cfg, "f.txt", 5, 1, 0, mid, strlen(mid), &sp_mid, 1);
+        crg_buf_append_ch(&b, '\0');
+        CHECK(strncmp(b.data, "...", 3) == 0);
+        CHECK(strstr(b.data, "NEEDLE") != nullptr);
+        CHECK(strstr(b.data, "...\n") != nullptr);
+
+        // Start match -> no leading "...", has trailing "..."
+        crg_buf_reset(&b);
+        crg_match_span_t sp_start = {0, 6};
+        const char *start_l = "NEEDLEabcdefghijklmnopqrstuvwxyz0123456789";
+        crg_fmt_match_line(&b, &cfg, "f.txt", 5, 1, 0, start_l, strlen(start_l), &sp_start, 1);
+        crg_buf_append_ch(&b, '\0');
+        CHECK(strncmp(b.data, "NEEDLE", 6) == 0);
+        CHECK(strstr(b.data, "...\n") != nullptr);
+
+        // End match -> leading "...", no trailing "..."
+        crg_buf_reset(&b);
+        const char *end_l = "abcdefghijklmnopqrstuvwxyz0123456789NEEDLE";
+        crg_match_span_t sp_end = {36, 42};
+        crg_fmt_match_line(&b, &cfg, "f.txt", 5, 1, 0, end_l, strlen(end_l), &sp_end, 1);
+        crg_buf_append_ch(&b, '\0');
+        CHECK(strncmp(b.data, "...", 3) == 0);
+        CHECK(strstr(b.data, "NEEDLE\n") != nullptr);
+
+        // Short line -> unchanged, no "..."
+        crg_buf_reset(&b);
+        const char *short_l = "short NEEDLE";
+        crg_match_span_t sp_short = {6, 12};
+        crg_fmt_match_line(&b, &cfg, "f.txt", 5, 1, 0, short_l, strlen(short_l), &sp_short, 1);
+        crg_buf_append_ch(&b, '\0');
+        CHECK(strcmp(b.data, "short NEEDLE\n") == 0);
+
+        // ANSI color inside excerpt
+        crg_buf_reset(&b);
+        cfg.use_color = true;
+        crg_fmt_match_line(&b, &cfg, "f.txt", 5, 1, 0, mid, strlen(mid), &sp_mid, 1);
+        crg_buf_append_ch(&b, '\0');
+        CHECK(strstr(b.data, "\x1b[1;31mNEEDLE\x1b[0m") != nullptr);
+
+        crg_buf_destroy(&b);
+    }
+
+    // 6. v0.4.0 fuzz regressions: exact-sized DEFLATE edge vectors (empty dist tree, missing EOB,
+    //    backref underflow, cross-member backref isolation)
+    {
+        static const uint8_t GZ_DYN_EMPTY_DIST[33] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x05u,
+            0xDDu, 0x01u, 0x05u, 0x00u, 0x00u, 0x00u, 0x00u, 0xA0u, 0x6Du, 0xFDu, 0x3Fu,
+            0xD5u, 0x13u, 0x01u, 0x8Bu, 0x9Eu, 0xD9u, 0xD3u, 0x01u, 0x00u, 0x00u, 0x00u,
+        };
+        static const uint8_t GZ_NO_EOB[31] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x05u,
+            0xC0u, 0x01u, 0x05u, 0x00u, 0x00u, 0x00u, 0x00u, 0xA0u, 0x6Du, 0xFDu, 0x5Fu,
+            0x05u, 0x8Bu, 0x9Eu, 0xD9u, 0xD3u, 0x01u, 0x00u, 0x00u, 0x00u,
+        };
+        static const uint8_t GZ_BACKREF_OOB[21] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x03u,
+            0x02u, 0x00u, 0xA7u, 0x31u, 0xA0u, 0x66u, 0x03u, 0x00u, 0x00u, 0x00u,
+        };
+        static const uint8_t GZ_CROSS_MEMBER_BACKREF[44] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x73u,
+            0x74u, 0x74u, 0x04u, 0x00u, 0xA7u, 0x31u, 0xA0u, 0x66u, 0x03u, 0x00u, 0x00u,
+            0x00u, 0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu,
+            0x03u, 0x02u, 0x00u, 0xA7u, 0x31u, 0xA0u, 0x66u, 0x03u, 0x00u, 0x00u, 0x00u,
+        };
+
+        uint8_t *out = nullptr;
+        size_t olen = 0;
+
+        // Exact-sized malloc copy for ASan over-read detection
+        uint8_t *b1 = (uint8_t *)malloc(sizeof(GZ_DYN_EMPTY_DIST));
+        CHECK(b1 != nullptr);
+        memcpy(b1, GZ_DYN_EMPTY_DIST, sizeof(GZ_DYN_EMPTY_DIST));
+        CHECK(crg_gzip_decompress(b1, sizeof(GZ_DYN_EMPTY_DIST), nullptr, &out, &olen) ==
+              CRG_DECOMP_OK);
+        CHECK(olen == 1u && out != nullptr && out[0] == 'A');
+        free(out);
+        free(b1);
+
+        // Missing EOB (sym 256 len == 0) rejected cleanly
+        uint8_t *b2 = (uint8_t *)malloc(sizeof(GZ_NO_EOB));
+        CHECK(b2 != nullptr);
+        memcpy(b2, GZ_NO_EOB, sizeof(GZ_NO_EOB));
+        CHECK(crg_gzip_decompress(b2, sizeof(GZ_NO_EOB), nullptr, &out, &olen) ==
+              CRG_DECOMP_ERR_CORRUPT);
+        CHECK(out == nullptr);
+        free(b2);
+
+        // Distance backref underflow rejected cleanly
+        uint8_t *b3 = (uint8_t *)malloc(sizeof(GZ_BACKREF_OOB));
+        CHECK(b3 != nullptr);
+        memcpy(b3, GZ_BACKREF_OOB, sizeof(GZ_BACKREF_OOB));
+        CHECK(crg_gzip_decompress(b3, sizeof(GZ_BACKREF_OOB), nullptr, &out, &olen) ==
+              CRG_DECOMP_ERR_CORRUPT);
+        CHECK(out == nullptr);
+        free(b3);
+
+        // Cross-member backref rejected cleanly (RFC 1952 member isolation)
+        uint8_t *b4 = (uint8_t *)malloc(sizeof(GZ_CROSS_MEMBER_BACKREF));
+        CHECK(b4 != nullptr);
+        memcpy(b4, GZ_CROSS_MEMBER_BACKREF, sizeof(GZ_CROSS_MEMBER_BACKREF));
+        CHECK(crg_gzip_decompress(b4, sizeof(GZ_CROSS_MEMBER_BACKREF), nullptr, &out, &olen) ==
+              CRG_DECOMP_ERR_CORRUPT);
+        CHECK(out == nullptr);
+        free(b4);
+    }
+}
+
 int main(void) {
     test_simd_memchr_and_nl();
     test_simd_lit_finder();
@@ -1211,6 +1589,7 @@ int main(void) {
     test_round3_security_and_guard_pages();
     test_round4_static_and_json_regressions();
     test_round5_upstream_regressions();
+    test_wishlist_features();
 
     if (g_fails > 0) {
         fprintf(stderr, "crg_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

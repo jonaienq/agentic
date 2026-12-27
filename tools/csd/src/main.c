@@ -30,6 +30,10 @@ typedef enum {
 typedef struct {
     const char *find;
     const char *repl;
+} csd_expr_pair_t;
+
+typedef struct {
+    const char *backup_suffix;
     csd_compile_opts_t compile;
     csd_out_mode_t out_mode;
     csd_color_mode_t color_mode;
@@ -222,7 +226,8 @@ typedef struct {
 
 typedef struct {
     alignas(AG_CACHE_LINE) _Atomic size_t next_idx;
-    const csd_engine_t *eng;
+    const csd_engine_t *engines;
+    size_t engine_count;
     const csd_cli_opts_t *opts;
     char *const *files;
     size_t file_count;
@@ -237,8 +242,9 @@ typedef struct {
     size_t error_count;
 } worker_arg_t;
 
-static void process_one_file(const work_pool_t *pool, csd_worker_ctx_t *wctx, size_t idx,
-                             ag_buf_t *in_buf, ag_buf_t *out_buf, worker_arg_t *stats) {
+static void process_one_file(const work_pool_t *pool, csd_worker_ctx_t *wctxs, size_t idx,
+                             ag_buf_t *in_buf, ag_buf_t *out_buf, ag_buf_t *scratch_buf,
+                             worker_arg_t *stats) {
     const char *path = pool->files[idx];
     file_result_t *res = &pool->results[idx];
     char err_buf[512];
@@ -247,8 +253,18 @@ static void process_one_file(const work_pool_t *pool, csd_worker_ctx_t *wctx, si
     if (pool->opts->out_mode == CSD_OUT_IN_PLACE) {
         size_t count = 0;
         bool skipped_bin = false;
-        if (!csd_process_file_in_place(pool->eng, wctx, path, true, in_buf, out_buf, &count,
-                                       &skipped_bin, err_buf, sizeof(err_buf))) {
+        bool ok = false;
+        if (pool->engine_count == 1) {
+            ok = csd_process_file_in_place_ex(&pool->engines[0], &wctxs[0], path, true,
+                                              pool->opts->backup_suffix, in_buf, out_buf, &count,
+                                              &skipped_bin, err_buf, sizeof(err_buf));
+        } else {
+            ok = csd_process_file_multi(pool->engines, pool->engine_count, wctxs, path,
+                                        CSD_FAST_IN_PLACE, true, -1, pool->opts->backup_suffix,
+                                        in_buf, out_buf, scratch_buf, &count, &skipped_bin, err_buf,
+                                        sizeof(err_buf));
+        }
+        if (!ok) {
             res->had_error = true;
             res->err_msg = strdup(err_buf);
             stats->error_count++;
@@ -317,7 +333,15 @@ static void process_one_file(const work_pool_t *pool, csd_worker_ctx_t *wctx, si
     }
 
     size_t count = 0;
-    if (!csd_engine_replace(pool->eng, wctx, src_data, src_len, out_buf, &count)) {
+    bool rep_ok = false;
+    if (pool->engine_count == 1) {
+        rep_ok = csd_engine_replace(&pool->engines[0], &wctxs[0], src_data, src_len, out_buf,
+                                    &count);
+    } else {
+        rep_ok = csd_engines_replace(pool->engines, pool->engine_count, wctxs, src_data, src_len,
+                                     out_buf, scratch_buf, &count);
+    }
+    if (!rep_ok) {
         if (mapped != nullptr) (void)munmap(mapped, mapped_len);
         res->had_error = true;
         res->err_msg = strdup("out of memory");
@@ -365,25 +389,43 @@ static void *worker_main(void *arg) {
     worker_arg_t *wa = (worker_arg_t *)arg;
     work_pool_t *pool = wa->pool;
 
-    csd_worker_ctx_t wctx;
-    csd_worker_ctx_init(&wctx, pool->eng);
+    csd_worker_ctx_t stack_wctxs[8];
+    csd_worker_ctx_t *wctxs = stack_wctxs;
+    if (pool->engine_count > 8) {
+        wctxs = (csd_worker_ctx_t *)calloc(pool->engine_count, sizeof(csd_worker_ctx_t));
+    }
+    if (wctxs != nullptr) {
+        for (size_t e = 0; e < pool->engine_count; ++e) {
+            csd_worker_ctx_init(&wctxs[e], &pool->engines[e]);
+        }
+    }
 
     ag_buf_t in_buf;
     ag_buf_t out_buf;
+    ag_buf_t scratch_buf;
     ag_buf_init(&in_buf);
     ag_buf_init(&out_buf);
+    ag_buf_init(&scratch_buf);
 
     for (;;) {
         size_t idx = atomic_fetch_add_explicit(&pool->next_idx, 1, memory_order_relaxed);
         if (idx >= pool->file_count) {
             break;
         }
-        process_one_file(pool, &wctx, idx, &in_buf, &out_buf, wa);
+        process_one_file(pool, wctxs, idx, &in_buf, &out_buf, &scratch_buf, wa);
     }
 
     ag_buf_destroy(&in_buf);
     ag_buf_destroy(&out_buf);
-    csd_worker_ctx_destroy(&wctx);
+    ag_buf_destroy(&scratch_buf);
+    if (wctxs != nullptr) {
+        for (size_t e = 0; e < pool->engine_count; ++e) {
+            csd_worker_ctx_destroy(&wctxs[e]);
+        }
+        if (wctxs != stack_wctxs) {
+            free(wctxs);
+        }
+    }
     return nullptr;
 }
 
@@ -397,14 +439,19 @@ static void print_help(void) {
         "\n"
         "USAGE:\n"
         "    csd [OPTIONS] <FIND> <REPLACE> [FILES...]\n"
+        "    csd [OPTIONS] -e <FIND> <REPLACE> [-e <FIND> <REPLACE>...] [FILES...]\n"
         "\n"
         "OPTIONS:\n"
+        "    -e, --expr <FIND> <REPLACE>\n"
+        "                            Add a find/replace expression (repeatable, applied sequentially)\n"
         "    -p, --preview, --dry-run, --diff\n"
         "                            Preview changes as unified diff without modifying files\n"
         "    -i, --in-place          Modify files in-place atomically (default for file args)\n"
+        "    -b[SFX], --backup[=SFX] Create backup before in-place edit (default suffix: .bak)\n"
         "        --stdout            Write transformed file contents to stdout without modifying\n"
         "        --check             Do not modify files; exit 1 if any changes would be made\n"
-        "    -F, --fixed-strings     Treat FIND and REPLACE as literal strings (SIMD fast path)\n"
+        "    -F, -s, --fixed-strings, --string-mode\n"
+        "                            Treat FIND and REPLACE as literal strings (SIMD fast path)\n"
         "    -f, --flags <FLAGS>     Regex/match flags: i (icase), m (multiline), s (dotall),\n"
         "                            w (whole-word), c (case-sensitive), e (no multiline)\n"
         "    -A, --across            Process input as a whole (allow cross-line matches)\n"
@@ -415,7 +462,11 @@ static void print_help(void) {
         "        --color <WHEN>      Colorize diff output: auto, always, never (default: auto)\n"
         "    -q, --quiet             Suppress preview and summary output\n"
         "    -V, --version           Print version information\n"
-        "    -h, --help              Print help information\n";
+        "    -h, --help              Print help information\n"
+        "\n"
+        "REPLACEMENT TEMPLATES (regex mode):\n"
+        "    $1, ${1}, ${name}, $0, $&, $$   Capture groups & literal '$'\n"
+        "    \\U, \\L, \\u, \\l, \\E              Case conversion (upper/lower all/next, end)\n";
     (void)ag_write_all_fd(STDOUT_FILENO, usage, sizeof(usage) - 1);
 }
 
@@ -481,12 +532,17 @@ static size_t detect_threads(size_t requested, size_t file_count) {
     return n == 0 ? 1 : n;
 }
 
-static int run_stdin(const csd_engine_t *eng, const csd_cli_opts_t *opts, bool use_color) {
+static int run_stdin(const csd_engine_t *engines, size_t engine_count, const csd_cli_opts_t *opts,
+                     bool use_color) {
     if (!opts->preview && !opts->check) {
         size_t count = 0;
         char err_buf[256] = {};
-        if (!csd_engine_stream_fd(eng, STDIN_FILENO, STDOUT_FILENO, &count, err_buf,
-                                  sizeof(err_buf))) {
+        bool ok = (engine_count == 1)
+                      ? csd_engine_stream_fd(&engines[0], STDIN_FILENO, STDOUT_FILENO, &count,
+                                             err_buf, sizeof(err_buf))
+                      : csd_engines_stream_fd(engines, engine_count, STDIN_FILENO, STDOUT_FILENO,
+                                              &count, err_buf, sizeof(err_buf));
+        if (!ok) {
             fprintf(stderr, "csd: %s\n", err_buf[0] != '\0' ? err_buf : "stream failed");
             return 2;
         }
@@ -495,8 +551,10 @@ static int run_stdin(const csd_engine_t *eng, const csd_cli_opts_t *opts, bool u
 
     ag_buf_t in_buf;
     ag_buf_t out_buf;
+    ag_buf_t scratch_buf;
     ag_buf_init(&in_buf);
     ag_buf_init(&out_buf);
+    ag_buf_init(&scratch_buf);
 
     if (!ag_read_all_fd(STDIN_FILENO, &in_buf)) {
         fprintf(stderr, "csd: failed to read stdin: %s\n", strerror(errno));
@@ -505,7 +563,13 @@ static int run_stdin(const csd_engine_t *eng, const csd_cli_opts_t *opts, bool u
     }
 
     size_t count = 0;
-    if (!csd_engine_replace(eng, nullptr, in_buf.data, in_buf.len, &out_buf, &count)) {
+    bool rep_ok = (engine_count == 1)
+                      ? csd_engine_replace(&engines[0], nullptr, in_buf.data, in_buf.len, &out_buf,
+                                           &count)
+                      : csd_engines_replace(engines, engine_count, nullptr, in_buf.data, in_buf.len,
+                                            &out_buf, &scratch_buf, &count);
+    ag_buf_destroy(&scratch_buf);
+    if (!rep_ok) {
         fprintf(stderr, "csd: replacement failed (out of memory)\n");
         ag_buf_destroy(&in_buf);
         ag_buf_destroy(&out_buf);
@@ -555,6 +619,34 @@ static int run_stdin(const csd_engine_t *eng, const csd_cli_opts_t *opts, bool u
     return exit_code;
 }
 
+static bool push_expr_pair(csd_expr_pair_t **arr, size_t *len, size_t *cap, const char *find,
+                           const char *repl) {
+    if (*len == *cap) {
+        size_t ncap = *cap == 0 ? 4 : *cap * 2;
+        csd_expr_pair_t *na =
+            (csd_expr_pair_t *)realloc(*arr, ncap * sizeof(csd_expr_pair_t));
+        if (na == nullptr) {
+            return false;
+        }
+        *arr = na;
+        *cap = ncap;
+    }
+    (*arr)[*len].find = find;
+    (*arr)[*len].repl = repl;
+    (*len)++;
+    return true;
+}
+
+static void destroy_engines(csd_engine_t *engines, size_t count) {
+    if (engines == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        csd_engine_destroy(&engines[i]);
+    }
+    free(engines);
+}
+
 int main(int argc, char **argv) {
     csd_cli_opts_t opts = {
         .color_mode = CSD_COLOR_AUTO,
@@ -566,6 +658,9 @@ int main(int argc, char **argv) {
         return 2;
     }
     size_t pos_count = 0;
+    csd_expr_pair_t *exprs = nullptr;
+    size_t expr_count = 0;
+    size_t expr_cap = 0;
     bool end_of_opts = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -582,13 +677,47 @@ int main(int argc, char **argv) {
             // Long options
             if (strcmp(arg, "--help") == 0) {
                 print_help();
+                free(exprs);
                 free(positionals);
                 return 0;
             }
             if (strcmp(arg, "--version") == 0) {
                 printf("csd %s\n", AGENTIC_VERSION);
+                free(exprs);
                 free(positionals);
                 return 0;
+            }
+            if (strcmp(arg, "--expr") == 0) {
+                if (i + 2 >= argc) {
+                    fprintf(stderr, "csd: --expr requires two arguments: <FIND> <REPLACE>\n");
+                    free(exprs);
+                    free(positionals);
+                    return 2;
+                }
+                const char *f = argv[++i];
+                const char *r = argv[++i];
+                if (!push_expr_pair(&exprs, &expr_count, &expr_cap, f, r)) {
+                    fprintf(stderr, "csd: out of memory\n");
+                    free(exprs);
+                    free(positionals);
+                    return 2;
+                }
+                continue;
+            }
+            if (strcmp(arg, "--backup") == 0) {
+                opts.backup_suffix = ".bak";
+                continue;
+            }
+            if (strncmp(arg, "--backup=", 9) == 0) {
+                const char *sfx = arg + 9;
+                if (!csd_validate_backup_suffix(sfx)) {
+                    fprintf(stderr, "csd: invalid --backup suffix '%s'\n", sfx);
+                    free(exprs);
+                    free(positionals);
+                    return 2;
+                }
+                opts.backup_suffix = sfx;
+                continue;
             }
             if (strcmp(arg, "--preview") == 0 || strcmp(arg, "--dry-run") == 0 ||
                 strcmp(arg, "--diff") == 0) {
@@ -632,6 +761,7 @@ int main(int argc, char **argv) {
                     } else {
                         fprintf(stderr, "csd: unknown flag '%c' in --flags\n", bad);
                     }
+                    free(exprs);
                     free(positionals);
                     return 2;
                 }
@@ -643,6 +773,7 @@ int main(int argc, char **argv) {
                     arg[18] == '=' ? (arg + 19) : (i + 1 < argc ? argv[++i] : nullptr);
                 if (!parse_size_arg(val, &opts.compile.max_replacements)) {
                     fprintf(stderr, "csd: invalid value for --max-replacements\n");
+                    free(exprs);
                     free(positionals);
                     return 2;
                 }
@@ -652,6 +783,7 @@ int main(int argc, char **argv) {
                 const char *val = arg[9] == '=' ? (arg + 10) : (i + 1 < argc ? argv[++i] : nullptr);
                 if (!parse_size_arg(val, &opts.threads)) {
                     fprintf(stderr, "csd: invalid value for --threads\n");
+                    free(exprs);
                     free(positionals);
                     return 2;
                 }
@@ -661,28 +793,78 @@ int main(int argc, char **argv) {
                 const char *val = arg[7] == '=' ? (arg + 8) : (i + 1 < argc ? argv[++i] : nullptr);
                 if (val == nullptr || !parse_color_arg(val, &opts.color_mode)) {
                     fprintf(stderr, "csd: --color must be auto, always, or never\n");
+                    free(exprs);
                     free(positionals);
                     return 2;
                 }
                 continue;
             }
             fprintf(stderr, "csd: unknown option '%s'\n", arg);
+            free(exprs);
             free(positionals);
             return 2;
         }
 
-        // Short options (supporting bundling e.g. -Fp, -ri, -fi, -n5, -j4)
+        // Short options (supporting bundling e.g. -Fp, -ri, -fi, -n5, -j4, -b.orig)
         for (size_t k = 1; arg[k] != '\0'; ++k) {
             char c = arg[k];
             switch (c) {
             case 'h':
                 print_help();
+                free(exprs);
                 free(positionals);
                 return 0;
             case 'V':
                 printf("csd %s\n", AGENTIC_VERSION);
+                free(exprs);
                 free(positionals);
                 return 0;
+            case 'e': {
+                const char *f = nullptr;
+                const char *r = nullptr;
+                if (arg[k + 1] != '\0') {
+                    if (i + 1 >= argc) {
+                        fprintf(stderr, "csd: -e requires two arguments: <FIND> <REPLACE>\n");
+                        free(exprs);
+                        free(positionals);
+                        return 2;
+                    }
+                    f = arg + k + 1;
+                    r = argv[++i];
+                    k = strlen(arg) - 1;
+                } else {
+                    if (i + 2 >= argc) {
+                        fprintf(stderr, "csd: -e requires two arguments: <FIND> <REPLACE>\n");
+                        free(exprs);
+                        free(positionals);
+                        return 2;
+                    }
+                    f = argv[++i];
+                    r = argv[++i];
+                }
+                if (!push_expr_pair(&exprs, &expr_count, &expr_cap, f, r)) {
+                    fprintf(stderr, "csd: out of memory\n");
+                    free(exprs);
+                    free(positionals);
+                    return 2;
+                }
+                break;
+            }
+            case 'b':
+                if (arg[k + 1] != '\0') {
+                    const char *sfx = arg + k + 1;
+                    if (!csd_validate_backup_suffix(sfx)) {
+                        fprintf(stderr, "csd: invalid -b suffix '%s'\n", sfx);
+                        free(exprs);
+                        free(positionals);
+                        return 2;
+                    }
+                    opts.backup_suffix = sfx;
+                    k = strlen(arg) - 1;
+                } else {
+                    opts.backup_suffix = ".bak";
+                }
+                break;
             case 'p':
                 opts.preview = true;
                 break;
@@ -712,6 +894,7 @@ int main(int argc, char **argv) {
                     } else {
                         fprintf(stderr, "csd: unknown flag '%c' in -f\n", bad);
                     }
+                    free(exprs);
                     free(positionals);
                     return 2;
                 }
@@ -723,6 +906,7 @@ int main(int argc, char **argv) {
                     arg[k + 1] != '\0' ? (arg + k + 1) : (i + 1 < argc ? argv[++i] : nullptr);
                 if (!parse_size_arg(val, &opts.compile.max_replacements)) {
                     fprintf(stderr, "csd: invalid value for -n\n");
+                    free(exprs);
                     free(positionals);
                     return 2;
                 }
@@ -734,6 +918,7 @@ int main(int argc, char **argv) {
                     arg[k + 1] != '\0' ? (arg + k + 1) : (i + 1 < argc ? argv[++i] : nullptr);
                 if (!parse_size_arg(val, &opts.threads)) {
                     fprintf(stderr, "csd: invalid value for -j\n");
+                    free(exprs);
                     free(positionals);
                     return 2;
                 }
@@ -742,20 +927,29 @@ int main(int argc, char **argv) {
             }
             default:
                 fprintf(stderr, "csd: unknown option '-%c'\n", c);
+                free(exprs);
                 free(positionals);
                 return 2;
             }
         }
     }
 
-    if (pos_count < 2) {
-        fprintf(stderr, "csd: expected <FIND> <REPLACE> [FILES...] (try --help)\n");
-        free(positionals);
-        return 2;
+    size_t file_arg_offset = 0;
+    if (expr_count == 0) {
+        if (pos_count < 2) {
+            fprintf(stderr, "csd: expected <FIND> <REPLACE> [FILES...] (try --help)\n");
+            free(exprs);
+            free(positionals);
+            return 2;
+        }
+        if (!push_expr_pair(&exprs, &expr_count, &expr_cap, positionals[0], positionals[1])) {
+            fprintf(stderr, "csd: out of memory\n");
+            free(exprs);
+            free(positionals);
+            return 2;
+        }
+        file_arg_offset = 2;
     }
-
-    opts.find = positionals[0];
-    opts.repl = positionals[1];
 
     // Resolve output mode priority: preview/diff & check NEVER modify files
     if (opts.preview) {
@@ -768,23 +962,37 @@ int main(int argc, char **argv) {
         opts.out_mode = CSD_OUT_IN_PLACE;
     }
 
-    csd_engine_t eng;
-    char err_buf[512];
-    err_buf[0] = '\0';
-    if (!csd_engine_compile(&eng, opts.find, strlen(opts.find), opts.repl, strlen(opts.repl),
-                            opts.compile, err_buf, sizeof(err_buf))) {
-        fprintf(stderr, "csd: %s\n", err_buf);
+    csd_engine_t *engines = (csd_engine_t *)calloc(expr_count, sizeof(csd_engine_t));
+    if (engines == nullptr) {
+        fprintf(stderr, "csd: out of memory\n");
+        free(exprs);
         free(positionals);
         return 2;
     }
 
+    char err_buf[512];
+    for (size_t e = 0; e < expr_count; ++e) {
+        err_buf[0] = '\0';
+        if (!csd_engine_compile(&engines[e], exprs[e].find, strlen(exprs[e].find), exprs[e].repl,
+                                strlen(exprs[e].repl), opts.compile, err_buf, sizeof(err_buf))) {
+            fprintf(stderr, "csd: %s\n", err_buf);
+            destroy_engines(engines, e);
+            free(exprs);
+            free(positionals);
+            return 2;
+        }
+    }
+    free(exprs);
+    exprs = nullptr;
+
     bool use_color = resolve_color(opts.color_mode);
-    size_t file_arg_count = pos_count - 2;
+    size_t file_arg_count = pos_count - file_arg_offset;
+    const char *const *file_args = positionals + file_arg_offset;
 
     // Stdin mode if no file args or single "-"
-    if (file_arg_count == 0 || (file_arg_count == 1 && strcmp(positionals[2], "-") == 0)) {
-        int rc = run_stdin(&eng, &opts, use_color);
-        csd_engine_destroy(&eng);
+    if (file_arg_count == 0 || (file_arg_count == 1 && strcmp(file_args[0], "-") == 0)) {
+        int rc = run_stdin(engines, expr_count, &opts, use_color);
+        destroy_engines(engines, expr_count);
         free(positionals);
         return rc;
     }
@@ -792,10 +1000,10 @@ int main(int argc, char **argv) {
     // Collect files (handling -r recursive directory walk)
     path_vec_t files = {};
     bool had_collect_err = false;
-    if (!collect_files(positionals + 2, file_arg_count, opts.recursive, &files, &had_collect_err)) {
+    if (!collect_files(file_args, file_arg_count, opts.recursive, &files, &had_collect_err)) {
         fprintf(stderr, "csd: out of memory while collecting files\n");
         path_vec_destroy(&files);
-        csd_engine_destroy(&eng);
+        destroy_engines(engines, expr_count);
         free(positionals);
         return 2;
     }
@@ -803,7 +1011,7 @@ int main(int argc, char **argv) {
 
     if (files.len == 0) {
         path_vec_destroy(&files);
-        csd_engine_destroy(&eng);
+        destroy_engines(engines, expr_count);
         return had_collect_err ? 2 : 0;
     }
 
@@ -814,9 +1022,14 @@ int main(int argc, char **argv) {
             size_t count = 0;
             bool skipped_bin = false;
             err_buf[0] = '\0';
-            bool ok = csd_process_file_fast(&eng, files.items[i], CSD_FAST_STDOUT, false,
-                                            STDOUT_FILENO, opts.threads, &count, &skipped_bin,
-                                            err_buf, sizeof(err_buf));
+            bool ok = (expr_count == 1)
+                          ? csd_process_file_fast_ex(&engines[0], files.items[i], CSD_FAST_STDOUT,
+                                                     false, STDOUT_FILENO, opts.threads, nullptr,
+                                                     &count, &skipped_bin, err_buf, sizeof(err_buf))
+                          : csd_process_file_multi(engines, expr_count, nullptr, files.items[i],
+                                                   CSD_FAST_STDOUT, false, STDOUT_FILENO, nullptr,
+                                                   nullptr, nullptr, nullptr, &count, &skipped_bin,
+                                                   err_buf, sizeof(err_buf));
             if (!ok) {
                 fprintf(stderr, "csd: %s\n",
                         err_buf[0] != '\0' ? err_buf : "file processing failed");
@@ -824,21 +1037,26 @@ int main(int argc, char **argv) {
             }
         }
         path_vec_destroy(&files);
-        csd_engine_destroy(&eng);
+        destroy_engines(engines, expr_count);
         return had_err ? 2 : 0;
     }
 
-    // Fast single-file path: bounded 256 KiB streaming for >= 256 KiB line-safe patterns,
-    // falling back cleanly to serial/parallel mmap for small or multiline/across inputs.
+    // Fast single-file path: bounded 256 KiB streaming / 4-worker pread() ring for single-expr,
+    // or single-pass streaming/in-memory for multi-expr.
     if (files.len == 1 && opts.out_mode != CSD_OUT_PREVIEW) {
         csd_fast_mode_t fmode =
             opts.out_mode == CSD_OUT_CHECK ? CSD_FAST_CHECK : CSD_FAST_IN_PLACE;
+        const char *bak = (fmode == CSD_FAST_IN_PLACE) ? opts.backup_suffix : nullptr;
         size_t count = 0;
         bool skipped_bin = false;
         err_buf[0] = '\0';
-        bool ok = csd_process_file_fast(&eng, files.items[0], fmode, true, STDOUT_FILENO,
-                                        opts.threads, &count, &skipped_bin, err_buf,
-                                        sizeof(err_buf));
+        bool ok = (expr_count == 1)
+                      ? csd_process_file_fast_ex(&engines[0], files.items[0], fmode, true,
+                                                 STDOUT_FILENO, opts.threads, bak, &count,
+                                                 &skipped_bin, err_buf, sizeof(err_buf))
+                      : csd_process_file_multi(engines, expr_count, nullptr, files.items[0], fmode,
+                                               true, STDOUT_FILENO, bak, nullptr, nullptr, nullptr,
+                                               &count, &skipped_bin, err_buf, sizeof(err_buf));
         if (!ok) {
             fprintf(stderr, "csd: %s\n", err_buf[0] != '\0' ? err_buf : "file processing failed");
         } else if (opts.out_mode == CSD_OUT_CHECK && !opts.quiet && count > 0) {
@@ -846,7 +1064,7 @@ int main(int argc, char **argv) {
                    count == 1 ? "" : "s");
         }
         path_vec_destroy(&files);
-        csd_engine_destroy(&eng);
+        destroy_engines(engines, expr_count);
         if (!ok || had_collect_err) {
             return 2;
         }
@@ -860,12 +1078,13 @@ int main(int argc, char **argv) {
     if (results == nullptr) {
         fprintf(stderr, "csd: out of memory\n");
         path_vec_destroy(&files);
-        csd_engine_destroy(&eng);
+        destroy_engines(engines, expr_count);
         return 2;
     }
 
     work_pool_t pool = {
-        .eng = &eng,
+        .engines = engines,
+        .engine_count = expr_count,
         .opts = &opts,
         .files = files.items,
         .file_count = files.len,
@@ -899,7 +1118,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "csd: out of memory\n");
             free(results);
             path_vec_destroy(&files);
-            csd_engine_destroy(&eng);
+            destroy_engines(engines, expr_count);
             return 2;
         }
         size_t spawned = 0;
@@ -956,7 +1175,7 @@ int main(int argc, char **argv) {
 
     free(results);
     path_vec_destroy(&files);
-    csd_engine_destroy(&eng);
+    destroy_engines(engines, expr_count);
 
     if (total_errors > 0) {
         return 2;

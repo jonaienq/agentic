@@ -1169,6 +1169,76 @@ static void test_round5_upstream_cve_regressions(void) {
     }
 }
 
+static void test_group_modes(void) {
+    const char *in = "a\na\nb\nc\nc\n";
+    const char *single = "only\n";
+
+    // Empty input must produce empty output for all 4 --group modes
+    const cuniq_group_mode_t modes[4] = {
+        CUNIQ_GROUP_SEPARATE,
+        CUNIQ_GROUP_PREPEND,
+        CUNIQ_GROUP_APPEND,
+        CUNIQ_GROUP_BOTH,
+    };
+    for (size_t i = 0; i < 4u; ++i) {
+        cuniq_cfg_t cfg;
+        cuniq_cfg_init(&cfg);
+        cfg.group_mode = modes[i];
+        check_both(&cfg, "", 0u, "", 0u);
+    }
+
+    // Multiple groups
+    {
+        cuniq_cfg_t cfg;
+        cuniq_cfg_init(&cfg);
+        cfg.group_mode = CUNIQ_GROUP_SEPARATE;
+        check_both(&cfg, in, strlen(in), "a\na\n\nb\n\nc\nc\n", 12u);
+        check_both(&cfg, single, strlen(single), "only\n", 5u);
+
+        cfg.group_mode = CUNIQ_GROUP_PREPEND;
+        check_both(&cfg, in, strlen(in), "\na\na\n\nb\n\nc\nc\n", 13u);
+        check_both(&cfg, single, strlen(single), "\nonly\n", 6u);
+
+        cfg.group_mode = CUNIQ_GROUP_APPEND;
+        check_both(&cfg, in, strlen(in), "a\na\n\nb\n\nc\nc\n\n", 13u);
+        check_both(&cfg, single, strlen(single), "only\n\n", 6u);
+
+        cfg.group_mode = CUNIQ_GROUP_BOTH;
+        check_both(&cfg, in, strlen(in), "\na\na\n\nb\n\nc\nc\n\n", 14u);
+        check_both(&cfg, single, strlen(single), "\nonly\n\n", 7u);
+    }
+
+    // -z NUL-terminated + -i + -f 1
+    {
+        cuniq_cfg_t cfg;
+        cuniq_cfg_init(&cfg);
+        cfg.group_mode = CUNIQ_GROUP_BOTH;
+        cfg.zero_terminated = true;
+        const char zin[] = "a\0a\0b\0";
+        const char zexp[] = "\0a\0a\0\0b\0\0";
+        check_both(&cfg, zin, sizeof(zin) - 1u, zexp, sizeof(zexp) - 1u);
+
+        cuniq_cfg_init(&cfg);
+        cfg.group_mode = CUNIQ_GROUP_SEPARATE;
+        cfg.ignore_case = true;
+        cfg.skip_fields = 1u;
+        const char fin[] = "1 foo\n2 FOO\n3 bar\n";
+        const char fexp[] = "1 foo\n2 FOO\n\n3 bar\n";
+        check_both(&cfg, fin, strlen(fin), fexp, strlen(fexp));
+    }
+
+    // -U unsorted --group
+    {
+        cuniq_cfg_t cfg;
+        cuniq_cfg_init(&cfg);
+        cfg.unsorted = true;
+        cfg.group_mode = CUNIQ_GROUP_SEPARATE;
+        const char *uin = "b\na\nb\nc\na\n";
+        const char *uexp = "b\nb\n\na\na\n\nc\n";
+        check_both(&cfg, uin, strlen(uin), uexp, strlen(uexp));
+    }
+}
+
 int main(void) {
     (void)signal(SIGPIPE, SIG_IGN);
     test_simd_icase_and_hash();
@@ -1185,6 +1255,7 @@ int main(void) {
     test_guard_page_simd();
     test_round4_zero_cap_table_growth();
     test_round5_upstream_cve_regressions();
+    test_group_modes();
 
     printf("cuniq_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

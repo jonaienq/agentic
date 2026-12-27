@@ -221,7 +221,8 @@ bool cfd_output_init(cfd_output_t *out, const cfd_config_t *cfg, const cfd_match
 
     out->plain_mode = !out->use_color && !out->use_hyperlink && !out->custom_path_sep &&
                       !cfg->list_details && cfg->format_tpl == nullptr && !cfg->exec_mode &&
-                      !cfg->exec_batch && !cfg->quiet && cfg->max_results == 0;
+                      !cfg->exec_batch && !cfg->quiet && cfg->max_results == 0 &&
+                      cfg->sort_key == CFD_SORT_NONE;
 
     atomic_init(&out->emitted_count, 0);
     atomic_init(&out->found_any, 0);
@@ -248,6 +249,15 @@ void cfd_output_destroy(cfd_output_t *out) {
         out->batch_count = 0;
         out->batch_cap = 0;
         out->batch_bytes = 0;
+    }
+    if (out->sort_items != nullptr) {
+        for (size_t i = 0; i < out->sort_count; ++i) {
+            free(out->sort_items[i].path);
+        }
+        free(out->sort_items);
+        out->sort_items = nullptr;
+        out->sort_count = 0;
+        out->sort_cap = 0;
     }
 #if !defined(__APPLE__)
     pthread_mutex_destroy(&out->write_lock);
@@ -350,7 +360,7 @@ static void sb_append_sep(sb_t *sb, const cfd_output_t *out, const char *s, size
     }
 }
 
-// Check whether a template string contains any unescaped placeholder: {}, {/}, {//}, {.}, {/.}
+// Check whether a template string contains any unescaped placeholder: {}, {/}, {//}, {.}, {/.}, {.ext}, {/.ext}
 static bool tpl_has_placeholder(const char *tpl) {
     for (const char *p = tpl; *p != '\0'; ++p) {
         if (p[0] == '{') {
@@ -365,6 +375,10 @@ static bool tpl_has_placeholder(const char *tpl) {
                 tok_len = 3;
             } else if (p[1] == '/' && (p[2] == '/' || p[2] == '.') && p[3] == '}') {
                 tok_len = 4;
+            } else if (strncmp(p, "{.ext}", 6) == 0) {
+                tok_len = 6;
+            } else if (strncmp(p, "{/.ext}", 7) == 0) {
+                tok_len = 7;
             }
             if (tok_len > 0) {
                 if (p[tok_len] == '}') {
@@ -415,7 +429,7 @@ static void split_path(const char *path, size_t plen, const char **dir_out, size
     }
 }
 
-// Expand fd/bfd placeholders: {}, {/}, {//}, {.}, {/.}, {{, }}
+// Expand fd/bfd placeholders: {}, {/}, {//}, {.}, {/.}, {.ext}, {/.ext}, {{, }}
 static void expand_template(sb_t *sb, const cfd_output_t *out, const char *tpl, const char *path,
                             size_t plen) {
     const char *dir = nullptr;
@@ -425,6 +439,16 @@ static void expand_template(sb_t *sb, const cfd_output_t *out, const char *tpl, 
     split_path(path, plen, &dir, &dlen, &base, &blen);
     size_t bstem = stem_len(base, blen);
     size_t pstem = (size_t)(base - path) + bstem;
+    const char *ext_dot = "";
+    size_t ext_dot_len = 0;
+    const char *ext_nodot = "";
+    size_t ext_nodot_len = 0;
+    if (bstem + 1u < blen) {
+        ext_dot = base + bstem;
+        ext_dot_len = blen - bstem;
+        ext_nodot = base + bstem + 1u;
+        ext_nodot_len = blen - bstem - 1u;
+    }
 
     for (const char *p = tpl; *p != '\0'; ++p) {
         if (p[0] == '{') {
@@ -491,6 +515,26 @@ static void expand_template(sb_t *sb, const cfd_output_t *out, const char *tpl, 
                 }
                 sb_append(sb, base, bstem);
                 p += 3;
+                continue;
+            }
+            if (strncmp(p, "{.ext}", 6) == 0) {
+                if (p[6] == '}') {
+                    sb_append(sb, "{.ext}", 6);
+                    p += 6;
+                    continue;
+                }
+                sb_append(sb, ext_nodot, ext_nodot_len);
+                p += 5;
+                continue;
+            }
+            if (strncmp(p, "{/.ext}", 7) == 0) {
+                if (p[7] == '}') {
+                    sb_append(sb, "{/.ext}", 7);
+                    p += 7;
+                    continue;
+                }
+                sb_append(sb, ext_dot, ext_dot_len);
+                p += 6;
                 continue;
             }
         } else if (p[0] == '}' && p[1] == '}') {
@@ -583,7 +627,7 @@ static void sb_append_styled_path(sb_t *sb, const cfd_output_t *out, const char 
         size_t mstart = 0;
         size_t mend = 0;
         bool has_span = false;
-        if (out->matcher != nullptr && !out->matcher->match_all) {
+        if (out->matcher != nullptr && !out->matcher->match_all && !out->cfg->invert_match) {
             if (out->cfg->full_path) {
                 if (full_len > 0 && full_path[0] == '/') {
                     has_span = cfd_matcher_find_span(out->matcher, full_path, full_len, scratch,
@@ -1063,7 +1107,133 @@ static void enqueue_batch_item(cfd_output_t *out, const char *path, size_t plen)
     }
 }
 
+static void emit_resolved_item(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd,
+                               const char *full_path, size_t full_len, const char *prefix,
+                               uint32_t prefix_len, const char *name, uint32_t name_len,
+                               bool is_dir, cfd_match_scratch_t *scratch);
+
+static int cmp_sort_items(const cfd_sort_item_t *a, const cfd_sort_item_t *b, cfd_sort_key_t key,
+                          bool desc) {
+    int cmp = 0;
+    switch (key) {
+    case CFD_SORT_SIZE:
+        if (a->size != b->size) {
+            cmp = (a->size < b->size) ? -1 : 1;
+            return desc ? -cmp : cmp;
+        }
+        return strcmp(a->path, b->path);
+    case CFD_SORT_MTIME:
+        if (a->mtime_sec != b->mtime_sec) {
+            cmp = (a->mtime_sec < b->mtime_sec) ? -1 : 1;
+            return desc ? -cmp : cmp;
+        }
+        return strcmp(a->path, b->path);
+    case CFD_SORT_PATH:
+    default:
+        cmp = strcmp(a->path, b->path);
+        return desc ? -cmp : cmp;
+    }
+}
+
+static void sort_items_heapsort(cfd_sort_item_t *arr, size_t n, cfd_sort_key_t key, bool desc) {
+    if (n < 2) {
+        return;
+    }
+    for (size_t i = n / 2u; i > 0; --i) {
+        size_t root = i - 1u;
+        while (root * 2u + 1u < n) {
+            size_t child = root * 2u + 1u;
+            size_t sw = root;
+            if (cmp_sort_items(&arr[sw], &arr[child], key, desc) < 0) {
+                sw = child;
+            }
+            if (child + 1u < n && cmp_sort_items(&arr[sw], &arr[child + 1u], key, desc) < 0) {
+                sw = child + 1u;
+            }
+            if (sw == root) {
+                break;
+            }
+            cfd_sort_item_t tmp = arr[root];
+            arr[root] = arr[sw];
+            arr[sw] = tmp;
+            root = sw;
+        }
+    }
+    for (size_t end = n; end > 1u; --end) {
+        cfd_sort_item_t tmp = arr[0];
+        arr[0] = arr[end - 1u];
+        arr[end - 1u] = tmp;
+        size_t root = 0;
+        while (root * 2u + 1u < end - 1u) {
+            size_t child = root * 2u + 1u;
+            size_t sw = root;
+            if (cmp_sort_items(&arr[sw], &arr[child], key, desc) < 0) {
+                sw = child;
+            }
+            if (child + 1u < end - 1u &&
+                cmp_sort_items(&arr[sw], &arr[child + 1u], key, desc) < 0) {
+                sw = child + 1u;
+            }
+            if (sw == root) {
+                break;
+            }
+            cfd_sort_item_t tmp2 = arr[root];
+            arr[root] = arr[sw];
+            arr[sw] = tmp2;
+            root = sw;
+        }
+    }
+}
+
 void cfd_output_finish(cfd_output_t *out) {
+    // 1. If --sort / --reverse collected entries, sort deterministically and emit now
+    if (out->cfg->sort_key != CFD_SORT_NONE) {
+        cfd_sort_item_t *items = nullptr;
+        size_t count = 0;
+        out_lock(out);
+        if (out->sort_count > 0) {
+            items = out->sort_items;
+            count = out->sort_count;
+            out->sort_items = nullptr;
+            out->sort_count = 0;
+            out->sort_cap = 0;
+        }
+        out_unlock(out);
+
+        if (items != nullptr) {
+            sort_items_heapsort(items, count, out->cfg->sort_key, out->cfg->sort_desc);
+
+            size_t limit = count;
+            if (out->cfg->max_results > 0 && out->cfg->max_results < limit) {
+                limit = (size_t)out->cfg->max_results;
+            }
+
+            cfd_outbuf_t ob;
+            cfd_match_scratch_t scratch;
+            cfd_match_scratch_init(&scratch);
+            if (cfd_outbuf_init(&ob)) {
+                for (size_t i = 0; i < limit; ++i) {
+                    if (CFD_UNLIKELY(
+                            atomic_load_explicit(&out->epipe_hit, memory_order_relaxed) != 0)) {
+                        break;
+                    }
+                    const cfd_sort_item_t *it = &items[i];
+                    emit_resolved_item(out, &ob, -1, it->path, it->path_len, it->path,
+                                       it->prefix_len, it->path + it->name_off, it->name_len,
+                                       it->is_dir, &scratch);
+                }
+                cfd_output_flush(out, &ob);
+                cfd_outbuf_destroy(&ob);
+            }
+            cfd_match_scratch_destroy(&scratch);
+
+            for (size_t i = 0; i < count; ++i) {
+                free(items[i].path);
+            }
+            free(items);
+        }
+    }
+
     if (!out->cfg->exec_batch || out->cfg->num_exec_cmds == 0) {
         return;
     }
@@ -1252,20 +1422,119 @@ static void emit_list_details(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, co
     sb_destroy(&line);
 }
 
-void cfd_output_emit_slow(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, const char *prefix,
+static void emit_resolved_item(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd,
+                               const char *full_path, size_t full_len, const char *prefix,
+                               uint32_t prefix_len, const char *name, uint32_t name_len,
+                               bool is_dir, cfd_match_scratch_t *scratch) {
+    const cfd_config_t *cfg = out->cfg;
+
+    if (cfg->exec_batch) {
+        enqueue_batch_item(out, full_path, full_len);
+        return;
+    }
+
+    if (cfg->exec_mode) {
+        run_exec_single(out, full_path, full_len);
+        return;
+    }
+
+    if (cfg->list_details) {
+        emit_list_details(out, ob, dirfd, full_path, full_len, prefix, prefix_len, name, name_len,
+                          is_dir, scratch);
+        return;
+    }
+
+    char line_stack[4096];
+    sb_t line;
+    sb_init(&line, line_stack, sizeof(line_stack));
+
+    if (cfg->format_tpl != nullptr) {
+        expand_template(&line, out, cfg->format_tpl, full_path, full_len);
+        sb_push(&line, out->term_char);
+    } else {
+        sb_append_styled_path(&line, out, full_path, full_len, prefix, prefix_len, name, name_len,
+                              is_dir, scratch);
+        sb_push(&line, out->term_char);
+    }
+
+    emit_bytes_buffered(out, ob, line.data, line.len);
+    sb_destroy(&line);
+}
+
+static void enqueue_sort_item(cfd_output_t *out, int dirfd, const char *full_path, size_t full_len,
+                              uint32_t prefix_len, const char *name, uint32_t name_len, bool is_dir,
+                              bool has_size, uint64_t size, bool has_mtime, int64_t mtime_sec) {
+    const cfd_config_t *cfg = out->cfg;
+
+    if ((cfg->sort_key == CFD_SORT_SIZE && !has_size) ||
+        (cfg->sort_key == CFD_SORT_MTIME && !has_mtime)) {
+        struct stat st;
+        int flags = cfg->follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
+        int rc = (dirfd >= 0) ? fstatat(dirfd, name, &st, flags)
+                              : (cfg->follow_symlinks ? stat(full_path, &st)
+                                                      : lstat(full_path, &st));
+        if (rc == 0) {
+            if (!has_size) {
+                size = st.st_size > 0 ? (uint64_t)st.st_size : 0ULL;
+            }
+            if (!has_mtime) {
+                mtime_sec = (int64_t)st.st_mtime;
+            }
+        }
+    }
+
+    char *pcopy = (char *)malloc(full_len + 1u);
+    if (pcopy == nullptr) {
+        atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+        return;
+    }
+    memcpy(pcopy, full_path, full_len);
+    pcopy[full_len] = '\0';
+
+    uint32_t name_off = (full_len >= name_len) ? (uint32_t)(full_len - name_len) : 0u;
+
+    out_lock(out);
+    if (out->sort_count == out->sort_cap) {
+        size_t ncap = out->sort_cap ? out->sort_cap * 2u : 256u;
+        cfd_sort_item_t *nitems =
+            (cfd_sort_item_t *)realloc(out->sort_items, ncap * sizeof(cfd_sort_item_t));
+        if (nitems == nullptr) {
+            out_unlock(out);
+            free(pcopy);
+            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+            return;
+        }
+        out->sort_items = nitems;
+        out->sort_cap = ncap;
+    }
+    out->sort_items[out->sort_count++] = (cfd_sort_item_t){
+        .path = pcopy,
+        .path_len = (uint32_t)full_len,
+        .prefix_len = prefix_len,
+        .name_off = name_off,
+        .name_len = name_len,
+        .size = size,
+        .mtime_sec = mtime_sec,
+        .is_dir = is_dir,
+    };
+    out_unlock(out);
+}
+
+void cfd_output_emit_meta(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, const char *prefix,
                           uint32_t prefix_len, const char *name, uint32_t name_len, bool is_dir,
+                          bool has_size, uint64_t size, bool has_mtime, int64_t mtime_sec,
                           cfd_match_scratch_t *scratch) {
     const cfd_config_t *cfg = out->cfg;
 
-    // Quiet mode: stop immediately on first match without writing anything
+    // Quiet mode: stop immediately on first match without writing or sorting anything
     if (cfg->quiet) {
         atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
         atomic_store_explicit(out->stop_flag, 1, memory_order_relaxed);
         return;
     }
 
-    // --max-results / -1 enforcement
-    if (cfg->max_results > 0) {
+    // --max-results / -1 enforcement (deferred until after sort when --sort is active)
+    if (cfg->max_results > 0 && cfg->sort_key == CFD_SORT_NONE) {
         uint64_t prev = atomic_fetch_add_explicit(&out->emitted_count, 1, memory_order_relaxed);
         if (prev >= cfg->max_results) {
             atomic_store_explicit(out->stop_flag, 1, memory_order_relaxed);
@@ -1294,41 +1563,23 @@ void cfd_output_emit_slow(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, const 
     }
     sb_append(&path_sb, name, name_len);
 
-    if (cfg->exec_batch) {
-        enqueue_batch_item(out, path_sb.data, path_sb.len);
+    if (cfg->sort_key != CFD_SORT_NONE) {
+        enqueue_sort_item(out, dirfd, path_sb.data, path_sb.len, prefix_len, name, name_len, is_dir,
+                          has_size, size, has_mtime, mtime_sec);
         sb_destroy(&path_sb);
         return;
     }
 
-    if (cfg->exec_mode) {
-        run_exec_single(out, path_sb.data, path_sb.len);
-        sb_destroy(&path_sb);
-        return;
-    }
-
-    if (cfg->list_details) {
-        emit_list_details(out, ob, dirfd, path_sb.data, path_sb.len, prefix, prefix_len, name,
-                          name_len, is_dir, scratch);
-        sb_destroy(&path_sb);
-        return;
-    }
-
-    char line_stack[4096];
-    sb_t line;
-    sb_init(&line, line_stack, sizeof(line_stack));
-
-    if (cfg->format_tpl != nullptr) {
-        expand_template(&line, out, cfg->format_tpl, path_sb.data, path_sb.len);
-        sb_push(&line, out->term_char);
-    } else {
-        sb_append_styled_path(&line, out, path_sb.data, path_sb.len, prefix, prefix_len, name,
-                              name_len, is_dir, scratch);
-        sb_push(&line, out->term_char);
-    }
-
-    emit_bytes_buffered(out, ob, line.data, line.len);
-    sb_destroy(&line);
+    emit_resolved_item(out, ob, dirfd, path_sb.data, path_sb.len, prefix, prefix_len, name,
+                       name_len, is_dir, scratch);
     sb_destroy(&path_sb);
+}
+
+void cfd_output_emit_slow(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, const char *prefix,
+                          uint32_t prefix_len, const char *name, uint32_t name_len, bool is_dir,
+                          cfd_match_scratch_t *scratch) {
+    cfd_output_emit_meta(out, ob, dirfd, prefix, prefix_len, name, name_len, is_dir, false, 0,
+                         false, 0, scratch);
 }
 
 size_t cfd_escape_safe_path(const char *src, size_t src_len, char *dst, size_t dst_cap) {

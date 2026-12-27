@@ -949,6 +949,314 @@ static void test_round5_upstream_cve_regressions(void) {
     }
 }
 
+static void test_wishlist_features(void) {
+    char err[256];
+
+    // 1. Regex predicates (=~, !=~, !~=) + backward compat with ~ and !~
+    {
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        CHECK(cjsonl_parse_pred(&cfg, "svc=~^(api|auth)-[0-9]+$", err, sizeof(err)));
+        CHECK(cjsonl_parse_pred(&cfg, "msg!=~debug|trace", err, sizeof(err)));
+        CHECK(cjsonl_parse_pred(&cfg, "msg!~=^ignore", err, sizeof(err)));
+        CHECK(cjsonl_parse_pred(&cfg, "msg!~skipme", err, sizeof(err)));
+
+        const char *l_ok = "{\"svc\":\"api-42\",\"msg\":\"timeout error\"}";
+        const char *l_bad_svc = "{\"svc\":\"billing-1\",\"msg\":\"timeout error\"}";
+        const char *l_bad_msg = "{\"svc\":\"auth-7\",\"msg\":\"debug info\"}";
+        const char *l_bad_msg2 = "{\"svc\":\"auth-7\",\"msg\":\"ignore this\"}";
+        const char *l_bad_sub = "{\"svc\":\"auth-7\",\"msg\":\"please skipme\"}";
+
+        cjsonl_row_t row;
+        CHECK(cjsonl_extract_and_filter(&cfg, l_ok, strlen(l_ok), &row));
+        CHECK(!cjsonl_extract_and_filter(&cfg, l_bad_svc, strlen(l_bad_svc), &row));
+        CHECK(!cjsonl_extract_and_filter(&cfg, l_bad_msg, strlen(l_bad_msg), &row));
+        CHECK(!cjsonl_extract_and_filter(&cfg, l_bad_msg2, strlen(l_bad_msg2), &row));
+        CHECK(!cjsonl_extract_and_filter(&cfg, l_bad_sub, strlen(l_bad_sub), &row));
+
+        // Invalid regex must be rejected cleanly
+        CHECK(!cjsonl_parse_pred(&cfg, "svc=~[unclosed", err, sizeof(err)));
+
+        cjsonl_cfg_destroy(&cfg);
+    }
+
+    // 2. --csv RFC-4180 export with header row & quoting
+    {
+        char tmpl[] = "/tmp/cjsonl_csv_XXXXXX";
+        int fd = mkstemp(tmpl);
+        CHECK(fd >= 0);
+        const char *nd =
+            "{\"id\":1,\"msg\":\"hello, \\\"world\\\"\",\"note\":\"line1\\nline2\"}\n"
+            "{\"id\":2,\"msg\":\"plain\",\"note\":null}\n";
+        CHECK(ag_write_all_fd(fd, nd, strlen(nd)));
+        close(fd);
+
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        cfg.mode = CJSONL_MODE_SLICE;
+        cfg.out_fmt = CJSONL_OUT_CSV;
+        cfg.field_names[0] = "id";
+        cfg.field_slots[0] = cjsonl_plan_add_path(&cfg.plan, "id", false);
+        cfg.field_names[1] = "msg";
+        cfg.field_slots[1] = cjsonl_plan_add_path(&cfg.plan, "msg", false);
+        cfg.field_names[2] = "note";
+        cfg.field_slots[2] = cjsonl_plan_add_path(&cfg.plan, "note", false);
+        cfg.field_count = 3u;
+
+        const char *paths[1] = {tmpl};
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+        const char *exp =
+            "id,msg,note\n"
+            "1,\"hello, \"\"world\"\"\",\"line1\nline2\"\n"
+            "2,plain,\n";
+        CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+        ag_buf_destroy(&out);
+        cjsonl_cfg_destroy(&cfg);
+        unlink(tmpl);
+    }
+
+    // 3. --schema streaming inference + --stats nulls/missing + --distinct + --top
+    {
+        char tmpl[] = "/tmp/cjsonl_wl_XXXXXX";
+        int fd = mkstemp(tmpl);
+        CHECK(fd >= 0);
+        const char *nd =
+            "{\"svc\":\"api\",\"lat\":10,\"meta\":{\"ok\":true},\"tags\":[\"a\"]}\n"
+            "{\"svc\":\"api\",\"lat\":null,\"meta\":{\"ok\":false}}\n"
+            "{\"svc\":\"db\",\"lat\":25.5,\"meta\":{\"ok\":true}}\n"
+            "{\"svc\":\"api\",\"meta\":{\"ok\":true}}\n"
+            "{\"svc\":\"cache\",\"lat\":5,\"meta\":{\"ok\":true}}\n"
+            "{\"svc\":\"db\",\"lat\":30,\"meta\":{\"ok\":true}}\n";
+        CHECK(ag_write_all_fd(fd, nd, strlen(nd)));
+        close(fd);
+        const char *paths[1] = {tmpl};
+
+        // 3a. --schema --json
+        {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_SCHEMA;
+            cfg.json_output = true;
+            ag_buf_t out;
+            ag_buf_init(&out);
+            CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+            CHECK(strstr(out.data, "\"records\":6") != nullptr);
+            CHECK(strstr(out.data, "\"path\":\"lat\",\"types\":[\"integer\",\"number\",\"null\"],"
+                                   "\"present\":5,\"nulls\":1,\"missing\":1") != nullptr);
+            CHECK(strstr(out.data, "\"path\":\"meta.ok\",\"types\":[\"boolean\"],\"present\":6") !=
+                  nullptr);
+            CHECK(strstr(out.data, "\"path\":\"tags\",\"types\":[\"array\"],\"present\":1,"
+                                   "\"nulls\":0,\"missing\":5") != nullptr);
+            ag_buf_destroy(&out);
+            cjsonl_cfg_destroy(&cfg);
+        }
+
+        // 3b. --stats lat --json includes nulls=1, missing=1
+        {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_STATS;
+            cfg.json_output = true;
+            cfg.stats_field = "lat";
+            cfg.stats_slot = cjsonl_plan_add_path(&cfg.plan, "lat", false);
+            ag_buf_t out;
+            ag_buf_init(&out);
+            CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+            CHECK(strstr(out.data, "\"count\":4,\"nulls\":1,\"missing\":1") != nullptr);
+            ag_buf_destroy(&out);
+            cjsonl_cfg_destroy(&cfg);
+        }
+
+        // 3c. --distinct svc (order-preserving streaming dedup -> api, db, cache)
+        {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_SLICE;
+            cfg.distinct_mode = true;
+            cfg.distinct_field = "svc";
+            cfg.distinct_slot = cjsonl_plan_add_path(&cfg.plan, "svc", false);
+            cfg.field_names[0] = "svc";
+            cfg.field_slots[0] = cfg.distinct_slot;
+            cfg.field_count = 1u;
+            cfg.out_fmt = CJSONL_OUT_RAW;
+            ag_buf_t out;
+            ag_buf_init(&out);
+            CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+            const char *exp = "api\ndb\ncache\n";
+            CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+            ag_buf_destroy(&out);
+            cjsonl_cfg_destroy(&cfg);
+        }
+
+        // 3d. --group-by svc --top 2 --json -> api (3), db (2)
+        {
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_COUNT;
+            cfg.json_output = true;
+            cfg.group_field = "svc";
+            cfg.group_slot = cjsonl_plan_add_path(&cfg.plan, "svc", false);
+            cfg.has_top = true;
+            cfg.top_n = 2u;
+            ag_buf_t out;
+            ag_buf_init(&out);
+            CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+            const char *exp = "[{\"group\":\"api\",\"count\":3},{\"group\":\"db\",\"count\":2}]\n";
+            CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+            ag_buf_destroy(&out);
+            cjsonl_cfg_destroy(&cfg);
+        }
+
+        unlink(tmpl);
+    }
+
+    // 4. Built-in RFC-1952 GZIP streaming decoder (valid .gz + corrupt CRC rejection)
+    {
+        // Minimal valid gzip of "{\"a\":1}\n{\"a\":2}\n" (16 bytes, stored DEFLATE block)
+        // Generated via RFC-1952: ID1=1f ID2=8b CM=08 FLG=00 MTIME=0 XFL=0 OS=ff
+        // Stored block: bfinal=1,btype=0 -> 0x01, len=16 (0x10,0x00), nlen=0xFFEF (0xEF,0xFF)
+        // Payload: "{\"a\":1}\n{\"a\":2}\n"
+        // CRC32 = 0x3b81f49f? Let's test via python/gzip in test_parity.py and test stored empty gz
+        // + corrupt gz directly in C!
+        // Empty gzip stream (valid 0-byte member: CRC32=0, ISIZE=0)
+        static const uint8_t k_empty_gz[] = {
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        char tmpl[] = "/tmp/cjsonl_empty_gz_XXXXXX";
+        int fd = mkstemp(tmpl);
+        CHECK(fd >= 0);
+        CHECK(ag_write_all_fd(fd, (const char *)k_empty_gz, sizeof(k_empty_gz)));
+        close(fd);
+
+        cjsonl_cfg_t cfg;
+        cjsonl_cfg_init(&cfg);
+        cfg.mode = CJSONL_MODE_COUNT;
+        const char *paths[1] = {tmpl};
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_capture(&cfg, paths, 1, &out) == 0);
+        CHECK(out.len == 2u && memcmp(out.data, "0\n", 2u) == 0);
+        ag_buf_destroy(&out);
+
+        // Corrupt gzip CRC must return non-zero exit code cleanly
+        uint8_t bad_gz[sizeof(k_empty_gz)];
+        memcpy(bad_gz, k_empty_gz, sizeof(bad_gz));
+        bad_gz[sizeof(bad_gz) - 5] ^= 0xFFu;
+        fd = open(tmpl, O_WRONLY | O_TRUNC);
+        CHECK(fd >= 0);
+        CHECK(ag_write_all_fd(fd, (const char *)bad_gz, sizeof(bad_gz)));
+        close(fd);
+
+        ag_buf_init(&out);
+        CHECK(run_capture(&cfg, paths, 1, &out) != 0);
+        ag_buf_destroy(&out);
+        cjsonl_cfg_destroy(&cfg);
+        unlink(tmpl);
+    }
+
+    // 5. v0.4.0 fuzz regressions: RFC-1951 dynamic Huffman edge cases, cross-member isolation,
+    //    1-byte chunk streaming, --schema parallel merge, and regex on escaped/non-string fields
+    {
+        static const uint8_t GZ_DYN_EMPTY_DIST[33] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x05u,
+            0xDDu, 0x01u, 0x05u, 0x00u, 0x00u, 0x00u, 0x00u, 0xA0u, 0x6Du, 0xFDu, 0x3Fu,
+            0xD5u, 0x13u, 0x01u, 0x8Bu, 0x9Eu, 0xD9u, 0xD3u, 0x01u, 0x00u, 0x00u, 0x00u,
+        };
+        static const uint8_t GZ_NO_EOB[31] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x05u,
+            0xC0u, 0x01u, 0x05u, 0x00u, 0x00u, 0x00u, 0x00u, 0xA0u, 0x6Du, 0xFDu, 0x5Fu,
+            0x05u, 0x8Bu, 0x9Eu, 0xD9u, 0xD3u, 0x01u, 0x00u, 0x00u, 0x00u,
+        };
+        static const uint8_t GZ_CROSS_MEMBER_BACKREF[44] = {
+            0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu, 0x73u,
+            0x74u, 0x74u, 0x04u, 0x00u, 0xA7u, 0x31u, 0xA0u, 0x66u, 0x03u, 0x00u, 0x00u,
+            0x00u, 0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu,
+            0x03u, 0x02u, 0x00u, 0xA7u, 0x31u, 0xA0u, 0x66u, 0x03u, 0x00u, 0x00u, 0x00u,
+        };
+
+        // Valid dynamic Huffman with empty distance tree read 1 byte at a time via pipe
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        CHECK(ag_write_all_fd(pfd[1], (const char *)GZ_DYN_EMPTY_DIST, sizeof(GZ_DYN_EMPTY_DIST)));
+        close(pfd[1]);
+        cjsonl_reader_t *r = cjsonl_reader_create(pfd[0], err, sizeof(err));
+        CHECK(r != nullptr);
+        char ch = 0;
+        CHECK(cjsonl_reader_read(r, &ch, 1u, err, sizeof(err)) == 1 && ch == 'A');
+        CHECK(cjsonl_reader_read(r, &ch, 1u, err, sizeof(err)) == 0);
+        cjsonl_reader_destroy(r);
+        close(pfd[0]);
+
+        // Missing EOB (sym 256 len == 0) rejected cleanly
+        CHECK(pipe(pfd) == 0);
+        CHECK(ag_write_all_fd(pfd[1], (const char *)GZ_NO_EOB, sizeof(GZ_NO_EOB)));
+        close(pfd[1]);
+        r = cjsonl_reader_create(pfd[0], err, sizeof(err));
+        CHECK(r != nullptr);
+        CHECK(cjsonl_reader_read(r, &ch, 1u, err, sizeof(err)) < 0);
+        cjsonl_reader_destroy(r);
+        close(pfd[0]);
+
+        // Cross-member backref rejected cleanly
+        CHECK(pipe(pfd) == 0);
+        CHECK(ag_write_all_fd(pfd[1], (const char *)GZ_CROSS_MEMBER_BACKREF,
+                              sizeof(GZ_CROSS_MEMBER_BACKREF)));
+        close(pfd[1]);
+        r = cjsonl_reader_create(pfd[0], err, sizeof(err));
+        CHECK(r != nullptr);
+        char mbuf[16];
+        bool saw_err = false;
+        for (;;) {
+            ssize_t n = cjsonl_reader_read(r, mbuf, sizeof(mbuf), err, sizeof(err));
+            if (n < 0) {
+                saw_err = true;
+                break;
+            }
+            if (n == 0) break;
+        }
+        CHECK(saw_err);
+        cjsonl_reader_destroy(r);
+        close(pfd[0]);
+
+        // --schema parallel merge preserves earliest-slice sample & handles malformed lines
+        cjsonl_schema_t *s1 = cjsonl_schema_create();
+        cjsonl_schema_t *s2 = cjsonl_schema_create();
+        CHECK(s1 != nullptr && s2 != nullptr);
+        cjsonl_schema_set_slice(s1, 0u);
+        cjsonl_schema_set_slice(s2, 1u);
+        const char *m1 = "{\"k\":\"first\\tval\",\"dup\":1,\"dup\":\"two\"}\n";
+        const char *m2 = "{\"k\":\"second\",\"unterminated\":\"oops";
+        CHECK(cjsonl_schema_ingest_line(s1, m1, strlen(m1)));
+        CHECK(cjsonl_schema_ingest_line(s2, m2, strlen(m2)));
+        CHECK(cjsonl_schema_merge(s1, s2));
+        ag_buf_t sout;
+        ag_buf_init(&sout);
+        CHECK(cjsonl_schema_format(s1, true, &sout));
+        CHECK(strstr(sout.data, "\"sample\":\"first val\"") != nullptr);
+        sout.len = 0;
+        CHECK(cjsonl_schema_format(s1, false, &sout));
+        CHECK(strstr(sout.data, "records  2") != nullptr);
+        ag_buf_destroy(&sout);
+        cjsonl_schema_destroy(s1);
+        cjsonl_schema_destroy(s2);
+
+        // Regex predicate on escaped string, numeric value, and null/missing
+        cjsonl_cfg_t rcfg;
+        cjsonl_cfg_init(&rcfg);
+        CHECK(cjsonl_parse_pred(&rcfg, "msg=~^line1\\nline2$", err, sizeof(err)));
+        CHECK(cjsonl_parse_pred(&rcfg, "code=~^5[0-9]{2}$", err, sizeof(err)));
+        const char *rl_ok = "{\"msg\":\"line1\\nline2\",\"code\":503}";
+        const char *rl_null = "{\"msg\":null,\"code\":503}";
+        cjsonl_row_t rrow;
+        CHECK(cjsonl_extract_and_filter(&rcfg, rl_ok, strlen(rl_ok), &rrow));
+        CHECK(!cjsonl_extract_and_filter(&rcfg, rl_null, strlen(rl_null), &rrow));
+        cjsonl_cfg_destroy(&rcfg);
+    }
+}
+
 int main(void) {
     test_zero_dom_extract();
     test_predicates();
@@ -959,6 +1267,7 @@ int main(void) {
     test_parallel_pread_large_file();
     test_fuzz_regressions();
     test_round5_upstream_cve_regressions();
+    test_wishlist_features();
 
     printf("cjsonl_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

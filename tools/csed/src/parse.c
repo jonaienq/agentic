@@ -572,6 +572,10 @@ static bool parse_subst_cmd(parser_t *p, csed_cmd_t *cmd) {
             }
             sub.nth = (uint32_t)nth;
         } else if (f == 'w') {
+            if (p->prog->sandbox) {
+                parse_err(p, "command disabled in --sandbox mode");
+                goto fail;
+            }
             p->pos++;
             skip_hspace(p);
             size_t start = p->pos;
@@ -589,6 +593,9 @@ static bool parse_subst_cmd(parser_t *p, csed_cmd_t *cmd) {
             }
             sub.wfile_idx = wf;
             break;
+        } else if (f == 'e' && p->prog->sandbox) {
+            parse_err(p, "command disabled in --sandbox mode");
+            goto fail;
         } else if (f == ' ' || f == '\t') {
             skip_hspace(p);
             if (p->pos < p->len && p->src[p->pos] != ';' && p->src[p->pos] != '}' &&
@@ -851,6 +858,7 @@ bool csed_parse_program(csed_prog_t *prog, const char *script, size_t script_len
     }
     prog->quiet = opts.quiet;
     prog->extended = opts.extended;
+    prog->sandbox = opts.sandbox;
     prog->delim = opts.null_data ? '\0' : '\n';
 
     // #n at very start of script enables quiet mode (-n)
@@ -1020,6 +1028,10 @@ bool csed_parse_program(csed_prog_t *prog, const char *script, size_t script_len
         }
 
         case 'r': {
+            if (prog->sandbox) {
+                parse_err(&p, "command disabled in --sandbox mode");
+                goto fail;
+            }
             if (cmd.addr_count == 1 && cmd.addr1.kind == CSED_ADDR_LINE && cmd.addr1.line == 0 &&
                 cmd.negated) {
                 parse_err(&p, "invalid usage of line address 0");
@@ -1049,6 +1061,10 @@ bool csed_parse_program(csed_prog_t *prog, const char *script, size_t script_len
         }
 
         case 'w': {
+            if (prog->sandbox) {
+                parse_err(&p, "command disabled in --sandbox mode");
+                goto fail;
+            }
             const char *fname = nullptr;
             size_t flen = parse_filename_eol(&p, &fname);
             if (flen == 0) {
@@ -1076,6 +1092,15 @@ bool csed_parse_program(csed_prog_t *prog, const char *script, size_t script_len
         case 'x': cmd.kind = CSED_CMD_EXCHANGE; if (!prog_push_cmd(&p, cmd, nullptr)) goto fail; break;
         case '=': cmd.kind = CSED_CMD_LINE_NUM; if (!prog_push_cmd(&p, cmd, nullptr)) goto fail; break;
         case 'l': cmd.kind = CSED_CMD_LIST; if (!prog_push_cmd(&p, cmd, nullptr)) goto fail; break;
+
+        case 'R':
+        case 'W':
+        case 'e':
+            if (prog->sandbox) {
+                parse_err(&p, "command disabled in --sandbox mode");
+                goto fail;
+            }
+            [[fallthrough]];
 
         default: {
             char msg[64];

@@ -1556,6 +1556,377 @@ static bool ct_scan_lines_scalar(ct_scan_ctx_t *sc) {
 }
 #endif
 
+static bool scan_push_span(ct_span_t **spans, size_t *len, size_t *cap,
+                           size_t start, size_t end) {
+    if (end <= start) {
+        return true;
+    }
+    if (*len == *cap) {
+        size_t ncap = *cap == 0 ? 16 : *cap * 2;
+        ct_span_t *ns = (ct_span_t *)realloc(*spans, ncap * sizeof(ct_span_t));
+        if (ns == nullptr) {
+            return false;
+        }
+        *spans = ns;
+        *cap = ncap;
+    }
+    (*spans)[(*len)++] = (ct_span_t){.start = start, .end = end};
+    return true;
+}
+
+static inline bool ct_ascii_ieq(const char *s, const char *lower_lit, size_t n) {
+    for (size_t k = 0; k < n; ++k) {
+        unsigned char c = (unsigned char)s[k];
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c | 0x20U);
+        }
+        if (c != (unsigned char)lower_lit[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#if defined(CT_USE_NEON)
+static size_t ct_find_directive_colon_neon(const char *buf, size_t len, size_t start) {
+    if (start + 1 >= len) {
+        return len;
+    }
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t i = start;
+    const uint8x16_t v_colon = vdupq_n_u8((uint8_t)':');
+    const uint8x16_t v_20 = vdupq_n_u8(0x20U);
+    const uint8x16_t v_s = vdupq_n_u8((uint8_t)'s');
+    const uint8x16_t v_r = vdupq_n_u8((uint8_t)'r');
+
+    for (; i + 65 <= len; i += 64) {
+        uint8x16_t c0 = vceqq_u8(vld1q_u8(p + i + 1), v_colon);
+        uint8x16_t c1 = vceqq_u8(vld1q_u8(p + i + 17), v_colon);
+        uint8x16_t c2 = vceqq_u8(vld1q_u8(p + i + 33), v_colon);
+        uint8x16_t c3 = vceqq_u8(vld1q_u8(p + i + 49), v_colon);
+        if (AG_UNLIKELY(vmaxvq_u8(vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3))) != 0)) {
+            uint8x16_t v0 = vorrq_u8(vld1q_u8(p + i), v_20);
+            uint8x16_t v1 = vorrq_u8(vld1q_u8(p + i + 16), v_20);
+            uint8x16_t v2 = vorrq_u8(vld1q_u8(p + i + 32), v_20);
+            uint8x16_t v3 = vorrq_u8(vld1q_u8(p + i + 48), v_20);
+            uint8x16_t h0 = vandq_u8(c0, vorrq_u8(vceqq_u8(v0, v_s), vceqq_u8(v0, v_r)));
+            uint8x16_t h1 = vandq_u8(c1, vorrq_u8(vceqq_u8(v1, v_s), vceqq_u8(v1, v_r)));
+            uint8x16_t h2 = vandq_u8(c2, vorrq_u8(vceqq_u8(v2, v_s), vceqq_u8(v2, v_r)));
+            uint8x16_t h3 = vandq_u8(c3, vorrq_u8(vceqq_u8(v3, v_s), vceqq_u8(v3, v_r)));
+            if (AG_UNLIKELY(vmaxvq_u8(vorrq_u8(vorrq_u8(h0, h1), vorrq_u8(h2, h3))) != 0)) {
+                uint64_t m = ct_neon_movemask_64x4(h0, h1, h2, h3);
+                return i + (size_t)__builtin_ctzll(m);
+            }
+        }
+    }
+    for (; i + 17 <= len; i += 16) {
+        uint8x16_t c = vceqq_u8(vld1q_u8(p + i + 1), v_colon);
+        if (AG_UNLIKELY(vmaxvq_u8(c) != 0)) {
+            uint8x16_t v = vorrq_u8(vld1q_u8(p + i), v_20);
+            uint8x16_t h = vandq_u8(c, vorrq_u8(vceqq_u8(v, v_s), vceqq_u8(v, v_r)));
+            if (AG_UNLIKELY(vmaxvq_u8(h) != 0)) {
+                uint32_t m = ct_neon_movemask_16(h);
+                return i + (size_t)__builtin_ctz(m);
+            }
+        }
+    }
+    for (; i + 1 < len; ++i) {
+        if (p[i + 1] == ':' && ((p[i] | 0x20U) == 's' || (p[i] | 0x20U) == 'r')) {
+            return i;
+        }
+    }
+    return len;
+}
+#elif defined(CT_USE_X86)
+#if CT_X86_STATIC_AVX512 || CT_X86_DISPATCH
+static CT_TARGET_AVX512 size_t ct_find_directive_colon_avx512(const char *buf, size_t len,
+                                                              size_t start) {
+    if (start + 1 >= len) {
+        return len;
+    }
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t i = start;
+    const __m512i v_colon = _mm512_set1_epi8(':');
+    const __m512i v_20 = _mm512_set1_epi8(0x20);
+    const __m512i v_s = _mm512_set1_epi8('s');
+    const __m512i v_r = _mm512_set1_epi8('r');
+    for (; i + 65 <= len; i += 64) {
+        __mmask64 cm = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512((const void *)(p + i + 1)),
+                                              v_colon);
+        if (AG_UNLIKELY(cm != 0)) {
+            __m512i v = _mm512_or_si512(_mm512_loadu_si512((const void *)(p + i)), v_20);
+            __mmask64 hm = cm & (_mm512_cmpeq_epi8_mask(v, v_s) | _mm512_cmpeq_epi8_mask(v, v_r));
+            if (AG_UNLIKELY(hm != 0)) {
+                return i + (size_t)__builtin_ctzll((unsigned long long)hm);
+            }
+        }
+    }
+    for (; i + 1 < len; ++i) {
+        if (p[i + 1] == ':' && ((p[i] | 0x20U) == 's' || (p[i] | 0x20U) == 'r')) {
+            return i;
+        }
+    }
+    return len;
+}
+#endif
+#if CT_X86_STATIC_AVX2 || CT_X86_DISPATCH
+static CT_TARGET_AVX2 size_t ct_find_directive_colon_avx2(const char *buf, size_t len,
+                                                          size_t start) {
+    if (start + 1 >= len) {
+        return len;
+    }
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t i = start;
+    const __m256i v_colon = _mm256_set1_epi8(':');
+    const __m256i v_20 = _mm256_set1_epi8(0x20);
+    const __m256i v_s = _mm256_set1_epi8('s');
+    const __m256i v_r = _mm256_set1_epi8('r');
+    for (; i + 65 <= len; i += 64) {
+        __m256i c0 = _mm256_cmpeq_epi8(
+            _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 1)), v_colon);
+        __m256i c1 = _mm256_cmpeq_epi8(
+            _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 33)), v_colon);
+        if (AG_UNLIKELY(_mm256_movemask_epi8(_mm256_or_si256(c0, c1)) != 0)) {
+            __m256i v0 = _mm256_or_si256(
+                _mm256_loadu_si256((const __m256i *)(const void *)(p + i)), v_20);
+            __m256i h0 = _mm256_and_si256(
+                c0, _mm256_or_si256(_mm256_cmpeq_epi8(v0, v_s), _mm256_cmpeq_epi8(v0, v_r)));
+            uint32_t m0 = (uint32_t)_mm256_movemask_epi8(h0);
+            if (AG_UNLIKELY(m0 != 0)) {
+                return i + (size_t)__builtin_ctz(m0);
+            }
+            __m256i v1 = _mm256_or_si256(
+                _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 32)), v_20);
+            __m256i h1 = _mm256_and_si256(
+                c1, _mm256_or_si256(_mm256_cmpeq_epi8(v1, v_s), _mm256_cmpeq_epi8(v1, v_r)));
+            uint32_t m1 = (uint32_t)_mm256_movemask_epi8(h1);
+            if (AG_UNLIKELY(m1 != 0)) {
+                return i + 32 + (size_t)__builtin_ctz(m1);
+            }
+        }
+    }
+    for (; i + 1 < len; ++i) {
+        if (p[i + 1] == ':' && ((p[i] | 0x20U) == 's' || (p[i] | 0x20U) == 'r')) {
+            return i;
+        }
+    }
+    return len;
+}
+#endif
+#if CT_X86_DISPATCH
+static size_t ct_find_directive_colon_sse2(const char *buf, size_t len, size_t start) {
+    if (start + 1 >= len) {
+        return len;
+    }
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t i = start;
+    const __m128i v_colon = _mm_set1_epi8(':');
+    const __m128i v_20 = _mm_set1_epi8(0x20);
+    const __m128i v_s = _mm_set1_epi8('s');
+    const __m128i v_r = _mm_set1_epi8('r');
+    for (; i + 33 <= len; i += 32) {
+        __m128i c0 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i + 1)),
+                                    v_colon);
+        __m128i c1 = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + i + 17)),
+                                    v_colon);
+        if (AG_UNLIKELY(_mm_movemask_epi8(_mm_or_si128(c0, c1)) != 0)) {
+            __m128i v0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(const void *)(p + i)),
+                                      v_20);
+            uint32_t m0 = (uint32_t)_mm_movemask_epi8(
+                _mm_and_si128(c0, _mm_or_si128(_mm_cmpeq_epi8(v0, v_s), _mm_cmpeq_epi8(v0, v_r))));
+            if (AG_UNLIKELY(m0 != 0)) {
+                return i + (size_t)__builtin_ctz(m0);
+            }
+            __m128i v1 = _mm_or_si128(
+                _mm_loadu_si128((const __m128i *)(const void *)(p + i + 16)), v_20);
+            uint32_t m1 = (uint32_t)_mm_movemask_epi8(
+                _mm_and_si128(c1, _mm_or_si128(_mm_cmpeq_epi8(v1, v_s), _mm_cmpeq_epi8(v1, v_r))));
+            if (AG_UNLIKELY(m1 != 0)) {
+                return i + 16 + (size_t)__builtin_ctz(m1);
+            }
+        }
+    }
+    for (; i + 1 < len; ++i) {
+        if (p[i + 1] == ':' && ((p[i] | 0x20U) == 's' || (p[i] | 0x20U) == 'r')) {
+            return i;
+        }
+    }
+    return len;
+}
+#endif
+#endif
+
+static size_t ct_find_directive_colon(const char *buf, size_t len, size_t start) {
+#if defined(CT_USE_NEON)
+    return ct_find_directive_colon_neon(buf, len, start);
+#elif defined(CT_USE_X86)
+#if CT_X86_STATIC_AVX512
+    return ct_find_directive_colon_avx512(buf, len, start);
+#elif CT_X86_STATIC_AVX2
+    return ct_find_directive_colon_avx2(buf, len, start);
+#else
+    uint32_t caps = ct_x86_detect_caps();
+    if ((caps & CT_X86_AVX512BW) != 0u) {
+        return ct_find_directive_colon_avx512(buf, len, start);
+    }
+    if ((caps & CT_X86_AVX2) != 0u) {
+        return ct_find_directive_colon_avx2(buf, len, start);
+    }
+    return ct_find_directive_colon_sse2(buf, len, start);
+#endif
+#else
+    const unsigned char *p = (const unsigned char *)buf;
+    for (size_t i = start; i + 1 < len; ++i) {
+        if (p[i + 1] == ':' && ((p[i] | 0x20U) == 's' || (p[i] | 0x20U) == 'r')) {
+            return i;
+        }
+    }
+    return len;
+#endif
+}
+
+typedef enum : uint8_t {
+    CT_DIR_NONE = 0,
+    CT_DIR_LINE,
+    CT_DIR_NEXT_LINE,
+    CT_DIR_OFF,
+    CT_DIR_ON,
+} ct_directive_kind_t;
+
+static ct_directive_kind_t ct_parse_directive_action(const char *act, size_t len) {
+    switch (len) {
+        case 2:
+            if (ct_ascii_ieq(act, "on", 2)) return CT_DIR_ON;
+            break;
+        case 3:
+            if (ct_ascii_ieq(act, "off", 3)) return CT_DIR_OFF;
+            break;
+        case 6:
+            if (ct_ascii_ieq(act, "ignore", 6)) return CT_DIR_LINE;
+            if (ct_ascii_ieq(act, "enable", 6)) return CT_DIR_ON;
+            break;
+        case 7:
+            if (ct_ascii_ieq(act, "disable", 7)) return CT_DIR_OFF;
+            break;
+        case 11:
+            if (ct_ascii_ieq(act, "ignore-line", 11)) return CT_DIR_LINE;
+            break;
+        case 12:
+            if (ct_ascii_ieq(act, "disable-line", 12)) return CT_DIR_LINE;
+            break;
+        case 16:
+            if (ct_ascii_ieq(act, "ignore-next-line", 16)) return CT_DIR_NEXT_LINE;
+            break;
+        case 17:
+            if (ct_ascii_ieq(act, "disable-next-line", 17)) return CT_DIR_NEXT_LINE;
+            break;
+        default:
+            break;
+    }
+    return CT_DIR_NONE;
+}
+
+// Collect byte spans suppressed by inline directives (typos:ignore, typos:ignore-next-line,
+// typos:off/on, typos:disable/enable, spellchecker:disable/enable, etc., case-insensitive).
+// Fast path: 1 SIMD pass for [sSrR]: skips 99.9% of files with zero allocations.
+static void ct_collect_inline_ignore_spans(const char *buf, size_t len,
+                                           ct_span_t **spans, size_t *spans_len,
+                                           size_t *spans_cap) {
+    if (len < 8) {
+        return;
+    }
+    bool in_off = false;
+    size_t off_start = 0;
+    size_t pos = 4; // shortest prefix is "typos:" -> 's' at index >= 4
+
+    while (pos + 1 < len) {
+        size_t i = ct_find_directive_colon(buf, len, pos);
+        if (i >= len) {
+            break;
+        }
+        size_t dir_start = 0;
+        bool matched_prefix = false;
+        unsigned char prev_c = (unsigned char)buf[i];
+        if ((prev_c | 0x20U) == 's' && i >= 4 && ct_ascii_ieq(buf + i - 4, "typos", 5) &&
+            (i == 4 || !is_ident((unsigned char)buf[i - 5]))) {
+            dir_start = i - 4;
+            matched_prefix = true;
+        } else if ((prev_c | 0x20U) == 'r' && i >= 11 &&
+                   ct_ascii_ieq(buf + i - 11, "spellchecker", 12) &&
+                   (i == 11 || !is_ident((unsigned char)buf[i - 12]))) {
+            dir_start = i - 11;
+            matched_prefix = true;
+        }
+        if (!matched_prefix) {
+            pos = i + 2;
+            continue;
+        }
+
+        size_t j = i + 2;
+        while (j < len && (buf[j] == ' ' || buf[j] == '\t')) {
+            j++;
+        }
+        size_t act_start = j;
+        while (j < len) {
+            unsigned char c = (unsigned char)buf[j];
+            if (is_alpha(c) || is_digit(c) || c == '-' || c == '_') {
+                j++;
+            } else {
+                break;
+            }
+        }
+        ct_directive_kind_t kind = ct_parse_directive_action(buf + act_start, j - act_start);
+        if (kind == CT_DIR_NONE) {
+            pos = i + 2;
+            continue;
+        }
+        size_t dir_end = j;
+        switch (kind) {
+            case CT_DIR_LINE: {
+                size_t ls = dir_start;
+                while (ls > 0 && buf[ls - 1] != '\n') {
+                    ls--;
+                }
+                const char *nl = ag_simd_memchr(buf + dir_end, '\n', len - dir_end);
+                size_t le = nl != nullptr ? (size_t)(nl - buf) : len;
+                (void)scan_push_span(spans, spans_len, spans_cap, ls, le);
+                break;
+            }
+            case CT_DIR_NEXT_LINE: {
+                const char *nl = ag_simd_memchr(buf + dir_end, '\n', len - dir_end);
+                if (nl != nullptr) {
+                    size_t nstart = (size_t)(nl - buf) + 1;
+                    if (nstart < len) {
+                        const char *nl2 = ag_simd_memchr(buf + nstart, '\n', len - nstart);
+                        size_t nend = nl2 != nullptr ? (size_t)(nl2 - buf) : len;
+                        (void)scan_push_span(spans, spans_len, spans_cap, nstart, nend);
+                    }
+                }
+                break;
+            }
+            case CT_DIR_OFF:
+                if (!in_off) {
+                    in_off = true;
+                    off_start = dir_start;
+                }
+                break;
+            case CT_DIR_ON:
+                if (in_off) {
+                    (void)scan_push_span(spans, spans_len, spans_cap, off_start, dir_end);
+                    in_off = false;
+                }
+                break;
+            case CT_DIR_NONE:
+                break;
+        }
+        pos = dir_end;
+    }
+
+    if (in_off) {
+        (void)scan_push_span(spans, spans_len, spans_cap, off_start, len);
+    }
+}
+
 bool ct_scan_buffer(const ct_config_t *cfg, const ct_opts_t *opts,
                     ct_regex_scratch_t *re_scratch,
                     const char *path, size_t path_len,
@@ -1566,7 +1937,7 @@ bool ct_scan_buffer(const ct_config_t *cfg, const ct_opts_t *opts,
         return true;
     }
 
-    // Optional regex ignore spans ([default] extend-ignore-re)
+    // Optional ignore spans: [default] extend-ignore-re + inline ignore directives
     ct_span_t *spans = nullptr;
     size_t spans_len = 0;
     size_t spans_cap = 0;
@@ -1575,6 +1946,9 @@ bool ct_scan_buffer(const ct_config_t *cfg, const ct_opts_t *opts,
             (void)ct_regex_find_spans(cfg->ignore_re[i], re_scratch, buf, len,
                                       &spans, &spans_len, &spans_cap);
         }
+    }
+    ct_collect_inline_ignore_spans(buf, len, &spans, &spans_len, &spans_cap);
+    if (AG_UNLIKELY(spans_len > 1)) {
         spans_len = sort_and_merge_spans(spans, spans_len);
     }
 
@@ -3251,10 +3625,42 @@ bool ct_scan_paths(const ct_config_t *cfg, const ct_opts_t *opts,
         const char *p = paths[i];
         size_t plen = strlen(p);
         if (plen == 1 && p[0] == '-') {
+            const char *disp_path =
+                (opts->stdin_filename != nullptr && opts->stdin_filename[0] != '\0')
+                    ? opts->stdin_filename
+                    : "-";
+            size_t disp_len = strlen(disp_path);
+            bool excluded = false;
+            if (opts->stdin_filename != nullptr && opts->stdin_filename[0] != '\0' &&
+                cfg->excludes.len > 0) {
+                const char *rel = disp_path;
+                size_t rel_len = disp_len;
+                if (rel[0] == '/') {
+                    char cwd[PATH_MAX];
+                    if (getcwd(cwd, sizeof(cwd)) != nullptr) {
+                        size_t cwd_len = strlen(cwd);
+                        if (cwd_len > 0 && rel_len > cwd_len &&
+                            memcmp(rel, cwd, cwd_len) == 0 && rel[cwd_len] == '/') {
+                            rel += cwd_len + 1;
+                            rel_len -= cwd_len + 1;
+                        }
+                    }
+                }
+                while (rel_len >= 2 && rel[0] == '.' && rel[1] == '/') {
+                    rel += 2;
+                    rel_len -= 2;
+                }
+                const char *slash = strrchr(rel, '/');
+                const char *base = (slash != nullptr) ? slash + 1 : rel;
+                size_t base_len =
+                    (slash != nullptr) ? (size_t)((rel + rel_len) - base) : rel_len;
+                excluded = ct_glob_list_is_excluded(&cfg->excludes, rel, rel_len,
+                                                    base, base_len, false);
+            }
             main_worker.file_buf.len = 0;
-            if (ag_read_all_fd(STDIN_FILENO, &main_worker.file_buf)) {
+            if (!excluded && ag_read_all_fd(STDIN_FILENO, &main_worker.file_buf)) {
                 (void)ct_scan_buffer(cfg, opts, main_worker.re_scratch,
-                                     "-", 1,
+                                     disp_path, disp_len,
                                      main_worker.file_buf.data, main_worker.file_buf.len,
                                      &main_worker.results, nullptr);
             }
@@ -3379,8 +3785,67 @@ bool ct_scan_paths(const ct_config_t *cfg, const ct_opts_t *opts,
 }
 
 // ============================================================================
-// Output formatting (long / brief / json / diff)
+// Output formatting (long / brief / json / sarif / diff)
 // ============================================================================
+
+static bool format_sarif(const ct_results_t *res, ag_buf_t *out) {
+    if (!ag_buf_append_str(
+            out,
+            "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\","
+            "\"version\":\"2.1.0\","
+            "\"runs\":[{\"tool\":{\"driver\":{\"name\":\"ctypos\",\"version\":") ||
+        !ag_buf_append_json_str(out, AGENTIC_VERSION, strlen(AGENTIC_VERSION)) ||
+        !ag_buf_append_str(
+            out,
+            ",\"rules\":[{\"id\":\"typo\","
+            "\"shortDescription\":{\"text\":\"Possible spelling mistake\"},"
+            "\"defaultConfiguration\":{\"level\":\"warning\"}}]}},"
+            "\"results\":[")) {
+        return false;
+    }
+
+    ag_buf_t msg;
+    ag_buf_init(&msg);
+    for (size_t i = 0; i < res->len; ++i) {
+        const ct_finding_t *f = &res->items[i];
+        if (i > 0 && !ag_buf_append_ch(out, ',')) {
+            ag_buf_destroy(&msg);
+            return false;
+        }
+        msg.len = 0;
+        if (!ag_buf_append_ch(&msg, '`') ||
+            !ag_buf_append(&msg, f->typo, f->typo_len) ||
+            !ag_buf_append_str(&msg, "` should be `") ||
+            !ag_buf_append(&msg, f->correction, f->corr_len) ||
+            !ag_buf_append_ch(&msg, '`')) {
+            ag_buf_destroy(&msg);
+            return false;
+        }
+        uint64_t end_col = (uint64_t)f->col_num + (uint64_t)f->typo_len;
+        if (!ag_buf_append_str(out, "{\"ruleId\":\"typo\",\"level\":\"warning\","
+                                    "\"message\":{\"text\":") ||
+            !ag_buf_append_json_str(out, msg.data, msg.len) ||
+            !ag_buf_append_str(out, "},\"locations\":[{\"physicalLocation\":{"
+                                    "\"artifactLocation\":{\"uri\":") ||
+            !ag_buf_append_json_str(out, f->path, f->path_len) ||
+            !ag_buf_append_str(out, "},\"region\":{\"startLine\":") ||
+            !ag_buf_append_u64(out, f->line_num) ||
+            !ag_buf_append_str(out, ",\"startColumn\":") ||
+            !ag_buf_append_u64(out, f->col_num) ||
+            !ag_buf_append_str(out, ",\"endColumn\":") ||
+            !ag_buf_append_u64(out, end_col) ||
+            !ag_buf_append_str(out, "}}}]")) {
+            ag_buf_destroy(&msg);
+            return false;
+        }
+        if (!ag_buf_append_ch(out, '}')) {
+            ag_buf_destroy(&msg);
+            return false;
+        }
+    }
+    ag_buf_destroy(&msg);
+    return ag_buf_append_str(out, "]}]}\n");
+}
 
 bool ct_format_results(const ct_results_t *res, const ct_opts_t *opts, ag_buf_t *out) {
     if (opts->diff_mode) {
@@ -3391,6 +3856,9 @@ bool ct_format_results(const ct_results_t *res, const ct_opts_t *opts, ag_buf_t 
     }
     if (opts->format == CT_FMT_SILENT) {
         return true;
+    }
+    if (opts->format == CT_FMT_SARIF) {
+        return format_sarif(res, out);
     }
 
     bool use_color = opts->use_color || (opts->color == CT_COLOR_ALWAYS);
@@ -3480,6 +3948,7 @@ bool ct_format_results(const ct_results_t *res, const ct_opts_t *opts, ag_buf_t 
                 }
                 break;
 
+            case CT_FMT_SARIF:
             case CT_FMT_SILENT:
                 break;
         }

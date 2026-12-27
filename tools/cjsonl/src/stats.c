@@ -923,6 +923,8 @@ static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, siz
         .key_len = (uint32_t)key_len,
         ._pad = 0,
         .count = 0,
+        .nulls = 0,
+        .missing = 0,
         .samples = {nullptr, 0, 0},
         .sum = 0.0,
         .min = DBL_MAX,
@@ -931,6 +933,16 @@ static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, siz
     ht->len++;
     *is_new = true;
     return s;
+}
+
+bool cjsonl_ht_insert_if_absent(cjsonl_ht_t *ht, const char *key, size_t key_len,
+                                bool *inserted_out) {
+    bool is_new = false;
+    cjsonl_ht_slot_t *s = ht_find_or_insert(ht, key, key_len, &is_new);
+    if (AG_UNLIKELY(s == nullptr)) return false;
+    s->count++;
+    if (inserted_out != nullptr) *inserted_out = is_new;
+    return true;
 }
 
 bool cjsonl_ht_add_count(cjsonl_ht_t *ht, const char *key, size_t key_len, uint64_t delta) {
@@ -980,6 +992,8 @@ bool cjsonl_ht_merge(cjsonl_ht_t *dst, cjsonl_ht_t *src) {
         cjsonl_ht_slot_t *ds = ht_find_or_insert(dst, ss->key, ss->key_len, &is_new);
         if (AG_UNLIKELY(ds == nullptr)) return false;
         ds->count += ss->count;
+        ds->nulls += ss->nulls;
+        ds->missing += ss->missing;
         if (dst->track_samples && ss->samples.len > 0) {
             if (is_new) {
                 // Transfer ownership of src's contiguous double[] buffer (zero copy!)
@@ -1037,6 +1051,8 @@ cjsonl_group_result_t *cjsonl_ht_finalize(cjsonl_ht_t *ht, bool sort_by_p99, siz
         if (ht->track_samples) {
             cjsonl_compute_stats_with_bounds(s->samples.data, s->samples.len, s->sum, s->min,
                                              s->max, &res[j].stats);
+            res[j].stats.nulls = s->nulls;
+            res[j].stats.missing = s->missing;
         } else {
             memset(&res[j].stats, 0, sizeof(res[j].stats));
         }
@@ -1115,6 +1131,8 @@ bool cjsonl_format_stats(ag_buf_t *out, const char *field, const cjsonl_stats_t 
         return ag_buf_append_str(out, "{\"field\":") &&
                ag_buf_append_json_str(out, field, strlen(field)) &&
                ag_buf_append_str(out, ",\"count\":") && ag_buf_append_u64(out, st->count) &&
+               ag_buf_append_str(out, ",\"nulls\":") && ag_buf_append_u64(out, st->nulls) &&
+               ag_buf_append_str(out, ",\"missing\":") && ag_buf_append_u64(out, st->missing) &&
                ag_buf_append_str(out, ",\"sum\":") && append_json_double(out, st->sum) &&
                ag_buf_append_str(out, ",\"min\":") && append_json_double(out, st->min) &&
                ag_buf_append_str(out, ",\"mean\":") && append_json_double(out, st->mean) &&
@@ -1128,37 +1146,40 @@ bool cjsonl_format_stats(ag_buf_t *out, const char *field, const cjsonl_stats_t 
                ag_buf_append_str(out, "}\n");
     }
 
-    char vals[11][64];
+    char vals[13][64];
     snprintf(vals[0], sizeof(vals[0]), "%llu", (unsigned long long)st->count);
-    cjsonl_fmt_double(vals[1], sizeof(vals[1]), st->sum);
-    cjsonl_fmt_double(vals[2], sizeof(vals[2]), st->min);
-    cjsonl_fmt_double(vals[3], sizeof(vals[3]), st->mean);
-    cjsonl_fmt_double(vals[4], sizeof(vals[4]), st->stddev);
-    cjsonl_fmt_double(vals[5], sizeof(vals[5]), st->p50);
-    cjsonl_fmt_double(vals[6], sizeof(vals[6]), st->p90);
-    cjsonl_fmt_double(vals[7], sizeof(vals[7]), st->p95);
-    cjsonl_fmt_double(vals[8], sizeof(vals[8]), st->p99);
-    cjsonl_fmt_double(vals[9], sizeof(vals[9]), st->p999);
-    cjsonl_fmt_double(vals[10], sizeof(vals[10]), st->max);
+    snprintf(vals[1], sizeof(vals[1]), "%llu", (unsigned long long)st->nulls);
+    snprintf(vals[2], sizeof(vals[2]), "%llu", (unsigned long long)st->missing);
+    cjsonl_fmt_double(vals[3], sizeof(vals[3]), st->sum);
+    cjsonl_fmt_double(vals[4], sizeof(vals[4]), st->min);
+    cjsonl_fmt_double(vals[5], sizeof(vals[5]), st->mean);
+    cjsonl_fmt_double(vals[6], sizeof(vals[6]), st->stddev);
+    cjsonl_fmt_double(vals[7], sizeof(vals[7]), st->p50);
+    cjsonl_fmt_double(vals[8], sizeof(vals[8]), st->p90);
+    cjsonl_fmt_double(vals[9], sizeof(vals[9]), st->p95);
+    cjsonl_fmt_double(vals[10], sizeof(vals[10]), st->p99);
+    cjsonl_fmt_double(vals[11], sizeof(vals[11]), st->p999);
+    cjsonl_fmt_double(vals[12], sizeof(vals[12]), st->max);
 
-    static const char *const k_labels[11] = {
-        "count", "sum", "min", "mean", "stddev", "p50", "p90", "p95", "p99", "p999", "max",
+    static const char *const k_labels[13] = {
+        "count", "nulls", "missing", "sum", "min", "mean", "stddev",
+        "p50",   "p90",   "p95",     "p99", "p999", "max",
     };
 
     size_t max_w = 0;
-    for (size_t i = 0; i < 11u; ++i) {
+    for (size_t i = 0; i < 13u; ++i) {
         size_t l = strlen(vals[i]);
         if (l > max_w) max_w = l;
     }
 
-    if (!ag_buf_append_str(out, "field   ") || !ag_buf_append_str(out, field) ||
+    if (!ag_buf_append_str(out, "field    ") || !ag_buf_append_str(out, field) ||
         !ag_buf_append_ch(out, '\n')) {
         return false;
     }
-    for (size_t i = 0; i < 11u; ++i) {
+    for (size_t i = 0; i < 13u; ++i) {
         size_t ll = strlen(k_labels[i]);
         size_t vl = strlen(vals[i]);
-        if (!ag_buf_append(out, k_labels[i], ll) || !append_spaces(out, 8u - ll + (max_w - vl)) ||
+        if (!ag_buf_append(out, k_labels[i], ll) || !append_spaces(out, 9u - ll + (max_w - vl)) ||
             !ag_buf_append(out, vals[i], vl) || !ag_buf_append_ch(out, '\n')) {
             return false;
         }
@@ -1282,5 +1303,470 @@ bool cjsonl_format_groups(ag_buf_t *out, const char *group_field, const char *st
     }
 
     free(frows);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Streaming NDJSON Schema Inference (--schema)
+// ---------------------------------------------------------------------------
+
+enum : uint8_t {
+    SCHEMA_T_STRING = 1u << 0,
+    SCHEMA_T_INTEGER = 1u << 1,
+    SCHEMA_T_NUMBER = 1u << 2,
+    SCHEMA_T_BOOLEAN = 1u << 3,
+    SCHEMA_T_NULL = 1u << 4,
+    SCHEMA_T_ARRAY = 1u << 5,
+    SCHEMA_T_OBJECT = 1u << 6,
+};
+
+constexpr size_t SCHEMA_MAX_SAMPLE = 64u;
+constexpr size_t SCHEMA_MAX_PATH_LEN = 1024u;
+
+typedef struct {
+    uint64_t hash;
+    const char *path;
+    uint32_t path_len;
+    uint8_t type_mask;
+    bool has_nonnull_sample;
+    uint64_t present;
+    uint64_t nulls;
+    uint64_t last_rec_id;
+    uint64_t sample_slice_idx;
+    char sample[SCHEMA_MAX_SAMPLE + 1u];
+    uint16_t sample_len;
+} schema_slot_t;
+
+struct cjsonl_schema {
+    schema_slot_t *slots;
+    size_t cap;
+    size_t len;
+    uint64_t records;
+    uint64_t cur_slice_idx;
+    ag_arena_t arena;
+};
+
+cjsonl_schema_t *cjsonl_schema_create(void) {
+    cjsonl_schema_t *s = (cjsonl_schema_t *)calloc(1, sizeof(cjsonl_schema_t));
+    if (s == nullptr) return nullptr;
+    ag_arena_init(&s->arena, 32768u);
+    return s;
+}
+
+void cjsonl_schema_set_slice(cjsonl_schema_t *s, uint64_t slice_idx) {
+    if (s != nullptr) s->cur_slice_idx = slice_idx;
+}
+
+void cjsonl_schema_destroy(cjsonl_schema_t *s) {
+    if (s == nullptr) return;
+    free(s->slots);
+    ag_arena_destroy(&s->arena);
+    free(s);
+}
+
+static bool schema_grow(cjsonl_schema_t *s, size_t new_cap) {
+    if (new_cap < 32u) new_cap = 32u;
+    schema_slot_t *ns = (schema_slot_t *)calloc(new_cap, sizeof(schema_slot_t));
+    if (ns == nullptr) return false;
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < s->cap; ++i) {
+        if (s->slots[i].path == nullptr) continue;
+        size_t pos = (size_t)s->slots[i].hash & mask;
+        while (ns[pos].path != nullptr) pos = (pos + 1u) & mask;
+        ns[pos] = s->slots[i];
+    }
+    free(s->slots);
+    s->slots = ns;
+    s->cap = new_cap;
+    return true;
+}
+
+static schema_slot_t *schema_find_or_insert(cjsonl_schema_t *s, const char *path, size_t path_len) {
+    if (s->cap == 0u || (s->len + 1u) * 4u >= s->cap * 3u) {
+        size_t ncap = (s->cap == 0u) ? 64u : (s->cap * 2u);
+        if (!schema_grow(s, ncap)) return nullptr;
+    }
+    uint64_t h = cjsonl_hash_key(path, path_len);
+    size_t mask = s->cap - 1u;
+    size_t pos = (size_t)h & mask;
+    for (;;) {
+        schema_slot_t *sl = &s->slots[pos];
+        if (sl->path == nullptr) {
+            char *pcopy = ag_arena_strndup(&s->arena, path, path_len);
+            if (pcopy == nullptr) return nullptr;
+            sl->hash = h;
+            sl->path = pcopy;
+            sl->path_len = (uint32_t)path_len;
+            s->len++;
+            return sl;
+        }
+        if (sl->hash == h && sl->path_len == path_len && memcmp(sl->path, path, path_len) == 0) {
+            return sl;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void schema_store_sample(schema_slot_t *sl, const char *val, size_t vlen, bool is_null,
+                                uint64_t slice_idx) {
+    if (sl->has_nonnull_sample) return;
+    if (is_null && sl->sample_len > 0u) return;
+    size_t n = (vlen > SCHEMA_MAX_SAMPLE) ? SCHEMA_MAX_SAMPLE : vlen;
+    size_t w = 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)val[i];
+        sl->sample[w++] = (c < 0x20u || c == 0x7Fu) ? ' ' : (char)c;
+    }
+    sl->sample[w] = '\0';
+    sl->sample_len = (uint16_t)w;
+    sl->sample_slice_idx = slice_idx;
+    if (!is_null) sl->has_nonnull_sample = true;
+}
+
+static const char *schema_skip_ws(const char *p, const char *end) {
+    while (p < end && (unsigned char)*p <= ' ') p++;
+    return p;
+}
+
+static const char *schema_skip_string(const char *p, const char *end, bool *has_esc) {
+    bool esc = false;
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') {
+            *has_esc = esc;
+            return p;
+        }
+        if (c == '\\') {
+            esc = true;
+            if (p < end) p++;
+        }
+    }
+    *has_esc = esc;
+    return end;
+}
+
+static const char *schema_skip_compound(const char *p, const char *end, char open_c, char close_c) {
+    size_t depth = 1u;
+    while (p < end && depth > 0u) {
+        char c = *p++;
+        if (c == '"') {
+            bool dummy = false;
+            p = schema_skip_string(p, end, &dummy);
+        } else if (c == open_c) {
+            depth++;
+        } else if (c == close_c) {
+            depth--;
+        }
+    }
+    return p;
+}
+
+static const char *schema_walk_object(cjsonl_schema_t *s, const char *p, const char *end,
+                                      char *path_buf, size_t prefix_len, uint32_t depth,
+                                      bool *oom_out) {
+    // p points right after '{'
+    while (p < end) {
+        p = schema_skip_ws(p, end);
+        if (p >= end) return end;
+        if (*p == '}') return p + 1;
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p != '"') return end;
+
+        const char *kstart = p + 1;
+        bool k_esc = false;
+        const char *kafter = schema_skip_string(kstart, end, &k_esc);
+        if (kafter <= kstart || kafter[-1] != '"') return end;
+        size_t klen = (size_t)(kafter - kstart - 1);
+
+        p = schema_skip_ws(kafter, end);
+        if (p >= end || *p != ':') return end;
+        p = schema_skip_ws(p + 1, end);
+        if (p >= end) return end;
+
+        char kbuf[256];
+        const char *kptr = kstart;
+        if (k_esc) {
+            klen = cjsonl_unescape_json_str(kstart, klen, kbuf, sizeof(kbuf));
+            kptr = kbuf;
+        }
+
+        size_t full_len = prefix_len;
+        bool path_fits = false;
+        if (klen > 0u) {
+            size_t need = prefix_len + (prefix_len > 0u ? 1u : 0u) + klen;
+            if (need <= SCHEMA_MAX_PATH_LEN) {
+                if (prefix_len > 0u) path_buf[full_len++] = '.';
+                memcpy(path_buf + full_len, kptr, klen);
+                full_len += klen;
+                path_buf[full_len] = '\0';
+                path_fits = true;
+            }
+        }
+
+        char c = *p;
+        uint8_t tbit = 0u;
+        const char *sample_ptr = nullptr;
+        size_t sample_len = 0u;
+        char ubuf[SCHEMA_MAX_SAMPLE + 4u];
+        bool is_null = false;
+        const char *val_start = p;
+
+        if (c == '"') {
+            bool v_esc = false;
+            const char *q = schema_skip_string(p + 1, end, &v_esc);
+            tbit = SCHEMA_T_STRING;
+            size_t inner = (q >= p + 2 && q[-1] == '"') ? (size_t)(q - p - 2) : 0u;
+            if (!v_esc) {
+                sample_ptr = p + 1;
+                sample_len = inner;
+            } else {
+                sample_len = cjsonl_unescape_json_str(p + 1, inner, ubuf, SCHEMA_MAX_SAMPLE);
+                sample_ptr = ubuf;
+            }
+            p = q;
+        } else if (c == '{') {
+            tbit = SCHEMA_T_OBJECT;
+            sample_ptr = "{...}";
+            sample_len = 5u;
+            if (depth + 1u < CJSONL_MAX_DEPTH && path_fits) {
+                p = schema_walk_object(s, p + 1, end, path_buf, full_len, depth + 1u, oom_out);
+                if (*oom_out) return end;
+            } else {
+                p = schema_skip_compound(p + 1, end, '{', '}');
+            }
+        } else if (c == '[') {
+            const char *q = schema_skip_compound(p + 1, end, '[', ']');
+            tbit = SCHEMA_T_ARRAY;
+            sample_ptr = val_start;
+            sample_len = (size_t)(q - val_start);
+            p = q;
+        } else {
+            const char *q = p;
+            while (q < end && (unsigned char)*q > ' ' && *q != ',' && *q != '}' && *q != ']') {
+                q++;
+            }
+            size_t vlen = (size_t)(q - val_start);
+            if ((c >= '0' && c <= '9') || c == '-') {
+                bool is_float = false;
+                for (size_t i = 0; i < vlen; ++i) {
+                    if (val_start[i] == '.' || val_start[i] == 'e' || val_start[i] == 'E') {
+                        is_float = true;
+                        break;
+                    }
+                }
+                tbit = is_float ? SCHEMA_T_NUMBER : SCHEMA_T_INTEGER;
+            } else if ((vlen == 4u && memcmp(val_start, "true", 4u) == 0) ||
+                       (vlen == 5u && memcmp(val_start, "false", 5u) == 0)) {
+                tbit = SCHEMA_T_BOOLEAN;
+            } else if (vlen == 4u && memcmp(val_start, "null", 4u) == 0) {
+                tbit = SCHEMA_T_NULL;
+                is_null = true;
+            }
+            sample_ptr = val_start;
+            sample_len = vlen;
+            p = q;
+        }
+
+        if (path_fits && tbit != 0u) {
+            schema_slot_t *sl = schema_find_or_insert(s, path_buf, full_len);
+            if (sl == nullptr) {
+                *oom_out = true;
+                return end;
+            }
+            sl->type_mask |= tbit;
+            if (sl->last_rec_id != s->records) {
+                sl->last_rec_id = s->records;
+                sl->present++;
+                if (is_null) sl->nulls++;
+            }
+            if (sample_ptr != nullptr) {
+                schema_store_sample(sl, sample_ptr, sample_len, is_null, s->cur_slice_idx);
+            }
+        }
+    }
+    return end;
+}
+
+bool cjsonl_schema_ingest_line(cjsonl_schema_t *s, const char *line, size_t len) {
+    const char *end = line + len;
+    const char *p = schema_skip_ws(line, end);
+    if (p >= end || *p != '{') return true; // skip non-object / blank lines
+
+    s->records++;
+    char path_buf[SCHEMA_MAX_PATH_LEN + 1u];
+    bool oom = false;
+    (void)schema_walk_object(s, p + 1, end, path_buf, 0u, 0u, &oom);
+    return !oom;
+}
+
+bool cjsonl_schema_merge(cjsonl_schema_t *dst, cjsonl_schema_t *src) {
+    if (src == nullptr || src->records == 0u) return true;
+    dst->records += src->records;
+    for (size_t i = 0; i < src->cap; ++i) {
+        const schema_slot_t *ss = &src->slots[i];
+        if (ss->path == nullptr) continue;
+        schema_slot_t *ds = schema_find_or_insert(dst, ss->path, ss->path_len);
+        if (ds == nullptr) return false;
+        ds->type_mask |= ss->type_mask;
+        ds->present += ss->present;
+        ds->nulls += ss->nulls;
+        if (ss->has_nonnull_sample) {
+            if (!ds->has_nonnull_sample || ss->sample_slice_idx < ds->sample_slice_idx) {
+                memcpy(ds->sample, ss->sample, (size_t)ss->sample_len + 1u);
+                ds->sample_len = ss->sample_len;
+                ds->sample_slice_idx = ss->sample_slice_idx;
+                ds->has_nonnull_sample = true;
+            }
+        } else if (!ds->has_nonnull_sample && ss->sample_len > 0u &&
+                   (ds->sample_len == 0u || ss->sample_slice_idx < ds->sample_slice_idx)) {
+            memcpy(ds->sample, ss->sample, (size_t)ss->sample_len + 1u);
+            ds->sample_len = ss->sample_len;
+            ds->sample_slice_idx = ss->sample_slice_idx;
+        }
+    }
+    return true;
+}
+
+static int cmp_schema_slot_ptr(const void *pa, const void *pb) {
+    const schema_slot_t *a = *(const schema_slot_t *const *)pa;
+    const schema_slot_t *b = *(const schema_slot_t *const *)pb;
+    size_t ml = (a->path_len < b->path_len) ? a->path_len : b->path_len;
+    int c = memcmp(a->path, b->path, ml);
+    if (c != 0) return c;
+    if (a->path_len != b->path_len) return (a->path_len < b->path_len) ? -1 : 1;
+    return 0;
+}
+
+static void fmt_schema_types_str(uint8_t mask, char *buf, size_t cap) {
+    static const struct {
+        uint8_t bit;
+        const char *name;
+    } k_types[7] = {
+        {SCHEMA_T_STRING, "string"},   {SCHEMA_T_INTEGER, "integer"},
+        {SCHEMA_T_NUMBER, "number"},   {SCHEMA_T_BOOLEAN, "boolean"},
+        {SCHEMA_T_NULL, "null"},       {SCHEMA_T_ARRAY, "array"},
+        {SCHEMA_T_OBJECT, "object"},
+    };
+    size_t pos = 0;
+    buf[0] = '\0';
+    for (size_t i = 0; i < 7u; ++i) {
+        if ((mask & k_types[i].bit) != 0u) {
+            int n = snprintf(buf + pos, cap - pos, "%s%s", pos > 0 ? "|" : "", k_types[i].name);
+            if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
+        }
+    }
+}
+
+bool cjsonl_schema_format(const cjsonl_schema_t *s, bool json_mode, ag_buf_t *out) {
+    const schema_slot_t **ordered = nullptr;
+    size_t n = 0;
+    if (s->len > 0u) {
+        ordered = (const schema_slot_t **)malloc(s->len * sizeof(const schema_slot_t *));
+        if (ordered == nullptr) return false;
+        for (size_t i = 0; i < s->cap; ++i) {
+            if (s->slots[i].path != nullptr) ordered[n++] = &s->slots[i];
+        }
+        qsort(ordered, n, sizeof(const schema_slot_t *), cmp_schema_slot_ptr);
+    }
+
+    bool ok = true;
+    if (json_mode) {
+        static const struct {
+            uint8_t bit;
+            const char *name;
+        } k_types[7] = {
+            {SCHEMA_T_STRING, "string"},   {SCHEMA_T_INTEGER, "integer"},
+            {SCHEMA_T_NUMBER, "number"},   {SCHEMA_T_BOOLEAN, "boolean"},
+            {SCHEMA_T_NULL, "null"},       {SCHEMA_T_ARRAY, "array"},
+            {SCHEMA_T_OBJECT, "object"},
+        };
+        ok = ag_buf_append_str(out, "{\"records\":") && ag_buf_append_u64(out, s->records) &&
+             ag_buf_append_str(out, ",\"fields\":[");
+        for (size_t i = 0; ok && i < n; ++i) {
+            const schema_slot_t *sl = ordered[i];
+            uint64_t missing = (s->records >= sl->present) ? (s->records - sl->present) : 0u;
+            if (i > 0u) ok = ag_buf_append_ch(out, ',');
+            ok = ok && ag_buf_append_str(out, "{\"path\":") &&
+                 ag_buf_append_json_str(out, sl->path, sl->path_len) &&
+                 ag_buf_append_str(out, ",\"types\":[");
+            bool first_t = true;
+            for (size_t t = 0; ok && t < 7u; ++t) {
+                if ((sl->type_mask & k_types[t].bit) != 0u) {
+                    if (!first_t) ok = ag_buf_append_ch(out, ',');
+                    first_t = false;
+                    ok = ok && ag_buf_append_json_str(out, k_types[t].name, strlen(k_types[t].name));
+                }
+            }
+            ok = ok && ag_buf_append_str(out, "],\"present\":") &&
+                 ag_buf_append_u64(out, sl->present) &&
+                 ag_buf_append_str(out, ",\"nulls\":") && ag_buf_append_u64(out, sl->nulls) &&
+                 ag_buf_append_str(out, ",\"missing\":") && ag_buf_append_u64(out, missing) &&
+                 ag_buf_append_str(out, ",\"sample\":") &&
+                 ag_buf_append_json_str(out, sl->sample, sl->sample_len) &&
+                 ag_buf_append_ch(out, '}');
+        }
+        ok = ok && ag_buf_append_str(out, "]}\n");
+        free(ordered);
+        return ok;
+    }
+
+    // Human-readable table
+    size_t w_path = 4u;    // PATH
+    size_t w_types = 5u;   // TYPES
+    size_t w_pres = 7u;    // PRESENT
+    size_t w_nulls = 5u;   // NULLS
+    size_t w_miss = 7u;    // MISSING
+
+    char tbuf[128];
+    char nbuf[32];
+    for (size_t i = 0; i < n; ++i) {
+        const schema_slot_t *sl = ordered[i];
+        uint64_t missing = (s->records >= sl->present) ? (s->records - sl->present) : 0u;
+        if (sl->path_len > w_path) w_path = sl->path_len;
+        fmt_schema_types_str(sl->type_mask, tbuf, sizeof(tbuf));
+        size_t tl = strlen(tbuf);
+        if (tl > w_types) w_types = tl;
+        int l1 = snprintf(nbuf, sizeof(nbuf), "%llu", (unsigned long long)sl->present);
+        if (l1 > 0 && (size_t)l1 > w_pres) w_pres = (size_t)l1;
+        int l2 = snprintf(nbuf, sizeof(nbuf), "%llu", (unsigned long long)sl->nulls);
+        if (l2 > 0 && (size_t)l2 > w_nulls) w_nulls = (size_t)l2;
+        int l3 = snprintf(nbuf, sizeof(nbuf), "%llu", (unsigned long long)missing);
+        if (l3 > 0 && (size_t)l3 > w_miss) w_miss = (size_t)l3;
+    }
+
+    ok = ag_buf_append_str(out, "records  ") && ag_buf_append_u64(out, s->records) &&
+         ag_buf_append_ch(out, '\n') && ag_buf_append_str(out, "PATH") &&
+         append_spaces(out, w_path - 4u + 2u) && ag_buf_append_str(out, "TYPES") &&
+         append_spaces(out, w_types - 5u + 2u) && append_spaces(out, w_pres - 7u) &&
+         ag_buf_append_str(out, "PRESENT  ") && append_spaces(out, w_nulls - 5u) &&
+         ag_buf_append_str(out, "NULLS  ") && append_spaces(out, w_miss - 7u) &&
+         ag_buf_append_str(out, "MISSING  SAMPLE\n");
+
+    for (size_t i = 0; ok && i < n; ++i) {
+        const schema_slot_t *sl = ordered[i];
+        uint64_t missing = (s->records >= sl->present) ? (s->records - sl->present) : 0u;
+        fmt_schema_types_str(sl->type_mask, tbuf, sizeof(tbuf));
+        size_t tl = strlen(tbuf);
+        char b1[32], b2[32], b3[32];
+        int l1 = snprintf(b1, sizeof(b1), "%llu", (unsigned long long)sl->present);
+        int l2 = snprintf(b2, sizeof(b2), "%llu", (unsigned long long)sl->nulls);
+        int l3 = snprintf(b3, sizeof(b3), "%llu", (unsigned long long)missing);
+        size_t sl1 = l1 > 0 ? (size_t)l1 : 0u;
+        size_t sl2 = l2 > 0 ? (size_t)l2 : 0u;
+        size_t sl3 = l3 > 0 ? (size_t)l3 : 0u;
+
+        ok = ag_buf_append(out, sl->path, sl->path_len) &&
+             append_spaces(out, w_path - sl->path_len + 2u) && ag_buf_append(out, tbuf, tl) &&
+             append_spaces(out, w_types - tl + 2u + (w_pres - sl1)) &&
+             ag_buf_append(out, b1, sl1) && append_spaces(out, 2u + (w_nulls - sl2)) &&
+             ag_buf_append(out, b2, sl2) && append_spaces(out, 2u + (w_miss - sl3)) &&
+             ag_buf_append(out, b3, sl3) && ag_buf_append(out, "  ", 2u) &&
+             ag_buf_append(out, sl->sample, sl->sample_len) && ag_buf_append_ch(out, '\n');
+    }
+
+    free(ordered);
     return ok;
 }

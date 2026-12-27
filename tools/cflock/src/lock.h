@@ -32,12 +32,14 @@ typedef struct {
     bool close_before_exec; // -o, --close
     bool no_fork;           // -F, --no-fork
     bool no_meta;           // --no-meta
+    bool use_fcntl;         // --fcntl (POSIX/OFD fcntl locks)
     bool status_mode;       // --status
     bool json_output;       // --json
     bool verbose;           // --verbose
     bool show_help;         // -h, --help
     bool show_version;      // -V, --version
-    bool fd_mode;           // true if target is an integer FD with no command
+    bool fd_mode;           // true if locking an existing FD (positional integer or --fd N)
+    bool explicit_fd;       // true if --fd N was specified
     int target_fd;          // valid when fd_mode == true
     const char *target_path;
     const char *label;
@@ -81,11 +83,19 @@ void cflock_build_self_meta(const char *label, const char *shell_cmd, char *cons
 [[nodiscard]] bool cflock_format_meta_json(const cflock_meta_t *meta, ag_buf_t *out);
 void cflock_parse_meta_json(const char *data, size_t len, cflock_meta_t *out);
 
-// Open file or directory target for flock(2).
+// Open file or directory target for flock(2) or fcntl(2).
 [[nodiscard]] bool cflock_open_target(const char *path, cflock_mode_t mode, bool want_meta,
                                       bool cloexec, int *out_fd, bool *out_can_meta);
+[[nodiscard]] bool cflock_open_target_ex(const char *path, cflock_mode_t mode, bool want_meta,
+                                         bool cloexec, bool use_fcntl, int *out_fd,
+                                         bool *out_can_meta);
 
-// Acquire/release flock(2) with optional nonblock or monotonic-clock timeout.
+// Acquire/release flock(2) or fcntl(2) lock with optional nonblock or monotonic-clock timeout.
+cflock_acquire_result_t cflock_acquire_backend(int fd, cflock_mode_t mode, bool use_fcntl,
+                                               bool nonblock, int64_t timeout_ns,
+                                               cflock_contended_cb on_contended, void *cb_ctx,
+                                               int *out_term_sig, int64_t *out_waited_ns);
+
 cflock_acquire_result_t cflock_acquire_ex(int fd, cflock_mode_t mode, bool nonblock,
                                           int64_t timeout_ns, cflock_contended_cb on_contended,
                                           void *cb_ctx, int *out_term_sig, int64_t *out_waited_ns);
@@ -101,6 +111,8 @@ bool cflock_read_meta(int fd, cflock_meta_t *out);
 
 // Non-destructive lock status probe. Returns false only on OS error (not ENOENT).
 [[nodiscard]] bool cflock_probe_status(const char *path, bool *out_locked, cflock_meta_t *out_meta);
+[[nodiscard]] bool cflock_probe_status_ex(const char *path, bool use_fcntl, bool *out_locked,
+                                          cflock_meta_t *out_meta);
 
 // Format status output (human-readable or JSON) into out.
 [[nodiscard]] bool cflock_format_status(bool locked, const cflock_meta_t *meta, bool json,

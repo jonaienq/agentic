@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -767,6 +768,316 @@ static void test_round5_upstream_regressions(void) {
     }
 }
 
+static void test_csv_mode(void) {
+    // 1. CLI parsing of --csv
+    {
+        char *argv_cli[] = {(char *)"cawk", (char *)"--csv", (char *)"{ print $1 }", nullptr};
+        cawk_config_t cfg = {};
+        CHECK(cawk_cli_parse(3, argv_cli, &cfg) == 0 && cfg.csv_mode,
+              "cawk_cli_parse enables csv_mode on --csv");
+        cawk_config_destroy(&cfg);
+    }
+
+    // 2. RFC-4180 record & field parsing: quoted commas, "" escapes, CRLF/LF, multiline,
+    //    empty lines, single comma, trailing comma, UTF-8, and getline
+    {
+        char csv_path[] = "/tmp/cawk_csv_unit_XXXXXX";
+        int fd = mkstemp(csv_path);
+        CHECK(fd >= 0, "create temp CSV file for unit test");
+        if (fd >= 0) {
+            const char csv_data[] =
+                "a,\"b,c\",\"d\"\"e\"\r\n"
+                "\"line1\nline2\",42,\n"
+                "\r\n"
+                ",\n"
+                "\"\",\"\"\"\",\"caf\xC3\xA9, \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\"\n"
+                "\"multi\r\nbreak\",last";
+            ssize_t wr = write(fd, csv_data, sizeof(csv_data) - 1);
+            CHECK(wr == (ssize_t)(sizeof(csv_data) - 1), "write RFC-4180 CSV fixture");
+            close(fd);
+
+            const char *prog_src =
+                "NR == 1 { ok += (NF == 3 && $1 == \"a\" && $2 == \"b,c\" && $3 == \"d\\\"e\") }\n"
+                "NR == 2 { ok += (NF == 3 && $1 == \"line1\\nline2\" && $2 == 42 && $3 == \"\") }\n"
+                "NR == 3 { ok += (NF == 0 && $0 == \"\") }\n"
+                "NR == 4 { ok += (NF == 2 && $1 == \"\" && $2 == \"\") }\n"
+                "NR == 5 { ok += (NF == 3 && $1 == \"\" && $2 == \"\\\"\" && "
+                "$3 == \"caf\xC3\xA9, \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\") }\n"
+                "NR == 6 { ok += (NF == 2 && $1 == \"multi\\r\\nbreak\" && $2 == \"last\") }\n"
+                "END { exit (NR == 6 && ok == 6 && FS == \",\" ? 0 : 1) }";
+
+            cawk_arena_t a;
+            cawk_arena_init(&a, 16384);
+            cawk_ast_prog_t ast = {};
+            char err[256] = {};
+            CHECK(cawk_parse(&a, prog_src, strlen(prog_src), &ast, err, sizeof(err)),
+                  "parse CSV validation program");
+            cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr, "compile CSV validation program");
+            if (prog != nullptr) {
+                char *ops[1] = {csv_path};
+                cawk_config_t cfg = {
+                    .csv_mode = true,
+                    .operands = ops,
+                    .operand_count = 1,
+                    .argv0 = (char *)"cawk",
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 0, "RFC-4180 CSV parsing matches expected NR/NF/$1..$NF");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+
+            // Fast-path bypass check: { s += $2 } must not split inside quoted commas!
+            const char *fast_src = "{ s += $2 } END { exit (s == 42 ? 0 : 1) }";
+            cawk_arena_init(&a, 16384);
+            memset(&ast, 0, sizeof(ast));
+            CHECK(cawk_parse(&a, fast_src, strlen(fast_src), &ast, err, sizeof(err)),
+                  "parse CSV fast-path bypass program");
+            prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr && prog->fast_kind == CAWK_FAST_SUM_FIELD,
+                  "sum-field program compiles with CAWK_FAST_SUM_FIELD");
+            if (prog != nullptr) {
+                char *ops[1] = {csv_path};
+                cawk_config_t cfg = {
+                    .csv_mode = true,
+                    .operands = ops,
+                    .operand_count = 1,
+                    .argv0 = (char *)"cawk",
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 0, "--csv cleanly bypasses non-CSV fused fast path");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+
+            // getline honors --csv (including multiline quoted fields)
+            char gl_prog[512];
+            snprintf(gl_prog, sizeof(gl_prog),
+                     "BEGIN {\n"
+                     "  r1 = (getline < \"%s\"); ok += (r1 == 1 && NF == 3 && $2 == \"b,c\")\n"
+                     "  r2 = (getline < \"%s\"); ok += (r2 == 1 && NF == 3 && $1 == \"line1\\nline2\")\n"
+                     "  r3 = (getline v < \"%s\"); ok += (r3 == 1 && v == \"\")\n"
+                     "  close(\"%s\")\n"
+                     "  exit (ok == 3 ? 0 : 1)\n"
+                     "}",
+                     csv_path, csv_path, csv_path, csv_path);
+            cawk_arena_init(&a, 16384);
+            memset(&ast, 0, sizeof(ast));
+            CHECK(cawk_parse(&a, gl_prog, strlen(gl_prog), &ast, err, sizeof(err)),
+                  "parse CSV getline program");
+            prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr, "compile CSV getline program");
+            if (prog != nullptr) {
+                cawk_config_t cfg = {
+                    .csv_mode = true,
+                    .argv0 = (char *)"cawk",
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 0, "getline honors --csv for multiline quoted records");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+
+            unlink(csv_path);
+        }
+    }
+
+    // 3. Chunk-boundary refill (>256 KiB) with CRLF, escaped quotes, and multiline quoted field
+    {
+        char big_path[] = "/tmp/cawk_csv_chunk_XXXXXX";
+        int fd = mkstemp(big_path);
+        CHECK(fd >= 0, "create chunk-boundary CSV temp file");
+        if (fd >= 0) {
+            // Place a quoted multiline field + "" + \r\n right across 262144-byte boundary
+            const size_t pad_len = 262135;
+            char *pad = (char *)malloc(pad_len);
+            CHECK(pad != nullptr, "allocate chunk-boundary padding");
+            if (pad != nullptr) {
+                memset(pad, 'x', pad_len);
+                (void)write(fd, "\"", 1);
+                (void)write(fd, pad, pad_len);
+                const char tail[] = "\"\"\nstill\",99\r\nsecond,\"a,b\"\r\n";
+                (void)write(fd, tail, sizeof(tail) - 1);
+                free(pad);
+            }
+            close(fd);
+
+            const char *src =
+                "NR == 1 { ok += (NF == 2 && length($1) == 262142 && $2 == 99) }\n"
+                "NR == 2 { ok += (NF == 2 && $1 == \"second\" && $2 == \"a,b\") }\n"
+                "END { exit (NR == 2 && ok == 2 ? 0 : 1) }";
+            cawk_arena_t a;
+            cawk_arena_init(&a, 16384);
+            cawk_ast_prog_t ast = {};
+            char err[256] = {};
+            CHECK(cawk_parse(&a, src, strlen(src), &ast, err, sizeof(err)),
+                  "parse chunk-boundary CSV program");
+            cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr, "compile chunk-boundary CSV program");
+            if (prog != nullptr) {
+                char *ops[1] = {big_path};
+                cawk_config_t cfg = {
+                    .csv_mode = true,
+                    .operands = ops,
+                    .operand_count = 1,
+                    .argv0 = (char *)"cawk",
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 0, "CSV chunk-boundary multiline + escape + CRLF parses accurately");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+            unlink(big_path);
+        }
+    }
+
+    // 4. CAWK_MAX_FIELDS cap enforcement on crafted huge-field CSV line
+    {
+        char cap_path[] = "/tmp/cawk_csv_cap_XXXXXX";
+        int fd = mkstemp(cap_path);
+        CHECK(fd >= 0, "create CAWK_MAX_FIELDS CSV temp file");
+        if (fd >= 0) {
+            const size_t ncommas = CAWK_MAX_FIELDS + 5;
+            char *buf = (char *)malloc(ncommas + 1);
+            CHECK(buf != nullptr, "allocate comma flood buffer");
+            if (buf != nullptr) {
+                memset(buf, ',', ncommas);
+                buf[ncommas] = '\n';
+                size_t off = 0;
+                while (off < ncommas + 1) {
+                    ssize_t w = write(fd, buf + off, (ncommas + 1) - off);
+                    if (w <= 0) {
+                        break;
+                    }
+                    off += (size_t)w;
+                }
+                free(buf);
+            }
+            close(fd);
+
+            const char *src = "{ n = NF }";
+            cawk_arena_t a;
+            cawk_arena_init(&a, 16384);
+            cawk_ast_prog_t ast = {};
+            char err[256] = {};
+            CHECK(cawk_parse(&a, src, strlen(src), &ast, err, sizeof(err)),
+                  "parse CSV field-cap program");
+            cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr, "compile CSV field-cap program");
+            if (prog != nullptr) {
+                char *ops[1] = {cap_path};
+                cawk_config_t cfg = {
+                    .csv_mode = true,
+                    .operands = ops,
+                    .operand_count = 1,
+                    .argv0 = (char *)"cawk",
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 2, "--csv enforces CAWK_MAX_FIELDS cleanly with exit code 2");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+            unlink(cap_path);
+        }
+    }
+}
+
+static void test_time_builtins(void) {
+    // 1. Parser / compiler arity & reserved-name validation
+    {
+        static const char *const bad_progs[] = {
+            "BEGIN { x = systime(1) }",
+            "BEGIN { x = mktime() }",
+            "BEGIN { x = mktime(\"2024 01 01 00 00 00\", 1, 2) }",
+            "BEGIN { x = strftime(\"%Y\", 0, 1, 2) }",
+            "function systime() { return 1 }",
+            "function mktime(x) { return x }",
+            "function strftime(x) { return x }",
+        };
+        for (size_t i = 0; i < sizeof(bad_progs) / sizeof(bad_progs[0]); ++i) {
+            cawk_arena_t a;
+            cawk_arena_init(&a, 8192);
+            cawk_ast_prog_t ast = {};
+            char err[256] = {};
+            bool parsed = cawk_parse(&a, bad_progs[i], strlen(bad_progs[i]), &ast, err, sizeof(err));
+            cawk_prog_t *prog = parsed ? cawk_compile(&ast, err, sizeof(err)) : nullptr;
+            CHECK(prog == nullptr, "invalid time builtin usage is rejected");
+            if (prog != nullptr) {
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+        }
+    }
+
+    // 2. Runtime correctness: systime(), mktime(), strftime(), roundtrip, hardening
+    {
+        const char *src =
+            "BEGIN {\n"
+            "  now = systime()\n"
+            "  ok += (now >= 1700000000 && now < 4102444800)\n"
+            "  ok += (mktime(\"1970 01 01 00 00 00\", 1) == 0)\n"
+            "  ok += (mktime(\"2024 02 29 12 34 56\", 1) == 1709210096)\n"
+            "  ok += (mktime(\"1969 12 31 00 00 00\", 1) == -86400)\n"
+            "  ok += (mktime(\"2024 03 00 00 00 00\", 1) == mktime(\"2024 02 29 00 00 00\", 1))\n"
+            "  ok += (mktime(\"2024 13 01 00 00 00\", 1) == mktime(\"2025 01 01 00 00 00\", 1))\n"
+            "  ok += (mktime(\"\", 1) == -1)\n"
+            "  ok += (mktime(\"2024 01 01\", 1) == -1)\n"
+            "  ok += (mktime(\"2024 01 01 00 00 00 0 0\", 1) == -1)\n"
+            "  ok += (mktime(\"2024-01-01 00:00:00\", 1) == -1)\n"
+            "  ok += (mktime(\"2024 01 01 00 00 00x\", 1) == -1)\n"
+            "  ok += (mktime(\"-2147483648 01 01 00 00 00\", 1) == -1)\n"
+            "  ok += (mktime(\"2147483647 01 01 00 00 00\", 1) == -1)\n"
+            "  ok += (mktime(\"2024 -2147483648 01 00 00 00\", 1) == -1)\n"
+            "  ok += (mktime(\"99999999999999999999 01 01 00 00 00\", 1) == -1)\n"
+            "  ok += (mktime(\"2024 01 01\\0 00 00 00\", 1) == -1)\n"
+            "  ok += (strftime(\"%Y-%m-%dT%H:%M:%SZ\", 0, 1) == \"1970-01-01T00:00:00Z\")\n"
+            "  ok += (strftime(\"%Y %m %d %H %M %S\", mktime(\"2025 07 04 18 45 09\", 1), 1) == "
+            "\"2025 07 04 18 45 09\")\n"
+            "  ok += (length(strftime()) > 10)\n"
+            "  ok += (length(strftime(\"%Y\")) == 4)\n"
+            "  ok += (strftime(\"\", 0, 1) == \"\")\n"
+            "  ok += (strftime(\"%Y\\0%m\", 0, 1) == \"\")\n"
+            "  ok += (strftime(\"%Y\", -62135596801, 1) == \"\")\n"
+            "  ok += (strftime(\"%Y\", 253402300800, 1) == \"\")\n"
+            "  ok += (strftime(\"%Y\", 1e309, 1) == \"\")\n"
+            "  ok += (strftime(\"%Y\", -1e309, 1) == \"\")\n"
+            "  ok += (strftime(\"%Y\", sqrt(-1), 1) == \"\")\n"
+            "  ok += (strftime(\"%Y-%m-%d %H:%M:%S\", -62135596800, 1) == \"0001-01-01 00:00:00\")\n"
+            "  ok += (strftime(\"%Y-%m-%d %H:%M:%S\", 253402300799, 1) == \"9999-12-31 23:59:59\")\n"
+            "  PROCINFO[\"strftime\"] = \"%Y\"\n"
+            "  ok += (length(strftime()) == 4)\n"
+            "  bigfmt = \"\"\n"
+            "  for (i = 0; i < 64; i++) bigfmt = bigfmt \"%Y-\"\n"
+            "  ok += (length(strftime(bigfmt, 0, 1)) == 64 * 5)\n"
+            "  exit (ok == 31 ? 0 : 1)\n"
+            "}";
+        cawk_arena_t a;
+        cawk_arena_init(&a, 16384);
+        cawk_ast_prog_t ast = {};
+        char err[256] = {};
+        CHECK(cawk_parse(&a, src, strlen(src), &ast, err, sizeof(err)),
+              "parse time builtins test program");
+        cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+        CHECK(prog != nullptr, "compile time builtins test program");
+        if (prog != nullptr) {
+            cawk_config_t cfg = {
+                .argv0 = (char *)"cawk",
+                .quiet_errors = true,
+            };
+            int rc = cawk_vm_run(prog, &cfg);
+            CHECK(rc == 0, "systime/mktime/strftime all 31 unit checks pass");
+            cawk_prog_destroy(prog);
+        }
+        cawk_arena_destroy(&a);
+    }
+}
+
 int main(void) {
     test_simd_primitives();
     test_values_and_posix_rules();
@@ -776,6 +1087,8 @@ int main(void) {
     test_fuzz_regressions();
     test_round4_uaf_and_cli_regressions();
     test_round5_upstream_regressions();
+    test_csv_mode();
+    test_time_builtins();
 
     printf("cawk unit tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

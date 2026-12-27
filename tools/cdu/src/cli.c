@@ -588,6 +588,8 @@ void cdu_cli_print_help(void) {
            "  -E, --exclude GLOB        Exclude entries matching GLOB (repeatable)\n"
            "      --exclude-caches      Exclude directories containing CACHEDIR.TAG\n"
            "      --exclude-kernfs      Skip virtual kernel filesystems (/proc, /sys, /dev)\n"
+           "      --exclude-firmlinks   Skip macOS APFS firmlinks independently of -x\n"
+           "      --shared-blocks       Deduplicate shared APFS clone / reflink physical blocks\n"
            "  -x, --one-file-system     Do not cross filesystem boundaries\n"
            "  -o, --export-json FILE    Export ncdu JSON v1 ('-' for stdout)\n"
            "  -f, --import-file FILE    Import ncdu JSON v1 ('-' for stdin)\n"
@@ -811,6 +813,12 @@ int cdu_cli_parse(int argc, char **argv, cdu_config_t *cfg) {
             } else if (OPT_IS("exclude-kernfs")) {
                 REJECT_VAL();
                 cfg->exclude_kernfs = true;
+            } else if (OPT_IS("exclude-firmlinks")) {
+                REJECT_VAL();
+                cfg->exclude_firmlinks = true;
+            } else if (OPT_IS("shared-blocks")) {
+                REJECT_VAL();
+                cfg->shared_blocks = true;
             } else if (OPT_IS("one-file-system")) {
                 REJECT_VAL();
                 cfg->one_fs = true;

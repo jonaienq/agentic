@@ -18,22 +18,30 @@ static void print_usage(FILE *fp) {
         "                           field=val, field==val, field!=val\n"
         "                           field>N, field>=N, field<N, field<=N\n"
         "                           field~substr, field!~substr, field?\n"
+        "                           field=~regex, field!=~regex, field!~=regex\n"
         "      --since TS         Keep records with timestamp >= TS (ISO-8601 or Unix s/ms)\n"
         "      --until TS         Keep records with timestamp <= TS (ISO-8601 or Unix s/ms)\n"
         "      --ts-field NAME    Timestamp field (default: auto ts/timestamp/time/@timestamp)\n"
         "\n"
         "Projection & Slicing:\n"
-        "  -f, --fields F1,F2,... Project dotted fields as compact JSON (or TSV/raw)\n"
+        "  -f, --fields F1,F2,... Project dotted fields as compact JSON (or CSV/TSV/raw)\n"
+        "      --csv              Emit RFC-4180 CSV with header row (requires -f)\n"
         "      --tsv              Emit projected fields as tab-separated values\n"
         "  -r, --raw              Emit projected fields as raw unquoted values\n"
+        "      --distinct [FIELD] Order-preserving streaming dedup (or dedup by FIELD)\n"
         "      --head N           Emit only first N matching records\n"
         "      --tail N           Emit only last N matching records (O(N) ring buffer)\n"
         "\n"
-        "Aggregation & Latency Percentiles:\n"
-        "  -c, --count            Count matching records\n"
-        "      --stats FIELD      Compute count/sum/min/mean/stddev/p50/p90/p95/p99/p999/max\n"
+        "Aggregation, Schema & Latency Percentiles:\n"
+        "  -c, --count            Count matching records (or distinct count with --distinct)\n"
+        "      --stats FIELD      Compute count/nulls/missing/sum/min/mean/stddev/p50..max\n"
         "  -g, --group-by FIELD   Group --stats or --count by nested FIELD\n"
-        "      --json             Emit count/stats/group-by as compact JSON\n"
+        "      --top N            Cap --group-by / --distinct output to top N by count desc\n"
+        "      --schema           Infer streaming schema (paths, types, counts, samples)\n"
+        "      --json             Emit count/stats/group-by/schema as compact JSON\n"
+        "\n"
+        "Input:\n"
+        "  Transparently decompresses .gz (built-in) and .zst (lazy libzstd) files & stdin.\n"
         "\n"
         "Execution:\n"
         "  -j, --threads N        Worker threads for files >= 4 MiB (0 = auto, 1 = serial)\n"
@@ -142,6 +150,7 @@ int main(int argc, char **argv) {
 
     const char *ts_field_name = nullptr;
     bool explicit_count = false;
+    bool schema_mode = false;
     bool end_of_opts = false;
 
     const char **files = (const char **)malloc((size_t)(argc + 1) * sizeof(const char *));
@@ -185,8 +194,30 @@ int main(int argc, char **argv) {
             cfg.out_fmt = CJSONL_OUT_TSV;
             continue;
         }
+        if (strcmp(arg, "--csv") == 0) {
+            cfg.out_fmt = CJSONL_OUT_CSV;
+            continue;
+        }
         if (strcmp(arg, "-r") == 0 || strcmp(arg, "--raw") == 0) {
             cfg.out_fmt = CJSONL_OUT_RAW;
+            continue;
+        }
+        if (strcmp(arg, "--schema") == 0) {
+            schema_mode = true;
+            continue;
+        }
+        if (strcmp(arg, "--distinct") == 0) {
+            cfg.distinct_mode = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-' && access(argv[i + 1], F_OK) != 0) {
+                cfg.distinct_field = argv[++i];
+            }
+            continue;
+        }
+        if (strncmp(arg, "--distinct=", 11) == 0) {
+            cfg.distinct_mode = true;
+            if (arg[11] != '\0') {
+                cfg.distinct_field = arg + 11;
+            }
             continue;
         }
 
@@ -286,6 +317,15 @@ int main(int argc, char **argv) {
             cfg.group_field = val;
             continue;
         }
+        if (match_opt_val(argc, argv, &i, "--top", nullptr, &val)) {
+            if (val == nullptr || !parse_u64_arg(val, &cfg.top_n)) {
+                fprintf(stderr, "cjsonl: invalid --top value '%s'\n", val ? val : "");
+                rc = 2;
+                goto cleanup;
+            }
+            cfg.has_top = true;
+            continue;
+        }
         if (match_opt_val(argc, argv, &i, "--threads", "-j", &val)) {
             uint64_t tn = 0;
             if (val == nullptr || !parse_u64_arg(val, &tn)) {
@@ -303,7 +343,15 @@ int main(int argc, char **argv) {
     }
 
     // Finalize mode & plan registrations
-    if (cfg.stats_field != nullptr) {
+    if (cfg.out_fmt == CJSONL_OUT_CSV && cfg.field_count == 0) {
+        fprintf(stderr, "cjsonl: --csv requires -f/--fields\n");
+        rc = 2;
+        goto cleanup;
+    }
+
+    if (schema_mode) {
+        cfg.mode = CJSONL_MODE_SCHEMA;
+    } else if (cfg.stats_field != nullptr) {
         cfg.mode = CJSONL_MODE_STATS;
         cfg.stats_slot = cjsonl_plan_add_path(&cfg.plan, cfg.stats_field, false);
         if (cfg.stats_slot == CJSONL_INVALID_SLOT) {
@@ -311,7 +359,8 @@ int main(int argc, char **argv) {
             rc = 2;
             goto cleanup;
         }
-    } else if (explicit_count || cfg.group_field != nullptr) {
+    } else if (explicit_count || cfg.group_field != nullptr ||
+               (cfg.distinct_mode && cfg.has_top)) {
         cfg.mode = CJSONL_MODE_COUNT;
     } else {
         cfg.mode = CJSONL_MODE_SLICE;
@@ -321,6 +370,15 @@ int main(int argc, char **argv) {
         cfg.group_slot = cjsonl_plan_add_path(&cfg.plan, cfg.group_field, false);
         if (cfg.group_slot == CJSONL_INVALID_SLOT) {
             fprintf(stderr, "cjsonl: invalid --group-by field '%s'\n", cfg.group_field);
+            rc = 2;
+            goto cleanup;
+        }
+    }
+
+    if (cfg.distinct_field != nullptr) {
+        cfg.distinct_slot = cjsonl_plan_add_path(&cfg.plan, cfg.distinct_field, false);
+        if (cfg.distinct_slot == CJSONL_INVALID_SLOT) {
+            fprintf(stderr, "cjsonl: invalid --distinct field '%s'\n", cfg.distinct_field);
             rc = 2;
             goto cleanup;
         }

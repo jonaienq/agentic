@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -11,6 +12,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -687,6 +691,177 @@ static int tui_delete_entry(const cdu_config_t *cfg, cdu_forest_t *f, uint32_t t
     return 0;
 }
 
+static bool resolve_trash_dir(char *out, size_t cap) {
+#if defined(__APPLE__)
+    const char *home = getenv("HOME");
+    if (home == nullptr || home[0] == '\0') {
+        return false;
+    }
+    int n = snprintf(out, cap, "%s/.Trash", home);
+    return n > 0 && (size_t)n < cap;
+#else
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg != nullptr && xdg[0] != '\0') {
+        int n = snprintf(out, cap, "%s/Trash/files", xdg);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *home = getenv("HOME");
+    if (home == nullptr || home[0] == '\0') {
+        return false;
+    }
+    int n = snprintf(out, cap, "%s/.local/share/Trash/files", home);
+    return n > 0 && (size_t)n < cap;
+#endif
+}
+
+static int rename_noreplace_at(int old_dirfd, const char *old_name, int new_dirfd,
+                               const char *new_name) {
+#if defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renameatx_np(old_dirfd, old_name, new_dirfd, new_name, RENAME_EXCL) == 0) {
+        return 0;
+    }
+    if (errno != ENOTSUP && errno != EINVAL) {
+        return -1;
+    }
+#elif defined(__linux__) && defined(SYS_renameat2)
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1u << 0)
+#endif
+    if (syscall(SYS_renameat2, old_dirfd, old_name, new_dirfd, new_name,
+                (unsigned int)RENAME_NOREPLACE) == 0) {
+        return 0;
+    }
+    if (errno != ENOSYS && errno != EINVAL) {
+        return -1;
+    }
+#endif
+    struct stat exist_st;
+    if (fstatat(new_dirfd, new_name, &exist_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT) {
+        return -1;
+    }
+    return renameat(old_dirfd, old_name, new_dirfd, new_name);
+}
+
+int cdu_tui_trash_entry(const cdu_config_t *cfg, cdu_forest_t *f, uint32_t target, char *err_buf,
+                        size_t err_cap) {
+    if (cfg == nullptr || f == nullptr || target >= f->node_count) {
+        snprintf(err_buf, err_cap, "invalid selection");
+        return 1;
+    }
+    const cdu_node_t *tn = &f->nodes[target];
+    if ((tn->flags & CDU_NF_ROOT) || tn->parent == CDU_NO_NODE) {
+        snprintf(err_buf, err_cap, "refused: cannot trash root");
+        return 1;
+    }
+    const char *leaf = f->names + tn->name_off;
+    size_t leaf_len = tn->name_len;
+    if (leaf_len == 0 || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0 ||
+        memchr(leaf, '/', leaf_len) != nullptr) {
+        snprintf(err_buf, err_cap, "refused: unsafe entry name");
+        return 1;
+    }
+
+    char trash_dir[PATH_MAX];
+    if (!resolve_trash_dir(trash_dir, sizeof(trash_dir))) {
+        snprintf(err_buf, err_cap, "trash unavailable: HOME not set");
+        return 1;
+    }
+
+    int trash_fd = open(trash_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (trash_fd < 0) {
+        snprintf(err_buf, err_cap, "trash unavailable (%s): %s", trash_dir, strerror(errno));
+        return 1;
+    }
+
+    int parent_fd = open_parent_dir_nofollow(cfg, f, target);
+    if (parent_fd < 0) {
+        int e = errno;
+        (void)close(trash_fd);
+        snprintf(err_buf, err_cap, "open parent failed: %s", strerror(e));
+        return 1;
+    }
+
+    struct stat src_st;
+    if (fstatat(parent_fd, leaf, &src_st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int e = errno;
+        (void)close(parent_fd);
+        (void)close(trash_fd);
+        snprintf(err_buf, err_cap, "stat failed: %s", strerror(e));
+        return 1;
+    }
+
+    bool disk_is_dir = S_ISDIR(src_st.st_mode);
+    bool node_is_dir = (tn->kind == CDU_NODE_DIR);
+    if (disk_is_dir != node_is_dir) {
+        (void)close(parent_fd);
+        (void)close(trash_fd);
+        snprintf(err_buf, err_cap, "refused: entry type changed on disk");
+        return 1;
+    }
+
+    struct stat trash_st;
+    if (fstat(trash_fd, &trash_st) != 0) {
+        int e = errno;
+        (void)close(parent_fd);
+        (void)close(trash_fd);
+        snprintf(err_buf, err_cap, "trash stat failed: %s", strerror(e));
+        return 1;
+    }
+    if (src_st.st_dev != trash_st.st_dev) {
+        (void)close(parent_fd);
+        (void)close(trash_fd);
+        snprintf(err_buf, err_cap, "trash failed: cross-device move not supported");
+        return 1;
+    }
+
+    char cand[NAME_MAX + 32];
+    bool moved = false;
+    int last_err = EEXIST;
+    for (unsigned int attempt = 1; attempt <= 1000u; ++attempt) {
+        int cn = 0;
+        if (attempt == 1u) {
+            cn = snprintf(cand, sizeof(cand), "%.*s", (int)leaf_len, leaf);
+        } else {
+            cn = snprintf(cand, sizeof(cand), "%.*s-%u", (int)leaf_len, leaf, attempt);
+        }
+        if (cn <= 0 || (size_t)cn >= sizeof(cand)) {
+            last_err = ENAMETOOLONG;
+            break;
+        }
+        if (rename_noreplace_at(parent_fd, leaf, trash_fd, cand) == 0) {
+            moved = true;
+            break;
+        }
+        if (errno == EEXIST) {
+            last_err = EEXIST;
+            continue;
+        }
+        last_err = errno;
+        break;
+    }
+
+    (void)close(parent_fd);
+    (void)close(trash_fd);
+
+    if (!moved) {
+        if (last_err == EXDEV) {
+            snprintf(err_buf, err_cap, "trash failed: cross-device move not supported");
+        } else if (last_err == EEXIST) {
+            snprintf(err_buf, err_cap, "trash failed: too many name collisions");
+        } else {
+            snprintf(err_buf, err_cap, "trash failed: %s", strerror(last_err));
+        }
+        return 1;
+    }
+
+    forest_remove_node_in_memory(f, target);
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Interactive browser state and rendering
 // ---------------------------------------------------------------------------
@@ -711,6 +886,7 @@ typedef struct {
 
     bool show_help;
     bool confirm_delete;
+    bool confirm_trash;
     uint32_t confirm_target;
 
     char status[160];
@@ -972,11 +1148,15 @@ static void tui_render(cdu_buf_t *frame, const tui_state_t *st, const cdu_progre
     }
 
     // --- Footer row (row `rows`) ---
-    if (st->confirm_delete && st->forest != nullptr &&
+    if ((st->confirm_delete || st->confirm_trash) && st->forest != nullptr &&
         st->confirm_target < st->forest->node_count) {
         const cdu_node_t *tn = &st->forest->nodes[st->confirm_target];
         cdu_fmt_size(sz_str, sizeof(sz_str), tui_node_size(tn, st->apparent), st->si, false);
-        (void)cdu_buf_append_str(frame, "\033[1;37;41m Delete '");
+        if (st->confirm_trash) {
+            (void)cdu_buf_append_str(frame, "\033[1;30;43m Trash '");
+        } else {
+            (void)cdu_buf_append_str(frame, "\033[1;37;41m Delete '");
+        }
         append_sanitized_clipped(frame, st->forest->names + tn->name_off, tn->name_len,
                                  (size_t)(cols > 44 ? cols - 44 : 10));
         char tail[96];
@@ -988,7 +1168,7 @@ static void tui_render(cdu_buf_t *frame, const tui_state_t *st, const cdu_progre
     } else if (st->show_help) {
         static const char HELP_FTR[] =
             "\033[1;36;48;5;235m Keys: j/k/Arrows move | Enter/l open | h/Bksp up | "
-            "s/n/c sort | a apparent | d delete | q/Esc quit\033[K\033[0m";
+            "s/n/c sort | a apparent | t:trash | d delete | q/Esc quit\033[K\033[0m";
         (void)cdu_buf_append(frame, HELP_FTR, sizeof(HELP_FTR) - 1);
     } else if (st->status[0] != '\0') {
         (void)cdu_buf_append_str(frame, "\033[33;48;5;235m ");
@@ -998,7 +1178,7 @@ static void tui_render(cdu_buf_t *frame, const tui_state_t *st, const cdu_progre
     } else {
         static const char DEF_FTR[] =
             " j/k move \xC2\xB7 Enter/l open \xC2\xB7 h/Bksp up \xC2\xB7 s/n/c sort \xC2\xB7 "
-            "a apparent \xC2\xB7 d del \xC2\xB7 ? help \xC2\xB7 q/Esc quit";
+            "a apparent \xC2\xB7 t:trash \xC2\xB7 d del \xC2\xB7 ? help \xC2\xB7 q/Esc quit";
         (void)cdu_buf_append_str(frame, "\033[90;48;5;235m");
         append_sanitized_clipped(frame, DEF_FTR, sizeof(DEF_FTR) - 1, (size_t)cols);
         (void)cdu_buf_append_str(frame, "\033[K\033[0m");
@@ -1248,23 +1428,36 @@ int cdu_tui_run(const cdu_config_t *cfg, cdu_forest_t *imported) {
             break;
         }
 
-        // Delete confirmation modal captures the next key exclusively
-        if (st.confirm_delete) {
+        // Delete / Trash confirmation modal captures the next key exclusively
+        if (st.confirm_delete || st.confirm_trash) {
+            bool is_trash = st.confirm_trash;
             if (key.kind == KEY_CHAR && key.ch == 'y') {
                 char err_msg[128] = "";
-                if (tui_delete_entry(cfg, st.forest, st.confirm_target, err_msg, sizeof(err_msg)) ==
-                    0) {
-                    snprintf(st.status, sizeof(st.status), "deleted entry");
+                if (is_trash) {
+                    if (cdu_tui_trash_entry(cfg, st.forest, st.confirm_target, err_msg,
+                                            sizeof(err_msg)) == 0) {
+                        snprintf(st.status, sizeof(st.status), "moved to trash");
+                    } else {
+                        snprintf(st.status, sizeof(st.status), "%s", err_msg);
+                    }
                 } else {
-                    snprintf(st.status, sizeof(st.status), "%s", err_msg);
+                    if (tui_delete_entry(cfg, st.forest, st.confirm_target, err_msg,
+                                         sizeof(err_msg)) == 0) {
+                        snprintf(st.status, sizeof(st.status), "deleted entry");
+                    } else {
+                        snprintf(st.status, sizeof(st.status), "%s", err_msg);
+                    }
                 }
                 st.confirm_delete = false;
+                st.confirm_trash = false;
                 st.confirm_target = CDU_NO_NODE;
                 tui_state_refresh(&st, CDU_NO_NODE);
             } else {
                 st.confirm_delete = false;
+                st.confirm_trash = false;
                 st.confirm_target = CDU_NO_NODE;
-                snprintf(st.status, sizeof(st.status), "delete cancelled");
+                snprintf(st.status, sizeof(st.status),
+                         is_trash ? "trash cancelled" : "delete cancelled");
             }
             dirty = true;
             continue;
@@ -1320,8 +1513,10 @@ int cdu_tui_run(const cdu_config_t *cfg, cdu_forest_t *imported) {
         }
 
         if (scanning) {
-            if (key.kind == KEY_CHAR && key.ch == 'd') {
-                snprintf(st.status, sizeof(st.status), "delete unavailable while scanning");
+            if (key.kind == KEY_CHAR && (key.ch == 'd' || key.ch == 't')) {
+                snprintf(st.status, sizeof(st.status),
+                         key.ch == 't' ? "trash unavailable while scanning"
+                                       : "delete unavailable while scanning");
                 dirty = true;
             }
             continue;
@@ -1393,15 +1588,20 @@ int cdu_tui_run(const cdu_config_t *cfg, cdu_forest_t *imported) {
                 tui_state_refresh(&st, old_dir);
                 dirty = true;
             }
-        } else if (key.kind == KEY_CHAR && key.ch == 'd') {
+        } else if (key.kind == KEY_CHAR && (key.ch == 'd' || key.ch == 't')) {
+            bool is_trash = (key.ch == 't');
             if (st.read_only || st.imported) {
-                snprintf(st.status, sizeof(st.status), "delete disabled (read-only)");
+                snprintf(st.status, sizeof(st.status),
+                         is_trash ? "trash disabled (read-only)" : "delete disabled (read-only)");
                 dirty = true;
             } else if (rows < 4 || cols < 24) {
-                snprintf(st.status, sizeof(st.status), "terminal too small for delete confirmation");
+                snprintf(st.status, sizeof(st.status),
+                         is_trash ? "terminal too small for trash confirmation"
+                                  : "terminal too small for delete confirmation");
                 dirty = true;
             } else if (st.has_parent_row && st.cursor == 0) {
-                snprintf(st.status, sizeof(st.status), "cannot delete parent entry");
+                snprintf(st.status, sizeof(st.status),
+                         is_trash ? "cannot trash parent entry" : "cannot delete parent entry");
                 dirty = true;
             } else if (total_rows > 0) {
                 size_t idx = st.has_parent_row ? (st.cursor - 1) : st.cursor;
@@ -1409,9 +1609,12 @@ int cdu_tui_run(const cdu_config_t *cfg, cdu_forest_t *imported) {
                     uint32_t target = st.rows[idx];
                     const cdu_node_t *tn = &st.forest->nodes[target];
                     if ((tn->flags & CDU_NF_ROOT) || tn->parent == CDU_NO_NODE) {
-                        snprintf(st.status, sizeof(st.status), "cannot delete root directory");
+                        snprintf(st.status, sizeof(st.status),
+                                 is_trash ? "cannot trash root directory"
+                                          : "cannot delete root directory");
                     } else {
-                        st.confirm_delete = true;
+                        st.confirm_delete = !is_trash;
+                        st.confirm_trash = is_trash;
                         st.confirm_target = target;
                     }
                     dirty = true;

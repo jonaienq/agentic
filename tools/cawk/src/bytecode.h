@@ -115,6 +115,9 @@ typedef enum : uint16_t {
     CAWK_BI_SYSTEM,
     CAWK_BI_CLOSE,
     CAWK_BI_FFLUSH,
+    CAWK_BI_SYSTIME,
+    CAWK_BI_MKTIME,
+    CAWK_BI_STRFTIME,
 } cawk_builtin_id_t;
 
 // Dense VM opcode enum for compact computed-goto dispatch table

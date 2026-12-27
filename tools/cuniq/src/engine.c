@@ -1564,6 +1564,47 @@ static bool stream_adj_process_line(const cuniq_cfg_t *cfg, stream_adj_state_t *
     }
     size_t koff = (size_t)(key - line);
 
+    if (cfg->group_mode != CUNIQ_GROUP_NONE) {
+        if (!st->has_prev) {
+            if (cfg->group_mode == CUNIQ_GROUP_PREPEND || cfg->group_mode == CUNIQ_GROUP_BOTH) {
+                if (!out_write_byte(out, delim)) {
+                    return false;
+                }
+            }
+            if (!out_emit_line(out, line, len, delim, false, 0u)) {
+                return false;
+            }
+            st->has_prev = true;
+            st->prev_in_rbuf = true;
+            st->prev_ptr = line;
+            st->prev_len = len;
+            st->prev_key_off = koff;
+            st->prev_key_len = klen;
+            st->count = 1u;
+            return true;
+        }
+
+        const char *prev_key = st->prev_ptr + st->prev_key_off;
+        if (keys_equal(key, klen, prev_key, st->prev_key_len, cfg->ignore_case)) {
+            st->count++;
+            return out_emit_line(out, line, len, delim, false, 0u);
+        }
+
+        if (!out_write_byte(out, delim)) {
+            return false;
+        }
+        if (!out_emit_line(out, line, len, delim, false, 0u)) {
+            return false;
+        }
+        st->prev_in_rbuf = true;
+        st->prev_ptr = line;
+        st->prev_len = len;
+        st->prev_key_off = koff;
+        st->prev_key_len = klen;
+        st->count = 1u;
+        return true;
+    }
+
     if (!st->has_prev) {
         st->has_prev = true;
         st->prev_in_rbuf = true;
@@ -1821,13 +1862,15 @@ cleanup:
 
 static int run_adjacent_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *out) {
     bool fast_key = (cfg->skip_fields == 0u && cfg->skip_chars == 0u && !cfg->has_check_chars);
-    if (fast_key && !cfg->ignore_case && !cfg->all_repeated) {
+    if (fast_key && !cfg->ignore_case && !cfg->all_repeated &&
+        cfg->group_mode == CUNIQ_GROUP_NONE) {
         return run_adjacent_stream_fast(cfg, in_fd, out);
     }
 
     uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
     bool icase = cfg->ignore_case;
     bool all_dup = cfg->all_repeated;
+    bool no_group = (cfg->group_mode == CUNIQ_GROUP_NONE);
 
     size_t rcap = CUNIQ_IO_BUF_SIZE;
     char *rbuf = (char *)malloc(rcap);
@@ -1850,8 +1893,8 @@ static int run_adjacent_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *o
 
         while (pos < fill) {
             const char *p = rbuf + pos;
-            if (fast_key && !all_dup && st.has_prev && (size_t)(end - p) > st.prev_len &&
-                (uint8_t)p[st.prev_len] == delim &&
+            if (fast_key && !all_dup && no_group && st.has_prev &&
+                (size_t)(end - p) > st.prev_len && (uint8_t)p[st.prev_len] == delim &&
                 (st.prev_len == 0u ||
                  (icase ? fast_icase_eq(p, st.prev_ptr, st.prev_len)
                         : fast_bytes_eq(p, st.prev_ptr, st.prev_len)))) {
@@ -1928,7 +1971,14 @@ static int run_adjacent_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *o
         }
     }
 
-    if (st.has_prev && !cfg->all_repeated && should_emit_group(cfg, st.count)) {
+    if (cfg->group_mode != CUNIQ_GROUP_NONE) {
+        if (st.has_prev &&
+            (cfg->group_mode == CUNIQ_GROUP_APPEND || cfg->group_mode == CUNIQ_GROUP_BOTH)) {
+            if (!out_write_byte(out, delim)) {
+                rc = out->epipe ? 0 : 1;
+            }
+        }
+    } else if (st.has_prev && !cfg->all_repeated && should_emit_group(cfg, st.count)) {
         if (!out_emit_line(out, st.prev_ptr, st.prev_len, delim, cfg->count, st.count)) {
             rc = out->epipe ? 0 : 1;
         }
@@ -1959,6 +2009,36 @@ static bool emit_unsorted_table(const cuniq_cfg_t *cfg, const cuniq_table_t *tbl
         }
         free(top_idx);
         return ok;
+    }
+
+    if (cfg->group_mode != CUNIQ_GROUP_NONE) {
+        if (tbl->entry_len == 0u) {
+            return true;
+        }
+        if (cfg->group_mode == CUNIQ_GROUP_PREPEND || cfg->group_mode == CUNIQ_GROUP_BOTH) {
+            if (!out_write_byte(out, delim)) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < tbl->entry_len; ++i) {
+            if (i > 0u && !out_write_byte(out, delim)) {
+                return false;
+            }
+            uint32_t oid = tbl->entries[i].occ_head;
+            while (oid != CUNIQ_EMPTY_SLOT) {
+                const cuniq_occ_t *occ = &tbl->occs[oid];
+                if (!out_emit_line(out, occ->line, occ->line_len, delim, false, 0u)) {
+                    return false;
+                }
+                oid = occ->next;
+            }
+        }
+        if (cfg->group_mode == CUNIQ_GROUP_APPEND || cfg->group_mode == CUNIQ_GROUP_BOTH) {
+            if (!out_write_byte(out, delim)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     if (cfg->all_repeated) {
@@ -2035,11 +2115,12 @@ static int run_unsorted_mmap(const cuniq_cfg_t *cfg, const char *data, size_t si
                              cuniq_out_t *out) {
     uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
     bool fast_key = (cfg->skip_fields == 0u && cfg->skip_chars == 0u && !cfg->has_check_chars);
-    bool stream_emit_only =
-        (!cfg->has_top && !cfg->count && !cfg->repeated && !cfg->unique && !cfg->all_repeated);
+    bool stream_emit_only = (!cfg->has_top && !cfg->count && !cfg->repeated && !cfg->unique &&
+                             !cfg->all_repeated && cfg->group_mode == CUNIQ_GROUP_NONE);
+    bool track_all = (cfg->all_repeated || cfg->group_mode != CUNIQ_GROUP_NONE);
 
     cuniq_table_t tbl;
-    if (!cuniq_table_init(&tbl, 16384u, cfg->ignore_case, false, cfg->all_repeated)) {
+    if (!cuniq_table_init(&tbl, 16384u, cfg->ignore_case, false, track_all)) {
         fprintf(stderr, "cuniq: out of memory\n");
         return 1;
     }
@@ -2072,11 +2153,12 @@ cleanup:
 static int run_unsorted_stream(const cuniq_cfg_t *cfg, int in_fd, cuniq_out_t *out) {
     uint8_t delim = cfg->zero_terminated ? 0u : (uint8_t)'\n';
     bool fast_key = (cfg->skip_fields == 0u && cfg->skip_chars == 0u && !cfg->has_check_chars);
-    bool stream_emit_only =
-        (!cfg->has_top && !cfg->count && !cfg->repeated && !cfg->unique && !cfg->all_repeated);
+    bool stream_emit_only = (!cfg->has_top && !cfg->count && !cfg->repeated && !cfg->unique &&
+                             !cfg->all_repeated && cfg->group_mode == CUNIQ_GROUP_NONE);
+    bool track_all = (cfg->all_repeated || cfg->group_mode != CUNIQ_GROUP_NONE);
 
     cuniq_table_t tbl;
-    if (!cuniq_table_init(&tbl, 1024u, cfg->ignore_case, true, cfg->all_repeated)) {
+    if (!cuniq_table_init(&tbl, 1024u, cfg->ignore_case, true, track_all)) {
         fprintf(stderr, "cuniq: out of memory\n");
         return 1;
     }
@@ -2212,7 +2294,8 @@ int cuniq_run_fd(const cuniq_cfg_t *cfg, int in_fd, int out_fd) {
 #if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
                 (void)posix_fadvise(in_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
-                if (fsize >= CUNIQ_MT_THRESHOLD && cuniq_detect_threads() > 1u) {
+                if (cfg->group_mode == CUNIQ_GROUP_NONE && fsize >= CUNIQ_MT_THRESHOLD &&
+                    cuniq_detect_threads() > 1u) {
                     handled = true;
                     rc = run_adjacent_pread_parallel(cfg, in_fd, fsize, &out);
                 }

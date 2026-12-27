@@ -662,6 +662,293 @@ def suite_fast_paths_parallel_soundness(binary, tmp):
     return count
 
 
+# ============================================================================
+# Suite 7: --csv RFC-4180 Native CSV & Time Builtins (systime/mktime/strftime)
+# ============================================================================
+def suite_csv_and_time_builtins(binary, tmp):
+    work = Path(tmp) / "csv_time"
+    work.mkdir(exist_ok=True)
+    count = 0
+
+    # 1. --help mentions --csv
+    rc, out, err = run_cmd(binary, ["--help"])
+    assert rc == 0 and "--csv" in out, f"--help missing --csv: rc={rc} out={out!r} err={err!r}"
+    count += 1
+
+    # 2. Core RFC-4180 CSV parsing cases
+    csv_cases = [
+        (
+            "csv_quoted_commas_and_escapes",
+            ["--csv", '{ printf "%d:%s|%s|%s\\n", NF, $1, $2, $3 }'],
+            'a,"b,c","d""e"\n',
+            '3:a|b,c|d"e\n',
+        ),
+        (
+            "csv_crlf_and_lf_mixed",
+            ["--csv", '{ printf "%d:%s|%s\\n", NR, $1, $2 }'],
+            'x,y\r\n"p,q",r\ns,t\r\n',
+            "1:x|y\n2:p,q|r\n3:s|t\n",
+        ),
+        (
+            "csv_multiline_quoted_lf_and_crlf",
+            ["--csv", '{ printf "NR=%d NF=%d [%s] [%s]\\n", NR, NF, $1, $2 }'],
+            '"hello\nworld",10\n"line1\r\nline2",20\r\n',
+            "NR=1 NF=2 [hello\nworld] [10]\nNR=2 NF=2 [line1\r\nline2] [20]\n",
+        ),
+        (
+            "csv_empty_single_comma_trailing_leading",
+            ["--csv", '{ printf "NR=%d NF=%d", NR, NF; for(i=1;i<=NF;i++) printf " [%s]", $i; print "" }'],
+            '\n,\na,b,\n,z\n""\n""""\n"",\n',
+            (
+                "NR=1 NF=0\n"
+                "NR=2 NF=2 [] []\n"
+                "NR=3 NF=3 [a] [b] []\n"
+                "NR=4 NF=2 [] [z]\n"
+                "NR=5 NF=1 []\n"
+                'NR=6 NF=1 ["]\n'
+                "NR=7 NF=2 [] []\n"
+            ),
+        ),
+        (
+            "csv_utf8_fields",
+            ["--csv", '{ printf "%d:%s|%s\\n", NF, $1, $2 }'],
+            '"café, 日本語","🚀,ok"\n',
+            "2:café, 日本語|🚀,ok\n",
+        ),
+        (
+            "csv_malformed_quotes_safe",
+            ["--csv", '{ printf "NR=%d NF=%d [%s] [%s]\\n", NR, NF, $1, $2 }'],
+            'foo"bar,baz\n"abc"def,ghi\n"unterminated,eof\nstill',
+            (
+                'NR=1 NF=2 [foo"bar] [baz]\n'
+                "NR=2 NF=2 [abcdef] [ghi]\n"
+                "NR=3 NF=1 [unterminated,eof\nstill] []\n"
+            ),
+        ),
+        (
+            "csv_dynamic_dollar0_and_mutation",
+            ["--csv", '{ $2 = "NEW"; print $0; $0 = "\\"p,q\\",\\"r\\"\\"s\\""; print NF, $1, $2 }'],
+            '"a,b",old,c\n',
+            'a,b NEW c\n2 p,q r"s\n',
+        ),
+        (
+            "csv_fast_path_sum_bypass",
+            ["--csv", "{ s += $2 } END { print NR, s }"],
+            '"a,100",10\n"b\nc",25\n"d""e",7\n',
+            "3 42\n",
+        ),
+        (
+            "csv_fast_path_arr_inc_bypass",
+            ["--csv", r'{ c[$1]++ } END { print c["a,b"], c["x\ny"] }'],
+            '"a,b",1\n"a,b",2\n"x\ny",3\n',
+            "2 1\n",
+        ),
+        (
+            "csv_fast_path_arr_add_bypass",
+            ["--csv", '{ s[$1] += $2 } END { print s["k,1"], s["k,2"] }'],
+            '"k,1",12\n"k,2",5\n"k,1",8\n',
+            "20 5\n",
+        ),
+        (
+            "csv_fast_path_pred_agg_bypass",
+            ["--csv", '$2 >= 10 { n++; s += $2 } END { print n, s }'],
+            '"a,999",5\n"b,1",10\n"c\nd",15\n',
+            "2 25\n",
+        ),
+        (
+            "csv_fast_path_lit_filter_bypass",
+            ["--csv", '/NEEDLE/ { print NR, NF, $2 }'],
+            '"skip,NEEDLE",1\n"other\nNEEDLE",2\nno,3\n',
+            "1 2 1\n2 2 2\n",
+        ),
+        (
+            "csv_fast_path_sum_nf_bypass",
+            ["--csv", "{ w += NF } END { print NR, w }"],
+            '"a,b,c",d\n\n,\n',
+            "3 4\n",
+        ),
+        (
+            "csv_getline_main_stream",
+            ["--csv", '{ r = getline; print NR, r, NF, $1, $2 }'],
+            '"r1\npart2",10\n"r2,comma",20\n',
+            "2 1 2 r2,comma 20\n",
+        ),
+    ]
+    count += assert_ok_cases(binary, csv_cases)
+
+    # 3. getline < file and cmd | getline in --csv mode
+    gl_csv = work / "getline.csv"
+    gl_csv.write_bytes(b'"a,b","c\nd"\r\n"e""f",99\n')
+    rc, out, err = run_cmd(
+        binary,
+        [
+            "--csv",
+            f'BEGIN {{ '
+            f'while ((getline < "{gl_csv}") > 0) printf "F:%d:[%s]:[%s]\\n", NF, $1, $2; '
+            f'close("{gl_csv}"); '
+            f'cmd = "cat \\"{gl_csv}\\""; '
+            f'while ((cmd | getline) > 0) printf "P:%d:[%s]:[%s]\\n", NF, $1, $2; '
+            f'close(cmd) }}',
+        ],
+    )
+    exp_gl = 'F:2:[a,b]:[c\nd]\nF:2:[e"f]:[99]\nP:2:[a,b]:[c\nd]\nP:2:[e"f]:[99]\n'
+    assert rc == 0 and out == exp_gl, f"csv_getline_redir: rc={rc} out={out!r} err={err!r}"
+    count += 1
+
+    # 4. Chunk-boundary (>256 KiB) CSV file with multiline quote + "" + CRLF
+    chunk_csv = work / "chunk.csv"
+    chunk_csv.write_bytes(b'"' + (b"A" * 262138) + b'""\nZ",42\r\n"tail,ok",7\r\n')
+    rc, out, err = run_cmd(
+        binary,
+        ["--csv", '{ printf "%d:%d:%d:%s\\n", NR, NF, length($1), $2 }', str(chunk_csv)],
+    )
+    assert rc == 0 and out == "1:2:262141:42\n2:2:7:7\n", f"csv_chunk: rc={rc} out={out!r} err={err!r}"
+    count += 1
+
+    # 5. Crafted CSV exceeding CAWK_MAX_FIELDS exits cleanly with rc=2 (no crash/OOM)
+    cap_csv = work / "cap_fields.csv"
+    cap_csv.write_bytes(b"," * 1000005 + b"\n")
+    rc, out, err = run_cmd(binary, ["--csv", "{ print NF }", str(cap_csv)])
+    assert rc == 2, f"csv_cap_fields expected rc=2, got rc={rc} err={err!r}"
+    count += 1
+
+    # 6. Time builtins: systime(), mktime(), strftime()
+    t_before = int(time.time())
+    rc, out, err = run_cmd(binary, ["BEGIN { print systime() }"])
+    t_after = int(time.time())
+    assert rc == 0, f"systime failed: rc={rc} err={err!r}"
+    t_got = int(out.strip())
+    assert t_before - 2 <= t_got <= t_after + 2, f"systime out of bounds: {t_got} vs [{t_before}, {t_after}]"
+    count += 1
+
+    # UTC & local mktime / strftime checks under deterministic POSIX TZ (works without tzdata)
+    tz_env = {"TZ": "EST5EDT,M3.2.0,M11.1.0"}
+    rc, out, err = run_cmd(
+        binary,
+        [
+            'BEGIN {\n'
+            '  print mktime("1970 01 01 00 00 00", 1)\n'
+            '  print mktime("2024 01 15 12 00 00", 1)\n'
+            '  print mktime("2024 01 15 12 00 00", 0) - mktime("2024 01 15 12 00 00", 1)\n'
+            '  print mktime("2024 06 15 12 00 00", 0) - mktime("2024 06 15 12 00 00", 1)\n'
+            '  print strftime("%Y-%m-%d %H:%M:%S %Z", 1705320000, 1)\n'
+            '  print strftime("%Y-%m-%d %H:%M:%S %Z", 1705320000, 0)\n'
+            '  print strftime("%Y-%m-%d %H:%M:%S", 1705320000)\n'
+            '  print strftime("%Y %m %d %H %M %S", mktime("2025 11 09 23 59 58", 1), 1)\n'
+            '  print strftime("%Y-%m-%d %H:%M:%S", -62135596800, 1)\n'
+            '  print strftime("%Y-%m-%d %H:%M:%S", 253402300799, 1)\n'
+            '}',
+        ],
+        env=tz_env,
+    )
+    exp_tz = (
+        "0\n"
+        "1705320000\n"
+        "18000\n"
+        "14400\n"
+        "2024-01-15 12:00:00 UTC\n"
+        "2024-01-15 07:00:00 EST\n"
+        "2024-01-15 07:00:00\n"
+        "2025 11 09 23 59 58\n"
+        "0001-01-01 00:00:00\n"
+        "9999-12-31 23:59:59\n"
+    )
+    assert rc == 0 and out == exp_tz, f"time_tz_checks: rc={rc} got={out!r} exp={exp_tz!r} err={err!r}"
+    count += 1
+
+    # Defaults, PROCINFO["strftime"], empty format, invalid datespecs, NUL & extreme timestamps
+    time_cases = [
+        (
+            "time_defaults_and_procinfo",
+            [
+                'BEGIN {'
+                ' d0 = strftime();'
+                ' d1 = strftime("%Y");'
+                ' PROCINFO["strftime"] = "%Y-%m";'
+                ' dp = strftime();'
+                ' print (length(d0) >= 20), (length(d1) == 4), (length(dp) == 7), (strftime("", 0, 1) == "")'
+                '}'
+            ],
+            "",
+            "1 1 1 1\n",
+        ),
+        (
+            "mktime_invalid_and_overflow_safe",
+            [
+                'BEGIN {'
+                ' print mktime("", 1),'
+                ' mktime("2024 01 01", 1),'
+                ' mktime("2024 01 01 00 00 00 0 0", 1),'
+                ' mktime("2024-01-01 00:00:00", 1),'
+                ' mktime("-2147483648 01 01 00 00 00", 1),'
+                ' mktime("2147483647 01 01 00 00 00", 1),'
+                ' mktime("2024 -2147483648 01 00 00 00", 1),'
+                ' mktime("99999999999999999999 01 01 00 00 00", 1),'
+                ' mktime("2024 01 01\\0 00 00 00", 1)'
+                '}'
+            ],
+            "",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1\n",
+        ),
+        (
+            "strftime_hardening_nul_and_extreme_ts",
+            [
+                'BEGIN {'
+                ' print length(strftime("%Y\\0%m", 0, 1)),'
+                ' length(strftime("%Y", -62135596801, 1)),'
+                ' length(strftime("%Y", 253402300800, 1)),'
+                ' length(strftime("%Y", 1e309, 1)),'
+                ' length(strftime("%Y", -1e309, 1)),'
+                ' length(strftime("%Y", sqrt(-1), 1))'
+                '}'
+            ],
+            "",
+            "0 0 0 0 0 0\n",
+        ),
+        (
+            "strftime_large_format_heap_growth",
+            [
+                'BEGIN {'
+                ' f = "%Y";'
+                ' for (i = 0; i < 12; i++) f = f f;'
+                ' s = strftime(f, 0, 1);'
+                ' print length(s), substr(s, 1, 8), substr(s, length(s) - 7, 8)'
+                '}'
+            ],
+            "",
+            "16384 19701970 19701970\n",
+        ),
+    ]
+    count += assert_ok_cases(binary, time_cases)
+
+    # 7. Huge strftime expansion (> CAWK_MAX_STRING_BYTES) fails cleanly with exit code 2
+    rc, out, err = run_cmd(
+        binary,
+        [
+            'BEGIN {'
+            ' f = "%c";'
+            ' for (i = 0; i < 21; i++) f = f f;'  # 2 * 2^21 = 4 MiB format -> ~48 MiB
+            ' f = f f;'                           # 8 MiB format -> ~96 MiB > 64 MiB cap
+            ' s = strftime(f, 0, 1);'
+            ' print length(s)'
+            '}'
+        ],
+    )
+    assert rc == 2, f"strftime huge format cap expected rc=2, got rc={rc} out={out!r} err={err!r}"
+    count += 1
+
+    # 8. Compile error checks for wrong arities
+    err_cases = [
+        ("err_systime_arity", ["BEGIN { print systime(1) }"], ""),
+        ("err_mktime_0args", ["BEGIN { print mktime() }"], ""),
+        ("err_mktime_3args", ['BEGIN { print mktime("2024 01 01 00 00 00", 1, 2) }'], ""),
+        ("err_strftime_4args", ['BEGIN { print strftime("%Y", 0, 1, 2) }'], ""),
+    ]
+    count += assert_err_cases(binary, err_cases)
+
+    return count
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: test_integration.py <cawk-binary>", file=sys.stderr)
@@ -674,6 +961,7 @@ def main():
         ("ota_cli_io_getline_redir", suite_ota_cli_io_getline_redir),
         ("bawk2_value_parity_and_vm", suite_bawk2_value_parity_and_vm),
         ("fast_paths_parallel_soundness", suite_fast_paths_parallel_soundness),
+        ("csv_and_time_builtins", suite_csv_and_time_builtins),
     ]
     t0 = time.monotonic()
     failures = []

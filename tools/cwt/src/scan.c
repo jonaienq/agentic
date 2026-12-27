@@ -201,10 +201,11 @@ static bool is_bare_git_repo(const char *dir_path) {
     return ok;
 }
 
-static bool add_worktree_candidate_hint(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
-                                        const cwt_config_t *cfg, bool apply_glob,
-                                        const char *hint_git_dir, const char *hint_common_dir,
-                                        bool hint_is_linked) {
+static bool add_worktree_candidate_ex(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
+                                      const cwt_config_t *cfg, bool apply_glob,
+                                      const char *hint_git_dir, const char *hint_common_dir,
+                                      bool hint_is_linked, bool allow_prunable, bool hint_is_locked,
+                                      const char *lock_reason, bool hint_is_jj) {
     char norm[CWT_MAX_PATH];
     if (!cwt_path_normalize(raw_path, norm, sizeof(norm))) {
         return false;
@@ -219,11 +220,20 @@ static bool add_worktree_candidate_hint(cwt_list_t *out, dev_ino_set_t *seen, co
         }
     }
 
+    bool is_prunable = false;
     struct stat st;
     if (stat(norm, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return true;
-    }
-    if (!dev_ino_set_insert(seen, st.st_dev, st.st_ino)) {
+        if (!allow_prunable) {
+            return true;
+        }
+        is_prunable = true;
+        // Deduplicate prunable worktrees by normalized path
+        for (size_t i = 0; i < out->count; ++i) {
+            if (strcmp(out->items[i].path, norm) == 0) {
+                return true;
+            }
+        }
+    } else if (!dev_ino_set_insert(seen, st.st_dev, st.st_ino)) {
         return true;
     }
 
@@ -246,13 +256,70 @@ static bool add_worktree_candidate_hint(cwt_list_t *out, dev_ino_set_t *seen, co
     e->hint_git_dir = stored_git;
     e->hint_common_dir = hint_common_dir;
     e->hint_is_linked = hint_is_linked;
+    e->hint_is_prunable = is_prunable;
+    e->hint_is_locked = hint_is_locked;
+    e->hint_is_jj = hint_is_jj;
+    if (lock_reason != nullptr && lock_reason[0] != '\0') {
+        size_t rlen = strlen(lock_reason);
+        if (rlen >= sizeof(e->lock_reason)) {
+            rlen = sizeof(e->lock_reason) - 1u;
+        }
+        memcpy(e->lock_reason, lock_reason, rlen);
+        e->lock_reason[rlen] = '\0';
+    }
     return true;
+}
+
+static bool add_worktree_candidate_hint(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
+                                        const cwt_config_t *cfg, bool apply_glob,
+                                        const char *hint_git_dir, const char *hint_common_dir,
+                                        bool hint_is_linked) {
+    return add_worktree_candidate_ex(out, seen, raw_path, cfg, apply_glob, hint_git_dir,
+                                     hint_common_dir, hint_is_linked, false, false, nullptr, false);
 }
 
 static bool add_worktree_candidate(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
                                    const cwt_config_t *cfg, bool apply_glob) {
-    return add_worktree_candidate_hint(out, seen, raw_path, cfg, apply_glob, nullptr, nullptr,
-                                       false);
+    return add_worktree_candidate_ex(out, seen, raw_path, cfg, apply_glob, nullptr, nullptr, false,
+                                     false, false, nullptr, false);
+}
+
+static bool read_lock_reason_at(int dir_fd, const char *rel_path, char *out, size_t out_cap) {
+    int fd = openat(dir_fd, rel_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    char raw[256];
+    size_t total = 0;
+    while (total + 1 < sizeof(raw)) {
+        ssize_t n = read(fd, raw + total, sizeof(raw) - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    while (total > 0 &&
+           (raw[total - 1] == '\n' || raw[total - 1] == '\r' || raw[total - 1] == ' ' ||
+            raw[total - 1] == '\t')) {
+        total--;
+    }
+    if (out != nullptr && out_cap > 0) {
+        size_t w = 0;
+        for (size_t i = 0; i < total && w + 1 < out_cap; ++i) {
+            unsigned char c = (unsigned char)raw[i];
+            out[w++] = (c < 0x20u || c == 0x7Fu) ? ' ' : (char)c;
+        }
+        out[w] = '\0';
+    }
+    return true;
 }
 
 static bool read_gitdir_file_at(int dir_fd, const char *rel_path, char *out, size_t out_cap) {
@@ -411,8 +478,20 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
         if (rlen > 5 && memcmp(resolved_gitfile + rlen - 5, "/.git", 5) == 0) {
             resolved_gitfile[rlen - 5] = '\0';
         }
-        if (!add_worktree_candidate_hint(out, seen, resolved_gitfile, cfg, apply_glob, entry_dir,
-                                         stored_common, true)) {
+
+        // Check optional <common_dir>/worktrees/<dname>/locked file
+        char rel_locked[CWT_MAX_NAME + 16];
+        bool wt_locked = false;
+        char lock_reason[128];
+        lock_reason[0] = '\0';
+        if (dlen + 8 < sizeof(rel_locked)) {
+            memcpy(rel_locked, dname, dlen);
+            memcpy(rel_locked + dlen, "/locked", 8);
+            wt_locked = read_lock_reason_at(dp_fd, rel_locked, lock_reason, sizeof(lock_reason));
+        }
+
+        if (!add_worktree_candidate_ex(out, seen, resolved_gitfile, cfg, apply_glob, entry_dir,
+                                       stored_common, true, true, wt_locked, lock_reason, false)) {
             closedir(dp);
             return false;
         }
@@ -456,21 +535,27 @@ static bool discover_children(const char *parent_dir, const cwt_config_t *cfg, c
             continue;
         }
 
-        // Fast check for <child>/.git (or bare repo with HEAD + objects/ + worktrees/)
-        char rel_git[CWT_MAX_NAME + 8];
+        // Fast check for <child>/.git (or bare repo or .jj/repo workspace)
+        char rel_git[CWT_MAX_NAME + 16];
         int parent_dfd = dirfd(dp);
         bool child_has_git = false;
         bool child_is_bare = false;
-        if (parent_dfd >= 0 && nlen + 6 < sizeof(rel_git)) {
+        bool child_is_jj = false;
+        if (parent_dfd >= 0 && nlen + 10 < sizeof(rel_git)) {
             memcpy(rel_git, dname, nlen);
             memcpy(rel_git + nlen, "/.git", 6);
             if (faccessat(parent_dfd, rel_git, F_OK, 0) == 0) {
                 child_has_git = true;
             } else {
-                int cfd = openat(parent_dfd, dname, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-                if (cfd >= 0) {
-                    child_is_bare = is_bare_git_repo_at(cfd);
-                    close(cfd);
+                memcpy(rel_git + nlen, "/.jj/repo", 10);
+                if (faccessat(parent_dfd, rel_git, F_OK, 0) == 0) {
+                    child_is_jj = true;
+                } else {
+                    int cfd = openat(parent_dfd, dname, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                    if (cfd >= 0) {
+                        child_is_bare = is_bare_git_repo_at(cfd);
+                        close(cfd);
+                    }
                 }
             }
         } else {
@@ -478,11 +563,14 @@ static bool discover_children(const char *parent_dir, const cwt_config_t *cfg, c
             if (cwt_path_join_normalize(parent_dir, dname, child_full, sizeof(child_full))) {
                 child_has_git = has_dot_git(child_full);
                 if (!child_has_git) {
-                    child_is_bare = is_bare_git_repo(child_full);
+                    child_is_jj = cwt_is_jj_workspace(child_full);
+                    if (!child_is_jj) {
+                        child_is_bare = is_bare_git_repo(child_full);
+                    }
                 }
             }
         }
-        if (!child_has_git && !child_is_bare) {
+        if (!child_has_git && !child_is_bare && !child_is_jj) {
             continue;
         }
 
@@ -492,6 +580,12 @@ static bool discover_children(const char *parent_dir, const cwt_config_t *cfg, c
         }
         if (child_is_bare) {
             if (!discover_repo_worktrees(child_path, cfg, out, seen)) {
+                closedir(dp);
+                return false;
+            }
+        } else if (child_is_jj) {
+            if (!add_worktree_candidate_ex(out, seen, child_path, cfg, false, nullptr, nullptr,
+                                           false, false, false, nullptr, true)) {
                 closedir(dp);
                 return false;
             }
@@ -522,7 +616,7 @@ static bool find_ancestor_repo(const char *start_path, char *repo_out, size_t re
     }
 
     for (;;) {
-        if (has_dot_git(cur) || is_bare_git_repo(cur)) {
+        if (has_dot_git(cur) || is_bare_git_repo(cur) || cwt_is_jj_workspace(cur)) {
             size_t len = strlen(cur);
             if (len >= repo_cap) {
                 return false;
@@ -563,6 +657,7 @@ bool cwt_discover(const char *const *inputs, size_t input_count, const cwt_confi
         }
         bool has_git = has_dot_git(arg);
         bool is_bare = !has_git && is_bare_git_repo(arg);
+        bool is_jj = !has_git && !is_bare && cwt_is_jj_workspace(arg);
         bool is_repo = has_git || is_bare;
         if (cfg->worktrees_mode) {
             if (is_repo) {
@@ -570,12 +665,29 @@ bool cwt_discover(const char *const *inputs, size_t input_count, const cwt_confi
                     ok = false;
                     break;
                 }
+            } else if (is_jj) {
+                if (!add_worktree_candidate_ex(out, &seen, arg, cfg, cfg->glob_pattern != nullptr,
+                                               nullptr, nullptr, false, false, false, nullptr,
+                                               true)) {
+                    ok = false;
+                    break;
+                }
             } else {
                 char anc[CWT_MAX_PATH];
                 if (find_ancestor_repo(arg, anc, sizeof(anc))) {
-                    if (!discover_repo_worktrees(anc, cfg, out, &seen)) {
-                        ok = false;
-                        break;
+                    if (has_dot_git(anc) || is_bare_git_repo(anc)) {
+                        if (!discover_repo_worktrees(anc, cfg, out, &seen)) {
+                            ok = false;
+                            break;
+                        }
+                    } else if (cwt_is_jj_workspace(anc)) {
+                        if (!add_worktree_candidate_ex(out, &seen, anc, cfg,
+                                                       cfg->glob_pattern != nullptr, nullptr,
+                                                       nullptr, false, false, false, nullptr,
+                                                       true)) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -590,6 +702,12 @@ bool cwt_discover(const char *const *inputs, size_t input_count, const cwt_confi
                     ok = false;
                     break;
                 }
+            }
+        } else if (is_jj) {
+            if (!add_worktree_candidate_ex(out, &seen, arg, cfg, cfg->glob_pattern != nullptr,
+                                           nullptr, nullptr, false, false, false, nullptr, true)) {
+                ok = false;
+                break;
             }
         } else {
             (void)discover_children(arg, cfg, out, &seen);
@@ -983,12 +1101,15 @@ static void *scan_worker_fn(void *arg) {
         cwt_entry_t *e = &pool->entries[idx];
         if (cwt_git_inspect_ext(e->path, cfg, e, &scratch, pool->common_cache,
                                 pool->intra_threads)) {
-            if (cfg->calc_full_size) {
-                e->size_bytes = cwt_dir_disk_usage(e->path, &e->target_bytes, "target");
-            } else if (cfg->calc_target_size) {
-                char target_path[CWT_MAX_PATH];
-                if (cwt_path_join_normalize(e->path, "target", target_path, sizeof(target_path))) {
-                    e->target_bytes = cwt_dir_disk_usage(target_path, nullptr, nullptr);
+            if (!e->is_prunable) {
+                if (cfg->calc_full_size) {
+                    e->size_bytes = cwt_dir_disk_usage(e->path, &e->target_bytes, "target");
+                } else if (cfg->calc_target_size) {
+                    char target_path[CWT_MAX_PATH];
+                    if (cwt_path_join_normalize(e->path, "target", target_path,
+                                                sizeof(target_path))) {
+                        e->target_bytes = cwt_dir_disk_usage(target_path, nullptr, nullptr);
+                    }
                 }
             }
         }
@@ -1172,12 +1293,29 @@ bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *
         }
         first = false;
 
+        const char *vcs_str = e->is_jj ? "jj" : "git";
         if (!ag_buf_append_str(out, "{\"path\":") ||
             !ag_buf_append_json_str(out, e->path, strlen(e->path)) ||
             !ag_buf_append_str(out, ",\"name\":") ||
             !ag_buf_append_json_str(out, e->name, strlen(e->name)) ||
+            !ag_buf_append_str(out, ",\"vcs\":") ||
+            !ag_buf_append_json_str(out, vcs_str, strlen(vcs_str)) ||
+            !ag_buf_append_str(out, ",\"has_jj\":") ||
+            !ag_buf_append_str(out, e->has_jj ? "true" : "false") ||
             !ag_buf_append_str(out, ",\"is_linked\":") ||
             !ag_buf_append_str(out, e->is_linked ? "true" : "false") ||
+            !ag_buf_append_str(out, ",\"locked\":") ||
+            !ag_buf_append_str(out, e->is_locked ? "true" : "false")) {
+            return false;
+        }
+        if (e->is_locked && e->lock_reason[0] != '\0') {
+            if (!ag_buf_append_str(out, ",\"lock_reason\":") ||
+                !ag_buf_append_json_str(out, e->lock_reason, strlen(e->lock_reason))) {
+                return false;
+            }
+        }
+        if (!ag_buf_append_str(out, ",\"prunable\":") ||
+            !ag_buf_append_str(out, e->is_prunable ? "true" : "false") ||
             !ag_buf_append_str(out, ",\"branch\":") ||
             !ag_buf_append_json_str(out, e->branch, strlen(e->branch)) ||
             !ag_buf_append_str(out, ",\"sha\":") ||
@@ -1204,6 +1342,14 @@ bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *
                 !ag_buf_append_json_str(out, up, strlen(up))) {
                 return false;
             }
+            if (e->has_ahead_behind) {
+                if (!ag_buf_append_str(out, ",\"ahead\":") ||
+                    !ag_buf_append_u64(out, e->ahead_count) ||
+                    !ag_buf_append_str(out, ",\"behind\":") ||
+                    !ag_buf_append_u64(out, e->behind_count)) {
+                    return false;
+                }
+            }
         }
         if (!ag_buf_append_str(out, ",\"mtime\":") || !ag_buf_append_i64(out, e->mtime) ||
             !ag_buf_append_str(out, ",\"size_bytes\":") || !ag_buf_append_u64(out, e->size_bytes) ||
@@ -1216,7 +1362,64 @@ bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *
 }
 
 // --- Aligned table formatting ---
+static size_t utf8_display_width(const char *s) {
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        // Count non-continuation UTF-8 bytes (each ASCII or arrow glyph = 1 cell)
+        if ((*p & 0xC0u) != 0x80u) {
+            w++;
+        }
+    }
+    return w;
+}
+
+static void fmt_state_col(const cwt_entry_t *e, char *buf, size_t cap) {
+    char parts[64];
+    size_t pos = 0;
+    parts[0] = '\0';
+    if (e->state != CWT_STATE_NORMAL) {
+        const char *st = cwt_state_str(e->state);
+        int n = snprintf(parts + pos, sizeof(parts) - pos, "%s", st);
+        if (n > 0) pos += (size_t)n;
+    }
+    if (e->is_locked && pos < sizeof(parts)) {
+        int n = snprintf(parts + pos, sizeof(parts) - pos, "%slocked", pos > 0 ? "," : "");
+        if (n > 0) pos += (size_t)n;
+    }
+    if (e->is_prunable && pos < sizeof(parts)) {
+        int n = snprintf(parts + pos, sizeof(parts) - pos, "%sprunable", pos > 0 ? "," : "");
+        if (n > 0) pos += (size_t)n;
+    }
+    if (pos == 0) {
+        snprintf(buf, cap, "normal");
+    } else {
+        snprintf(buf, cap, "%s", parts);
+    }
+}
+
+static void fmt_upstream_col(const cwt_entry_t *e, char *buf, size_t cap) {
+    if (e->upstream == CWT_UPSTREAM_DIVERGED && e->has_ahead_behind) {
+        if (e->ahead_count > 0 && e->behind_count > 0) {
+            snprintf(buf, cap, "\xe2\x86\x91%u \xe2\x86\x93%u", e->ahead_count, e->behind_count);
+            return;
+        }
+        if (e->ahead_count > 0) {
+            snprintf(buf, cap, "\xe2\x86\x91%u", e->ahead_count);
+            return;
+        }
+        if (e->behind_count > 0) {
+            snprintf(buf, cap, "\xe2\x86\x93%u", e->behind_count);
+            return;
+        }
+    }
+    snprintf(buf, cap, "%s", cwt_upstream_str(e->upstream));
+}
+
 static void fmt_dirty_col(const cwt_entry_t *e, char *buf, size_t cap) {
+    if (e->is_prunable) {
+        snprintf(buf, cap, "-");
+        return;
+    }
     if (!e->dirty) {
         snprintf(buf, cap, "clean");
         return;
@@ -1297,7 +1500,8 @@ static void fmt_size_col(uint64_t bytes, char *buf, size_t cap) {
 
 static bool append_padded(ag_buf_t *out, const char *s, size_t width, bool right_align) {
     size_t len = strlen(s);
-    size_t pad = width > len ? (width - len) : 0;
+    size_t dwidth = utf8_display_width(s);
+    size_t pad = width > dwidth ? (width - dwidth) : 0;
     if (right_align) {
         for (size_t i = 0; i < pad; ++i) {
             if (!ag_buf_append_ch(out, ' ')) {
@@ -1337,30 +1541,32 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
         if (!e->ok || (cfg->dirty_only && !e->dirty)) {
             continue;
         }
-        size_t nlen = strlen(e->name);
+        size_t nlen = utf8_display_width(e->name);
         if (nlen > w_name) {
             w_name = nlen;
         }
-        size_t blen = e->branch[0] != '\0' ? strlen(e->branch) : 1;
+        size_t blen = e->branch[0] != '\0' ? utf8_display_width(e->branch) : 1;
         if (blen > w_branch) {
             w_branch = blen;
         }
-        size_t slen = strlen(cwt_state_str(e->state));
+        fmt_state_col(e, tmp, sizeof(tmp));
+        size_t slen = utf8_display_width(tmp);
         if (slen > w_state) {
             w_state = slen;
         }
         fmt_dirty_col(e, tmp, sizeof(tmp));
-        size_t dlen = strlen(tmp);
+        size_t dlen = utf8_display_width(tmp);
         if (dlen > w_dirty) {
             w_dirty = dlen;
         }
         fmt_age_col(e->mtime, now_sec, tmp, sizeof(tmp));
-        size_t alen = strlen(tmp);
+        size_t alen = utf8_display_width(tmp);
         if (alen > w_age) {
             w_age = alen;
         }
         if (show_upstream) {
-            size_t ulen = strlen(cwt_upstream_str(e->upstream));
+            fmt_upstream_col(e, tmp, sizeof(tmp));
+            size_t ulen = utf8_display_width(tmp);
             if (ulen > w_upstream) {
                 w_upstream = ulen;
             }
@@ -1368,7 +1574,7 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
         if (show_size) {
             uint64_t bytes = cfg->calc_full_size ? e->size_bytes : e->target_bytes;
             fmt_size_col(bytes, tmp, sizeof(tmp));
-            size_t zlen = strlen(tmp);
+            size_t zlen = utf8_display_width(tmp);
             if (zlen > w_size) {
                 w_size = zlen;
             }
@@ -1416,22 +1622,26 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
             sha_short[1] = '\0';
         }
 
+        char state_buf[64];
         char dirty_buf[96];
         char age_buf[32];
+        fmt_state_col(e, state_buf, sizeof(state_buf));
         fmt_dirty_col(e, dirty_buf, sizeof(dirty_buf));
         fmt_age_col(e->mtime, now_sec, age_buf, sizeof(age_buf));
 
         if (!append_padded(out, e->name, w_name, false) || !ag_buf_append(out, "  ", 2) ||
             !append_padded(out, branch_disp, w_branch, false) || !ag_buf_append(out, "  ", 2) ||
             !append_padded(out, sha_short, w_sha, false) || !ag_buf_append(out, "  ", 2) ||
-            !append_padded(out, cwt_state_str(e->state), w_state, false) ||
+            !append_padded(out, state_buf, w_state, false) ||
             !ag_buf_append(out, "  ", 2) || !append_padded(out, dirty_buf, w_dirty, false) ||
             !ag_buf_append(out, "  ", 2) || !append_padded(out, age_buf, w_age, true)) {
             return false;
         }
         if (show_upstream) {
+            char up_buf[64];
+            fmt_upstream_col(e, up_buf, sizeof(up_buf));
             if (!ag_buf_append(out, "  ", 2) ||
-                !append_padded(out, cwt_upstream_str(e->upstream), w_upstream, false)) {
+                !append_padded(out, up_buf, w_upstream, false)) {
                 return false;
             }
         }

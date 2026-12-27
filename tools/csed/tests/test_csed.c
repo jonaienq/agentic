@@ -1256,6 +1256,159 @@ static void test_fuzz_regressions(void) {
     }
 }
 
+static void test_sandbox_and_separate(void) {
+    // 1. --sandbox rejects r, R, w, W, e, s///w while allowing safe scripts
+    {
+        const char *blocked[] = {
+            "r /etc/hosts",
+            "R /etc/hosts",
+            "w /tmp/csed_sb_out",
+            "W /tmp/csed_sb_out",
+            "s/a/b/w /tmp/csed_sb_out",
+            "s/a/b/gw /tmp/csed_sb_out",
+            "e echo hi",
+        };
+        for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); ++i) {
+            csed_prog_t prog;
+            csed_run_opts_t sopts = {.sandbox = true};
+            char err[256] = {};
+            bool ok = csed_parse_program(&prog, blocked[i], strlen(blocked[i]), sopts, err,
+                                         sizeof(err));
+            check_true("sandbox_blocks_io",
+                       !ok && strstr(err, "command disabled in --sandbox mode") != nullptr);
+            if (ok) csed_prog_destroy(&prog);
+        }
+
+        // Safe scripts run fine under --sandbox
+        csed_run_opts_t sopts = {.sandbox = true};
+        run_case_opts("sandbox_safe_subst", "s/foo/bar/g", sopts, "foo foo\n", 8, "bar bar\n", 8,
+                      0);
+        run_case_opts("sandbox_safe_translit", "y/abc/ABC/", sopts, "abc\n", 4, "ABC\n", 4, 0);
+        run_case_opts("sandbox_safe_hold", "1!G;h;$!d", sopts, "a\nb\nc\n", 6, "c\nb\na\n", 6, 0);
+
+        // Regression: unsupported R/W/e commands in non-sandbox mode must fail as unknown commands
+        // (must NOT fall through to 'd' / CSED_CMD_DELETE!)
+        static const char *const unsup[] = {"R", "W", "e", "R /tmp/x", "W /tmp/x", "e id"};
+        for (size_t i = 0; i < sizeof(unsup) / sizeof(unsup[0]); ++i) {
+            csed_prog_t prog;
+            csed_run_opts_t nopts = {.sandbox = false};
+            char err[256] = {};
+            bool ok = csed_parse_program(&prog, unsup[i], strlen(unsup[i]), nopts, err,
+                                         sizeof(err));
+            check_true("nonsandbox_rejects_RWe",
+                       !ok && strstr(err, "unknown command") != nullptr);
+            if (ok) csed_prog_destroy(&prog);
+        }
+    }
+
+    // 2. -s / --separate resets line numbers, $, ranges, and hold space per file
+    {
+        char tmp_dir[] = "/tmp/csed_sep_XXXXXX";
+        check_true("sep_mkdtemp", mkdtemp(tmp_dir) != nullptr);
+        if (tmp_dir[0] != '\0') {
+            char f1[256], f2[256], fe[256], fn[256], outp[256], wp[256];
+            snprintf(f1, sizeof(f1), "%s/f1.txt", tmp_dir);
+            snprintf(f2, sizeof(f2), "%s/f2.txt", tmp_dir);
+            snprintf(fe, sizeof(fe), "%s/empty.txt", tmp_dir);
+            snprintf(fn, sizeof(fn), "%s/nonl.txt", tmp_dir);
+            snprintf(outp, sizeof(outp), "%s/out.txt", tmp_dir);
+            snprintf(wp, sizeof(wp), "%s/w.txt", tmp_dir);
+
+            int fd = open(f1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            check_true("sep_w_f1", fd >= 0 && ag_write_all_fd(fd, "a1\na2\na3\n", 9));
+            if (fd >= 0) close(fd);
+            fd = open(f2, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            check_true("sep_w_f2", fd >= 0 && ag_write_all_fd(fd, "b1\nb2\nb3\n", 9));
+            if (fd >= 0) close(fd);
+            fd = open(fe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            check_true("sep_w_fe", fd >= 0);
+            if (fd >= 0) close(fd);
+            fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            check_true("sep_w_fn", fd >= 0 && ag_write_all_fd(fd, "x1\nx2", 5));
+            if (fd >= 0) close(fd);
+
+            struct {
+                const char *name;
+                const char *script;
+                bool quiet;
+                const char *inputs[3];
+                size_t n_inputs;
+                const char *exp;
+                int exp_code;
+            } cases[] = {
+                {"sep_1p", "1p", true, {f1, f2, nullptr}, 2, "a1\nb1\n", 0},
+                {"sep_dollar_p", "$p", true, {f1, f2, nullptr}, 2, "a3\nb3\n", 0},
+                {"sep_empty_mid_dollar", "$p", true, {f1, fe, f2}, 3, "a3\nb3\n", 0},
+                {"sep_1_2d", "1,2d", false, {f1, f2, nullptr}, 2, "a3\nb3\n", 0},
+                {"sep_1i", "1i\\HDR", false, {f1, f2, nullptr}, 2, "HDR\na1\na2\na3\nHDR\nb1\nb2\nb3\n", 0},
+                {"sep_eq", "=", true, {f1, f2, nullptr}, 2, "1\n2\n3\n1\n2\n3\n", 0},
+                {"sep_open_range", "2,10p", true, {f1, f2, nullptr}, 2, "a2\na3\nb2\nb3\n", 0},
+                {"sep_N_boundary", "N;s/\\n/+/", false, {f1, f2, nullptr}, 2, "a1+a2\na3\nb1+b2\nb3\n", 0},
+                {"sep_q_stops_all", "2q 7", false, {f1, f2, nullptr}, 2, "a1\na2\n", 7},
+                {"sep_nonl_dollar_p", "$p", true, {fn, f2, nullptr}, 2, "x2\nb3\n", 0},
+                {"sep_nonl_empty", "p", true, {fn, fe, nullptr}, 2, "x1\nx2", 0},
+            };
+
+            for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+                csed_prog_t prog;
+                csed_run_opts_t sopts = {.quiet = cases[i].quiet, .separate = true};
+                char err[256] = {};
+                check_true(cases[i].name, csed_parse_program(&prog, cases[i].script,
+                                                             strlen(cases[i].script), sopts, err,
+                                                             sizeof(err)));
+                int ofd = open(outp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                int code = 0;
+                bool ok = ofd >= 0 &&
+                          csed_exec_files(&prog, &sopts, cases[i].inputs, cases[i].n_inputs, ofd,
+                                          &code, err, sizeof(err));
+                if (ofd >= 0) close(ofd);
+                check_true(cases[i].name, ok);
+                check_int(cases[i].name, code, cases[i].exp_code);
+                ag_buf_t got;
+                ag_buf_init(&got);
+                check_true(cases[i].name, ag_read_file(outp, &got));
+                check_eq_bytes(cases[i].name, got.data != nullptr ? got.data : "", got.len,
+                               cases[i].exp, strlen(cases[i].exp));
+                ag_buf_destroy(&got);
+                csed_prog_destroy(&prog);
+            }
+
+            // `1w wp` with -s writes line 1 of BOTH files into wp without truncating on file 2
+            {
+                char wscript[320];
+                snprintf(wscript, sizeof(wscript), "1w %s", wp);
+                csed_prog_t prog;
+                csed_run_opts_t sopts = {.quiet = true, .separate = true};
+                char err[256] = {};
+                check_true("sep_w_parse",
+                           csed_parse_program(&prog, wscript, strlen(wscript), sopts, err,
+                                              sizeof(err)));
+                int ofd = open(outp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                const char *ins[2] = {f1, f2};
+                int code = 0;
+                bool ok = ofd >= 0 &&
+                          csed_exec_files(&prog, &sopts, ins, 2, ofd, &code, err, sizeof(err));
+                if (ofd >= 0) close(ofd);
+                check_true("sep_w_exec", ok && code == 0);
+                ag_buf_t gotw;
+                ag_buf_init(&gotw);
+                check_true("sep_w_read", ag_read_file(wp, &gotw));
+                check_eq_bytes("sep_w_content", gotw.data, gotw.len, "a1\nb1\n", 6);
+                ag_buf_destroy(&gotw);
+                csed_prog_destroy(&prog);
+            }
+
+            unlink(f1);
+            unlink(f2);
+            unlink(fe);
+            unlink(fn);
+            unlink(outp);
+            unlink(wp);
+            rmdir(tmp_dir);
+        }
+    }
+}
+
 int main(void) {
     test_substitutions();
     test_translit();
@@ -1269,6 +1422,7 @@ int main(void) {
     test_streaming_pipes();
     test_errors();
     test_fuzz_regressions();
+    test_sandbox_and_separate();
 
     printf("csed_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

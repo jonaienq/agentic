@@ -87,6 +87,8 @@ int main(int argc, char **argv) {
         crg_pattern_opts_t popts = {
             .patterns = empty_pattern_set ? empty_pat_arr : (const char *const *)cfg.patterns,
             .pattern_count = empty_pattern_set ? 1u : cfg.pattern_count,
+            .and_patterns = (const char *const *)cfg.and_patterns,
+            .and_pattern_count = cfg.and_pattern_count,
             .case_mode = cfg.case_mode,
             .fixed_strings = empty_pattern_set ? false : cfg.fixed_strings,
             .word_regexp = empty_pattern_set ? false : cfg.word_regexp,

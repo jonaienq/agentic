@@ -3127,6 +3127,11 @@ static void search_explicit_file(const crg_config_t *cfg, const crg_pattern_t *p
 
 int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_output_t *out,
                         _Atomic uint8_t *stop_flag) {
+    // Explicit empty path list (e.g. --in empty.txt): nothing to search
+    if (cfg->has_explicit_paths && cfg->path_count == 0 && !cfg->search_stdin) {
+        return 0;
+    }
+
     // Fast path 1: stdin (zero extra threads)
     if (cfg->search_stdin && !cfg->list_files) {
         crg_search_worker_t sw;
@@ -3201,7 +3206,8 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
     ctx.pat_min_len = (pat != nullptr) ? crg_pattern_min_len(pat) : 0;
     ctx.can_skip_short_files = (ctx.pat_min_len > 0) && !cfg->invert_match && !cfg->passthru &&
                                !cfg->files_without_match && !cfg->include_zero &&
-                               !cfg->list_files && !cfg->stats && !cfg->json_output;
+                               !cfg->list_files && !cfg->stats && !cfg->json_output &&
+                               !cfg->search_zip;
     ctx.use_batch_out = !do_sort && !cfg->heading && !cfg->json_output &&
                         (cfg->list_files || cfg->files_with_matches || cfg->files_without_match ||
                          cfg->count_only || cfg->count_matches);

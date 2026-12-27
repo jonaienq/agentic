@@ -504,6 +504,9 @@ static int run_check_mode(const csort_plan_t *plan, const char *const *paths, si
 
     while (line_reader_next(&reader)) {
         line_num++;
+        if (line_num <= plan->cfg.header_lines) {
+            continue;
+        }
         if (have_prev) {
             bool disorder = false;
             if (plan->cfg.unique) {
@@ -574,7 +577,8 @@ static void heap_sift_down(line_reader_t **heap, size_t n, size_t root, const cs
 }
 
 static bool merge_batch_fds(const csort_plan_t *plan, const int *fds, const bool *owns_fds,
-                            size_t count, int out_fd, bool apply_unique) {
+                            size_t count, int out_fd, bool apply_unique, size_t header_lines,
+                            int header_out_fd) {
     if (count == 0u) return true;
 
     size_t per_stream_buf = (256u * 1024u) / count;
@@ -601,6 +605,32 @@ static bool merge_batch_fds(const csort_plan_t *plan, const int *fds, const bool
                 if (owns_fds[j] && fds[j] >= 0) close(fds[j]);
             }
             break;
+        }
+        size_t skipped = 0;
+        while (skipped < header_lines && line_reader_next(&readers[i])) {
+            if (i == 0u && header_out_fd >= 0) {
+                if (header_out_fd == out_fd) {
+                    if (!out_writer_line(&writer, readers[i].cur_line, readers[i].cur_len,
+                                         plan->cfg.delim)) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    char d = (char)plan->cfg.delim;
+                    if ((readers[i].cur_len > 0u &&
+                         !ag_write_all_fd(header_out_fd, readers[i].cur_line,
+                                          readers[i].cur_len)) ||
+                        !ag_write_all_fd(header_out_fd, &d, 1u)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            skipped++;
+        }
+        if (!ok || readers[i].err) {
+            ok = false;
+            continue;
         }
         if (line_reader_next(&readers[i])) {
             heap[hlen++] = &readers[i];
@@ -682,7 +712,7 @@ static bool merge_batch_fds(const csort_plan_t *plan, const int *fds, const bool
 
 // Multi-pass k-way merge supporting arbitrary number of input fds (> CSORT_MAX_MERGE_WAY)
 static bool kway_merge_fds(const csort_plan_t *plan, int *fds, bool *owns_fds, size_t count,
-                           int out_fd) {
+                           int out_fd, size_t header_lines) {
     if (count == 0u) return true;
 
     int *cur_fds = (int *)malloc(count * sizeof(int));
@@ -698,13 +728,15 @@ static bool kway_merge_fds(const csort_plan_t *plan, int *fds, bool *owns_fds, s
     memcpy(cur_fds, fds, count * sizeof(int));
     memcpy(cur_owns, owns_fds, count * sizeof(bool));
     size_t cur_n = count;
+    bool first_pass = true;
 
     while (cur_n > CSORT_MAX_MERGE_WAY) {
+        size_t pass_hdr = first_pass ? header_lines : 0u;
         size_t next_n = 0;
         for (size_t i = 0; i < cur_n; i += CSORT_MAX_MERGE_WAY) {
             size_t batch = cur_n - i;
             if (batch > CSORT_MAX_MERGE_WAY) batch = CSORT_MAX_MERGE_WAY;
-            if (batch == 1u) {
+            if (batch == 1u && pass_hdr == 0u) {
                 cur_fds[next_n] = cur_fds[i];
                 cur_owns[next_n] = cur_owns[i];
                 next_n++;
@@ -722,8 +754,10 @@ static bool kway_merge_fds(const csort_plan_t *plan, int *fds, bool *owns_fds, s
                 free(cur_owns);
                 return false;
             }
+            // Emit headers directly to out_fd once from input 0; temp runs carry sorted data only.
+            int hdr_fd = (first_pass && i == 0u && pass_hdr > 0u) ? out_fd : -1;
             bool ok = merge_batch_fds(plan, cur_fds + i, cur_owns + i, batch, tfd,
-                                      plan->cfg.unique);
+                                      plan->cfg.unique, pass_hdr, hdr_fd);
             if (!ok || lseek(tfd, 0, SEEK_SET) < 0) {
                 close(tfd);
                 for (size_t j = i + batch; j < cur_n; ++j) {
@@ -741,9 +775,12 @@ static bool kway_merge_fds(const csort_plan_t *plan, int *fds, bool *owns_fds, s
             next_n++;
         }
         cur_n = next_n;
+        first_pass = false;
     }
 
-    bool ok = merge_batch_fds(plan, cur_fds, cur_owns, cur_n, out_fd, plan->cfg.unique);
+    size_t final_hdr = first_pass ? header_lines : 0u;
+    bool ok = merge_batch_fds(plan, cur_fds, cur_owns, cur_n, out_fd, plan->cfg.unique, final_hdr,
+                              final_hdr > 0u ? out_fd : -1);
     free(cur_fds);
     free(cur_owns);
     return ok;
@@ -1290,7 +1327,7 @@ static int run_merge_mode(const csort_plan_t *plan, const char *const *paths, si
         return 2;
     }
 
-    bool ok = kway_merge_fds(plan, fds, owns, n, out.fd);
+    bool ok = kway_merge_fds(plan, fds, owns, n, out.fd, plan->cfg.header_lines);
     free(fds);
     free(owns);
 
@@ -1319,7 +1356,7 @@ static bool run_list_push(const csort_plan_t *plan, run_list_t *rl, int fd) {
             return false;
         }
         bool ok = merge_batch_fds(plan, rl->fds, rl->owns, rl->count, merged_fd,
-                                  plan->cfg.unique);
+                                  plan->cfg.unique, 0u, -1);
         if (!ok || lseek(merged_fd, 0, SEEK_SET) < 0) {
             close(merged_fd);
             close(fd);
@@ -1407,6 +1444,10 @@ static int run_external_sort(const csort_plan_t *plan, const char *const *paths,
         return 2;
     }
 
+    ag_buf_t header_buf;
+    ag_buf_init(&header_buf);
+    size_t header_seen = 0;
+
     run_list_t runs = {0};
     size_t nfiles = (path_count == 0u) ? 1u : path_count;
     bool ok = true;
@@ -1434,6 +1475,15 @@ static int run_external_sort(const csort_plan_t *plan, const char *const *paths,
         }
 
         while (line_reader_next(&reader)) {
+            if (header_seen < plan->cfg.header_lines) {
+                if (!ag_buf_append(&header_buf, reader.cur_line, reader.cur_len) ||
+                    !ag_buf_append_ch(&header_buf, (char)plan->cfg.delim)) {
+                    ok = false;
+                    break;
+                }
+                header_seen++;
+                continue;
+            }
             size_t need = reader.cur_len + 1u;
             if (chunk.len > 0u && chunk.len + need > chunk_budget) {
                 if (!spill_chunk(plan, chunk.data, chunk.len, &runs)) {
@@ -1456,6 +1506,7 @@ static int run_external_sort(const csort_plan_t *plan, const char *const *paths,
     }
 
     if (!ok) {
+        ag_buf_destroy(&header_buf);
         ag_buf_destroy(&chunk);
         run_list_close_all(&runs);
         return 2;
@@ -1463,8 +1514,20 @@ static int run_external_sort(const csort_plan_t *plan, const char *const *paths,
 
     out_target_t out;
     if (!out_target_open(&out, &plan->cfg, paths, path_count, default_out_fd)) {
+        ag_buf_destroy(&header_buf);
         ag_buf_destroy(&chunk);
         run_list_close_all(&runs);
+        return 2;
+    }
+
+    if (header_buf.len > 0u) {
+        ok = ag_write_all_fd(out.fd, header_buf.data, header_buf.len);
+    }
+    ag_buf_destroy(&header_buf);
+    if (!ok) {
+        ag_buf_destroy(&chunk);
+        run_list_close_all(&runs);
+        out_target_abort(&out);
         return 2;
     }
 
@@ -1499,7 +1562,7 @@ static int run_external_sort(const csort_plan_t *plan, const char *const *paths,
         return 2;
     }
 
-    ok = kway_merge_fds(plan, runs.fds, runs.owns, runs.count, out.fd);
+    ok = kway_merge_fds(plan, runs.fds, runs.owns, runs.count, out.fd, 0u);
     free(runs.fds);
     free(runs.owns);
 
@@ -1620,16 +1683,46 @@ static int run_inmem_sort(const csort_plan_t *plan, const char *const *paths, si
     }
 
     bool ok = true;
-    if (data_len > 0u) {
-        if (data_len <= (size_t)UINT32_MAX) {
-            csort_pool_t *pool = (data_len >= 256u * 1024u && plan->num_threads > 1u)
+    const char *body = data;
+    size_t body_len = data_len;
+    if (plan->cfg.header_lines > 0u && data_len > 0u) {
+        size_t hdr_end = 0;
+        size_t hdr_seen = 0;
+        bool hdr_needs_delim = false;
+        while (hdr_seen < plan->cfg.header_lines && hdr_end < data_len) {
+            const char *nl = (const char *)memchr(data + hdr_end, (int)plan->cfg.delim,
+                                                  data_len - hdr_end);
+            if (nl != nullptr) {
+                hdr_end = (size_t)(nl - data) + 1u;
+                hdr_seen++;
+            } else {
+                hdr_end = data_len;
+                hdr_seen++;
+                hdr_needs_delim = true;
+                break;
+            }
+        }
+        if (hdr_end > 0u) {
+            ok = ag_write_all_fd(out.fd, data, hdr_end);
+            if (ok && hdr_needs_delim) {
+                char d = (char)plan->cfg.delim;
+                ok = ag_write_all_fd(out.fd, &d, 1u);
+            }
+        }
+        body = data + hdr_end;
+        body_len = data_len - hdr_end;
+    }
+
+    if (ok && body_len > 0u) {
+        if (body_len <= (size_t)UINT32_MAX) {
+            csort_pool_t *pool = (body_len >= 256u * 1024u && plan->num_threads > 1u)
                                      ? csort_pool_create(plan->num_threads)
                                      : nullptr;
             csort_rec32_t *recs = nullptr;
             size_t count = 0;
-            ok = csort_index_and_sort32_pool(plan, pool, data, data_len, &recs, &count);
+            ok = csort_index_and_sort32_pool(plan, pool, body, body_len, &recs, &count);
             if (ok) {
-                ok = write_sorted32_pool(plan, pool, data, recs, count, out.fd);
+                ok = write_sorted32_pool(plan, pool, body, recs, count, out.fd);
 #if AG_FAST_EXIT_ALLOWED
                 if (ok && plan->cfg.fast_exit) {
                     _exit(0);
@@ -1641,9 +1734,9 @@ static int run_inmem_sort(const csort_plan_t *plan, const char *const *paths, si
         } else {
             csort_rec64_t *recs = nullptr;
             size_t count = 0;
-            ok = csort_index_and_sort64(plan, data, data_len, &recs, &count);
+            ok = csort_index_and_sort64(plan, body, body_len, &recs, &count);
             if (ok) {
-                ok = write_sorted64(plan, data, recs, count, out.fd);
+                ok = write_sorted64(plan, body, recs, count, out.fd);
                 free(recs);
             }
         }
@@ -1664,46 +1757,152 @@ static int run_inmem_sort(const csort_plan_t *plan, const char *const *paths, si
     return out_target_commit(&out) ? 0 : 2;
 }
 
+// ---- --files0-from=F Reader (raw byte path safe, GNU sort parity) ----
+static bool load_files0_paths(const char *src, ag_buf_t *storage, const char ***out_paths,
+                              size_t *out_count) {
+    ag_buf_init(storage);
+    bool from_stdin = (strcmp(src, "-") == 0);
+    bool ok = from_stdin ? ag_read_all_fd(STDIN_FILENO, storage) : ag_read_file(src, storage);
+    if (!ok) {
+        fprintf(stderr, "csort: cannot open '%s' for reading: %s\n", src, strerror(errno));
+        ag_buf_destroy(storage);
+        return false;
+    }
+    if (storage->len == 0u) {
+        fprintf(stderr, "csort: no input from '%s'\n", src);
+        ag_buf_destroy(storage);
+        return false;
+    }
+
+    size_t cap = 64u;
+    size_t count = 0;
+    const char **list = (const char **)malloc(cap * sizeof(const char *));
+    if (list == nullptr) {
+        fprintf(stderr, "csort: out of memory\n");
+        ag_buf_destroy(storage);
+        return false;
+    }
+
+    size_t pos = 0;
+    size_t entry_num = 0;
+    while (pos < storage->len) {
+        entry_num++;
+        const char *start = storage->data + pos;
+        const char *nul = (const char *)memchr(start, '\0', storage->len - pos);
+        size_t entry_len = (nul != nullptr) ? (size_t)(nul - start) : (storage->len - pos);
+        size_t next_pos = (nul != nullptr) ? ((size_t)(nul - storage->data) + 1u) : storage->len;
+
+        if (entry_len == 0u) {
+            fprintf(stderr, "csort: %s:%zu: invalid zero-length file name\n", src, entry_num);
+            free(list);
+            ag_buf_destroy(storage);
+            return false;
+        }
+        if (from_stdin && entry_len == 1u && start[0] == '-') {
+            fprintf(stderr,
+                    "csort: when reading file names from standard input, no file name of '-' "
+                    "allowed\n");
+            free(list);
+            ag_buf_destroy(storage);
+            return false;
+        }
+        if (count == cap) {
+            size_t ncap = 0;
+            size_t nbytes = 0;
+            if (ckd_mul(&ncap, cap, 2u) || ckd_mul(&nbytes, ncap, sizeof(const char *))) {
+                fprintf(stderr, "csort: out of memory\n");
+                free(list);
+                ag_buf_destroy(storage);
+                return false;
+            }
+            const char **nlist = (const char **)realloc(list, nbytes);
+            if (nlist == nullptr) {
+                fprintf(stderr, "csort: out of memory\n");
+                free(list);
+                ag_buf_destroy(storage);
+                return false;
+            }
+            list = nlist;
+            cap = ncap;
+        }
+        list[count++] = start;
+        pos = next_pos;
+    }
+
+    *out_paths = list;
+    *out_count = count;
+    return true;
+}
+
 // ---- Top-Level Engine Entry Point ----
 int csort_run(const csort_cfg_t *cfg, const char *const *paths, size_t path_count, int out_fd) {
+    ag_buf_t files0_storage;
+    ag_buf_init(&files0_storage);
+    const char **files0_list = nullptr;
+
+    if (cfg->files0_from != nullptr) {
+        if (path_count > 0u) {
+            fprintf(stderr,
+                    "csort: extra operand '%s'\n"
+                    "file operands cannot be combined with --files0-from\n",
+                    paths[0]);
+            return 2;
+        }
+        size_t f0_count = 0;
+        if (!load_files0_paths(cfg->files0_from, &files0_storage, &files0_list, &f0_count)) {
+            return 2;
+        }
+        paths = (const char *const *)files0_list;
+        path_count = f0_count;
+    }
+
     csort_plan_t plan;
     csort_plan_init(&plan, cfg);
 
+    int rc = 0;
     if (plan.cfg.check) {
-        return run_check_mode(&plan, paths, path_count);
-    }
-    if (plan.cfg.merge_only) {
-        return run_merge_mode(&plan, paths, path_count, out_fd);
-    }
+        rc = run_check_mode(&plan, paths, path_count);
+    } else if (plan.cfg.merge_only) {
+        rc = run_merge_mode(&plan, paths, path_count, out_fd);
+    } else {
+        // Check if explicit -S buffer size requires external spill-and-merge
+        bool use_external = false;
+        size_t chunk_budget = 0;
+        if (plan.cfg.buffer_size > 0u) {
+            chunk_budget = plan.cfg.buffer_size / 2u;
+            if (chunk_budget < CSORT_MIN_BUF_SIZE) chunk_budget = CSORT_MIN_BUF_SIZE;
 
-    // Check if explicit -S buffer size requires external spill-and-merge
-    if (plan.cfg.buffer_size > 0u) {
-        size_t chunk_budget = plan.cfg.buffer_size / 2u;
-        if (chunk_budget < CSORT_MIN_BUF_SIZE) chunk_budget = CSORT_MIN_BUF_SIZE;
-
-        bool need_external = (path_count == 0u);
-        size_t total_reg = 0;
-        for (size_t i = 0; i < path_count; ++i) {
-            if (strcmp(paths[i], "-") == 0) {
-                need_external = true;
-                break;
-            }
-            struct stat st;
-            if (stat(paths[i], &st) != 0 || !S_ISREG(st.st_mode)) {
-                need_external = true;
-                break;
-            }
-            if (st.st_size > 0) {
-                if (ckd_add(&total_reg, total_reg, (size_t)st.st_size)) {
+            bool need_external = (path_count == 0u);
+            size_t total_reg = 0;
+            for (size_t i = 0; i < path_count; ++i) {
+                if (strcmp(paths[i], "-") == 0) {
                     need_external = true;
                     break;
                 }
+                struct stat st;
+                if (stat(paths[i], &st) != 0 || !S_ISREG(st.st_mode)) {
+                    need_external = true;
+                    break;
+                }
+                if (st.st_size > 0) {
+                    if (ckd_add(&total_reg, total_reg, (size_t)st.st_size)) {
+                        need_external = true;
+                        break;
+                    }
+                }
+            }
+            if (need_external || total_reg > chunk_budget) {
+                use_external = true;
             }
         }
-        if (need_external || total_reg > chunk_budget) {
-            return run_external_sort(&plan, paths, path_count, chunk_budget, out_fd);
+        if (use_external) {
+            rc = run_external_sort(&plan, paths, path_count, chunk_budget, out_fd);
+        } else {
+            rc = run_inmem_sort(&plan, paths, path_count, out_fd);
         }
     }
 
-    return run_inmem_sort(&plan, paths, path_count, out_fd);
+    free(files0_list);
+    ag_buf_destroy(&files0_storage);
+    return rc;
 }

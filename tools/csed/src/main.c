@@ -20,7 +20,9 @@ static void print_help(void) {
         "  -e, --expression=SCRIPT      Add script to commands to be executed\n"
         "  -f, --file=SCRIPT_FILE       Add contents of script file to commands\n"
         "  -E, -r, --regexp-extended    Use extended regular expressions (ERE)\n"
-        "  -i[SUFFIX], --in-place[=SFX] Edit files in place (optional backup suffix)\n"
+        "  -i[SUFFIX], --in-place[=SFX] Edit files in place (implies -s; optional backup suffix)\n"
+        "  -s, --separate               Consider files as separate rather than a single stream\n"
+        "      --sandbox                Disable file I/O commands (r, R, w, W, s///w)\n"
         "  -z, --null-data              Separate lines by NUL characters\n"
         "  -u, --unbuffered             Flush output after each line\n"
         "  -V, --version                Print version information\n"
@@ -260,13 +262,23 @@ int main(int argc, char **argv) {
                 opts.unbuffered = true;
                 continue;
             }
+            if (strcmp(arg, "--separate") == 0) {
+                opts.separate = true;
+                continue;
+            }
+            if (strcmp(arg, "--sandbox") == 0) {
+                opts.sandbox = true;
+                continue;
+            }
             if (strcmp(arg, "--in-place") == 0) {
                 opts.in_place = true;
+                opts.separate = true;
                 opts.in_place_suffix = "";
                 continue;
             }
             if (strncmp(arg, "--in-place=", 11) == 0) {
                 opts.in_place = true;
+                opts.separate = true;
                 opts.in_place_suffix = arg + 11;
                 continue;
             }
@@ -345,6 +357,9 @@ int main(int argc, char **argv) {
             case 'u':
                 opts.unbuffered = true;
                 break;
+            case 's':
+                opts.separate = true;
+                break;
             case 'h':
                 print_help();
                 free(pos_args);
@@ -357,6 +372,7 @@ int main(int argc, char **argv) {
                 return 0;
             case 'i':
                 opts.in_place = true;
+                opts.separate = true;
                 opts.in_place_suffix = (arg[k + 1] != '\0') ? (arg + k + 1) : "";
                 k = strlen(arg) - 1;
                 break;

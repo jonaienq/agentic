@@ -3,6 +3,7 @@
 #include "common.h"
 
 #include <stdint.h>
+#include <sys/types.h>
 
 // Streaming and parallelism constants
 constexpr size_t CJSONL_STREAM_BUF_SIZE = 256u * 1024u;
@@ -82,6 +83,8 @@ typedef enum : uint8_t {
     CJSONL_OP_CONTAINS,
     CJSONL_OP_NOT_CONTAINS,
     CJSONL_OP_EXISTS,
+    CJSONL_OP_REGEX,
+    CJSONL_OP_NOT_REGEX,
 } cjsonl_pred_op_t;
 
 typedef struct {
@@ -95,6 +98,7 @@ typedef struct {
     bool rhs_is_i64;
     bool rhs_is_null;
     bool can_prefilter;  // Safe to use SIMD raw-line substring prefilter
+    void *re_handle;     // Compiled regex handle (PCRE2 or POSIX ERE), freed by cjsonl_cfg_destroy
 } cjsonl_pred_t;
 
 // Output mode
@@ -102,12 +106,14 @@ typedef enum : uint8_t {
     CJSONL_OUT_JSONL = 0,
     CJSONL_OUT_TSV,
     CJSONL_OUT_RAW,
+    CJSONL_OUT_CSV,
 } cjsonl_out_fmt_t;
 
 typedef enum : uint8_t {
     CJSONL_MODE_SLICE = 0,
     CJSONL_MODE_COUNT,
     CJSONL_MODE_STATS,
+    CJSONL_MODE_SCHEMA,
 } cjsonl_mode_t;
 
 // Configuration compiled from CLI options
@@ -148,6 +154,14 @@ typedef struct {
     const char *group_field;
     uint16_t group_slot;
 
+    // Distinct & Top-N
+    bool distinct_mode;
+    const char *distinct_field;
+    uint16_t distinct_slot;
+
+    bool has_top;
+    uint64_t top_n;
+
     // Execution
     size_t threads;  // 0 = auto
 } cjsonl_cfg_t;
@@ -162,6 +176,8 @@ typedef struct {
 // Summary statistics
 typedef struct {
     uint64_t count;
+    uint64_t nulls;
+    uint64_t missing;
     double sum;
     double min;
     double mean;
@@ -174,7 +190,7 @@ typedef struct {
     double max;
 } cjsonl_stats_t;
 
-// SwissTable 16-byte SIMD control-byte hash table for --group-by
+// SwissTable 16-byte SIMD control-byte hash table for --group-by / --distinct
 constexpr uint8_t CJSONL_HT_CTRL_EMPTY = 0x80u;
 
 typedef struct {
@@ -183,6 +199,8 @@ typedef struct {
     uint32_t key_len;
     uint32_t _pad;
     uint64_t count;
+    uint64_t nulls;
+    uint64_t missing;
     cjsonl_dvec_t samples;
     double sum;
     double min;
@@ -220,6 +238,7 @@ bool cjsonl_extract_ts_ns(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row, int6
 size_t cjsonl_unescape_json_str(const char *src, size_t len, char *dst, size_t dst_cap);
 
 bool cjsonl_parse_pred(cjsonl_cfg_t *cfg, const char *expr, char *err_buf, size_t err_cap);
+void cjsonl_free_pred_regexes(cjsonl_cfg_t *cfg);
 bool cjsonl_line_prefilter(const cjsonl_cfg_t *cfg, const char *line, size_t len);
 bool cjsonl_eval_row(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row);
 bool cjsonl_extract_and_filter(const cjsonl_cfg_t *cfg, const char *line, size_t len,
@@ -234,6 +253,10 @@ bool cjsonl_can_fast_flat_stats(const cjsonl_cfg_t *cfg);
 bool cjsonl_scan_buf_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
                                 cjsonl_dvec_t *samples, uint64_t *count_io, double *sum_io,
                                 double *min_io, double *max_io);
+bool cjsonl_scan_buf_stats_flat_ex(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
+                                   cjsonl_dvec_t *samples, uint64_t *count_io,
+                                   uint64_t *nulls_io, uint64_t *missing_io, double *sum_io,
+                                   double *min_io, double *max_io);
 bool cjsonl_can_fast_flat_groupby_stats(const cjsonl_cfg_t *cfg);
 bool cjsonl_scan_buf_groupby_stats_flat(const cjsonl_cfg_t *cfg, const char *buf, size_t len,
                                         cjsonl_ht_t *ht, uint64_t *count_io);
@@ -272,8 +295,33 @@ void cjsonl_ht_destroy(cjsonl_ht_t *ht);
 bool cjsonl_ht_reserve(cjsonl_ht_t *ht, size_t expected_items);
 bool cjsonl_ht_add_count(cjsonl_ht_t *ht, const char *key, size_t key_len, uint64_t delta);
 bool cjsonl_ht_add_sample(cjsonl_ht_t *ht, const char *key, size_t key_len, double val);
+bool cjsonl_ht_insert_if_absent(cjsonl_ht_t *ht, const char *key, size_t key_len,
+                                bool *inserted_out);
 bool cjsonl_ht_merge(cjsonl_ht_t *dst, cjsonl_ht_t *src);
 cjsonl_group_result_t *cjsonl_ht_finalize(cjsonl_ht_t *ht, bool sort_by_p99, size_t *out_count);
+
+// --- Streaming schema inference (stats.c) ---
+typedef struct cjsonl_schema cjsonl_schema_t;
+cjsonl_schema_t *cjsonl_schema_create(void);
+void cjsonl_schema_destroy(cjsonl_schema_t *s);
+void cjsonl_schema_set_slice(cjsonl_schema_t *s, uint64_t slice_idx);
+bool cjsonl_schema_ingest_line(cjsonl_schema_t *s, const char *line, size_t len);
+bool cjsonl_schema_merge(cjsonl_schema_t *dst, cjsonl_schema_t *src);
+bool cjsonl_schema_format(const cjsonl_schema_t *s, bool json_mode, ag_buf_t *out);
+
+// --- decompress.c ---
+typedef enum : uint8_t {
+    CJSONL_COMP_NONE = 0,
+    CJSONL_COMP_GZIP,
+    CJSONL_COMP_ZSTD,
+} cjsonl_comp_t;
+
+typedef struct cjsonl_reader cjsonl_reader_t;
+cjsonl_comp_t cjsonl_detect_magic_fd(int fd);
+cjsonl_reader_t *cjsonl_reader_create(int fd, char *err_buf, size_t err_cap);
+ssize_t cjsonl_reader_read(cjsonl_reader_t *r, char *dst, size_t cap, char *err_buf,
+                           size_t err_cap);
+void cjsonl_reader_destroy(cjsonl_reader_t *r);
 
 size_t cjsonl_fmt_double(char *buf, size_t cap, double v);
 bool cjsonl_format_count(ag_buf_t *out, uint64_t count, bool json_mode);
@@ -287,6 +335,7 @@ bool cjsonl_format_groups(ag_buf_t *out, const char *group_field, const char *st
 void cjsonl_cfg_init(cjsonl_cfg_t *cfg);
 void cjsonl_cfg_destroy(cjsonl_cfg_t *cfg);
 size_t cjsonl_default_threads(void);
+bool cjsonl_format_csv_header(const cjsonl_cfg_t *cfg, ag_buf_t *out);
 bool cjsonl_format_projected_line(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row,
                                   const char *raw_line, size_t raw_len, ag_buf_t *out);
 int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_count, int out_fd);

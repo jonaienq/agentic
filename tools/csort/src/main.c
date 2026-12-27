@@ -18,7 +18,9 @@ static void print_usage(FILE *fp) {
         "  -f, --ignore-case            Fold lower case to upper case characters\n"
         "  -g, --general-numeric-sort   Compare according to general numerical value\n"
         "  -h, --human-numeric-sort     Compare human readable numbers (e.g. 2K 1G)\n"
+        "  -M, --month-sort             Compare (unknown) < 'JAN' < ... < 'DEC'\n"
         "  -n, --numeric-sort           Compare according to string numerical value\n"
+        "  -R, --random-sort            Shuffle, but group identical keys\n"
         "  -r, --reverse                Reverse the result of comparisons\n"
         "  -V, --version-sort           Natural sort of (version) numbers within text\n"
         "\n"
@@ -29,6 +31,8 @@ static void print_usage(FILE *fp) {
         "Execution & Output:\n"
         "  -c, --check[=diagnose-first] Check for sorted input; do not sort\n"
         "  -C, --check=quiet            Like -c, but do not report first bad line\n"
+        "      --files0-from=F          Read NUL-terminated input file names from F (- for stdin)\n"
+        "      --header[=N]             Pass first N lines (default 1) straight to output unsorted\n"
         "  -m, --merge                  Merge already sorted files; do not sort\n"
         "  -o, --output=FILE            Write result to FILE instead of stdout\n"
         "  -s, --stable                 Stabilize sort by disabling last-resort comparison\n"
@@ -154,6 +158,14 @@ int main(int argc, char **argv) {
                 cfg.global_opts |= CSORT_OPT_HNUMERIC;
                 continue;
             }
+            if (strcmp(arg, "--month-sort") == 0) {
+                cfg.global_opts |= CSORT_OPT_MONTH;
+                continue;
+            }
+            if (strcmp(arg, "--random-sort") == 0) {
+                cfg.global_opts |= CSORT_OPT_RANDOM;
+                continue;
+            }
             if (strcmp(arg, "--version-sort") == 0) {
                 cfg.global_opts |= CSORT_OPT_VERSION;
                 continue;
@@ -194,6 +206,26 @@ int main(int argc, char **argv) {
             if (strcmp(arg, "--check=quiet") == 0 || strcmp(arg, "--check=silent") == 0) {
                 cfg.check = true;
                 cfg.check_silent = true;
+                continue;
+            }
+            if (strcmp(arg, "--header") == 0) {
+                cfg.header_lines = 1u;
+                continue;
+            }
+            if (strncmp(arg, "--header=", 9) == 0) {
+                if (!parse_u64_arg(arg + 9, &cfg.header_lines)) {
+                    fprintf(stderr, "csort: invalid --header value '%s'\n", arg + 9);
+                    free(paths);
+                    return 2;
+                }
+                continue;
+            }
+            if (take_long_val(argc, argv, &i, "--files0-from", &val)) {
+                if (val == nullptr) {
+                    free(paths);
+                    return 2;
+                }
+                cfg.files0_from = val;
                 continue;
             }
             if (take_long_val(argc, argv, &i, "--field-separator", &val)) {
@@ -261,6 +293,8 @@ int main(int argc, char **argv) {
                 case 'n': cfg.global_opts |= CSORT_OPT_NUMERIC; break;
                 case 'g': cfg.global_opts |= CSORT_OPT_GNUMERIC; break;
                 case 'h': cfg.global_opts |= CSORT_OPT_HNUMERIC; break;
+                case 'M': cfg.global_opts |= CSORT_OPT_MONTH; break;
+                case 'R': cfg.global_opts |= CSORT_OPT_RANDOM; break;
                 case 'V': cfg.global_opts |= CSORT_OPT_VERSION; break;
                 case 'f': cfg.global_opts |= CSORT_OPT_FOLD; break;
                 case 'b': cfg.global_opts |= CSORT_OPT_BLANKS; break;

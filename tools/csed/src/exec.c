@@ -53,6 +53,14 @@ bool csed_writer_write(csed_writer_t *w, const char *data, size_t len) {
     if (len == 0) {
         return true;
     }
+    if (AG_UNLIKELY(w->pending_delim)) {
+        w->pending_delim = false;
+        if (!csed_writer_write_ch(w, w->pending_delim_ch)) {
+            return false;
+        }
+    }
+    w->wrote_any = true;
+    w->last_byte = data[len - 1];
     if (w->mem_out != nullptr) {
         size_t need = 0;
         if (ckd_add(&need, w->mem_out->len, len) || need > CSED_MAX_SPACE_BYTES ||
@@ -94,6 +102,14 @@ bool csed_writer_write(csed_writer_t *w, const char *data, size_t len) {
 }
 
 bool csed_writer_write_ch(csed_writer_t *w, char c) {
+    if (AG_UNLIKELY(w->pending_delim)) {
+        w->pending_delim = false;
+        if (!csed_writer_write_ch(w, w->pending_delim_ch)) {
+            return false;
+        }
+    }
+    w->wrote_any = true;
+    w->last_byte = c;
     if (w->mem_out != nullptr) {
         if (w->mem_out->len >= CSED_MAX_SPACE_BYTES || !ag_buf_append_ch(w->mem_out, c)) {
             w->write_err = true;
@@ -593,6 +609,10 @@ static bool write_pattern(csed_vm_t *vm, bool force_delim) {
 }
 
 static bool write_wfile(csed_vm_t *vm, int wfile_idx) {
+    if (vm->prog->sandbox || vm->opts->sandbox) {
+        vm_err(vm, "command disabled in --sandbox mode");
+        return false;
+    }
     if (wfile_idx < 0 || (size_t)wfile_idx >= vm->prog->wfile_count) {
         return true;
     }
@@ -1039,7 +1059,13 @@ static bool exec_list(csed_vm_t *vm) {
 // Main Streaming VM Execution Loop
 // ============================================================================
 
-static bool open_wfiles(csed_prog_t *prog, char *err_buf, size_t err_cap) {
+static bool open_wfiles(csed_prog_t *prog, bool sandbox, char *err_buf, size_t err_cap) {
+    if (sandbox && prog->wfile_count > 0) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "command disabled in --sandbox mode");
+        }
+        return false;
+    }
     for (size_t i = 0; i < prog->wfile_count; ++i) {
         int fd = open(prog->wfiles[i].path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         if (fd < 0) {
@@ -1066,12 +1092,9 @@ static void close_wfiles(csed_prog_t *prog) {
     }
 }
 
-static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t *reader,
-                   csed_writer_t *writer, int *exit_code_out, char *err_buf, size_t err_cap) {
-    if (!open_wfiles(prog, err_buf, err_cap)) {
-        return false;
-    }
-
+static bool run_vm_stream(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t *reader,
+                          csed_writer_t *writer, csed_regex_t **last_re_io, int *exit_code_out,
+                          bool *explicit_quit_out, char *err_buf, size_t err_cap) {
     csed_vm_t vm = {};
     vm.prog = prog;
     vm.opts = opts;
@@ -1079,10 +1102,14 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
     vm.writer = writer;
     vm.err_buf = err_buf;
     vm.err_cap = err_cap;
+    if (last_re_io != nullptr) {
+        vm.last_re = *last_re_io;
+    }
     ag_buf_init(&vm.pat);
     ag_buf_init(&vm.hold);
     ag_buf_init(&vm.scratch);
 
+    bool explicit_quit = false;
     if (prog->cmd_count > 0) {
         vm.range_active = (bool *)calloc(prog->cmd_count, sizeof(bool));
         vm.range_end = (uint64_t *)calloc(prog->cmd_count, sizeof(uint64_t));
@@ -1201,12 +1228,14 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
 
             case CSED_CMD_QUIT:
                 vm.exit_code = cmd->u.exit_code;
+                explicit_quit = true;
                 quit_now = true;
                 goto end_cycle;
 
             case CSED_CMD_QUIT_SILENT:
                 vm.exit_code = cmd->u.exit_code;
                 auto_print = false;
+                explicit_quit = true;
                 quit_now = true;
                 goto end_cycle;
 
@@ -1385,6 +1414,10 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 break;
 
             case CSED_CMD_READ_FILE:
+                if (prog->sandbox || opts->sandbox) {
+                    vm_err(&vm, "command disabled in --sandbox mode");
+                    goto cleanup;
+                }
                 if (cmd->addr_count == 1 && cmd->addr1.kind == CSED_ADDR_LINE &&
                     cmd->addr1.line == 0 && !cmd->negated) {
                     // GNU sed 4.9 `0r file`: emit file contents immediately before line 1
@@ -1478,7 +1511,9 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
     }
 
 cleanup:
-    close_wfiles(prog);
+    if (last_re_io != nullptr) {
+        *last_re_io = vm.last_re;
+    }
     ag_buf_destroy(&vm.pat);
     ag_buf_destroy(&vm.hold);
     ag_buf_destroy(&vm.scratch);
@@ -1489,7 +1524,22 @@ cleanup:
     if (exit_code_out != nullptr) {
         *exit_code_out = vm.exit_code;
     }
+    if (explicit_quit_out != nullptr) {
+        *explicit_quit_out = explicit_quit;
+    }
     return !vm.runtime_err && !reader->io_err && !writer->write_err;
+}
+
+static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t *reader,
+                   csed_writer_t *writer, int *exit_code_out, char *err_buf, size_t err_cap) {
+    if (!open_wfiles(prog, prog->sandbox || opts->sandbox, err_buf, err_cap)) {
+        return false;
+    }
+    csed_regex_t *last_re = nullptr;
+    bool ok = run_vm_stream(prog, opts, reader, writer, &last_re, exit_code_out, nullptr, err_buf,
+                            err_cap);
+    close_wfiles(prog);
+    return ok;
 }
 
 // ============================================================================
@@ -1520,11 +1570,41 @@ bool csed_exec_files(csed_prog_t *prog, const csed_run_opts_t *opts, const char 
         return ok;
     }
 
-    csed_reader_t reader;
-    reader_init_files(&reader, inputs, input_count, prog->delim, err_buf, err_cap);
-    bool ok = run_vm(prog, opts, &reader, &writer, &code, err_buf, err_cap);
+    bool ok = true;
+    if (opts->separate && input_count > 1) {
+        if (!open_wfiles(prog, prog->sandbox || opts->sandbox, err_buf, err_cap)) {
+            csed_writer_destroy(&writer);
+            return false;
+        }
+        csed_regex_t *last_re = nullptr;
+        for (size_t i = 0; i < input_count; ++i) {
+            csed_reader_t reader;
+            reader_init_files(&reader, &inputs[i], 1, prog->delim, err_buf, err_cap);
+            bool explicit_quit = false;
+            int file_code = 0;
+            ok = run_vm_stream(prog, opts, &reader, &writer, &last_re, &file_code, &explicit_quit,
+                               err_buf, err_cap);
+            reader_destroy(&reader);
+            if (file_code != 0) {
+                code = file_code;
+            }
+            if (!ok || explicit_quit) {
+                break;
+            }
+            if (writer.wrote_any && writer.last_byte != prog->delim) {
+                writer.pending_delim = true;
+                writer.pending_delim_ch = prog->delim;
+            }
+        }
+        close_wfiles(prog);
+    } else {
+        csed_reader_t reader;
+        reader_init_files(&reader, inputs, input_count, prog->delim, err_buf, err_cap);
+        ok = run_vm(prog, opts, &reader, &writer, &code, err_buf, err_cap);
+        reader_destroy(&reader);
+    }
+
     bool flushed = csed_writer_flush(&writer);
-    reader_destroy(&reader);
     csed_writer_destroy(&writer);
     if (exit_code_out != nullptr) {
         *exit_code_out = code;

@@ -16,12 +16,70 @@ typedef struct {
     char *err_buf;
     size_t err_cap;
     uint32_t depth;
+    bool jsonc;
 } cjq_parser_t;
 
 CJQ_COLD static void cjq_parse_set_err(cjq_parser_t *ps, const char *msg) {
     if (ps->err_buf != nullptr && ps->err_cap > 0) {
         snprintf(ps->err_buf, ps->err_cap, "%s", msg);
     }
+}
+
+CJQ_COLD static bool cjq_parse_skip_comments_cold(cjq_parser_t *ps) {
+    const char *p = ps->p;
+    const char *end = ps->end;
+    for (;;) {
+        p = cjq_simd_skip_ws(p, end);
+        if (p >= end || *p != '/') {
+            ps->p = p;
+            return true;
+        }
+        if (p + 1 >= end) {
+            ps->p = p;
+            cjq_parse_set_err(ps, "unexpected '/' in JSONC");
+            return false;
+        }
+        if (p[1] == '/') {
+            p += 2;
+            while (p < end && *p != '\n' && *p != '\r') {
+                p++;
+            }
+            continue;
+        }
+        if (p[1] == '*') {
+            p += 2;
+            bool closed = false;
+            while (p < end) {
+                const char *star = cjq_simd_memchr(p, '*', (size_t)(end - p));
+                if (star == nullptr) {
+                    break;
+                }
+                if (star + 1 < end && star[1] == '/') {
+                    p = star + 2;
+                    closed = true;
+                    break;
+                }
+                p = star + 1;
+            }
+            if (!closed) {
+                ps->p = end;
+                cjq_parse_set_err(ps, "unterminated block comment");
+                return false;
+            }
+            continue;
+        }
+        ps->p = p;
+        cjq_parse_set_err(ps, "unexpected '/' in JSONC");
+        return false;
+    }
+}
+
+CJQ_INLINE bool cjq_parse_skip_ws(cjq_parser_t *ps) {
+    ps->p = cjq_simd_skip_ws(ps->p, ps->end);
+    if (CJQ_UNLIKELY(ps->jsonc && ps->p < ps->end && *ps->p == '/')) {
+        return cjq_parse_skip_comments_cold(ps);
+    }
+    return true;
 }
 
 CJQ_INLINE bool cjq_parse_is_ident_u8(uint8_t c) {
@@ -489,7 +547,11 @@ static bool cjq_parse_array(cjq_parser_t *ps, cjq_val_t *out) {
         return false;
     }
     ps->depth++;
-    ps->p = cjq_simd_skip_ws(ps->p + 1, ps->end);
+    ps->p++;
+    if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+        ps->depth--;
+        return false;
+    }
 
     if (ps->p < ps->end && *ps->p == ']') {
         ps->p++;
@@ -525,7 +587,10 @@ static bool cjq_parse_array(cjq_parser_t *ps, cjq_val_t *out) {
             cjq_parse_set_err(ps, "out of memory");
             return false;
         }
-        ps->p = cjq_simd_skip_ws(ps->p, ps->end);
+        if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+            ps->depth--;
+            return false;
+        }
         if (CJQ_UNLIKELY(ps->p >= ps->end)) {
             ps->depth--;
             cjq_parse_set_err(ps, "unterminated array");
@@ -533,8 +598,18 @@ static bool cjq_parse_array(cjq_parser_t *ps, cjq_val_t *out) {
         }
         char c = *ps->p;
         if (c == ',') {
-            ps->p = cjq_simd_skip_ws(ps->p + 1, ps->end);
+            ps->p++;
+            if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+                ps->depth--;
+                return false;
+            }
             if (CJQ_UNLIKELY(ps->p < ps->end && *ps->p == ']')) {
+                if (ps->jsonc) {
+                    ps->p++;
+                    ps->depth--;
+                    *out = arr;
+                    return true;
+                }
                 ps->depth--;
                 cjq_parse_set_err(ps, "trailing comma in array");
                 return false;
@@ -559,7 +634,11 @@ static bool cjq_parse_object(cjq_parser_t *ps, cjq_val_t *out) {
         return false;
     }
     ps->depth++;
-    ps->p = cjq_simd_skip_ws(ps->p + 1, ps->end);
+    ps->p++;
+    if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+        ps->depth--;
+        return false;
+    }
 
     if (ps->p < ps->end && *ps->p == '}') {
         ps->p++;
@@ -591,13 +670,20 @@ static bool cjq_parse_object(cjq_parser_t *ps, cjq_val_t *out) {
             ps->depth--;
             return false;
         }
-        ps->p = cjq_simd_skip_ws(ps->p, ps->end);
+        if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+            ps->depth--;
+            return false;
+        }
         if (CJQ_UNLIKELY(ps->p >= ps->end || *ps->p != ':')) {
             ps->depth--;
             cjq_parse_set_err(ps, "expected ':' after object key");
             return false;
         }
-        ps->p = cjq_simd_skip_ws(ps->p + 1, ps->end);
+        ps->p++;
+        if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+            ps->depth--;
+            return false;
+        }
         cjq_val_t val;
         if (CJQ_UNLIKELY(!cjq_parse_value(ps, &val))) {
             ps->depth--;
@@ -608,7 +694,10 @@ static bool cjq_parse_object(cjq_parser_t *ps, cjq_val_t *out) {
             cjq_parse_set_err(ps, "out of memory");
             return false;
         }
-        ps->p = cjq_simd_skip_ws(ps->p, ps->end);
+        if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+            ps->depth--;
+            return false;
+        }
         if (CJQ_UNLIKELY(ps->p >= ps->end)) {
             ps->depth--;
             cjq_parse_set_err(ps, "unterminated object");
@@ -616,8 +705,18 @@ static bool cjq_parse_object(cjq_parser_t *ps, cjq_val_t *out) {
         }
         char c = *ps->p;
         if (c == ',') {
-            ps->p = cjq_simd_skip_ws(ps->p + 1, ps->end);
+            ps->p++;
+            if (CJQ_UNLIKELY(!cjq_parse_skip_ws(ps))) {
+                ps->depth--;
+                return false;
+            }
             if (CJQ_UNLIKELY(ps->p < ps->end && *ps->p == '}')) {
+                if (ps->jsonc) {
+                    ps->p++;
+                    ps->depth--;
+                    *out = obj;
+                    return true;
+                }
                 ps->depth--;
                 cjq_parse_set_err(ps, "trailing comma in object");
                 return false;
@@ -2059,8 +2158,9 @@ done:
     return status;
 }
 
-cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const char *end,
-                                      cjq_val_t *out, char *err_buf, size_t err_cap) {
+cjq_parse_status_t cjq_json_parse_one_ex(cjq_arena_t *a, const char **pos, const char *end,
+                                         bool jsonc, cjq_val_t *out, char *err_buf,
+                                         size_t err_cap) {
     if (err_buf != nullptr && err_cap > 0) {
         err_buf[0] = '\0';
     }
@@ -2070,7 +2170,7 @@ cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const ch
         return CJQ_PARSE_EOF;
     }
 
-    if ((size_t)(end - p) >= CJQ_SIMD_PARSE_MIN_BYTES && (*p == '{' || *p == '[')) {
+    if (!jsonc && (size_t)(end - p) >= CJQ_SIMD_PARSE_MIN_BYTES && (*p == '{' || *p == '[')) {
         *pos = p;
         return cjq_json_parse_simd(a, pos, end, out, err_buf, err_cap);
     }
@@ -2082,7 +2182,19 @@ cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const ch
         .err_buf = err_buf,
         .err_cap = err_cap,
         .depth = 0,
+        .jsonc = jsonc,
     };
+
+    if (CJQ_UNLIKELY(jsonc && *ps.p == '/')) {
+        if (!cjq_parse_skip_comments_cold(&ps)) {
+            *pos = ps.p;
+            return CJQ_PARSE_ERR;
+        }
+        if (ps.p >= ps.end) {
+            *pos = ps.p;
+            return CJQ_PARSE_EOF;
+        }
+    }
 
     if (CJQ_UNLIKELY(!cjq_parse_value(&ps, out))) {
         *pos = ps.p;
@@ -2090,6 +2202,11 @@ cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const ch
     }
     *pos = ps.p;
     return CJQ_PARSE_OK;
+}
+
+cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const char *end,
+                                      cjq_val_t *out, char *err_buf, size_t err_cap) {
+    return cjq_json_parse_one_ex(a, pos, end, false, out, err_buf, err_cap);
 }
 
 // ============================================================================

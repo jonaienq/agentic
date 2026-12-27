@@ -16,6 +16,8 @@ static void print_usage(FILE *fp) {
         "  -c, --count                    Prefix lines by occurrence count (%%7llu )\n"
         "  -d, --repeated                 Only print duplicate lines, one for each group\n"
         "  -D, --all-repeated[=METHOD]    Print all duplicate lines (METHOD: none|prepend|separate)\n"
+        "      --group[=METHOD]           Show all items, separating groups with an empty line\n"
+        "                                 (METHOD: separate|prepend|append|both; default: separate)\n"
         "  -u, --unique                   Only print unique lines (count == 1)\n"
         "  -i, --ignore-case              Ignore ASCII case when comparing\n"
         "  -f, --skip-fields=N            Avoid comparing the first N blank-delimited fields\n"
@@ -68,6 +70,29 @@ static bool parse_all_dup_method(const char *val, cuniq_all_dup_mode_t *mode_out
     }
     if (strcmp(val, "separate") == 0) {
         *mode_out = CUNIQ_ALL_DUP_SEPARATE;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_group_method(const char *val, cuniq_group_mode_t *mode_out) {
+    if (val == nullptr || *val == '\0') {
+        return false;
+    }
+    if (strcmp(val, "separate") == 0) {
+        *mode_out = CUNIQ_GROUP_SEPARATE;
+        return true;
+    }
+    if (strcmp(val, "prepend") == 0) {
+        *mode_out = CUNIQ_GROUP_PREPEND;
+        return true;
+    }
+    if (strcmp(val, "append") == 0) {
+        *mode_out = CUNIQ_GROUP_APPEND;
+        return true;
+    }
+    if (strcmp(val, "both") == 0) {
+        *mode_out = CUNIQ_GROUP_BOTH;
         return true;
     }
     return false;
@@ -164,6 +189,18 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 cfg.all_repeated = true;
+                continue;
+            }
+            if (strcmp(arg, "--group") == 0) {
+                cfg.group_mode = CUNIQ_GROUP_SEPARATE;
+                continue;
+            }
+            if (strncmp(arg, "--group=", 8) == 0) {
+                const char *method = arg + 8;
+                if (!parse_group_method(method, &cfg.group_mode)) {
+                    fprintf(stderr, "cuniq: invalid argument '%s' for '--group'\n", method);
+                    return 2;
+                }
                 continue;
             }
 
@@ -274,6 +311,16 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (cfg.group_mode != CUNIQ_GROUP_NONE) {
+        if (cfg.count || cfg.repeated || cfg.all_repeated || cfg.unique) {
+            fprintf(stderr, "cuniq: --group is mutually exclusive with -c/-d/-D/-u\n");
+            return 2;
+        }
+        if (cfg.has_top) {
+            fprintf(stderr, "cuniq: --group cannot be combined with --top\n");
+            return 2;
+        }
+    }
     if (cfg.count && cfg.all_repeated) {
         fprintf(stderr, "cuniq: printing all duplicated lines and repeat counts is meaningless\n");
         return 2;

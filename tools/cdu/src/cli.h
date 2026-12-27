@@ -68,6 +68,8 @@ typedef struct {
     bool one_fs;             // -x / --one-file-system
     bool exclude_caches;     // --exclude-caches
     bool exclude_kernfs;     // --exclude-kernfs
+    bool exclude_firmlinks;  // --exclude-firmlinks (macOS APFS firmlinks)
+    bool shared_blocks;      // --shared-blocks (APFS clone / Linux reflink extent dedup)
     bool print0;             // -0 / --print0
     bool by_ext;             // --by-ext
     bool flat;               // --flat

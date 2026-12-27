@@ -355,6 +355,8 @@ struct crg_pat_scratch {
     size_t ascii_cache_len;
     bool ascii_cache_is_ascii;
     uint8_t dummy;
+    struct crg_pat_scratch **and_scratches;
+    size_t and_scratch_count;
 };
 
 struct crg_pattern {
@@ -420,6 +422,10 @@ struct crg_pattern {
     regex_t posix_re;
     bool posix_compiled;
 #endif
+
+    // File-level boolean AND patterns (--and)
+    struct crg_pattern **and_pats;
+    size_t and_pat_count;
 };
 
 /* ============================================================================
@@ -3416,7 +3422,8 @@ static bool ensure_lazy_regex_backend(const crg_pattern_t *p) {
 /* ============================================================================
  * Public Lifecycle & Query API
  * ============================================================================ */
-crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf, size_t err_cap) {
+static crg_pattern_t *compile_single_pattern(const crg_pattern_opts_t *opts, char *err_buf,
+                                             size_t err_cap) {
     if (opts == nullptr) {
         if (err_buf != nullptr && err_cap > 0) {
             snprintf(err_buf, err_cap, "null pattern options");
@@ -3684,10 +3691,56 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
     return p;
 }
 
+crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf, size_t err_cap) {
+    crg_pattern_t *p = compile_single_pattern(opts, err_buf, err_cap);
+    if (p == nullptr) {
+        return nullptr;
+    }
+
+    if (opts->and_pattern_count > 0 && opts->and_patterns != nullptr) {
+        p->and_pats = (crg_pattern_t **)calloc(opts->and_pattern_count, sizeof(crg_pattern_t *));
+        if (p->and_pats == nullptr) {
+            if (err_buf != nullptr && err_cap > 0) {
+                snprintf(err_buf, err_cap, "out of memory");
+            }
+            crg_pattern_destroy(p);
+            return nullptr;
+        }
+        for (size_t i = 0; i < opts->and_pattern_count; ++i) {
+            crg_pattern_opts_t sub = *opts;
+            sub.patterns = &opts->and_patterns[i];
+            sub.pattern_count = 1u;
+            sub.and_patterns = nullptr;
+            sub.and_pattern_count = 0;
+            crg_pattern_t *ap = compile_single_pattern(&sub, err_buf, err_cap);
+            if (ap == nullptr) {
+                crg_pattern_destroy(p);
+                return nullptr;
+            }
+            p->and_pats[p->and_pat_count++] = ap;
+            if (ap->may_match_nul) {
+                p->may_match_nul = true;
+            }
+            if (ap->never_matches) {
+                p->never_matches = true;
+            }
+            if (ap->min_match_len > p->min_match_len) {
+                p->min_match_len = ap->min_match_len;
+            }
+        }
+    }
+
+    return p;
+}
+
 void crg_pattern_destroy(crg_pattern_t *p) {
     if (p == nullptr) {
         return;
     }
+    for (size_t i = 0; i < p->and_pat_count; ++i) {
+        crg_pattern_destroy(p->and_pats[i]);
+    }
+    free(p->and_pats);
     for (size_t i = 0; i < p->owned_count; ++i) {
         free(p->owned_lits[i]);
     }
@@ -3752,6 +3805,34 @@ bool crg_pattern_may_match_nul(const crg_pattern_t *p) {
 
 bool crg_pattern_never_matches(const crg_pattern_t *p) {
     return p != nullptr && p->never_matches;
+}
+
+size_t crg_pattern_and_count(const crg_pattern_t *p) {
+    return (p != nullptr) ? p->and_pat_count : 0u;
+}
+
+const crg_pattern_t *crg_pattern_and_get(const crg_pattern_t *p, size_t idx) {
+    if (p == nullptr || idx >= p->and_pat_count) {
+        return nullptr;
+    }
+    return p->and_pats[idx];
+}
+
+bool crg_pattern_and_check(const crg_pattern_t *p, crg_pat_scratch_t *scratch, const char *buf,
+                           size_t len, bool crlf) {
+    if (p == nullptr || p->and_pat_count == 0) {
+        return true;
+    }
+    for (size_t i = 0; i < p->and_pat_count; ++i) {
+        crg_pat_scratch_t *sub_sc =
+            (scratch != nullptr && i < scratch->and_scratch_count) ? scratch->and_scratches[i]
+                                                                   : nullptr;
+        crg_match_span_t sp;
+        if (!crg_pattern_find_next_ex(p->and_pats[i], sub_sc, buf, len, 0, crlf, false, &sp)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool crg_pattern_get_index_literals(const crg_pattern_t *p, const char *const **out_lits,
@@ -3829,6 +3910,22 @@ crg_pat_scratch_t *crg_pat_scratch_new(const crg_pattern_t *p) {
 #else
     (void)p;
 #endif
+    if (p != nullptr && p->and_pat_count > 0) {
+        s->and_scratches =
+            (crg_pat_scratch_t **)calloc(p->and_pat_count, sizeof(crg_pat_scratch_t *));
+        if (s->and_scratches == nullptr) {
+            crg_pat_scratch_free(s);
+            return nullptr;
+        }
+        s->and_scratch_count = p->and_pat_count;
+        for (size_t i = 0; i < p->and_pat_count; ++i) {
+            s->and_scratches[i] = crg_pat_scratch_new(p->and_pats[i]);
+            if (s->and_scratches[i] == nullptr) {
+                crg_pat_scratch_free(s);
+                return nullptr;
+            }
+        }
+    }
     return s;
 }
 
@@ -3836,6 +3933,10 @@ void crg_pat_scratch_free(crg_pat_scratch_t *s) {
     if (s == nullptr) {
         return;
     }
+    for (size_t i = 0; i < s->and_scratch_count; ++i) {
+        crg_pat_scratch_free(s->and_scratches[i]);
+    }
+    free(s->and_scratches);
 #if defined(CRG_HAVE_PCRE2)
     if (s->match_data != nullptr) {
         pcre2_fn_match_data_free(s->match_data);

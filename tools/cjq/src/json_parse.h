@@ -23,6 +23,14 @@ typedef bool (*cjq_stream_event_fn)(cjq_val_t event, void *udata);
 cjq_parse_status_t cjq_json_parse_one(cjq_arena_t *a, const char **pos, const char *end,
                                       cjq_val_t *out, char *err_buf, size_t err_cap);
 
+// Extended variant supporting opt-in JSONC mode (`jsonc == true`):
+// allows `// ...` single-line comments, `/* ... */` multi-line block comments (rejecting
+// unterminated `/*`), and trailing commas before `]` and `}`.
+// When `jsonc == false`, behavior and performance match strict `cjq_json_parse_one`.
+cjq_parse_status_t cjq_json_parse_one_ex(cjq_arena_t *a, const char **pos, const char *end,
+                                         bool jsonc, cjq_val_t *out, char *err_buf,
+                                         size_t err_cap);
+
 // Stream-parse a single JSON value from [*pos, end) in O(depth) memory, emitting jq `--stream`
 // events (`[path, leaf]` and closing `[path]`) into `ev_arena` and invoking `on_event` for each.
 // The callback may reset `ev_arena` between events; active object keys on the path stack are kept

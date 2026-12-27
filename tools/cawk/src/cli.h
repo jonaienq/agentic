@@ -14,6 +14,7 @@ typedef struct {
 
     char *fs;             // -F fs (nullptr = default " ")
     bool has_fs;
+    bool csv_mode;        // --csv (RFC-4180 CSV input mode)
     bool posix_mode;      // --posix
     bool safe_mode;       // -safe
 

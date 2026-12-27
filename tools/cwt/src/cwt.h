@@ -58,16 +58,27 @@ typedef struct {
     uint64_t untracked_count;
     uint64_t size_bytes;
     uint64_t target_bytes;
+    uint32_t ahead_count;
+    uint32_t behind_count;
     cwt_state_t state;
     cwt_upstream_t upstream;
+    bool has_ahead_behind;
     bool is_linked;
     bool hint_is_linked;
     bool is_detached;
+    bool is_locked;
+    bool hint_is_locked;
+    bool is_prunable;
+    bool hint_is_prunable;
+    bool is_jj;
+    bool hint_is_jj;
+    bool has_jj;
     bool dirty;
     bool ok;
     char name[CWT_MAX_NAME];
     char branch[CWT_MAX_BRANCH];
     char sha[CWT_MAX_SHA];
+    char lock_reason[128];
 } cwt_entry_t;
 
 typedef struct {
@@ -86,6 +97,7 @@ bool cwt_path_join_normalize(const char *base, const char *rel, char *dst, size_
 
 bool cwt_git_resolve_dirs(const char *wt_path, char *git_dir_out, size_t git_dir_cap,
                           char *common_dir_out, size_t common_dir_cap, bool *is_linked_out);
+bool cwt_is_jj_workspace(const char *dir_path);
 
 typedef struct cwt_common_cache cwt_common_cache_t;
 

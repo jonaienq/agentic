@@ -12,10 +12,11 @@ static void print_usage(FILE *f) {
           "Options:\n"
           "  -w, --write-changes        Fix typos in-place atomically (preserving case)\n"
           "      --diff                 Print a unified diff of proposed changes\n"
-          "      --format <FMT>         Output format: long, brief, json, silent [default: long]\n"
+          "      --format <FMT>         Output format: long, brief, json, sarif, silent [default: long]\n"
           "      --color <WHEN>         Controls when to use color: never, auto, always [default: auto]\n"
           "  -c, --config <FILE>        Explicit _typos.toml configuration file\n"
-          "      --isolated             Ignore implicit _typos.toml / typos.toml / .typos.toml\n"
+          "      --isolated             Ignore implicit _typos.toml / typos.toml / .typos.toml / .config/typos.toml\n"
+          "      --stdin-filename <P>   Virtual file path when reading from stdin ('-')\n"
           "      --exclude <GLOB>       Exclude paths matching GLOB (repeatable)\n"
           "      --hidden               Search hidden files and directories\n"
           "      --no-ignore            Do not respect .gitignore or default ignored dirs\n"
@@ -37,6 +38,10 @@ static bool parse_format(const char *s, ct_format_t *out) {
     }
     if (strcmp(s, "json") == 0) {
         *out = CT_FMT_JSON;
+        return true;
+    }
+    if (strcmp(s, "sarif") == 0) {
+        *out = CT_FMT_SARIF;
         return true;
     }
     if (strcmp(s, "silent") == 0) {
@@ -87,6 +92,7 @@ int main(int argc, char **argv) {
         .sort_output = true,
         .threads = 0,
         .config_path = nullptr,
+        .stdin_filename = nullptr,
     };
 
     const char **cli_excludes = nullptr;
@@ -154,7 +160,8 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 if (!parse_format(val, &opts.format)) {
-                    fprintf(stderr, "ctypos: invalid format '%s' (expected: long, brief, json, silent)\n",
+                    fprintf(stderr,
+                            "ctypos: invalid format '%s' (expected: long, brief, json, sarif, silent)\n",
                             val);
                     free(cli_excludes);
                     free(paths);
@@ -195,6 +202,28 @@ int main(int argc, char **argv) {
                     free(paths);
                     return 1;
                 }
+                continue;
+            }
+            if (strcmp(arg, "--stdin-filename") == 0 ||
+                strncmp(arg, "--stdin-filename=", 17) == 0) {
+                const char *val = nullptr;
+                if (arg[16] == '=') {
+                    val = arg + 17;
+                } else if (i + 1 < argc) {
+                    val = argv[++i];
+                } else {
+                    fprintf(stderr, "ctypos: --stdin-filename requires a file path\n");
+                    free(cli_excludes);
+                    free(paths);
+                    return 1;
+                }
+                if (val[0] == '\0') {
+                    fprintf(stderr, "ctypos: --stdin-filename requires a non-empty file path\n");
+                    free(cli_excludes);
+                    free(paths);
+                    return 1;
+                }
+                opts.stdin_filename = val;
                 continue;
             }
             if (strcmp(arg, "--exclude") == 0 || strncmp(arg, "--exclude=", 10) == 0) {
@@ -305,9 +334,14 @@ int main(int argc, char **argv) {
                 return 1;
             }
         } else {
-            const char *start_dir = (scan_count > 0 && strcmp(scan_targets[0], "-") != 0)
-                                        ? scan_targets[0]
-                                        : ".";
+            const char *start_dir = ".";
+            if (scan_count > 0) {
+                if (strcmp(scan_targets[0], "-") != 0) {
+                    start_dir = scan_targets[0];
+                } else if (opts.stdin_filename != nullptr) {
+                    start_dir = opts.stdin_filename;
+                }
+            }
             if (!ct_config_discover_and_load(&cfg, start_dir, err_buf, sizeof(err_buf))) {
                 fprintf(stderr, "ctypos: %s\n", err_buf[0] ? err_buf : "failed to parse config");
                 ct_config_destroy(&cfg);

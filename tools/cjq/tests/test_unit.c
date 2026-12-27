@@ -1,4 +1,5 @@
 #include "ast.h"
+#include "cli.h"
 #include "common.h"
 #include "fast_path.h"
 #include "jq_eval.h"
@@ -2046,6 +2047,202 @@ static void test_round5_upstream_cve_regressions(void) {
     cjq_arena_destroy(&a);
 }
 
+static void test_wishlist_jsonc_and_cli(void) {
+    cjq_arena_t a;
+    cjq_arena_init(&a, 65536);
+    char err[256];
+
+    // 1. JSONC: // comments, /* */ block comments, trailing commas, strings untouched
+    {
+        const char *js =
+            "// leading comment\n"
+            "/* multi-line\n"
+            "   block * comment **/\n"
+            "{\n"
+            "  /* key */ \"url\" /* : */ : \"https://example.com/a//b/*c*/\", // inline\r\n"
+            "  \"block\": \"/* not a comment */\",\n"
+            "  \"line\": \"// not a comment\",\n"
+            "  \"arr\": [\n"
+            "    1, // one\n"
+            "    2, /* two */\n"
+            "    /* trailing comma before close */\n"
+            "  ],\n"
+            "  \"empty_arr\": [ /* empty */ ],\n"
+            "  \"empty_obj\": { // empty\n"
+            "  },\n"
+            "} // trailing eof comment without newline";
+        const char *p = js;
+        const char *end = js + strlen(js);
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one_ex(&a, &p, end, true, &v, err, sizeof(err)) == CJQ_PARSE_OK);
+        CHECK(v.kind == CJQ_OBJ);
+
+        cjq_val_t out;
+        CHECK(cjq_obj_get(v, "url", 3, &out) && out.kind == CJQ_STR &&
+              out.u.str->len == strlen("https://example.com/a//b/*c*/") &&
+              memcmp(out.u.str->ptr, "https://example.com/a//b/*c*/", out.u.str->len) == 0);
+        CHECK(cjq_obj_get(v, "block", 5, &out) && out.kind == CJQ_STR &&
+              out.u.str->len == strlen("/* not a comment */") &&
+              memcmp(out.u.str->ptr, "/* not a comment */", out.u.str->len) == 0);
+        CHECK(cjq_obj_get(v, "line", 4, &out) && out.kind == CJQ_STR &&
+              out.u.str->len == strlen("// not a comment") &&
+              memcmp(out.u.str->ptr, "// not a comment", out.u.str->len) == 0);
+        CHECK(cjq_obj_get(v, "arr", 3, &out) && out.kind == CJQ_ARR && out.u.arr->len == 2 &&
+              out.u.arr->items[0].u.i64 == 1 && out.u.arr->items[1].u.i64 == 2);
+        CHECK(cjq_obj_get(v, "empty_arr", 9, &out) && out.kind == CJQ_ARR && out.u.arr->len == 0);
+        CHECK(cjq_obj_get(v, "empty_obj", 9, &out) && out.kind == CJQ_OBJ && out.u.obj->len == 0);
+
+        // Trailing comment at EOF -> CJQ_PARSE_EOF
+        CHECK(cjq_json_parse_one_ex(&a, &p, end, true, &v, err, sizeof(err)) == CJQ_PARSE_EOF);
+
+        // Strict mode must reject the exact same JSONC input
+        p = js;
+        CHECK(cjq_json_parse_one(&a, &p, end, &v, err, sizeof(err)) == CJQ_PARSE_ERR);
+    }
+
+    // 2. JSONC multi-doc & comment-only inputs
+    {
+        const char *only_comments = "// a\n/* b */\n// c";
+        const char *p = only_comments;
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one_ex(&a, &p, only_comments + strlen(only_comments), true, &v, err,
+                                    sizeof(err)) == CJQ_PARSE_EOF);
+
+        const char *multi = "/* d1 */{\"a\":1,}// sep\n[2,3,]/* end */";
+        p = multi;
+        const char *end = multi + strlen(multi);
+        CHECK(cjq_json_parse_one_ex(&a, &p, end, true, &v, err, sizeof(err)) == CJQ_PARSE_OK &&
+              v.kind == CJQ_OBJ);
+        CHECK(cjq_json_parse_one_ex(&a, &p, end, true, &v, err, sizeof(err)) == CJQ_PARSE_OK &&
+              v.kind == CJQ_ARR && v.u.arr->len == 2);
+        CHECK(cjq_json_parse_one_ex(&a, &p, end, true, &v, err, sizeof(err)) == CJQ_PARSE_EOF);
+    }
+
+    // 3. JSONC error cases (unterminated block comments, lone slash, double/leading commas)
+    {
+        static const char *const bad_jsonc[] = {
+            "/* unterminated",
+            "/*/",
+            "[1, /* unterminated ]",
+            "{\"a\": 1, /* oops",
+            "/ {\"a\": 1}",
+            "[,]",
+            "[,1]",
+            "[1,,]",
+            "[1,,2]",
+            "{,}",
+            "{,\"a\":1}",
+            "{\"a\":1,,}",
+        };
+        for (size_t i = 0; i < sizeof(bad_jsonc) / sizeof(bad_jsonc[0]); ++i) {
+            const char *p = bad_jsonc[i];
+            cjq_val_t v;
+            CHECK(cjq_json_parse_one_ex(&a, &p, p + strlen(p), true, &v, err, sizeof(err)) ==
+                  CJQ_PARSE_ERR);
+        }
+    }
+
+    // 4. Large JSONC (> 4096 bytes) bypasses strict Stage-1 SIMD cleanly
+    {
+        cjq_buf_t big;
+        cjq_buf_init(&big);
+        (void)cjq_buf_append(&big, "{\n  // header comment\n", 22);
+        for (int i = 0; i < 200; ++i) {
+            char line[64];
+            int ln = snprintf(line, sizeof(line), "  \"k_%03d\": %d, /* item %d */\n", i, i, i);
+            (void)cjq_buf_append(&big, line, (size_t)ln);
+        }
+        (void)cjq_buf_append(&big, "}\n", 2);
+        CHECK(big.len > 4096);
+
+        const char *p = big.data;
+        cjq_val_t v;
+        CHECK(cjq_json_parse_one_ex(&a, &p, big.data + big.len, true, &v, err, sizeof(err)) ==
+              CJQ_PARSE_OK);
+        CHECK(v.kind == CJQ_OBJ && v.u.obj->len == 200);
+        // Strict mode must reject it
+        p = big.data;
+        CHECK(cjq_json_parse_one(&a, &p, big.data + big.len, &v, err, sizeof(err)) ==
+              CJQ_PARSE_ERR);
+        cjq_buf_destroy(&big);
+    }
+
+    // 5. CLI parsing for -i/--inplace, -q/--quiet, --jsonc
+    {
+        cjq_config_t cfg = {};
+        char *av1[] = {"cjq", "-i", "--jsonc", ".a = 1", "a.json", "b.json"};
+        CHECK(cjq_cli_parse(6, av1, &cfg) == 0);
+        CHECK(cfg.inplace && cfg.jsonc && !cfg.quiet && !cfg.fmt.use_color && cfg.file_count == 2);
+        cjq_config_destroy(&cfg);
+
+        char *av2[] = {"cjq", "-qe", ".ok == true", "a.json"};
+        CHECK(cjq_cli_parse(4, av2, &cfg) == 0);
+        CHECK(cfg.quiet && cfg.exit_status && !cfg.inplace && cfg.file_count == 1);
+        cjq_config_destroy(&cfg);
+
+        // -i without files must fail with rc == 2
+        char *av3[] = {"cjq", "-i", ".a = 1"};
+        CHECK(cjq_cli_parse(3, av3, &cfg) == 2);
+
+        // -i with -n and no files must fail with rc == 2
+        char *av4[] = {"cjq", "-in", "{a:1}"};
+        CHECK(cjq_cli_parse(3, av4, &cfg) == 2);
+
+        // -i with '-' (stdin) must fail with rc == 2
+        char *av5[] = {"cjq", "--inplace", ".", "-"};
+        CHECK(cjq_cli_parse(4, av5, &cfg) == 2);
+    }
+
+    // 6. v0.4.0 JSONC fuzz regressions on exact-sized non-NUL-terminated malloc buffers
+    {
+        static const char *const exact_ok[] = {
+            "/**/[1/*a*/,/*b*/]",
+            "{\"k/*1*/\":\"v//2\",/*c*/}",
+            "//c\r\n{\"a\":1,}//eof",
+            "/*** */true",
+        };
+        for (size_t i = 0; i < sizeof(exact_ok) / sizeof(exact_ok[0]); ++i) {
+            size_t len = strlen(exact_ok[i]);
+            char *ebuf = (char *)malloc(len);
+            CHECK(ebuf != nullptr);
+            memcpy(ebuf, exact_ok[i], len);
+            const char *p = ebuf;
+            cjq_val_t v = {};
+            CHECK(cjq_json_parse_one_ex(&a, &p, ebuf + len, true, &v, err, sizeof(err)) ==
+                  CJQ_PARSE_OK);
+            CHECK(cjq_json_parse_one_ex(&a, &p, ebuf + len, true, &v, err, sizeof(err)) ==
+                  CJQ_PARSE_EOF);
+            free(ebuf);
+        }
+
+        static const char *const exact_err[] = {
+            "/",
+            "/*",
+            "/*/",
+            "{\"a\":1}/",
+            "[1,/*",
+            "{\"a\":1,,}",
+        };
+        for (size_t i = 0; i < sizeof(exact_err) / sizeof(exact_err[0]); ++i) {
+            size_t len = strlen(exact_err[i]);
+            char *ebuf = (char *)malloc(len);
+            CHECK(ebuf != nullptr);
+            memcpy(ebuf, exact_err[i], len);
+            const char *p = ebuf;
+            cjq_val_t v = {};
+            cjq_parse_status_t st =
+                cjq_json_parse_one_ex(&a, &p, ebuf + len, true, &v, err, sizeof(err));
+            if (st == CJQ_PARSE_OK) {
+                st = cjq_json_parse_one_ex(&a, &p, ebuf + len, true, &v, err, sizeof(err));
+            }
+            CHECK(st == CJQ_PARSE_ERR);
+            free(ebuf);
+        }
+    }
+
+    cjq_arena_destroy(&a);
+}
+
 int main(void) {
     test_simd();
     test_arena();
@@ -2062,6 +2259,7 @@ int main(void) {
     test_round3_security_and_guard_pages();
     test_round4_deep_builtins_regressions();
     test_round5_upstream_cve_regressions();
+    test_wishlist_jsonc_and_cli();
 
     if (g_fails > 0) {
         fprintf(stderr, "cjq_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

@@ -498,6 +498,69 @@ static bool load_patterns_from_file(crg_config_t *cfg, const char *path, bool *c
     return ok;
 }
 
+static bool load_paths_from_file(crg_config_t *cfg, const char *path, bool nul_delim,
+                                 bool *consumed_stdin) {
+    FILE *fp = nullptr;
+    bool is_stdin = (strcmp(path, "-") == 0);
+    if (is_stdin) {
+        fp = stdin;
+        *consumed_stdin = true;
+    } else {
+        fp = fopen(path, "rb");
+        if (fp == nullptr) {
+            fprintf(stderr, "crg: %s: %s\n", path, strerror(errno));
+            return false;
+        }
+    }
+
+    char *line = nullptr;
+    size_t cap = 0;
+    ssize_t nread = 0;
+    bool ok = true;
+    int delim = nul_delim ? '\0' : '\n';
+
+    while ((nread = getdelim(&line, &cap, delim, fp)) >= 0) {
+        size_t len = (size_t)nread;
+        if (nul_delim) {
+            if (len > 0 && line[len - 1] == '\0') {
+                len--;
+            }
+        } else {
+            if (len > 0 && line[len - 1] == '\n') {
+                len--;
+            }
+            if (len > 0 && line[len - 1] == '\r') {
+                len--;
+            }
+        }
+        if (len == 0) {
+            continue;
+        }
+        if (len == 1 && line[0] == '-') {
+            if (!*consumed_stdin) {
+                cfg->search_stdin = true;
+            }
+            continue;
+        }
+        if (!push_str_grow(&cfg->paths, &cfg->path_count, &cfg->path_cap, line, len)) {
+            fprintf(stderr, "crg: out of memory reading path file '%s'\n", path);
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok && ferror(fp)) {
+        fprintf(stderr, "crg: error reading '%s': %s\n", path, strerror(errno));
+        ok = false;
+    }
+
+    free(line);
+    if (!is_stdin) {
+        fclose(fp);
+    }
+    return ok;
+}
+
 static bool split_long_opt(const char *arg, const char *name, const char **val_out, int *idx,
                            int argc, char **argv, bool *missing_val) {
     size_t nlen = strlen(name);
@@ -527,6 +590,11 @@ void crg_config_destroy(crg_config_t *cfg) {
         free(cfg->patterns[i]);
     }
     free(cfg->patterns);
+
+    for (size_t i = 0; i < cfg->and_pattern_count; ++i) {
+        free(cfg->and_patterns[i]);
+    }
+    free(cfg->and_patterns);
 
     for (size_t i = 0; i < cfg->path_count; ++i) {
         free(cfg->paths[i]);
@@ -583,7 +651,10 @@ void crg_cli_print_help(void) {
         "\n"
         "INPUT & PATTERN OPTIONS:\n"
         "    -e, --regexp <PATTERN>       A pattern to search for (repeatable)\n"
+        "        --and <PATTERN>          Additional pattern that must also match in the file (repeatable)\n"
         "    -f, --file <FILE>            Search for patterns from FILE, one per line ('-' for stdin)\n"
+        "        --in <FILE>              Read newline-delimited target paths from FILE ('-' for stdin, repeatable)\n"
+        "        --in0 <FILE>             Read NUL-delimited target paths from FILE ('-' for stdin, repeatable)\n"
         "    -i, --ignore-case            Case-insensitive search\n"
         "    -s, --case-sensitive         Case-sensitive search (default)\n"
         "    -S, --smart-case             Case-insensitive if pattern is all lowercase\n"
@@ -606,6 +677,7 @@ void crg_cli_print_help(void) {
         "    -L, --follow                 Follow symbolic links\n"
         "    -d, --max-depth <NUM>        Descend at most NUM directories deep\n"
         "        --max-filesize <SIZE>    Ignore files larger than SIZE (K/M/G/KB/MB/GB/KiB/MiB/GiB)\n"
+        "        --max-bytes <SIZE>       Search at most SIZE bytes of each file (plain bytes or K/M/G)\n"
         "        --one-file-system        Do not cross filesystem boundaries\n"
         "    -g, --glob <GLOB>            Include or exclude files/dirs matching GLOB ('!' excludes)\n"
         "        --iglob <GLOB>           Case-insensitive --glob\n"
@@ -615,6 +687,7 @@ void crg_cli_print_help(void) {
         "        --type-list              Show all supported file types and exit\n"
         "\n"
         "CONTENT & PERFORMANCE OPTIONS:\n"
+        "    -z, --search-zip             Search inside compressed files (.gz natively; .zst via libzstd)\n"
         "    -a, --text                   Search binary files as if they were text\n"
         "        --binary                 Search binary files, stopping on match\n"
         "        --mmap                   Prefer memory-mapped I/O when possible\n"
@@ -643,6 +716,9 @@ void crg_cli_print_help(void) {
         "    -B, --before-context <NUM>   Show NUM lines before each match\n"
         "    -C, --context <NUM>          Show NUM lines before and after each match\n"
         "    -m, --max-count <NUM>        Limit matches per file to NUM\n"
+        "    -M, --max-columns <NUM>      Omit lines longer than NUM bytes\n"
+        "        --max-columns-preview    Show truncated prefix for lines exceeding --max-columns\n"
+        "        --excerpt[=NUM]          Show centered NUM-byte match excerpt on long lines (default 80 or -M)\n"
         "    -q, --quiet                  Do not print anything; exit 0 on first match\n"
         "    -0, --null                   Use NUL byte after file paths\n"
         "        --vimgrep                Show results with line and column for every match\n"
@@ -672,6 +748,7 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
     bool explicit_pat_opt = false;
     bool binary_explicit_text = false;
     bool consumed_stdin_for_pats = false;
+    bool has_in_opt = false;
     uint32_t unrestricted_count = 0;
 
     bool has_before_ctx = false;
@@ -912,6 +989,35 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                 cfg->max_columns_preview = false;
                 continue;
             }
+            if (strcmp(arg, "--excerpt") == 0) {
+                cfg->excerpt = true;
+                cfg->excerpt_len = 0;
+                continue;
+            }
+            if (strncmp(arg, "--excerpt=", 10) == 0) {
+                const char *ev = arg + 10;
+                uint64_t elen = 0;
+                if (!parse_u64_strict(ev, &elen) || elen == 0) {
+                    fprintf(stderr, "crg: invalid value for '--excerpt': '%s'\n", ev);
+                    goto fail;
+                }
+                cfg->excerpt = true;
+                cfg->excerpt_len = elen;
+                continue;
+            }
+            if (strcmp(arg, "--no-excerpt") == 0) {
+                cfg->excerpt = false;
+                cfg->excerpt_len = 0;
+                continue;
+            }
+            if (strcmp(arg, "--search-zip") == 0) {
+                cfg->search_zip = true;
+                continue;
+            }
+            if (strcmp(arg, "--no-search-zip") == 0) {
+                cfg->search_zip = false;
+                continue;
+            }
             if (strcmp(arg, "--unrestricted") == 0) {
                 unrestricted_count++;
                 continue;
@@ -1131,6 +1237,42 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                 }
                 continue;
             }
+            if (split_long_opt(arg, "--and", &val, &i, argc, argv, &missing)) {
+                if (missing) {
+                    fprintf(stderr, "crg: option '--and' requires a value\n");
+                    goto fail;
+                }
+                if (!push_str_grow(&cfg->and_patterns, &cfg->and_pattern_count,
+                                   &cfg->and_pattern_cap, val, strlen(val))) {
+                    fprintf(stderr, "crg: out of memory\n");
+                    goto fail;
+                }
+                continue;
+            }
+            if (split_long_opt(arg, "--in", &val, &i, argc, argv, &missing)) {
+                if (missing) {
+                    fprintf(stderr, "crg: option '--in' requires a value\n");
+                    goto fail;
+                }
+                has_in_opt = true;
+                cfg->has_explicit_paths = true;
+                if (!load_paths_from_file(cfg, val, false, &consumed_stdin_for_pats)) {
+                    goto fail;
+                }
+                continue;
+            }
+            if (split_long_opt(arg, "--in0", &val, &i, argc, argv, &missing)) {
+                if (missing) {
+                    fprintf(stderr, "crg: option '--in0' requires a value\n");
+                    goto fail;
+                }
+                has_in_opt = true;
+                cfg->has_explicit_paths = true;
+                if (!load_paths_from_file(cfg, val, true, &consumed_stdin_for_pats)) {
+                    goto fail;
+                }
+                continue;
+            }
             if (split_long_opt(arg, "--file", &val, &i, argc, argv, &missing)) {
                 if (missing) {
                     fprintf(stderr, "crg: option '--file' requires a value\n");
@@ -1174,6 +1316,18 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                     fprintf(stderr, "crg: invalid value for '--max-filesize': '%s'\n", val);
                     goto fail;
                 }
+                continue;
+            }
+            if (split_long_opt(arg, "--max-bytes", &val, &i, argc, argv, &missing)) {
+                if (missing) {
+                    fprintf(stderr, "crg: option '--max-bytes' requires a value\n");
+                    goto fail;
+                }
+                if (!parse_filesize(val, &cfg->max_bytes)) {
+                    fprintf(stderr, "crg: invalid value for '--max-bytes': '%s'\n", val);
+                    goto fail;
+                }
+                cfg->has_max_bytes = true;
                 continue;
             }
             if (split_long_opt(arg, "--glob", &val, &i, argc, argv, &missing)) {
@@ -1611,6 +1765,9 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                 cfg->binary_mode = CRG_BINARY_TEXT;
                 binary_explicit_text = true;
                 break;
+            case 'z':
+                cfg->search_zip = true;
+                break;
             case 'j':
                 if (!parse_u32_strict(val, &cfg->threads)) {
                     fprintf(stderr, "crg: invalid value for '-j': '%s'\n", val);
@@ -1786,8 +1943,8 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
     pos_args = nullptr;
     pos_count = 0;
 
-    // Stdin vs default "." detection
-    if (cfg->path_count == 0 && !cfg->search_stdin) {
+    // Stdin vs default "." detection (if --in/--in0 was given with empty list, search 0 paths)
+    if (cfg->path_count == 0 && !cfg->search_stdin && !has_in_opt) {
         if (!cfg->list_files && !consumed_stdin_for_pats && is_stdin_readable()) {
             cfg->search_stdin = true;
         } else {

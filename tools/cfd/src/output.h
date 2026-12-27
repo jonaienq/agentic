@@ -26,6 +26,18 @@ typedef struct {
     alignas(16) char inline_buf[CFD_OUTBUF_INLINE_CAP];
 } cfd_outbuf_t;
 
+// Buffered entry for --sort / --reverse collection (zero allocation when unsorted)
+typedef struct {
+    char *path;
+    uint32_t path_len;
+    uint32_t prefix_len;
+    uint32_t name_off;
+    uint32_t name_len;
+    uint64_t size;
+    int64_t mtime_sec;
+    bool is_dir;
+} cfd_sort_item_t;
+
 // Shared output coordinator across all worker threads
 typedef struct {
     const cfd_config_t *cfg;
@@ -66,6 +78,11 @@ typedef struct {
     size_t batch_count;
     size_t batch_cap;
     size_t batch_bytes;
+
+    // Sorted collection for --sort / --reverse (protected by write_lock)
+    cfd_sort_item_t *sort_items;
+    size_t sort_count;
+    size_t sort_cap;
 } cfd_output_t;
 
 [[nodiscard]] bool cfd_output_init(cfd_output_t *out, const cfd_config_t *cfg,
@@ -84,9 +101,15 @@ void cfd_output_flush_grow(cfd_output_t *out, cfd_outbuf_t *ob);
 // Flush any pending -X/--exec-batch command at the end of traversal
 void cfd_output_finish(cfd_output_t *out);
 
-// Slow-path emission (color, format, hyperlink, path-sep, -l, -x, -X, -q, --max-results, >64KiB)
+// Slow-path emission (color, format, hyperlink, path-sep, -l, -x, -X, -q, --max-results, --sort, >64KiB)
 void cfd_output_emit_slow(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, const char *prefix,
                           uint32_t prefix_len, const char *name, uint32_t name_len, bool is_dir,
+                          cfd_match_scratch_t *scratch);
+
+// Metadata-carrying emission used when --sort size / --sort mtime is active
+void cfd_output_emit_meta(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, const char *prefix,
+                          uint32_t prefix_len, const char *name, uint32_t name_len, bool is_dir,
+                          bool has_size, uint64_t size, bool has_mtime, int64_t mtime_sec,
                           cfd_match_scratch_t *scratch);
 
 // Ultra-fast inline hot path for plain output (zero heap alloc, zero syscalls per entry)

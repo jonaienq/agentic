@@ -22,8 +22,14 @@ matching, and SIMD newline counting), and lazily loaded PCRE2 JIT regex executio
 .BR \-e ", " \-\-regexp " " \fIPATTERN\fR
 Search for \fIPATTERN\fR (may be repeated).
 .TP
+.BR \-\-and " " \fIPATTERN\fR
+Require files to also match \fIPATTERN\fR in addition to primary patterns (may be repeated).
+.TP
 .BR \-f ", " \-\-file " " \fIFILE\fR
 Read patterns from \fIFILE\fR, one per line (\fB\-\fR for stdin).
+.TP
+.BR \-\-in " " \fIFILE\fR ", " \-\-in0 " " \fIFILE\fR
+Read newline-delimited (\fB\-\-in\fR) or NUL-delimited (\fB\-\-in0\fR) target file/directory paths from \fIFILE\fR (\fB\-\fR for stdin; repeatable).
 .TP
 .BR \-F ", " \-\-fixed\-strings
 Treat patterns as literal strings.
@@ -85,6 +91,15 @@ Show \fINUM\fR lines of trailing, leading, or surrounding context.
 .TP
 .BR \-m ", " \-\-max\-count " " \fINUM\fR
 Limit matching lines per file.
+.TP
+.BR \-\-max\-bytes " " \fISIZE\fR
+Search at most \fISIZE\fR bytes of each file (plain bytes or \fBK\fR/\fBM\fR/\fBG\fR suffix).
+.TP
+.BR \-\-excerpt [\fB=\fINUM\fR]
+Show a centered \fINUM\fR-byte excerpt around the first match on long lines (default 80 or \fB\-M\fR).
+.TP
+.BR \-z ", " \-\-search\-zip
+Transparently decompress and search \fB.gz\fR files natively and \fB.zst\fR files via \fBlibzstd\fR.
 .TP
 .BR \-\-vimgrep ", " \-\-json ", " \-\-stats
 Emit vimgrep lines, ripgrep-compatible JSON Lines, or summary search statistics.

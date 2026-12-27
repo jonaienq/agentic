@@ -429,11 +429,130 @@ class CwtParity:
             (srepo / "keep" / "k.txt").write_text("modified keep\n")
             self.assert_status_parity("sparse_index_modified", srepo)
 
+    def test_wishlist_features(self, root):
+        # 1. Exact ahead/behind parity against `git rev-list --left-right --count`
+        ab_repo = Path(root) / "ab_exact_repo"
+        ab_repo.mkdir()
+        git(ab_repo, "init", "-b", "main")
+        (ab_repo / "base.txt").write_text("base\n")
+        git(ab_repo, "add", "base.txt")
+        git(ab_repo, "commit", "--no-gpg-sign", "-m", "base")
+
+        # Create upstream branch with 2 commits
+        git(ab_repo, "checkout", "-b", "remote_branch")
+        for i in range(1, 3):
+            (ab_repo / f"r{i}.txt").write_text(f"r{i}\n")
+            git(ab_repo, "add", f"r{i}.txt")
+            git(ab_repo, "commit", "--no-gpg-sign", "-m", f"r{i}")
+        remote_sha = git(ab_repo, "rev-parse", "HEAD")[1].strip()
+
+        # Back to main: add 3 commits + merge a side branch (tests multi-parent DAG!)
+        git(ab_repo, "checkout", "main")
+        git(ab_repo, "checkout", "-b", "side")
+        (ab_repo / "s1.txt").write_text("s1\n")
+        git(ab_repo, "add", "s1.txt")
+        git(ab_repo, "commit", "--no-gpg-sign", "-m", "s1")
+        git(ab_repo, "checkout", "main")
+        (ab_repo / "m1.txt").write_text("m1\n")
+        git(ab_repo, "add", "m1.txt")
+        git(ab_repo, "commit", "--no-gpg-sign", "-m", "m1")
+        git(ab_repo, "merge", "--no-ff", "--no-gpg-sign", "-m", "merge side", "side")
+        git(ab_repo, "update-ref", "refs/remotes/origin/main", remote_sha)
+
+        _, rl_out, _ = git(ab_repo, "rev-list", "--left-right", "--count", "HEAD...refs/remotes/origin/main")
+        exp_ahead, exp_behind = [int(x) for x in rl_out.strip().split()]
+
+        ab_items = self.run_cwt_json("-a", str(ab_repo))
+        self.check(len(ab_items) == 1, f"ab_repo count: {len(ab_items)}")
+        it = ab_items[0]
+        self.check(it["upstream"] == "diverged", f"ab upstream: {it}")
+        self.check(it["ahead"] == exp_ahead and it["behind"] == exp_behind,
+                   f"ab exact mismatch: cwt=({it.get('ahead')},{it.get('behind')}) git=({exp_ahead},{exp_behind})")
+
+        rc_t, tbl_out, err_t = run([self.cwt, "-a", str(ab_repo)])
+        self.check(rc_t == 0 and f"↑{exp_ahead} ↓{exp_behind}" in tbl_out,
+                   f"ab table output: rc={rc_t} out={tbl_out!r} err={err_t!r}")
+
+        # 2. Submodule HEAD-drift parity against `git status --porcelain`
+        sub_orig = Path(root) / "parity_sub_origin"
+        sub_orig.mkdir()
+        git(sub_orig, "init", "-b", "main")
+        (sub_orig / "mod.txt").write_text("v1\n")
+        git(sub_orig, "add", "mod.txt")
+        git(sub_orig, "commit", "--no-gpg-sign", "-m", "v1")
+
+        super_repo = Path(root) / "parity_super"
+        super_repo.mkdir()
+        git(super_repo, "init", "-b", "main")
+        git(super_repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_orig), "deps/mod")
+        git(super_repo, "commit", "--no-gpg-sign", "-m", "add submodule")
+        self.assert_status_parity("submodule_clean", super_repo)
+
+        # Advance submodule commit -> drift!
+        sub_dir = super_repo / "deps" / "mod"
+        (sub_dir / "mod.txt").write_text("v2\n")
+        git(sub_dir, "add", "mod.txt")
+        git(sub_dir, "commit", "--no-gpg-sign", "-m", "v2")
+        self.assert_status_parity("submodule_drifted", super_repo)
+
+        # 3. Locked & prunable worktrees parity
+        lp_repo = Path(root) / "parity_lp_main"
+        lp_repo.mkdir()
+        git(lp_repo, "init", "-b", "main")
+        (lp_repo / "x.txt").write_text("x\n")
+        git(lp_repo, "add", "x.txt")
+        git(lp_repo, "commit", "--no-gpg-sign", "-m", "init")
+        wt_l = Path(root) / "parity_lp_locked"
+        wt_p = Path(root) / "parity_lp_prunable"
+        git(lp_repo, "worktree", "add", "-b", "locked_b", str(wt_l))
+        git(lp_repo, "worktree", "lock", "--reason", "removable media", str(wt_l))
+        git(lp_repo, "worktree", "add", "-b", "prunable_b", str(wt_p))
+        import shutil
+        shutil.rmtree(wt_p)
+
+        lp_items = {x["name"]: x for x in self.run_cwt_json("-w", str(lp_repo))}
+        self.check(set(lp_items.keys()) == {"parity_lp_main", "parity_lp_locked", "parity_lp_prunable"},
+                   f"locked/prunable discovery: {set(lp_items.keys())}")
+        self.check(lp_items["parity_lp_locked"]["locked"] is True and
+                   lp_items["parity_lp_locked"]["lock_reason"] == "removable media",
+                   f"locked metadata: {lp_items['parity_lp_locked']}")
+        self.check(lp_items["parity_lp_prunable"]["prunable"] is True and
+                   lp_items["parity_lp_prunable"]["branch"] == "prunable_b",
+                   f"prunable metadata: {lp_items['parity_lp_prunable']}")
+
+        # 4. .jj (Jujutsu) standalone, linked pointer, and colocated repos
+        jj_box = Path(root) / "parity_jj_box"
+        jj_box.mkdir()
+        jj_a = jj_box / "ws_main"
+        (jj_a / ".jj" / "repo").mkdir(parents=True)
+        (jj_a / ".jj" / "working_copy").mkdir(parents=True)
+        jj_b = jj_box / "ws_linked"
+        (jj_b / ".jj" / "working_copy").mkdir(parents=True)
+        (jj_b / ".jj" / "repo").write_text(str(jj_a / ".jj" / "repo"))
+        jj_c = jj_box / "ws_colocated"
+        jj_c.mkdir()
+        git(jj_c, "init", "-b", "main")
+        (jj_c / "f.txt").write_text("f\n")
+        git(jj_c, "add", "f.txt")
+        git(jj_c, "commit", "--no-gpg-sign", "-m", "init")
+        (jj_c / ".jj" / "repo").mkdir(parents=True)
+
+        jj_items = {x["name"]: x for x in self.run_cwt_json(str(jj_box))}
+        self.check(set(jj_items.keys()) == {"ws_main", "ws_linked", "ws_colocated"},
+                   f"jj discovery: {set(jj_items.keys())}")
+        self.check(jj_items["ws_main"]["vcs"] == "jj" and not jj_items["ws_main"]["is_linked"],
+                   f"jj main: {jj_items['ws_main']}")
+        self.check(jj_items["ws_linked"]["vcs"] == "jj" and jj_items["ws_linked"]["is_linked"],
+                   f"jj linked: {jj_items['ws_linked']}")
+        self.check(jj_items["ws_colocated"]["vcs"] == "git" and jj_items["ws_colocated"]["has_jj"] is True,
+                   f"jj colocated: {jj_items['ws_colocated']}")
+
     def run_all(self):
         with tempfile.TemporaryDirectory(prefix="cwt_parity_") as root:
             self.test_worktrees_packed_refs_and_index_versions(root)
             self.test_merge_rebase_and_unborn_states(root)
             self.test_round5_nested_git_bare_and_sparse_index(root)
+            self.test_wishlist_features(root)
         print(f"cwt_parity_tests: {self.passed} passed, {self.failed} failed")
         return 0 if self.failed == 0 else 1
 

@@ -9,6 +9,10 @@ _cjq() {
     '(-R --raw-input)'{-R,--raw-input}'[read each line as a string instead of JSON]' \
     '(-s --slurp)'{-s,--slurp}'[read all inputs into an array]' \
     '(-n --null-input)'{-n,--null-input}'[use null as the single input value]' \
+    '--stream[parse input in stream fashion]' \
+    '--jsonc[accept JSONC comments and trailing commas]' \
+    '(-i --inplace)'{-i,--inplace}'[edit regular files in-place atomically]' \
+    '(-q --quiet)'{-q,--quiet}'[suppress normal stdout output]' \
     '(-S --sort-keys)'{-S,--sort-keys}'[sort object keys on output]' \
     '(-e --exit-status)'{-e,--exit-status}'[set exit status based on output]' \
     '(-C --color-output)'{-C,--color-output}'[colorize JSON output]' \

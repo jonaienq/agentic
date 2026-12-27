@@ -1536,6 +1536,252 @@ static void test_round5_upstream_cve_regressions(void) {
     }
 }
 
+static void test_wishlist_case_conversion_multi_expr_and_backup(void) {
+    ag_buf_t out;
+    ag_buf_init(&out);
+    size_t count = 0;
+    csd_mode_t mode = CSD_MODE_POSIX;
+    csd_compile_opts_t opts = {};
+
+    // 1. Case conversion modifiers: \U, \L, \u, \l, \E with $1, $0, $&, ${name}
+    EXPECT(run_replace("fn ([a-z_]+)", "fn \\U$1\\E", opts, "fn foo_bar() fn baz()", &out, &count,
+                       &mode),
+           "case \\U$1\\E");
+    EXPECT(count == 2, "case \\U count == 2");
+    EXPECT_STREQ(out.data, "fn FOO_BAR() fn BAZ()", "case \\U$1\\E output");
+
+    EXPECT(run_replace("([a-z]+)", "\\u$1", opts, "hello world", &out, &count, &mode),
+           "case \\u$1");
+    EXPECT(count == 2, "case \\u count == 2");
+    EXPECT_STREQ(out.data, "Hello World", "case \\u$1 output");
+
+    EXPECT(run_replace("([A-Z]+)", "\\l$1", opts, "HELLO WORLD", &out, &count, &mode),
+           "case \\l$1");
+    EXPECT_STREQ(out.data, "hELLO wORLD", "case \\l$1 output");
+
+    EXPECT(run_replace("([A-Z]+) ([A-Z]+)", "\\L$1\\E $2", opts, "FOO BAR", &out, &count, &mode),
+           "case \\L$1\\E $2");
+    EXPECT_STREQ(out.data, "foo BAR", "case \\L$1\\E $2 output");
+
+    EXPECT(run_replace("([A-Z]+)", "\\L\\u$1", opts, "HELLO WORLD", &out, &count, &mode),
+           "case \\L\\u$1 titlecase");
+    EXPECT_STREQ(out.data, "Hello World", "case \\L\\u$1 output");
+
+    EXPECT(run_replace("([a-z]+)", "\\U\\l$1", opts, "hello", &out, &count, &mode),
+           "case \\U\\l$1");
+    EXPECT_STREQ(out.data, "hELLO", "case \\U\\l$1 output");
+
+    // $0 and $& with \U and literal text inside \U..\E
+    EXPECT(run_replace("[a-z]+", "\\Upre_$0_suf\\E & \\U$&\\E", opts, "hi", &out, &count, &mode),
+           "case \\U with literal + $0/$&");
+    EXPECT_STREQ(out.data, "PRE_HI_SUF & HI", "case \\U literal + $0/$& output");
+
+    // Pure literal replacement with case modifiers folds at compile time -> repl_is_plain!
+    {
+        csd_engine_t eng;
+        char err[256] = {};
+        EXPECT(csd_engine_compile(&eng, "foo", 3, "\\ubar \\Ubaz\\E \\lQUX", 19, opts, err,
+                                  sizeof(err)),
+               "compile folded literal case");
+        EXPECT(eng.mode == CSD_MODE_LITERAL_CS && eng.repl_is_plain && !eng.repl_has_case,
+               "literal-only case folds to plain SIMD fast path");
+        EXPECT(csd_engine_replace(&eng, nullptr, "foo!", 4, &out, &count), "run folded literal");
+        EXPECT_STREQ(out.data, "Bar BAZ qUX!", "folded literal output");
+        csd_engine_destroy(&eng);
+    }
+
+    // Escaped \\U emits literal \U
+    EXPECT(run_replace("([a-z]+)", "\\\\U$1", opts, "abc", &out, &count, &mode), "escaped \\\\U");
+    EXPECT_STREQ(out.data, "\\Uabc", "escaped \\\\U output");
+
+    // Disabled under -s / -F (fixed_strings)
+    {
+        csd_compile_opts_t fopts = {.fixed_strings = true};
+        EXPECT(run_replace("foo", "\\Ubar\\E\\u$1", fopts, "foo", &out, &count, &mode),
+               "fixed_strings disables case modifiers");
+        EXPECT_STREQ(out.data, "\\Ubar\\E\\u$1", "fixed_strings preserves \\U literally");
+    }
+
+#if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+    // Named capture ${name} with case conversion
+    EXPECT(run_replace("(?<k>[a-z]+)=(?<v>[a-z]+)", "\\U${k}\\E=\\u${v}", opts, "env=prod", &out,
+                       &count, &mode),
+           "named capture with \\U and \\u");
+    EXPECT_STREQ(out.data, "ENV=Prod", "named capture case output");
+#endif
+
+    // 2. Multi-expression sequential engine API + streaming
+    {
+        csd_engine_t engs[3];
+        char err[256] = {};
+        csd_compile_opts_t lopts = {.fixed_strings = true};
+        EXPECT(csd_engine_compile(&engs[0], "foo", 3, "bar", 3, lopts, err, sizeof(err)), "e0");
+        EXPECT(csd_engine_compile(&engs[1], "bar", 3, "baz", 3, lopts, err, sizeof(err)), "e1");
+        EXPECT(csd_engine_compile(&engs[2], "baz", 3, "QUX", 3, lopts, err, sizeof(err)), "e2");
+
+        ag_buf_t scratch;
+        ag_buf_init(&scratch);
+        size_t total = 0;
+        EXPECT(csd_engines_replace(engs, 3, nullptr, "foo and bar", 11, &out, &scratch, &total),
+               "multi-expr sequential chain");
+        EXPECT(total == 5, "multi-expr total replacements == 1+2+2");
+        EXPECT_STREQ(out.data, "QUX and QUX", "multi-expr chained output");
+
+        // Zero-match leaves out untouched
+        ag_buf_t untouched;
+        ag_buf_init(&untouched);
+        EXPECT(csd_engines_replace(engs, 3, nullptr, "nothing here", 12, &untouched, &scratch,
+                                   &total),
+               "multi-expr nomatch");
+        EXPECT(total == 0 && untouched.data == nullptr, "multi-expr nomatch zero-copy");
+
+        // Streaming multi-expr across pipe > 300 KiB
+        ag_buf_t big;
+        ag_buf_init(&big);
+        for (int i = 0; i < 12000; ++i) {
+            (void)ag_buf_append_str(&big, "line foo middle bar tail\n");
+        }
+        int in_p[2], out_p[2];
+        EXPECT(pipe(in_p) == 0 && pipe(out_p) == 0, "multi stream pipes");
+        pid_t wpid = fork();
+        if (wpid == 0) {
+            close(in_p[0]);
+            close(out_p[0]);
+            close(out_p[1]);
+            (void)ag_write_all_fd(in_p[1], big.data, big.len);
+            close(in_p[1]);
+            _exit(0);
+        }
+        close(in_p[1]);
+        pid_t rpid = fork();
+        if (rpid == 0) {
+            close(out_p[0]);
+            size_t scnt = 0;
+            char serr[128] = {};
+            bool sok = csd_engines_stream_fd(engs, 3, in_p[0], out_p[1], &scnt, serr, sizeof(serr));
+            close(in_p[0]);
+            close(out_p[1]);
+            _exit(sok ? 0 : 1);
+        }
+        close(in_p[0]);
+        close(out_p[1]);
+        ag_buf_t streamed;
+        ag_buf_init(&streamed);
+        EXPECT(ag_read_all_fd(out_p[0], &streamed), "read multi stream");
+        close(out_p[0]);
+        int st1 = 0, st2 = 0;
+        (void)waitpid(wpid, &st1, 0);
+        (void)waitpid(rpid, &st2, 0);
+        EXPECT(WIFEXITED(st2) && WEXITSTATUS(st2) == 0, "multi stream child ok");
+        EXPECT(csd_engines_replace(engs, 3, nullptr, big.data, big.len, &out, &scratch, &total),
+               "multi ref");
+        EXPECT(streamed.len == out.len && memcmp(streamed.data, out.data, out.len) == 0,
+               "multi stream matches in-memory byte-for-byte");
+
+        ag_buf_destroy(&streamed);
+        ag_buf_destroy(&big);
+        ag_buf_destroy(&scratch);
+        for (int i = 0; i < 3; ++i) csd_engine_destroy(&engs[i]);
+    }
+
+    // 3. Backup file creation, lazy untouched guarantee, custom suffix, and symlink refusal
+    {
+        EXPECT(csd_validate_backup_suffix(".bak"), "valid .bak");
+        EXPECT(csd_validate_backup_suffix(".orig"), "valid .orig");
+        EXPECT(!csd_validate_backup_suffix(""), "empty suffix rejected");
+        EXPECT(!csd_validate_backup_suffix("/evil"), "slash suffix rejected");
+        EXPECT(!csd_validate_backup_suffix("../evil"), "traversal suffix rejected");
+
+        char dir_tmpl[] = "/tmp/csd_bak_XXXXXX";
+        char *tmpdir = mkdtemp(dir_tmpl);
+        EXPECT(tmpdir != nullptr, "mkdtemp backup");
+        if (tmpdir != nullptr) {
+            char fpath[512], bpath[512], opath[512], victim[512];
+            snprintf(fpath, sizeof(fpath), "%s/doc.txt", tmpdir);
+            snprintf(bpath, sizeof(bpath), "%s/doc.txt.bak", tmpdir);
+            snprintf(opath, sizeof(opath), "%s/doc.txt.orig", tmpdir);
+            snprintf(victim, sizeof(victim), "%s/victim.txt", tmpdir);
+
+            int fd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC, 0750);
+            EXPECT(fd >= 0 && ag_write_all_fd(fd, "hello world\n", 12) && fchmod(fd, 0750) == 0,
+                   "create doc.txt");
+            if (fd >= 0) close(fd);
+
+            struct stat st0;
+            EXPECT(stat(fpath, &st0) == 0, "stat doc.txt");
+
+            csd_engine_t eng_no, eng_yes;
+            char err[256] = {};
+            ag_buf_t ib, ob;
+            ag_buf_init(&ib);
+            ag_buf_init(&ob);
+            EXPECT(csd_engine_compile(&eng_no, "NOPE", 4, "X", 1, opts, err, sizeof(err)), "no");
+            EXPECT(csd_engine_compile(&eng_yes, "hello", 5, "hi", 2, opts, err, sizeof(err)), "yes");
+
+            // 0 replacements -> NO backup created and inode untouched
+            size_t cnt = 0;
+            bool skipped = false;
+            EXPECT(csd_process_file_in_place_ex(&eng_no, nullptr, fpath, true, ".bak", &ib, &ob,
+                                                &cnt, &skipped, err, sizeof(err)),
+                   "backup nomatch ok");
+            struct stat st_check;
+            EXPECT(cnt == 0 && stat(bpath, &st_check) != 0 && errno == ENOENT,
+                   "nomatch creates no .bak");
+            EXPECT(stat(fpath, &st_check) == 0 && st_check.st_ino == st0.st_ino,
+                   "nomatch preserves inode");
+
+            // Actual replacement -> creates .bak with original content & 0750 mode
+            EXPECT(csd_process_file_in_place_ex(&eng_yes, nullptr, fpath, true, ".bak", &ib, &ob,
+                                                &cnt, &skipped, err, sizeof(err)),
+                   "backup replace ok");
+            EXPECT(cnt == 1, "backup replace cnt == 1");
+            EXPECT(stat(bpath, &st_check) == 0 && (st_check.st_mode & 0777) == 0750,
+                   "backup preserves 0750 perms");
+            ag_buf_t rb;
+            ag_buf_init(&rb);
+            EXPECT(ag_read_file(bpath, &rb), "read .bak");
+            EXPECT_STREQ(rb.data, "hello world\n", ".bak holds original content");
+            rb.len = 0;
+            EXPECT(ag_read_file(fpath, &rb), "read updated doc.txt");
+            EXPECT_STREQ(rb.data, "hi world\n", "doc.txt holds updated content");
+
+            // Symlink at backup path (.orig -> victim.txt) must be REFUSED and leave both untouched!
+            int vfd = open(victim, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            EXPECT(vfd >= 0 && ag_write_all_fd(vfd, "SAFE_VICTIM\n", 12), "create victim");
+            if (vfd >= 0) close(vfd);
+            EXPECT(symlink(victim, opath) == 0, "create backup symlink");
+
+            csd_engine_t eng_hi;
+            EXPECT(csd_engine_compile(&eng_hi, "hi", 2, "bye", 3, opts, err, sizeof(err)), "hi");
+            err[0] = '\0';
+            EXPECT(!csd_process_file_in_place_ex(&eng_hi, nullptr, fpath, true, ".orig", &ib, &ob,
+                                                 &cnt, &skipped, err, sizeof(err)),
+                   "symlink backup target refused");
+            EXPECT(strstr(err, "symlink") != nullptr, "backup symlink error mentions symlink");
+            rb.len = 0;
+            EXPECT(ag_read_file(victim, &rb), "read victim");
+            EXPECT_STREQ(rb.data, "SAFE_VICTIM\n", "victim untouched");
+            rb.len = 0;
+            EXPECT(ag_read_file(fpath, &rb), "read doc.txt after refused backup");
+            EXPECT_STREQ(rb.data, "hi world\n", "doc.txt untouched after refused backup");
+
+            ag_buf_destroy(&rb);
+            ag_buf_destroy(&ib);
+            ag_buf_destroy(&ob);
+            csd_engine_destroy(&eng_no);
+            csd_engine_destroy(&eng_yes);
+            csd_engine_destroy(&eng_hi);
+            unlink(opath);
+            unlink(victim);
+            unlink(bpath);
+            unlink(fpath);
+            rmdir(tmpdir);
+        }
+    }
+
+    ag_buf_destroy(&out);
+}
+
 int main(void) {
     test_simd_literal_and_autodetect();
     test_regex_captures_and_escapes();
@@ -1552,6 +1798,7 @@ int main(void) {
     test_parallel_pread_ring_edge_cases();
     test_round4_null_input_regex();
     test_round5_upstream_cve_regressions();
+    test_wishlist_case_conversion_multi_expr_and_backup();
 
     printf("csd_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

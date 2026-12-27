@@ -25,6 +25,8 @@ static void print_usage(FILE *fp) {
           "  -L, --max-line-length  Print maximum display width of any line\n"
           "      --files0-from=F    Read NUL-terminated file names from F (- for stdin)\n"
           "      --total=WHEN       When to print total row: auto (default), always, only, never\n"
+          "      --output-format=F  Output format: text (default) or json\n"
+          "      --json             Alias for --output-format=json\n"
           "  -j, --threads=N        Parallel worker threads (0 = auto, 1 = serial)\n"
           "  -V, --version          Print version and exit\n"
           "  -h, --help             Print this help and exit\n",
@@ -65,6 +67,18 @@ static bool parse_total_mode(const char *s, cwc_total_mode_t *out) {
     return false;
 }
 
+static bool parse_output_format(const char *s, bool *json_out) {
+    if (strcmp(s, "text") == 0 || strcmp(s, "default") == 0) {
+        *json_out = false;
+        return true;
+    }
+    if (strcmp(s, "json") == 0) {
+        *json_out = true;
+        return true;
+    }
+    return false;
+}
+
 int main(int argc, char **argv) {
     (void)setlocale(LC_CTYPE, "");
     cwc_cfg_t cfg = {
@@ -73,6 +87,7 @@ int main(int argc, char **argv) {
         .threads = 0u,
         .files0_from = nullptr,
         .c_locale = (MB_CUR_MAX == 1u),
+        .json_output = false,
     };
 
     const char **paths = nullptr;
@@ -162,6 +177,32 @@ int main(int argc, char **argv) {
                 }
                 if (!parse_total_mode(argv[++i], &cfg.total_mode)) {
                     fprintf(stderr, "cwc: invalid argument '%s' for '--total'\n", argv[i]);
+                    rc = 2;
+                    goto done;
+                }
+                continue;
+            }
+            if (strcmp(arg, "--json") == 0) {
+                cfg.json_output = true;
+                continue;
+            }
+            if (strncmp(arg, "--output-format=", 16) == 0) {
+                if (!parse_output_format(arg + 16, &cfg.json_output)) {
+                    fprintf(stderr, "cwc: invalid argument '%s' for '--output-format'\n",
+                            arg + 16);
+                    rc = 2;
+                    goto done;
+                }
+                continue;
+            }
+            if (strcmp(arg, "--output-format") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "cwc: option '--output-format' requires an argument\n");
+                    rc = 2;
+                    goto done;
+                }
+                if (!parse_output_format(argv[++i], &cfg.json_output)) {
+                    fprintf(stderr, "cwc: invalid argument '%s' for '--output-format'\n", argv[i]);
                     rc = 2;
                     goto done;
                 }

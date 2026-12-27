@@ -1092,6 +1092,262 @@ static void test_round5_upstream_cve_regressions(void) {
     }
 }
 
+static void test_wishlist_header_month_random_files0(void) {
+    char err[128] = {};
+
+    // 1. --header[=N]: in-memory, -k/-t/-r/-u/-z, -c/-C, external spill -S 64K, and -o in-place
+    {
+        const char *csv =
+            "name,score\n"
+            "---\n"
+            "charlie,30\n"
+            "alpha,10\n"
+            "bravo,20\n"
+            "alpha,10\n";
+        csort_cfg_t cfg;
+        csort_cfg_init(&cfg);
+        cfg.header_lines = 2u;
+        cfg.has_sep = true;
+        cfg.sep = ',';
+        cfg.unique = true;
+        CHECK(csort_parse_keydef("2,2nr", &cfg.keys[cfg.key_count++], err, sizeof(err)));
+
+        const char *exp =
+            "name,score\n"
+            "---\n"
+            "charlie,30\n"
+            "bravo,20\n"
+            "alpha,10\n";
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_mem_input(&cfg, csv, strlen(csv), &out) == 0);
+        CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+
+        // Check mode (-C) skips first 2 header lines even though they are unsorted vs body!
+        csort_cfg_t chk = cfg;
+        chk.check = true;
+        chk.check_silent = true;
+        ag_buf_t dummy;
+        ag_buf_init(&dummy);
+        CHECK(run_mem_input(&chk, out.data, out.len, &dummy) == 0);
+        CHECK(run_mem_input(&chk, csv, strlen(csv), &dummy) == 1);
+        ag_buf_destroy(&dummy);
+        ag_buf_destroy(&out);
+
+        // External spill (-S 128K) with --header=2 produces identical output to in-memory
+        ag_buf_t big;
+        ag_buf_init(&big);
+        CHECK(ag_buf_append_str(&big, "ZZZ_HDR_1\nYYY_HDR_2\n"));
+        for (int i = 0; i < 6000; ++i) {
+            char line[64];
+            int n = snprintf(line, sizeof(line), "row_%05d\n", (i * 7919) % 6000);
+            CHECK(ag_buf_append(&big, line, (size_t)n));
+        }
+        csort_cfg_t mcfg, ecfg;
+        csort_cfg_init(&mcfg);
+        mcfg.header_lines = 2u;
+        ecfg = mcfg;
+        ecfg.buffer_size = 128u * 1024u;
+        ag_buf_t om, oe;
+        ag_buf_init(&om);
+        ag_buf_init(&oe);
+        CHECK(run_mem_input(&mcfg, big.data, big.len, &om) == 0);
+        CHECK(run_mem_input(&ecfg, big.data, big.len, &oe) == 0);
+        CHECK(om.len == oe.len && memcmp(om.data, oe.data, om.len) == 0);
+        CHECK(om.len >= 20u && memcmp(om.data, "ZZZ_HDR_1\nYYY_HDR_2\n", 20u) == 0);
+        ag_buf_destroy(&big);
+        ag_buf_destroy(&om);
+        ag_buf_destroy(&oe);
+    }
+
+    // 2. -M / --month-sort: parser, comparator, standalone, -u, -r, per-key -k2,2M
+    {
+        CHECK(csort_parse_month("JAN", 3) == 1);
+        CHECK(csort_parse_month("  february", 10) == 2);
+        CHECK(csort_parse_month("\tDec", 4) == 12);
+        CHECK(csort_parse_month("ja", 2) == 0);
+        CHECK(csort_parse_month("\vjan", 4) == 0);
+        CHECK(csort_parse_month("unknown", 7) == 0);
+
+        const char *min = "DEC\njan\nFEB\nfoo\n  mar\n\tAPR\nMay\njun\njul\naug\nsep\noct\nnov\n";
+        const char *mexp = "foo\njan\nFEB\n  mar\n\tAPR\nMay\njun\njul\naug\nsep\noct\nnov\nDEC\n";
+        csort_cfg_t mcfg;
+        csort_cfg_init(&mcfg);
+        mcfg.global_opts = CSORT_OPT_MONTH;
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_mem_input(&mcfg, min, strlen(min), &out) == 0);
+        CHECK(out.len == strlen(mexp) && memcmp(out.data, mexp, out.len) == 0);
+        ag_buf_destroy(&out);
+
+        // Per-key -k2,2M
+        const char *kmin = "1,DEC\n2,jan\n3,foo\n4,FEB\n";
+        const char *kmexp = "3,foo\n2,jan\n4,FEB\n1,DEC\n";
+        csort_cfg_t kmcfg;
+        csort_cfg_init(&kmcfg);
+        kmcfg.has_sep = true;
+        kmcfg.sep = ',';
+        CHECK(csort_parse_keydef("2,2M", &kmcfg.keys[kmcfg.key_count++], err, sizeof(err)));
+        ag_buf_init(&out);
+        CHECK(run_mem_input(&kmcfg, kmin, strlen(kmin), &out) == 0);
+        CHECK(out.len == strlen(kmexp) && memcmp(out.data, kmexp, out.len) == 0);
+        ag_buf_destroy(&out);
+    }
+
+    // 3. -R / --random-sort: groups identical keys contiguously & works with -u and -k2,2R
+    {
+        ag_buf_t rin;
+        ag_buf_init(&rin);
+        for (int r = 0; r < 5; ++r) {
+            for (int k = 0; k < 20; ++k) {
+                char line[32];
+                int n = snprintf(line, sizeof(line), "key_%02d\n", k);
+                CHECK(ag_buf_append(&rin, line, (size_t)n));
+            }
+        }
+        csort_cfg_t rcfg;
+        csort_cfg_init(&rcfg);
+        rcfg.global_opts = CSORT_OPT_RANDOM;
+        ag_buf_t rout1, rout2;
+        ag_buf_init(&rout1);
+        ag_buf_init(&rout2);
+        CHECK(run_mem_input(&rcfg, rin.data, rin.len, &rout1) == 0);
+        CHECK(run_mem_input(&rcfg, rin.data, rin.len, &rout2) == 0);
+        CHECK(rout1.len == rin.len && rout2.len == rin.len);
+        // Verify identical keys are grouped in blocks of 5
+        bool grouped = true;
+        for (size_t g = 0; g < 20u; ++g) {
+            const char *first = rout1.data + g * 5u * 7u;
+            for (size_t j = 1u; j < 5u; ++j) {
+                if (memcmp(first, first + j * 7u, 7u) != 0) grouped = false;
+            }
+        }
+        CHECK(grouped);
+
+        // -R -u yields exactly 20 unique lines
+        rcfg.unique = true;
+        ag_buf_t ru;
+        ag_buf_init(&ru);
+        CHECK(run_mem_input(&rcfg, rin.data, rin.len, &ru) == 0);
+        CHECK(csort_simd_count_delim(ru.data, ru.len, '\n') == 20u);
+        ag_buf_destroy(&rin);
+        ag_buf_destroy(&rout1);
+        ag_buf_destroy(&rout2);
+        ag_buf_destroy(&ru);
+    }
+
+    // 4. --files0-from=F
+    {
+        char tmpdir[] = "/tmp/csort_f0_XXXXXX";
+        CHECK(mkdtemp(tmpdir) != nullptr);
+        char f1[512], f2[512], flist[512], fout[512];
+        snprintf(f1, sizeof(f1), "%s/a.txt", tmpdir);
+        snprintf(f2, sizeof(f2), "%s/b.txt", tmpdir);
+        snprintf(flist, sizeof(flist), "%s/list0", tmpdir);
+        snprintf(fout, sizeof(fout), "%s/out.txt", tmpdir);
+
+        int fd = open(f1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && ag_write_all_fd(fd, "delta\nbeta\n", 11u));
+        if (fd >= 0) close(fd);
+        fd = open(f2, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && ag_write_all_fd(fd, "gamma\nalpha\n", 12u));
+        if (fd >= 0) close(fd);
+        fd = open(flist, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && ag_write_all_fd(fd, f1, strlen(f1) + 1u) &&
+              ag_write_all_fd(fd, f2, strlen(f2) + 1u));
+        if (fd >= 0) close(fd);
+
+        csort_cfg_t fcfg;
+        csort_cfg_init(&fcfg);
+        fcfg.files0_from = flist;
+        fcfg.output_path = fout;
+        CHECK(csort_run(&fcfg, nullptr, 0u, -1) == 0);
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        CHECK(ag_read_file(fout, &got));
+        const char *exp = "alpha\nbeta\ndelta\ngamma\n";
+        CHECK(got.len == strlen(exp) && memcmp(got.data, exp, got.len) == 0);
+        ag_buf_destroy(&got);
+
+        // Extra operand with --files0-from must fail with rc=2
+        const char *extra[1] = {f1};
+        CHECK(csort_run(&fcfg, extra, 1u, -1) == 2);
+
+        unlink(f1);
+        unlink(f2);
+        unlink(flist);
+        unlink(fout);
+        rmdir(tmpdir);
+    }
+
+    // 5. Regression: multi-pass k-way merge (-m --header=2) across 66 files (> CSORT_MAX_MERGE_WAY=64),
+    //    including an empty file at index 64 and a 1-line file at index 65 (no data loss / no header leak).
+    {
+        char tmpdir[] = "/tmp/csort_mhdr_XXXXXX";
+        CHECK(mkdtemp(tmpdir) != nullptr);
+        constexpr size_t NFILES = 66u;
+        char fpaths[NFILES][512];
+        const char *ptrs[NFILES];
+        char fout[512];
+        snprintf(fout, sizeof(fout), "%s/out.txt", tmpdir);
+
+        for (size_t i = 0; i < NFILES; ++i) {
+            snprintf(fpaths[i], sizeof(fpaths[i]), "%s/f_%03zu.txt", tmpdir, i);
+            ptrs[i] = fpaths[i];
+            int fd = open(fpaths[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            CHECK(fd >= 0);
+            if (fd >= 0) {
+                char buf[128];
+                int n = 0;
+                if (i == 64u) {
+                    // Empty file in batch 2
+                    n = 0;
+                } else if (i == 65u) {
+                    // File with 2 headers + 1 data line in batch 2
+                    n = snprintf(buf, sizeof(buf), "HDR_SKIP_A\nHDR_SKIP_B\nrow_%03zu\n", i);
+                } else {
+                    n = snprintf(buf, sizeof(buf), "HDR1_%03zu\nHDR2_%03zu\nrow_%03zu\n", i, i, i);
+                }
+                if (n > 0) {
+                    CHECK(ag_write_all_fd(fd, buf, (size_t)n));
+                }
+                close(fd);
+            }
+        }
+
+        csort_cfg_t mcfg;
+        csort_cfg_init(&mcfg);
+        mcfg.merge_only = true;
+        mcfg.header_lines = 2u;
+        mcfg.output_path = fout;
+        CHECK(csort_run(&mcfg, ptrs, NFILES, -1) == 0);
+
+        ag_buf_t got;
+        ag_buf_init(&got);
+        CHECK(ag_read_file(fout, &got));
+
+        ag_buf_t exp;
+        ag_buf_init(&exp);
+        CHECK(ag_buf_append_str(&exp, "HDR1_000\nHDR2_000\n"));
+        for (size_t i = 0; i < NFILES; ++i) {
+            if (i == 64u) continue;
+            char line[32];
+            int n = snprintf(line, sizeof(line), "row_%03zu\n", i);
+            CHECK(ag_buf_append(&exp, line, (size_t)n));
+        }
+        CHECK(got.len == exp.len && memcmp(got.data, exp.data, got.len) == 0);
+
+        ag_buf_destroy(&got);
+        ag_buf_destroy(&exp);
+        for (size_t i = 0; i < NFILES; ++i) {
+            unlink(fpaths[i]);
+        }
+        unlink(fout);
+        rmdir(tmpdir);
+    }
+}
+
 int main(void) {
     test_parse_keydef_and_size();
     test_simd_count_delim();
@@ -1104,6 +1360,7 @@ int main(void) {
     test_inplace_partition_compound_and_slabs();
     test_guard_page_simd();
     test_round5_upstream_cve_regressions();
+    test_wishlist_header_month_random_files0();
 
     printf("csort_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

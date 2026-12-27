@@ -21,8 +21,8 @@ cfd_ignore_frame_t *cfd_ignore_init_root(cfd_ignore_ctx_t *ctx, const char *root
 // Callers compare `child_frame != parent_frame` to decide whether to unref `child_frame`.
 cfd_ignore_frame_t *cfd_ignore_push_dir(const cfd_ignore_ctx_t *ctx, cfd_ignore_frame_t *parent,
                                         int dirfd, const char *dir_rel, uint32_t dir_rel_len,
-                                        bool has_git, bool has_gitignore, bool has_ignore,
-                                        bool has_fdignore);
+                                        bool has_git, bool has_jj, bool has_gitignore,
+                                        bool has_ignore, bool has_fdignore);
 
 void cfd_ignore_frame_ref(cfd_ignore_frame_t *f);
 void cfd_ignore_frame_unref(cfd_ignore_frame_t *f);

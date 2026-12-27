@@ -5,6 +5,7 @@ _cawk() {
     '-F[input field separator]:separator:' \
     '*-f[read AWK program from file]:file:_files' \
     '*-v[assign variable before execution]:assignment:' \
+    '--csv[RFC-4180 CSV input mode]' \
     '--posix[strict POSIX mode]' \
     '-safe[disable file output, pipes, and system()]' \
     '(-V --version)'{-V,--version}'[print version]' \

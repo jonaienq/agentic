@@ -19,8 +19,9 @@ static void forward_signal_to_child(int sig) {
 AG_COLD static void print_usage(int fd) {
     static const char k_usage[] =
         "Usage: cflock [OPTIONS] <file|dir> <cmd> [args...] | -c <sh-cmd>\n"
+        "       cflock [OPTIONS] --fd <N> [-- <cmd> [args...] | -c <sh-cmd>]\n"
         "       cflock [OPTIONS] --status [--json] <file> | <fd>\n"
-        "  -x,--exclusive  -s,--shared  -u,--unlock  -n,--nonblock\n"
+        "  -x,--exclusive  -s,--shared  -u,--unlock  -n,--nonblock  --fcntl  --fd N\n"
         "  -w,--timeout S  -E,--conflict-exit-code N  -o,--close  -F,--no-fork\n"
         "  -c,--command C  --label T  --no-meta  --status  --json  --verbose\n"
         "  -h,--help       -V,--version\n";
@@ -137,7 +138,7 @@ AG_COLD static void log_verbose_result(const verbose_ctx_t *vctx, bool acquired,
 AG_COLD static int run_status(const cflock_opts_t *opts) {
     bool locked = false;
     cflock_meta_t meta;
-    if (!cflock_probe_status(opts->target_path, &locked, &meta)) {
+    if (!cflock_probe_status_ex(opts->target_path, opts->use_fcntl, &locked, &meta)) {
         log_errno("failed to inspect lock", opts->target_path, errno);
         return CFLOCK_EX_OSERR;
     }
@@ -255,8 +256,8 @@ int main(int argc, char **argv) {
         }
     } else {
         bool cloexec = opts.close_before_exec && !opts.no_fork;
-        if (!cflock_open_target(opts.target_path, opts.mode, !opts.no_meta, cloexec, &lock_fd,
-                                &can_write_meta)) {
+        if (!cflock_open_target_ex(opts.target_path, opts.mode, !opts.no_meta, cloexec,
+                                   opts.use_fcntl, &lock_fd, &can_write_meta)) {
             log_errno("cannot open lock target", opts.target_path, errno);
             return CFLOCK_EX_OSERR;
         }
@@ -270,8 +271,9 @@ int main(int argc, char **argv) {
 
     int term_sig = 0;
     int64_t waited_ns = 0;
-    cflock_acquire_result_t acq = cflock_acquire_ex(
-        lock_fd, opts.mode, opts.nonblock, opts.has_timeout ? opts.timeout_ns : -1,
+    cflock_acquire_result_t acq = cflock_acquire_backend(
+        lock_fd, opts.mode, opts.use_fcntl, opts.nonblock,
+        opts.has_timeout ? opts.timeout_ns : -1,
         opts.verbose ? on_verbose_contended : nullptr, &vctx, &term_sig,
         opts.verbose ? &waited_ns : nullptr);
 
@@ -291,7 +293,7 @@ int main(int argc, char **argv) {
         return 128 + term_sig;
     }
     if (acq != CFLOCK_ACQ_OK) {
-        log_errno("flock failed", opts.target_path, errno);
+        log_errno(opts.use_fcntl ? "fcntl lock failed" : "flock failed", opts.target_path, errno);
         if (!opts.fd_mode) {
             close(lock_fd);
         }
@@ -302,13 +304,14 @@ int main(int argc, char **argv) {
         log_verbose_result(&vctx, true, waited_ns);
     }
 
-    if (opts.fd_mode) {
+    bool has_cmd = (opts.cmd_argv != nullptr || opts.shell_cmd != nullptr);
+    if (opts.fd_mode && !has_cmd) {
         // Keep FD open (parent shell owns the open file description) and exit 0.
         return 0;
     }
 
     bool wrote_meta = false;
-    if (can_write_meta && opts.mode == CFLOCK_MODE_EX && !opts.no_meta) {
+    if (!opts.fd_mode && can_write_meta && opts.mode == CFLOCK_MODE_EX && !opts.no_meta) {
         cflock_meta_t self_meta;
         cflock_build_self_meta(opts.label, opts.shell_cmd, opts.cmd_argv, opts.cmd_argc,
                                &self_meta);
@@ -316,7 +319,7 @@ int main(int argc, char **argv) {
     }
 
     if (opts.no_fork) {
-        // Lock FD was opened without O_CLOEXEC when opts.no_fork is set, so it stays open across exec.
+        // Lock FD stays open across exec.
         exec_child_command(&opts);
     }
 
@@ -325,6 +328,11 @@ int main(int argc, char **argv) {
     if (wrote_meta) {
         cflock_clear_meta(lock_fd);
     }
-    close(lock_fd);
+    if (opts.fd_mode) {
+        (void)cflock_acquire_backend(lock_fd, CFLOCK_MODE_UN, opts.use_fcntl, true, -1, nullptr,
+                                     nullptr, nullptr, nullptr);
+    } else {
+        close(lock_fd);
+    }
     return exit_code;
 }

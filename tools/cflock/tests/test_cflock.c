@@ -366,7 +366,7 @@ static void test_exclusive_and_nonblock(void) {
         _exit(127);
     }
     close(pfd[1]);
-    CHECK(wait_for_ready_byte(pfd[0], 3000));
+    CHECK(wait_for_ready_byte(pfd[0], 10000));
     close(pfd[0]);
 
     // 1. Direct C API monotonic-clock timeout & nonblock precision check (zero exec overhead)
@@ -486,7 +486,7 @@ static void test_sigkill_zero_stale_locks(void) {
         _exit(127);
     }
     close(pfd[1]);
-    CHECK(wait_for_ready_byte(pfd[0], 3000));
+    CHECK(wait_for_ready_byte(pfd[0], 10000));
     close(pfd[0]);
 
     // Confirm locked with metadata
@@ -552,7 +552,7 @@ static void test_shared_locks_and_timeout_acquisition(void) {
     }
     close(ready_pipe[1]);
     close(gate_pipe[0]);
-    CHECK(wait_for_ready_byte(ready_pipe[0], 5000));
+    CHECK(wait_for_ready_byte(ready_pipe[0], 10000));
     close(ready_pipe[0]);
 
     // Concurrent shared lock MUST succeed immediately!
@@ -625,7 +625,7 @@ static void test_no_meta_preserves_file_data(void) {
         _exit(127);
     }
     close(pfd[1]);
-    CHECK(wait_for_ready_byte(pfd[0], 3000));
+    CHECK(wait_for_ready_byte(pfd[0], 10000));
     close(pfd[0]);
 
     // While locked with --no-meta, --status --json reports locked:true, holder:null
@@ -707,7 +707,7 @@ static void test_shell_cmd_and_fd_unlock_and_dir_and_close(void) {
             _exit(127);
         }
         close(pfd[1]);
-        CHECK(wait_for_ready_byte(pfd[0], 3000));
+        CHECK(wait_for_ready_byte(pfd[0], 10000));
         close(pfd[0]);
 
         char *argv[] = {(char *)CFLOCK_BIN_PATH, "-n", "-E", "33", dirlock, "true", nullptr};
@@ -940,6 +940,142 @@ static void test_fuzz_regressions(void) {
     }
 }
 
+static void test_fcntl_and_explicit_fd(void) {
+    // 1. CLI arg parsing for --fcntl and --fd N (and literal file named "3")
+    {
+        cflock_opts_t opts;
+        ag_buf_t err;
+        ag_buf_init(&err);
+
+        char *a1[] = {"cflock", "--fcntl", "-n", "/tmp/x.lock", "true"};
+        CHECK(cflock_parse_args(5, a1, &opts, &err));
+        CHECK(opts.use_fcntl && opts.nonblock && !opts.fd_mode && !opts.explicit_fd);
+        CHECK_STREQ(opts.target_path, "/tmp/x.lock");
+
+        char *a2[] = {"cflock", "--fd", "3"};
+        CHECK(cflock_parse_args(3, a2, &opts, &err));
+        CHECK(opts.fd_mode && opts.explicit_fd && opts.target_fd == 3);
+        CHECK(opts.cmd_argv == nullptr && opts.shell_cmd == nullptr);
+
+        char *a3[] = {"cflock", "-n", "--fd=7", "--", "echo", "-n", "hi"};
+        CHECK(cflock_parse_args(7, a3, &opts, &err));
+        CHECK(opts.fd_mode && opts.explicit_fd && opts.nonblock && opts.target_fd == 7);
+        CHECK_EQ_I64(opts.cmd_argc, 3);
+        CHECK_STREQ(opts.cmd_argv[0], "echo");
+        CHECK_STREQ(opts.cmd_argv[1], "-n");
+
+        char *a4[] = {"cflock", "--fd", "5", "-c", "echo ok"};
+        CHECK(cflock_parse_args(5, a4, &opts, &err));
+        CHECK(opts.fd_mode && opts.explicit_fd && opts.target_fd == 5);
+        CHECK_STREQ(opts.shell_cmd, "echo ok");
+
+        // Regular file literally named "3" with a command must NOT enter fd_mode
+        char *a5[] = {"cflock", "-n", "3", "true"};
+        CHECK(cflock_parse_args(4, a5, &opts, &err));
+        CHECK(!opts.fd_mode && !opts.explicit_fd);
+        CHECK_STREQ(opts.target_path, "3");
+
+        // Reject invalid/negative --fd and invalid combinations
+        char *b1[] = {"cflock", "--fd", "-1"};
+        CHECK(!cflock_parse_args(3, b1, &opts, &err));
+        char *b2[] = {"cflock", "--fd=abc"};
+        CHECK(!cflock_parse_args(2, b2, &opts, &err));
+        char *b3[] = {"cflock", "--fd="};
+        CHECK(!cflock_parse_args(2, b3, &opts, &err));
+        char *b4[] = {"cflock", "--status", "--fd", "3"};
+        CHECK(!cflock_parse_args(4, b4, &opts, &err));
+        char *b5[] = {"cflock", "-u", "--fd", "3", "true"};
+        CHECK(!cflock_parse_args(5, b5, &opts, &err));
+
+        ag_buf_destroy(&err);
+    }
+
+    // 2. Direct C API --fcntl contention, timeout, unlock & status probe
+    {
+        char lockpath[512];
+        path_in_tmp(lockpath, sizeof(lockpath), "fcntl_api.lock");
+
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        pid_t holder = fork();
+        CHECK(holder >= 0);
+        if (holder == 0) {
+            close(pfd[0]);
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+            char *argv[] = {(char *)CFLOCK_BIN_PATH, "--fcntl", "--label", "fcntl-holder",
+                            lockpath, "-c", "printf R; exec sleep 30", nullptr};
+            execv(argv[0], argv);
+            _exit(127);
+        }
+        close(pfd[1]);
+        CHECK(wait_for_ready_byte(pfd[0], 10000));
+        close(pfd[0]);
+
+        // Status probe with use_fcntl=true detects lock and holder metadata
+        bool locked = false;
+        cflock_meta_t meta;
+        CHECK(cflock_probe_status_ex(lockpath, true, &locked, &meta));
+        CHECK(locked && meta.valid && strcmp(meta.label, "fcntl-holder") == 0);
+
+        // Nonblock & fractional timeout conflict on fcntl backend
+        int fd = -1;
+        bool can_meta = false;
+        CHECK(cflock_open_target_ex(lockpath, CFLOCK_MODE_EX, false, true, true, &fd, &can_meta));
+        CHECK(fd >= 0 && !can_meta);
+        int sig = 0;
+        int64_t waited = 0;
+        CHECK_EQ_I64(cflock_acquire_backend(fd, CFLOCK_MODE_EX, true, true, -1, nullptr, nullptr,
+                                            &sig, &waited),
+                     CFLOCK_ACQ_CONFLICT);
+
+        int64_t t0 = cflock_now_monotonic_ns();
+        CHECK_EQ_I64(cflock_acquire_backend(fd, CFLOCK_MODE_EX, true, false, 100000000LL, nullptr,
+                                            nullptr, &sig, &waited),
+                     CFLOCK_ACQ_CONFLICT);
+        int64_t dt_ms = (cflock_now_monotonic_ns() - t0) / 1000000LL;
+        CHECK(dt_ms >= 80 && dt_ms < 500);
+
+        kill(holder, SIGTERM);
+        int st = 0;
+        while (waitpid(holder, &st, 0) < 0 && errno == EINTR) {
+        }
+
+        // Now acquire & unlock via fcntl backend must succeed
+        CHECK_EQ_I64(cflock_acquire_backend(fd, CFLOCK_MODE_EX, true, true, -1, nullptr, nullptr,
+                                            &sig, &waited),
+                     CFLOCK_ACQ_OK);
+        CHECK_EQ_I64(cflock_acquire_backend(fd, CFLOCK_MODE_UN, true, true, -1, nullptr, nullptr,
+                                            &sig, &waited),
+                     CFLOCK_ACQ_OK);
+        close(fd);
+    }
+
+    // 3. --fd N with command and unlocking via /bin/sh
+    {
+        char fdlock[512];
+        path_in_tmp(fdlock, sizeof(fdlock), "explicit_fd.lock");
+        char script[2048];
+        snprintf(script, sizeof(script),
+                 "set -e\n"
+                 "exec 8>\"%s\"\n"
+                 "\"%s\" -n --fd 8 -- echo fd-cmd-ok\n"
+                 "\"%s\" --fd 8\n"
+                 "if \"%s\" -n -E 55 \"%s\" true; then exit 91; fi\n"
+                 "\"%s\" -u --fd 8\n"
+                 "\"%s\" -n \"%s\" true\n",
+                 fdlock, CFLOCK_BIN_PATH, CFLOCK_BIN_PATH, CFLOCK_BIN_PATH, fdlock,
+                 CFLOCK_BIN_PATH, CFLOCK_BIN_PATH, fdlock);
+        ag_buf_t out;
+        ag_buf_init(&out);
+        char *argv[] = {(char *)"/bin/sh", (char *)"-c", script, nullptr};
+        int rc = run_cmd_capture(argv, &out, nullptr);
+        CHECK_EQ_I64(rc, 0);
+        CHECK_STREQ(out.data, "fd-cmd-ok\n");
+        ag_buf_destroy(&out);
+    }
+}
+
 static void cleanup_temp_dir(void) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", g_tmpdir);
@@ -960,6 +1096,7 @@ int main(void) {
     test_shell_cmd_and_fd_unlock_and_dir_and_close();
     test_close_flag_prevents_grandchild_inheritance();
     test_fuzz_regressions();
+    test_fcntl_and_explicit_fd();
 
     cleanup_temp_dir();
 

@@ -1243,7 +1243,12 @@ bool ct_config_load_file(ct_config_t *cfg, const char *path, char *err_buf, size
 
 bool ct_config_discover_and_load(ct_config_t *cfg, const char *start_dir,
                                  char *err_buf, size_t err_cap) {
-    static const char *const k_names[] = {"_typos.toml", "typos.toml", ".typos.toml"};
+    static const char *const k_names[] = {
+        "_typos.toml",
+        "typos.toml",
+        ".typos.toml",
+        ".config/typos.toml",
+    };
     char cur_dir[PATH_MAX];
     if (start_dir == nullptr || start_dir[0] == '\0') {
         if (getcwd(cur_dir, sizeof(cur_dir)) == nullptr) {
@@ -1251,26 +1256,41 @@ bool ct_config_discover_and_load(ct_config_t *cfg, const char *start_dir,
         }
     } else {
         struct stat st;
-        if (stat(start_dir, &st) != 0) {
-            return true;
-        }
-        if (S_ISDIR(st.st_mode)) {
+        if (stat(start_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
             if (realpath(start_dir, cur_dir) == nullptr) {
                 return true;
             }
         } else {
-            // File path: start from its parent directory
+            // File path (possibly virtual, e.g. --stdin-filename): walk up to nearest existing dir
             char tmp[PATH_MAX];
             size_t slen = strlen(start_dir);
             if (slen >= sizeof(tmp)) return true;
             memcpy(tmp, start_dir, slen + 1);
-            char *slash = strrchr(tmp, '/');
-            if (slash != nullptr) {
-                if (slash == tmp) slash[1] = '\0';
-                else *slash = '\0';
-                if (realpath(tmp, cur_dir) == nullptr) return true;
-            } else {
-                if (getcwd(cur_dir, sizeof(cur_dir)) == nullptr) return true;
+            bool resolved = false;
+            for (;;) {
+                char *slash = strrchr(tmp, '/');
+                if (slash == nullptr) {
+                    if (getcwd(cur_dir, sizeof(cur_dir)) != nullptr) {
+                        resolved = true;
+                    }
+                    break;
+                }
+                if (slash == tmp) {
+                    if (realpath("/", cur_dir) != nullptr) {
+                        resolved = true;
+                    }
+                    break;
+                }
+                *slash = '\0';
+                if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    if (realpath(tmp, cur_dir) != nullptr) {
+                        resolved = true;
+                    }
+                    break;
+                }
+            }
+            if (!resolved) {
+                return true;
             }
         }
     }

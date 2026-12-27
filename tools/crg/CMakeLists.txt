@@ -6,6 +6,7 @@ add_executable(crg
     src/ignore.c
     src/output.c
     src/search.c
+    src/decompress.c
     src/cache.c
     src/walk.c
 )
@@ -20,6 +21,7 @@ add_executable(crg_tests
     src/cli.c
     src/output.c
     src/search.c
+    src/decompress.c
     src/cache.c
 )
 target_include_directories(crg_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

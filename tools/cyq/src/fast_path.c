@@ -1230,6 +1230,7 @@ static fp_doc_res_t fp_yaml_extract_doc_single_pass(const char *body_start, cons
 
 static bool fp_eval_doc_dom_fallback(ag_arena_t *scratch, const char *raw_start,
                                      const char *raw_end, const cyq_expr_t *expr,
+                                     const cyq_var_t *vars, size_t nvars,
                                      const cyq_emit_opts_t *eo, bool *emitted_any_doc,
                                      ag_buf_t *out, bool *any_emitted, bool *last_truthy,
                                      cyq_err_t *err) {
@@ -1244,7 +1245,7 @@ static bool fp_eval_doc_dom_fallback(ag_arena_t *scratch, const char *raw_start,
     cyq_list_init(&results);
     bool ok = true;
     for (size_t i = 0; ok && i < docs.len; ++i) {
-        ok = cyq_query_eval(scratch, expr, docs.items[i], &results, err);
+        ok = cyq_query_eval_vars(scratch, expr, docs.items[i], vars, nvars, &results, err);
     }
     cyq_list_destroy(&docs);
     if (!ok) {
@@ -1731,7 +1732,7 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
                 // Inline document start (e.g. "--- foo" or "--- {a: 1}") -> DOM fallback
                 const char *next_l = fp_next_line_start(q, end);
                 const char *doc_end = fp_find_next_doc_marker(next_l, end);
-                if (!fp_eval_doc_dom_fallback(&scratch, raw_start, doc_end, expr, eo,
+                if (!fp_eval_doc_dom_fallback(&scratch, raw_start, doc_end, expr, nullptr, 0, eo,
                                               &emitted_any_doc, out, any_emitted, last_truthy,
                                               err)) {
                     ag_arena_destroy(&scratch);
@@ -1784,8 +1785,8 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
             *last_truthy = cyq_val_truthy(&val);
         } else {
             doc_end = fp_find_next_doc_marker(scan_start, end);
-            if (!fp_eval_doc_dom_fallback(&scratch, raw_start, doc_end, expr, eo, &emitted_any_doc,
-                                          out, any_emitted, last_truthy, err)) {
+            if (!fp_eval_doc_dom_fallback(&scratch, raw_start, doc_end, expr, nullptr, 0, eo,
+                                          &emitted_any_doc, out, any_emitted, last_truthy, err)) {
                 ag_arena_destroy(&scratch);
                 return CYQ_FP_ERROR;
             }
@@ -1823,6 +1824,8 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
 typedef struct {
     ag_arena_t *arena;
     const cyq_expr_t *expr;
+    const cyq_var_t *vars;
+    size_t nvars;
     const cyq_emit_opts_t *eo;
     ag_buf_t *out;
     bool *any_emitted;
@@ -1836,7 +1839,8 @@ static bool stream_yaml_doc_cb(cyq_val_t *doc, int64_t doc_idx, void *vctx) {
     stream_yaml_ctx_t *ctx = (stream_yaml_ctx_t *)vctx;
     cyq_val_list_t results;
     cyq_list_init(&results);
-    if (!cyq_query_eval(ctx->arena, ctx->expr, doc, &results, ctx->err)) {
+    if (!cyq_query_eval_vars(ctx->arena, ctx->expr, doc, ctx->vars, ctx->nvars, &results,
+                             ctx->err)) {
         cyq_list_destroy(&results);
         return false;
     }
@@ -1863,9 +1867,10 @@ static bool stream_yaml_doc_cb(cyq_val_t *doc, int64_t doc_idx, void *vctx) {
     return true;
 }
 
-bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, int64_t doc_idx,
-                          const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
-                          bool *last_truthy, cyq_err_t *err) {
+bool cyq_stream_yaml_eval_vars(const char *src, size_t len, const cyq_expr_t *expr,
+                               const cyq_var_t *vars, size_t nvars, int64_t doc_idx,
+                               const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
+                               bool *last_truthy, cyq_err_t *err) {
     // When targeting a specific doc_idx > 0, use SIMD marker skipping to jump past 0..doc_idx-1
     if (doc_idx > 0) {
         const char *p = src;
@@ -1891,8 +1896,9 @@ bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, i
                 if (bsz > 2u * 1024u * 1024u) bsz = 2u * 1024u * 1024u;
                 if (bsz > doc_arena.default_block_size) doc_arena.default_block_size = bsz;
             }
-            if (!fp_eval_doc_dom_fallback(&doc_arena, doc.raw_start, doc.raw_end, expr, eo,
-                                          &emitted_any_doc, out, any_emitted, last_truthy, err)) {
+            if (!fp_eval_doc_dom_fallback(&doc_arena, doc.raw_start, doc.raw_end, expr, vars,
+                                          nvars, eo, &emitted_any_doc, out, any_emitted,
+                                          last_truthy, err)) {
                 ag_arena_destroy(&doc_arena);
                 return false;
             }
@@ -1925,6 +1931,8 @@ bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, i
     stream_yaml_ctx_t ctx = {
         .arena = &doc_arena,
         .expr = expr,
+        .vars = vars,
+        .nvars = nvars,
         .eo = eo,
         .out = out,
         .any_emitted = any_emitted,
@@ -1935,6 +1943,679 @@ bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, i
     bool ok = cyq_parse_yaml_stream(&doc_arena, src, len, doc_idx, stream_yaml_doc_cb, &ctx, err);
     ag_arena_destroy(&doc_arena);
     return ok;
+}
+
+bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, int64_t doc_idx,
+                          const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
+                          bool *last_truthy, cyq_err_t *err) {
+    return cyq_stream_yaml_eval_vars(src, len, expr, nullptr, 0, doc_idx, eo, out, any_emitted,
+                                     last_truthy, err);
+}
+
+// ============================================================================
+// Surgical Comment- & Blank-Line-Preserving In-Place YAML Span Patcher
+// ============================================================================
+
+typedef struct {
+    size_t start;
+    size_t end;
+    cyq_quote_style_t quote_style;
+    bool prepend_space;
+    bool append_space;
+    bool is_delete;
+} fp_yaml_patch_t;
+
+// Validate a child line inside a deleted YAML block contains no anchors, aliases,
+// tags, flow collections, block scalars, or unclosed quotes.
+static bool fp_del_child_line_safe(const char *p, const char *vis_end) {
+    bool in_dq = false;
+    bool in_sq = false;
+    for (const char *q = p; q < vis_end; ++q) {
+        char c = *q;
+        if (in_dq) {
+            if (c == '\\') {
+                q++;
+                if (q >= vis_end) return false;
+            } else if (c == '"') {
+                in_dq = false;
+            }
+            continue;
+        }
+        if (in_sq) {
+            if (c == '\'') {
+                if (q + 1 < vis_end && q[1] == '\'') {
+                    q++;
+                    continue;
+                }
+                in_sq = false;
+            }
+            continue;
+        }
+        if (c == '#' && (q == p || q[-1] == ' ' || q[-1] == '\t')) {
+            break;
+        }
+        if (c == '"') {
+            if (q == p || q[-1] == ' ' || q[-1] == '\t' || q[-1] == ':') {
+                in_dq = true;
+            }
+            continue;
+        }
+        if (c == '\'') {
+            if (q == p || q[-1] == ' ' || q[-1] == '\t' || q[-1] == ':') {
+                in_sq = true;
+            }
+            continue;
+        }
+        bool token_start = (q == p || q[-1] == ' ' || q[-1] == '\t');
+        if (token_start &&
+            (c == '&' || c == '*' || c == '!' || c == '[' || c == '{' || c == '|' || c == '>')) {
+            return false;
+        }
+    }
+    return !in_dq && !in_sq;
+}
+
+static fp_doc_res_t fp_yaml_locate_edit_span(const char *src, const char *body_start,
+                                             const char *end, const cyq_simple_edit_t *edit,
+                                             bool *out_has_patch, fp_yaml_patch_t *out_patch,
+                                             const char **out_doc_end) {
+    *out_has_patch = false;
+    memset(out_patch, 0, sizeof(*out_patch));
+    *out_doc_end = end;
+
+    if (body_start >= end || edit == nullptr || edit->nsegs == 0 || edit->nsegs > 16) {
+        return FP_DOC_FALLBACK;
+    }
+
+    int map_indent[16];
+    int parent_indent[16];
+    bool matched_at_depth[16];
+    for (size_t i = 0; i < edit->nsegs; ++i) {
+        map_indent[i] = -1;
+        parent_indent[i] = -1;
+        matched_at_depth[i] = false;
+    }
+
+    size_t depth = 0;
+    int root_indent = -1;
+    int skip_indent = -1;
+    bool skip_allow_same_ind_seq = false;
+
+    bool skipping_del_block = false;
+    int del_key_indent = -1;
+    bool del_allow_same_ind_seq = false;
+
+    bool found_target = false;
+    size_t target_siblings = 0;
+
+    const char *p = body_start;
+    while (p < end) {
+        // Document boundary at column 0
+        if ((*p == '-' && fp_at_marker_col0(p, end, "---")) ||
+            (*p == '.' && fp_at_marker_col0(p, end, "..."))) {
+            *out_doc_end = p;
+            break;
+        }
+
+        const char *line_start = p;
+        int ind = 0;
+        while (p < end && *p == ' ') {
+            ind++;
+            p++;
+        }
+        if (p >= end) break;
+        char c = *p;
+        if (c == '\r') {
+            if (p + 1 < end && p[1] == '\n') {
+                p += 2;
+                continue;
+            }
+            return FP_DOC_FALLBACK;
+        }
+        if (c == '\n') {
+            p++;
+            continue;
+        }
+        if (c == '#') {
+            p = fp_next_line_start(p, end);
+            continue;
+        }
+        if (c == '\t') {
+            return FP_DOC_FALLBACK;
+        }
+
+        const char *line_end = fp_find_nl(p, end);
+        const char *next_line = line_end < end ? line_end + 1 : end;
+        const char *vis_end = line_end;
+        if (vis_end > p && vis_end[-1] == '\r') {
+            if (line_end >= end) return FP_DOC_FALLBACK;
+            vis_end--;
+        }
+        if (memchr(p, '\r', (size_t)(vis_end - p)) != nullptr) {
+            return FP_DOC_FALLBACK;
+        }
+
+        if (skipping_del_block) {
+            bool is_child =
+                (ind > del_key_indent) ||
+                (del_allow_same_ind_seq && ind == del_key_indent && c == '-' &&
+                 fp_is_ws_eol(p + 1, vis_end));
+            if (is_child) {
+                if (!fp_del_child_line_safe(p, vis_end)) {
+                    return FP_DOC_FALLBACK;
+                }
+                out_patch->end = (size_t)(next_line - src);
+                p = next_line;
+                continue;
+            }
+            skipping_del_block = false;
+        }
+
+        if (skip_indent >= 0) {
+            bool is_skipped =
+                (ind > skip_indent) ||
+                (skip_allow_same_ind_seq && ind == skip_indent && c == '-' &&
+                 fp_is_ws_eol(p + 1, vis_end));
+            if (is_skipped) {
+                if (!fp_skipped_lines_safe(line_start, next_line)) {
+                    return FP_DOC_FALLBACK;
+                }
+                p = next_line;
+                continue;
+            }
+            skip_indent = -1;
+            skip_allow_same_ind_seq = false;
+        }
+
+        while (depth > 0 && ind <= parent_indent[depth - 1]) {
+            depth--;
+        }
+
+        if (root_indent < 0) {
+            root_indent = ind;
+            map_indent[0] = ind;
+        } else if (map_indent[depth] < 0) {
+            if (depth > 0 && ind <= parent_indent[depth - 1]) {
+                return FP_DOC_FALLBACK;
+            }
+            map_indent[depth] = ind;
+        } else if (ind != map_indent[depth]) {
+            return FP_DOC_FALLBACK;
+        }
+
+        // Reject sequences, complex keys, flow collections, anchors, aliases, tags, block scalars
+        if (c == '-' || c == '?' || c == '[' || c == '{' || c == '&' || c == '!' || c == '*' ||
+            c == '|' || c == '>' || c == '%') {
+            return FP_DOC_FALLBACK;
+        }
+
+        // Parse mapping key (plain or simple unescaped single/double-quoted)
+        const char *kstart = p;
+        size_t klen = 0;
+        const char *colon = nullptr;
+        bool quoted_key = false;
+
+        if (c == '"') {
+            quoted_key = true;
+            const char *q = p + 1;
+            while (q < vis_end && *q != '"' && *q != '\\') q++;
+            if (q >= vis_end || *q != '"') return FP_DOC_FALLBACK;
+            kstart = p + 1;
+            klen = (size_t)(q - kstart);
+            q++;
+            while (q < vis_end && (*q == ' ' || *q == '\t')) q++;
+            if (q >= vis_end || *q != ':' ||
+                !(q + 1 == vis_end || q[1] == ' ' || q[1] == '\t')) {
+                return FP_DOC_FALLBACK;
+            }
+            colon = q;
+        } else if (c == '\'') {
+            quoted_key = true;
+            const char *q = p + 1;
+            while (q < vis_end && *q != '\'') q++;
+            if (q >= vis_end || (q + 1 < vis_end && q[1] == '\'')) return FP_DOC_FALLBACK;
+            kstart = p + 1;
+            klen = (size_t)(q - kstart);
+            q++;
+            while (q < vis_end && (*q == ' ' || *q == '\t')) q++;
+            if (q >= vis_end || *q != ':' ||
+                !(q + 1 == vis_end || q[1] == ' ' || q[1] == '\t')) {
+                return FP_DOC_FALLBACK;
+            }
+            colon = q;
+        } else {
+            for (const char *q = p; q < vis_end; ++q) {
+                if (*q == ':' && (q + 1 == vis_end || q[1] == ' ' || q[1] == '\t')) {
+                    colon = q;
+                    break;
+                }
+                if (*q == '#' && q > p && (q[-1] == ' ' || q[-1] == '\t')) {
+                    break;
+                }
+            }
+            if (colon == nullptr) return FP_DOC_FALLBACK;
+            const char *kend = colon;
+            while (kend > p && (kend[-1] == ' ' || kend[-1] == '\t')) kend--;
+            klen = (size_t)(kend - p);
+        }
+
+        // Empty key or YAML merge key '<<:' at active mapping level -> bail to DOM
+        if (klen == 0 || (!quoted_key && klen == 2 && kstart[0] == '<' && kstart[1] == '<')) {
+            return FP_DOC_FALLBACK;
+        }
+
+        const char *vp = colon + 1;
+        while (vp < vis_end && (*vp == ' ' || *vp == '\t')) vp++;
+
+        const cyq_path_seg_t *want = &edit->segs[depth];
+        if (klen != want->len || memcmp(kstart, want->ptr, klen) != 0) {
+            if (depth + 1 == edit->nsegs) {
+                target_siblings++;
+            }
+            // Validate inline value of skipped sibling cannot be multiline quote/flow or invalid header
+            if (vp < vis_end && *vp != '#') {
+                char svc = *vp;
+                if (svc == '|' || svc == '>') {
+                    const char *q = vp + 1;
+                    int chomp = 0, eind = 0;
+                    for (int k = 0; k < 2 && q < vis_end; ++k) {
+                        if ((*q == '-' || *q == '+') && chomp == 0) {
+                            chomp = 1;
+                            q++;
+                        } else if (*q >= '1' && *q <= '9' && eind == 0) {
+                            eind = 1;
+                            q++;
+                        } else {
+                            break;
+                        }
+                    }
+                    while (q < vis_end && (*q == ' ' || *q == '\t')) q++;
+                    if (q < vis_end && *q != '#') return FP_DOC_FALLBACK;
+                } else if (!fp_skipped_lines_safe(vp, vis_end)) {
+                    return FP_DOC_FALLBACK;
+                }
+            }
+            skip_indent = ind;
+            skip_allow_same_ind_seq = (vp >= vis_end || *vp == '#');
+            p = next_line;
+            continue;
+        }
+
+        // Key matched edit->segs[depth]! Reject duplicate key on path!
+        if (matched_at_depth[depth]) {
+            return FP_DOC_FALLBACK;
+        }
+        matched_at_depth[depth] = true;
+
+        if (depth + 1 < edit->nsegs) {
+            // Ancestor key must lead into a block mapping (no inline value/flow/anchor/alias)
+            if (vp < vis_end && *vp != '#') {
+                return FP_DOC_FALLBACK;
+            }
+            parent_indent[depth] = ind;
+            depth++;
+            map_indent[depth] = -1;
+            matched_at_depth[depth] = false;
+            p = next_line;
+            continue;
+        }
+
+        // Final target key matched!
+        if (edit->kind == CYQ_EDIT_SET_SCALAR) {
+            if (vp >= vis_end || *vp == '#') {
+                bool starts_seq = false;
+                int next_ind = fp_peek_next_indent_doc(next_line, end, &starts_seq);
+                if (next_ind == -2 || next_ind > ind || (next_ind == ind && starts_seq)) {
+                    // Target is a nested mapping/sequence, not a scalar -> fallback
+                    return FP_DOC_FALLBACK;
+                }
+                out_patch->quote_style = CYQ_QUOTE_PLAIN;
+                out_patch->is_delete = false;
+                if (vp < vis_end && *vp == '#') {
+                    out_patch->start = (size_t)((colon + 1) - src);
+                    if ((size_t)(vp - (colon + 1)) <= 1u) {
+                        out_patch->end = (size_t)(vp - src);
+                        out_patch->prepend_space = true;
+                        out_patch->append_space = true;
+                    } else {
+                        out_patch->end = (size_t)((colon + 2) - src);
+                        out_patch->prepend_space = true;
+                        out_patch->append_space = false;
+                    }
+                } else {
+                    out_patch->start = (size_t)((colon + 1) - src);
+                    out_patch->end = (size_t)(vis_end - src);
+                    out_patch->prepend_space = true;
+                    out_patch->append_space = false;
+                }
+                found_target = true;
+                p = next_line;
+                continue;
+            }
+
+            char vc = *vp;
+            if (vc == '&' || vc == '*' || vc == '!' || vc == '|' || vc == '>' || vc == '[' ||
+                vc == '{' || vc == '?' || vc == '@' || vc == '`') {
+                return FP_DOC_FALLBACK;
+            }
+            if (vc == '"') {
+                const char *q = vp + 1;
+                while (q < vis_end && *q != '"') {
+                    if (*q == '\\') {
+                        q++;
+                        if (q >= vis_end) return FP_DOC_FALLBACK;
+                    }
+                    q++;
+                }
+                if (q >= vis_end || *q != '"') return FP_DOC_FALLBACK;
+                const char *vend = q + 1;
+                const char *after = vend;
+                while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
+                if (after < vis_end && *after != '#') return FP_DOC_FALLBACK;
+
+                out_patch->start = (size_t)(vp - src);
+                out_patch->end = (size_t)(vend - src);
+                out_patch->quote_style = CYQ_QUOTE_DOUBLE;
+                out_patch->is_delete = false;
+                found_target = true;
+                p = next_line;
+                continue;
+            }
+            if (vc == '\'') {
+                const char *q = vp + 1;
+                while (q < vis_end) {
+                    if (*q == '\'') {
+                        if (q + 1 < vis_end && q[1] == '\'') {
+                            q += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    q++;
+                }
+                if (q >= vis_end || *q != '\'') return FP_DOC_FALLBACK;
+                const char *vend = q + 1;
+                const char *after = vend;
+                while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
+                if (after < vis_end && *after != '#') return FP_DOC_FALLBACK;
+
+                out_patch->start = (size_t)(vp - src);
+                out_patch->end = (size_t)(vend - src);
+                out_patch->quote_style = CYQ_QUOTE_SINGLE;
+                out_patch->is_delete = false;
+                found_target = true;
+                p = next_line;
+                continue;
+            }
+
+            // Plain scalar on single line
+            if (vc == '-' && fp_is_ws_eol(vp + 1, vis_end)) {
+                return FP_DOC_FALLBACK;
+            }
+            const char *vend = vp;
+            while (vend < vis_end) {
+                if (*vend == '#' && vend > vp && (vend[-1] == ' ' || vend[-1] == '\t')) {
+                    break;
+                }
+                vend++;
+            }
+            while (vend > vp && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            for (const char *q = vp; q < vend; ++q) {
+                if (*q == ':' && (q + 1 == vend || q[1] == ' ' || q[1] == '\t')) {
+                    return FP_DOC_FALLBACK;
+                }
+            }
+            // Reject multiline plain scalar continuations
+            bool starts_seq = false;
+            int next_ind = fp_peek_next_indent_doc(next_line, end, &starts_seq);
+            if (next_ind == -2 || next_ind > ind) {
+                return FP_DOC_FALLBACK;
+            }
+
+            out_patch->start = (size_t)(vp - src);
+            out_patch->end = (size_t)(vend - src);
+            out_patch->quote_style = CYQ_QUOTE_PLAIN;
+            out_patch->is_delete = false;
+            found_target = true;
+            p = next_line;
+            continue;
+        }
+
+        // CYQ_EDIT_DEL_KEY
+        out_patch->start = (size_t)(line_start - src);
+        out_patch->end = (size_t)(next_line - src);
+        out_patch->is_delete = true;
+        found_target = true;
+
+        if (vp >= vis_end || *vp == '#') {
+            skipping_del_block = true;
+            del_key_indent = ind;
+            del_allow_same_ind_seq = true;
+            p = next_line;
+            continue;
+        }
+
+        char vc = *vp;
+        if (vc == '&' || vc == '*' || vc == '!' || vc == '|' || vc == '>' || vc == '[' ||
+            vc == '{' || vc == '?') {
+            return FP_DOC_FALLBACK;
+        }
+        if (vc == '"') {
+            const char *q = vp + 1;
+            while (q < vis_end && *q != '"') {
+                if (*q == '\\') {
+                    q++;
+                    if (q >= vis_end) return FP_DOC_FALLBACK;
+                }
+                q++;
+            }
+            if (q >= vis_end || *q != '"') return FP_DOC_FALLBACK;
+            const char *after = q + 1;
+            while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
+            if (after < vis_end && *after != '#') return FP_DOC_FALLBACK;
+        } else if (vc == '\'') {
+            const char *q = vp + 1;
+            while (q < vis_end) {
+                if (*q == '\'') {
+                    if (q + 1 < vis_end && q[1] == '\'') {
+                        q += 2;
+                        continue;
+                    }
+                    break;
+                }
+                q++;
+            }
+            if (q >= vis_end || *q != '\'') return FP_DOC_FALLBACK;
+            const char *after = q + 1;
+            while (after < vis_end && (*after == ' ' || *after == '\t')) after++;
+            if (after < vis_end && *after != '#') return FP_DOC_FALLBACK;
+        } else {
+            bool starts_seq = false;
+            int next_ind = fp_peek_next_indent_doc(next_line, end, &starts_seq);
+            if (next_ind == -2 || next_ind > ind) {
+                return FP_DOC_FALLBACK;
+            }
+        }
+        p = next_line;
+    }
+
+    if (root_indent < 0) {
+        return FP_DOC_FALLBACK;
+    }
+
+    if (edit->kind == CYQ_EDIT_SET_SCALAR) {
+        if (!found_target) {
+            return FP_DOC_FALLBACK;
+        }
+        *out_has_patch = true;
+        return FP_DOC_OK;
+    }
+
+    // CYQ_EDIT_DEL_KEY
+    if (!found_target) {
+        *out_has_patch = false;
+        return FP_DOC_OK;
+    }
+    if (target_siblings == 0) {
+        // Deleting the only key in a mapping changes it to `{}`; fall back to full DOM emit
+        return FP_DOC_FALLBACK;
+    }
+    *out_has_patch = true;
+    return FP_DOC_OK;
+}
+
+cyq_fp_status_t cyq_fast_path_yaml_inplace_patch(const char *src, size_t len,
+                                                 const cyq_simple_edit_t *edit, int64_t doc_idx,
+                                                 ag_buf_t *out, cyq_err_t *err) {
+    if (src == nullptr || edit == nullptr || edit->kind == CYQ_EDIT_NONE || edit->nsegs == 0 ||
+        edit->nsegs > 16) {
+        return CYQ_FP_FALLBACK;
+    }
+
+    const char *p = src;
+    const char *end = src + len;
+    if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
+        (unsigned char)src[2] == 0xBF) {
+        p += 3;
+    }
+
+    fp_yaml_patch_t stack_patches[32];
+    fp_yaml_patch_t *patches = stack_patches;
+    size_t npatches = 0;
+    size_t cap_patches = 32;
+    bool heap_patches = false;
+
+    int64_t di = 0;
+    bool target_doc_seen = false;
+
+    for (;;) {
+        for (;;) {
+            p = fp_skip_blank_comment_lines(p, end);
+            if (p >= end) break;
+            if (*p == '%') {
+                p = fp_next_line_start(p, end);
+                continue;
+            }
+            if (*p == '.' && fp_at_marker_col0(p, end, "...")) {
+                p = fp_next_line_start(p, end);
+                continue;
+            }
+            break;
+        }
+        if (p >= end) break;
+
+        if (doc_idx >= 0 && di != doc_idx) {
+            fp_yaml_doc_t skipped;
+            if (!fp_next_yaml_doc(&p, end, &skipped)) break;
+            di++;
+            continue;
+        }
+
+        target_doc_seen = true;
+        bool explicit_start = false;
+        const char *body_start = p;
+
+        if (*p == '-' && fp_at_marker_col0(p, end, "---")) {
+            explicit_start = true;
+            const char *q = p + 3;
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+            if (q < end && *q != '#' && *q != '\r' && *q != '\n') {
+                if (heap_patches) free(patches);
+                return CYQ_FP_FALLBACK;
+            }
+            body_start = fp_next_line_start(q, end);
+        }
+
+        const char *scan_start = fp_skip_blank_comment_lines(body_start, end);
+        if (scan_start >= end ||
+            (*scan_start == '-' && fp_at_marker_col0(scan_start, end, "---")) ||
+            (*scan_start == '.' && fp_at_marker_col0(scan_start, end, "..."))) {
+            // Empty null doc cannot be surgically patched for SET/DEL -> fallback
+            (void)explicit_start;
+            if (heap_patches) free(patches);
+            return CYQ_FP_FALLBACK;
+        }
+
+        bool has_patch = false;
+        fp_yaml_patch_t patch = {};
+        const char *doc_end = end;
+        if (fp_yaml_locate_edit_span(src, scan_start, end, edit, &has_patch, &patch, &doc_end) !=
+            FP_DOC_OK) {
+            if (heap_patches) free(patches);
+            return CYQ_FP_FALLBACK;
+        }
+
+        if (has_patch) {
+            if (npatches == cap_patches) {
+                size_t ncap = cap_patches * 2;
+                fp_yaml_patch_t *np = (fp_yaml_patch_t *)malloc(ncap * sizeof(fp_yaml_patch_t));
+                if (np == nullptr) {
+                    if (heap_patches) free(patches);
+                    cyq_err_set(err, 0, 0, "out of memory");
+                    return CYQ_FP_ERROR;
+                }
+                memcpy(np, patches, npatches * sizeof(fp_yaml_patch_t));
+                if (heap_patches) free(patches);
+                patches = np;
+                cap_patches = ncap;
+                heap_patches = true;
+            }
+            patches[npatches++] = patch;
+        }
+
+        p = doc_end;
+        if (p < end && *p == '.' && fp_at_marker_col0(p, end, "...")) {
+            p = fp_next_line_start(p, end);
+        }
+        di++;
+    }
+
+    if (di == 0 || (doc_idx >= 0 && !target_doc_seen)) {
+        if (heap_patches) free(patches);
+        return CYQ_FP_FALLBACK;
+    }
+
+    // Splice patches in a single linear pass
+    if (!ag_buf_reserve(out, len + npatches * 32 + 16)) {
+        if (heap_patches) free(patches);
+        cyq_err_set(err, 0, 0, "out of memory");
+        return CYQ_FP_ERROR;
+    }
+
+    size_t pos = 0;
+    bool ok = true;
+    for (size_t i = 0; ok && i < npatches; ++i) {
+        const fp_yaml_patch_t *pt = &patches[i];
+        if (pt->start < pos || pt->end < pt->start || pt->end > len) {
+            if (heap_patches) free(patches);
+            return CYQ_FP_FALLBACK;
+        }
+        if (pt->start > pos) {
+            ok = ag_buf_append(out, src + pos, pt->start - pos);
+        }
+        if (ok && !pt->is_delete) {
+            if (pt->prepend_space) {
+                ok = ag_buf_append_ch(out, ' ');
+            }
+            if (ok) {
+                ok = cyq_emit_yaml_scalar_styled(edit->val, pt->quote_style, out);
+            }
+            if (ok && pt->append_space) {
+                ok = ag_buf_append_ch(out, ' ');
+            }
+        }
+        pos = pt->end;
+    }
+    if (ok && pos < len) {
+        ok = ag_buf_append(out, src + pos, len - pos);
+    }
+
+    if (heap_patches) free(patches);
+    if (!ok) {
+        cyq_err_set(err, 0, 0, "out of memory");
+        return CYQ_FP_ERROR;
+    }
+    return CYQ_FP_HANDLED;
 }
 
 // ============================================================================

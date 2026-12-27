@@ -32,9 +32,22 @@ extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value, uint32_t
 extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 #elif defined(__linux__)
 #include <linux/futex.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
+#if defined(__has_include)
+#if __has_include(<linux/fiemap.h>) && __has_include(<linux/fs.h>)
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#if defined(FS_IOC_FIEMAP)
+#define CDU_HAVE_FIEMAP 1
+#endif
+#endif
+#endif
+#ifndef CDU_HAVE_FIEMAP
+#define CDU_HAVE_FIEMAP 0
+#endif
 #if defined(SYS_statx)
 #if defined(STATX_TYPE)
 #define CDU_HAVE_STATX 1
@@ -562,6 +575,127 @@ static bool cdu_ino_table_take(cdu_ino_table_t *t, uint64_t dev, uint64_t ino) {
         if (s->slots[pos].ino == ino && s->slots[pos].dev == dev) {
             pthread_mutex_unlock(&s->mu);
             return true;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Sharded (dev, phys_off, ext_len) table for --shared-blocks extent deduplication
+// (Only initialized when --shared-blocks is active: ZERO overhead otherwise!)
+// -----------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t dev;
+    uint64_t phys_off;
+    uint64_t ext_len;   // 0 == empty slot
+    uint64_t first_ino; // allows hardlinks to the same inode to defer to LCA dedup
+} cdu_ext_slot_t;
+
+typedef struct {
+    alignas(CDU_CACHE_LINE) pthread_mutex_t mu;
+    cdu_ext_slot_t *slots;
+    size_t cap;
+    size_t len;
+} cdu_ext_shard_t;
+
+typedef struct {
+    cdu_ext_shard_t shards[CDU_INO_SHARDS];
+    bool initialized;
+} cdu_ext_table_t;
+
+CDU_INLINE uint64_t cdu_hash_extent(uint64_t dev, uint64_t phys_off, uint64_t ext_len) {
+    uint64_t h = phys_off ^ (dev * 0x9e3779b97f4a7c15ULL) ^ (ext_len * 0xbf58476d1ce4e5b9ULL);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+
+static void cdu_ext_table_init(cdu_ext_table_t *t) {
+    for (size_t i = 0; i < CDU_INO_SHARDS; ++i) {
+        pthread_mutex_init(&t->shards[i].mu, nullptr);
+        t->shards[i].slots = nullptr;
+        t->shards[i].cap = 0;
+        t->shards[i].len = 0;
+    }
+    t->initialized = true;
+}
+
+static void cdu_ext_table_destroy(cdu_ext_table_t *t) {
+    if (!t->initialized) {
+        return;
+    }
+    for (size_t i = 0; i < CDU_INO_SHARDS; ++i) {
+        free(t->shards[i].slots);
+        t->shards[i].slots = nullptr;
+        t->shards[i].cap = 0;
+        t->shards[i].len = 0;
+        pthread_mutex_destroy(&t->shards[i].mu);
+    }
+    t->initialized = false;
+}
+
+CDU_COLD static bool cdu_ext_shard_grow(cdu_ext_shard_t *s) {
+    size_t ncap = (s->cap == 0) ? 64u : (s->cap << 1);
+    cdu_ext_slot_t *ns = (cdu_ext_slot_t *)calloc(ncap, sizeof(cdu_ext_slot_t));
+    if (CDU_UNLIKELY(ns == nullptr)) {
+        return false;
+    }
+    size_t mask = ncap - 1u;
+    if (s->slots != nullptr) {
+        for (size_t i = 0; i < s->cap; ++i) {
+            if (s->slots[i].ext_len == 0) {
+                continue;
+            }
+            uint64_t h = cdu_hash_extent(s->slots[i].dev, s->slots[i].phys_off, s->slots[i].ext_len);
+            size_t pos = (size_t)(h >> 6) & mask;
+            while (ns[pos].ext_len != 0) {
+                pos = (pos + 1u) & mask;
+            }
+            ns[pos] = s->slots[i];
+        }
+        free(s->slots);
+    }
+    s->slots = ns;
+    s->cap = ncap;
+    return true;
+}
+
+// Returns true iff (dev, phys_off, ext_len) was ALREADY claimed by a DIFFERENT inode.
+static bool cdu_ext_table_take(cdu_ext_table_t *t, uint64_t dev, uint64_t phys_off,
+                               uint64_t ext_len, uint64_t ino) {
+    if (CDU_UNLIKELY(ext_len == 0 || !t->initialized)) {
+        return false;
+    }
+    uint64_t h = cdu_hash_extent(dev, phys_off, ext_len);
+    cdu_ext_shard_t *s = &t->shards[h & (CDU_INO_SHARDS - 1u)];
+    pthread_mutex_lock(&s->mu);
+    if (CDU_UNLIKELY(s->cap == 0 || (s->len + 1u) * 10u >= s->cap * 7u)) {
+        if (!cdu_ext_shard_grow(s)) {
+            pthread_mutex_unlock(&s->mu);
+            return false;
+        }
+    }
+    size_t mask = s->cap - 1u;
+    size_t pos = (size_t)(h >> 6) & mask;
+    for (;;) {
+        if (s->slots[pos].ext_len == 0) {
+            s->slots[pos].dev = dev;
+            s->slots[pos].phys_off = phys_off;
+            s->slots[pos].ext_len = ext_len;
+            s->slots[pos].first_ino = ino;
+            s->len++;
+            pthread_mutex_unlock(&s->mu);
+            return false;
+        }
+        if (s->slots[pos].phys_off == phys_off && s->slots[pos].ext_len == ext_len &&
+            s->slots[pos].dev == dev) {
+            bool dup_other_ino = (ino == 0 || s->slots[pos].first_ino != ino);
+            pthread_mutex_unlock(&s->mu);
+            return dup_other_ino;
         }
         pos = (pos + 1u) & mask;
     }
@@ -1268,6 +1402,7 @@ typedef struct cdu_scan_ctx {
     cdu_progress_t *progress;
     cdu_excl_set_t excl;
     cdu_ino_table_t ino_tab;
+    cdu_ext_table_t ext_tab;
 
     // Prior & upcoming file operands (for multi-operand dedup without touching ino_tab on nlink==1!)
     cdu_dev_ino_t *prior_file_ops;
@@ -2282,6 +2417,154 @@ static cdu_dir_job_t *alloc_dir_job(const char *prefix, uint32_t prefix_len, con
 }
 
 // -----------------------------------------------------------------------------
+// Shared-blocks physical extent deduplication (macOS F_LOG2PHYS_EXT / Linux FIEMAP)
+// -----------------------------------------------------------------------------
+
+CDU_COLD static uint64_t dedup_file_shared_blocks(cdu_scan_ctx_t *ctx, int dirfd, const char *name,
+                                                  bool follow, const cdu_entry_info_t *info) {
+    if (info->kind != CDU_NODE_FILE || info->disk_bytes == 0 || !ctx->ext_tab.initialized) {
+        return info->disk_bytes;
+    }
+#if defined(__APPLE__) && defined(F_LOG2PHYS_EXT)
+#if defined(SF_DATALESS)
+    if ((info->bsd_flags & SF_DATALESS) != 0) {
+        return info->disk_bytes;
+    }
+#endif
+    int oflags = O_RDONLY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW);
+    int fd = openat(dirfd, name, oflags);
+    if (fd < 0) {
+        return info->disk_bytes;
+    }
+
+    uint64_t file_len =
+        info->disk_bytes > info->apparent_bytes ? info->disk_bytes : info->apparent_bytes;
+    if (file_len > (uint64_t)INT64_MAX) {
+        file_len = (uint64_t)INT64_MAX;
+    }
+    off_t off = 0;
+    uint64_t total_ext = 0;
+    uint64_t unique_ext = 0;
+    bool got_any = false;
+
+    for (uint32_t iter = 0; iter < 4096u && (uint64_t)off < file_len; ++iter) {
+        struct log2phys l2p;
+        memset(&l2p, 0, sizeof(l2p));
+        l2p.l2p_contigbytes = (off_t)(file_len - (uint64_t)off);
+        l2p.l2p_devoffset = off;
+        if (fcntl(fd, F_LOG2PHYS_EXT, &l2p) != 0) {
+            if (!got_any) {
+                close(fd);
+                return info->disk_bytes;
+            }
+            break;
+        }
+        if (l2p.l2p_contigbytes <= 0) {
+            break;
+        }
+        uint64_t clen = (uint64_t)l2p.l2p_contigbytes;
+        if (l2p.l2p_devoffset >= 0) {
+            got_any = true;
+            total_ext = cdu_add_sat(total_ext, clen);
+            if (!cdu_ext_table_take(&ctx->ext_tab, info->dev, (uint64_t)l2p.l2p_devoffset, clen,
+                                    info->ino)) {
+                unique_ext = cdu_add_sat(unique_ext, clen);
+            }
+        }
+        if ((uint64_t)off >= file_len - clen) {
+            break;
+        }
+        off += (off_t)clen;
+    }
+    close(fd);
+
+    if (!got_any || unique_ext == total_ext) {
+        return info->disk_bytes;
+    }
+    if (unique_ext == 0) {
+        return 0ULL;
+    }
+    uint64_t rounded = (unique_ext + 4095ULL) & ~4095ULL;
+    return rounded < info->disk_bytes ? rounded : info->disk_bytes;
+#elif defined(__linux__) && CDU_HAVE_FIEMAP
+    int oflags = O_RDONLY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW);
+    int fd = openat(dirfd, name, oflags);
+    if (fd < 0) {
+        return info->disk_bytes;
+    }
+
+    constexpr uint32_t BATCH = 64u;
+    struct {
+        struct fiemap fm;
+        struct fiemap_extent exts[BATCH];
+    } req;
+
+    uint64_t start = 0;
+    uint64_t total_ext = 0;
+    uint64_t unique_ext = 0;
+    bool got_any = false;
+    bool done = false;
+
+    for (uint32_t iter = 0; iter < 64u && !done; ++iter) {
+        memset(&req.fm, 0, sizeof(req.fm));
+        req.fm.fm_start = start;
+        req.fm.fm_length = ~0ULL;
+        req.fm.fm_flags = 0;
+        req.fm.fm_extent_count = BATCH;
+        if (ioctl(fd, FS_IOC_FIEMAP, &req.fm) != 0) {
+            if (!got_any) {
+                close(fd);
+                return info->disk_bytes;
+            }
+            break;
+        }
+        if (req.fm.fm_mapped_extents == 0) {
+            break;
+        }
+        for (uint32_t i = 0; i < req.fm.fm_mapped_extents; ++i) {
+            const struct fiemap_extent *e = &req.exts[i];
+            if (e->fe_length > 0) {
+                got_any = true;
+                total_ext = cdu_add_sat(total_ext, (uint64_t)e->fe_length);
+                bool unmapped = (e->fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DATA_INLINE |
+                                                FIEMAP_EXTENT_NOT_ALIGNED)) != 0;
+                if (unmapped ||
+                    !cdu_ext_table_take(&ctx->ext_tab, info->dev, (uint64_t)e->fe_physical,
+                                        (uint64_t)e->fe_length, info->ino)) {
+                    unique_ext = cdu_add_sat(unique_ext, (uint64_t)e->fe_length);
+                }
+            }
+            if ((e->fe_flags & FIEMAP_EXTENT_LAST) != 0) {
+                done = true;
+                break;
+            }
+            uint64_t next = (uint64_t)e->fe_logical + (uint64_t)e->fe_length;
+            if (next <= start) {
+                done = true;
+                break;
+            }
+            start = next;
+        }
+    }
+    close(fd);
+
+    if (!got_any || unique_ext == total_ext) {
+        return info->disk_bytes;
+    }
+    if (unique_ext == 0) {
+        return 0ULL;
+    }
+    uint64_t rounded = (unique_ext + 511ULL) & ~511ULL;
+    return rounded < info->disk_bytes ? rounded : info->disk_bytes;
+#else
+    (void)dirfd;
+    (void)name;
+    (void)follow;
+    return info->disk_bytes;
+#endif
+}
+
+// -----------------------------------------------------------------------------
 // Unified entry handler (called from macOS getattrlistbulk, Linux getdents64, POSIX)
 // -----------------------------------------------------------------------------
 
@@ -2321,16 +2604,15 @@ static void handle_entry(cdu_scan_ctx_t *ctx, cdu_worker_t *w, int dirfd, const 
         }
     }
 
-    // 3. -x / --one-file-system & macOS firmlink check
-    if (CDU_UNLIKELY(cfg->one_fs)) {
+    // 3. -x / --one-file-system & macOS firmlink check (--exclude-firmlinks)
 #if defined(__APPLE__) && defined(SF_FIRMLINK)
-        if ((info->bsd_flags & SF_FIRMLINK) != 0) {
-            return;
-        }
+    if (CDU_UNLIKELY((cfg->one_fs || cfg->exclude_firmlinks) &&
+                     (info->bsd_flags & SF_FIRMLINK) != 0)) {
+        return;
+    }
 #endif
-        if (info->has_dev_ino && info->dev != root_dev) {
-            return;
-        }
+    if (CDU_UNLIKELY(cfg->one_fs && info->has_dev_ino && info->dev != root_dev)) {
+        return;
     }
 
     // 4. --exclude-kernfs check (directories only)
@@ -2478,6 +2760,7 @@ static void handle_entry(cdu_scan_ctx_t *ctx, cdu_worker_t *w, int dirfd, const 
     // CRITICAL FAST PATH: 99.9% of regular files have nlink == 1 and NEVER touch any shared table!
     bool is_hl_candidate = !cfg->count_links && info->ino != 0 &&
                            (info->nlink > 1u || ctx->dedup_all_files);
+    uint64_t eff_disk_bytes = info->disk_bytes;
 
     if (ctx->is_sum_fast) {
         bool dup = false;
@@ -2497,11 +2780,21 @@ static void handle_entry(cdu_scan_ctx_t *ctx, cdu_worker_t *w, int dirfd, const 
             worker_update_mtime(w, info->mtime);
         }
         if (CDU_LIKELY(!dup)) {
-            w->acc_disk_bytes = cdu_add_sat(w->acc_disk_bytes, info->disk_bytes);
+            if (CDU_UNLIKELY(cfg->shared_blocks) && info->kind == CDU_NODE_FILE &&
+                eff_disk_bytes > 0) {
+                bool follow_f = (cfg->symlink_mode == CDU_SYMLINK_ALL) && info->via_symlink;
+                eff_disk_bytes = dedup_file_shared_blocks(ctx, dirfd, name, follow_f, info);
+            }
+            w->acc_disk_bytes = cdu_add_sat(w->acc_disk_bytes, eff_disk_bytes);
             w->acc_apparent_bytes = cdu_add_sat(w->acc_apparent_bytes, info->apparent_bytes);
             w->acc_inodes++;
         }
         return;
+    }
+
+    if (CDU_UNLIKELY(cfg->shared_blocks) && info->kind == CDU_NODE_FILE && eff_disk_bytes > 0) {
+        bool follow_f = (cfg->symlink_mode == CDU_SYMLINK_ALL) && info->via_symlink;
+        eff_disk_bytes = dedup_file_shared_blocks(ctx, dirfd, name, follow_f, info);
     }
 
     // Stream-summary fast path: ZERO file nodes allocated for 99.9% nlink==1 files!
@@ -2513,12 +2806,12 @@ static void handle_entry(cdu_scan_ctx_t *ctx, cdu_worker_t *w, int dirfd, const 
                 hflags |= CDU_NF_COLLAPSED_HL;
             }
             worker_record_node(w, cur_acc_dir_id, CDU_NO_NODE, child_depth, name, nlen,
-                               info->disk_bytes, info->apparent_bytes, info->dev, info->ino,
+                               eff_disk_bytes, info->apparent_bytes, info->dev, info->ino,
                                info->mtime, info->kind, hflags, 0);
             return;
         }
 
-        w->cur_acc_disk = cdu_add_sat(w->cur_acc_disk, info->disk_bytes);
+        w->cur_acc_disk = cdu_add_sat(w->cur_acc_disk, eff_disk_bytes);
         w->cur_acc_app = cdu_add_sat(w->cur_acc_app, info->apparent_bytes);
         w->cur_acc_files++;
         w->cur_acc_inodes++;
@@ -2526,7 +2819,7 @@ static void handle_entry(cdu_scan_ctx_t *ctx, cdu_worker_t *w, int dirfd, const 
             worker_cur_acc_mtime(w, info->mtime);
         }
 
-        uint64_t sz = cfg->apparent ? info->apparent_bytes : info->disk_bytes;
+        uint64_t sz = cfg->apparent ? info->apparent_bytes : eff_disk_bytes;
         if (CDU_UNLIKELY(ctx->summary_collect_ext)) {
             char extbuf[256];
             size_t elen = cdu_extract_ext_lower(name, nlen, false, extbuf, sizeof(extbuf));
@@ -2541,7 +2834,7 @@ static void handle_entry(cdu_scan_ctx_t *ctx, cdu_worker_t *w, int dirfd, const 
                                            ? &w->top_syms
                                            : &w->top_files;
                 top_list_consider(list, ctx->summary_top_k, cfg->apparent, cur_acc_dir_id,
-                                  child_depth, info->disk_bytes, info->apparent_bytes, info->dev,
+                                  child_depth, eff_disk_bytes, info->apparent_bytes, info->dev,
                                   info->ino, info->mtime, info->kind, name, nlen, dir_path,
                                   dir_path_len, rel_offset);
             }
@@ -2563,10 +2856,10 @@ static void handle_entry(cdu_scan_ctx_t *ctx, cdu_worker_t *w, int dirfd, const 
             nflags |= CDU_NF_HARDLINK;
         }
     }
-    w->prog_disk += info->disk_bytes;
+    w->prog_disk += eff_disk_bytes;
     w->prog_app += info->apparent_bytes;
     w->prog_files++;
-    worker_record_node(w, cur_dir_id, CDU_NO_NODE, child_depth, name, nlen, info->disk_bytes,
+    worker_record_node(w, cur_dir_id, CDU_NO_NODE, child_depth, name, nlen, eff_disk_bytes,
                        info->apparent_bytes, info->dev, info->ino, info->mtime, info->kind, nflags,
                        0);
     worker_maybe_flush_progress(ctx, w);
@@ -4151,6 +4444,9 @@ static bool scan_ctx_init(cdu_scan_ctx_t *ctx, const cdu_config_t *cfg, bool is_
 
     excl_set_init(&ctx->excl, cfg);
     cdu_ino_table_init(&ctx->ino_tab);
+    if (cfg->shared_blocks) {
+        cdu_ext_table_init(&ctx->ext_tab);
+    }
 
     if (cfg->exclude_kernfs) {
         ctx->has_kern_dev = probe_dev_fs_dev(&ctx->kern_dev);
@@ -4159,7 +4455,7 @@ static bool scan_ctx_init(cdu_scan_ctx_t *ctx, const cdu_config_t *cfg, bool is_
 #if defined(__APPLE__)
     bool du_only_metric = is_sum_fast || cfg->mode == CDU_MODE_DU_LINES;
     ctx->bulk_want_disk = !du_only_metric || (!cfg->inodes && !cfg->apparent);
-    ctx->bulk_want_app = !du_only_metric || (!cfg->inodes && cfg->apparent);
+    ctx->bulk_want_app = !du_only_metric || (!cfg->inodes && cfg->apparent) || cfg->shared_blocks;
     ctx->bulk_want_nlink = !cfg->count_links;
     ctx->bulk_want_dir_alloc = ctx->bulk_want_disk;
     ctx->root_is_apfs = false;
@@ -4224,6 +4520,7 @@ static bool scan_ctx_init(cdu_scan_ctx_t *ctx, const cdu_config_t *cfg, bool is_
         ctx->threads = nullptr;
         excl_set_destroy(&ctx->excl);
         cdu_ino_table_destroy(&ctx->ino_tab);
+        cdu_ext_table_destroy(&ctx->ext_tab);
         return false;
     }
 
@@ -4247,6 +4544,7 @@ static bool scan_ctx_init(cdu_scan_ctx_t *ctx, const cdu_config_t *cfg, bool is_
         ctx->threads = nullptr;
         excl_set_destroy(&ctx->excl);
         cdu_ino_table_destroy(&ctx->ino_tab);
+        cdu_ext_table_destroy(&ctx->ext_tab);
         return false;
     }
 
@@ -4265,6 +4563,7 @@ static void scan_ctx_destroy(cdu_scan_ctx_t *ctx) {
     free(ctx->watched_file_ops);
     excl_set_destroy(&ctx->excl);
     cdu_ino_table_destroy(&ctx->ino_tab);
+    cdu_ext_table_destroy(&ctx->ext_tab);
     pthread_mutex_destroy(&ctx->spawn_mu);
     pthread_mutex_destroy(&ctx->err_mu);
 }
@@ -4415,6 +4714,12 @@ static bool probe_root_operand(cdu_scan_ctx_t *ctx, const char *raw_path, cdu_ro
                 }
             }
         }
+    }
+
+    if (rp->stat_ok && !rp->skipped_root && !rp->dup_skipped && cfg->shared_blocks &&
+        rp->info.kind == CDU_NODE_FILE && rp->info.disk_bytes > 0) {
+        rp->info.disk_bytes =
+            dedup_file_shared_blocks(ctx, AT_FDCWD, rp->clean_path, rp->follow_root, &rp->info);
     }
 
     return true;

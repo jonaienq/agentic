@@ -3828,6 +3828,447 @@ static bool read_head_tree_oid(int common_fd, cwt_common_entry_t *ce, const char
 }
 
 // ---------------------------------------------------------------------------
+// Bounded Two-Sided Commit Graph Walk for Exact Ahead/Behind Counts
+// ---------------------------------------------------------------------------
+
+constexpr size_t CWT_AB_MAX_VISITED = 1024u;
+constexpr size_t CWT_AB_HT_CAP = 2048u; // power of 2, load factor <= 0.5
+constexpr size_t CWT_AB_MAX_PARENTS_PER_COMMIT = 16u;
+constexpr uint8_t CWT_AB_LOCAL = 1u;
+constexpr uint8_t CWT_AB_REMOTE = 2u;
+constexpr uint8_t CWT_AB_COMMON = 4u;
+
+typedef struct {
+    uint8_t oid[20];
+    int64_t ts;
+    uint32_t parent_off;
+    uint16_t nparents;
+    uint8_t flags;
+    uint8_t in_heap;
+} cwt_ab_node_t;
+
+typedef struct {
+    int32_t ht[CWT_AB_HT_CAP];
+    cwt_ab_node_t nodes[CWT_AB_MAX_VISITED];
+    uint16_t heap[CWT_AB_MAX_VISITED];
+    uint8_t (*parent_pool)[20];
+    size_t parent_count;
+    size_t parent_cap;
+    size_t node_count;
+    size_t heap_len;
+    size_t non_common_in_heap;
+    bool cap_exceeded;
+} cwt_ab_ctx_t;
+
+static bool read_commit_parents_and_time(int common_fd, cwt_common_entry_t *ce,
+                                         const uint8_t oid[20],
+                                         uint8_t parents_out[][20], size_t max_parents,
+                                         size_t *nparents_out, int64_t *ts_out) {
+    *nparents_out = 0;
+    *ts_out = 0;
+
+    uint8_t *buf = nullptr;
+    size_t len = 0;
+    int obj_type = 0;
+    if (!read_git_object(common_fd, ce, oid, &buf, &len, &obj_type, 4096u, 0)) {
+        return false;
+    }
+    if (obj_type != 1) {
+        free(buf);
+        return false;
+    }
+
+    size_t np = 0;
+    int64_t ts = 0;
+    const char *p = (const char *)buf;
+    const char *end = p + len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl != nullptr ? nl : end;
+        size_t llen = (size_t)(le - p);
+        if (llen == 0) {
+            break; // End of commit header block
+        }
+        if (llen == 47u && memcmp(p, "parent ", 7u) == 0) {
+            if (np < max_parents && hex_to_oid20(p + 7, parents_out[np])) {
+                np++;
+            }
+        } else if (llen > 10u && memcmp(p, "committer ", 10u) == 0) {
+            // Format: "committer Name <email> <unix_ts> <tz>"
+            const char *q = le;
+            while (q > p && q[-1] == ' ') q--;
+            while (q > p && q[-1] != ' ') q--; // skip tz
+            while (q > p && q[-1] == ' ') q--;
+            const char *ts_end = q;
+            while (q > p && q[-1] >= '0' && q[-1] <= '9') q--;
+            if (q < ts_end && (q == p || q[-1] == ' ')) {
+                int64_t v = 0;
+                for (const char *d = q; d < ts_end; ++d) {
+                    if (v > (INT64_MAX - 9) / 10) break;
+                    v = v * 10 + (*d - '0');
+                }
+                ts = v;
+            }
+        }
+        if (nl == nullptr) break;
+        p = nl + 1;
+    }
+
+    free(buf);
+    *nparents_out = np;
+    *ts_out = ts;
+    return true;
+}
+
+static inline bool ab_heap_greater(const cwt_ab_ctx_t *ctx, uint16_t a, uint16_t b) {
+    if (ctx->nodes[a].ts != ctx->nodes[b].ts) {
+        return ctx->nodes[a].ts > ctx->nodes[b].ts;
+    }
+    return a < b;
+}
+
+static void ab_heap_push(cwt_ab_ctx_t *ctx, uint16_t node_idx) {
+    size_t i = ctx->heap_len++;
+    ctx->heap[i] = node_idx;
+    while (i > 0) {
+        size_t parent = (i - 1u) >> 1;
+        if (!ab_heap_greater(ctx, ctx->heap[i], ctx->heap[parent])) break;
+        uint16_t tmp = ctx->heap[parent];
+        ctx->heap[parent] = ctx->heap[i];
+        ctx->heap[i] = tmp;
+        i = parent;
+    }
+}
+
+static uint16_t ab_heap_pop(cwt_ab_ctx_t *ctx) {
+    uint16_t top = ctx->heap[0];
+    ctx->heap_len--;
+    if (ctx->heap_len > 0) {
+        ctx->heap[0] = ctx->heap[ctx->heap_len];
+        size_t i = 0;
+        for (;;) {
+            size_t l = i * 2u + 1u;
+            size_t r = l + 1u;
+            size_t best = i;
+            if (l < ctx->heap_len && ab_heap_greater(ctx, ctx->heap[l], ctx->heap[best])) {
+                best = l;
+            }
+            if (r < ctx->heap_len && ab_heap_greater(ctx, ctx->heap[r], ctx->heap[best])) {
+                best = r;
+            }
+            if (best == i) break;
+            uint16_t tmp = ctx->heap[i];
+            ctx->heap[i] = ctx->heap[best];
+            ctx->heap[best] = tmp;
+            i = best;
+        }
+    }
+    return top;
+}
+
+static int32_t ab_ht_find(const cwt_ab_ctx_t *ctx, const uint8_t oid[20]) {
+    uint64_t h = ag_hash_bytes((const char *)oid, 20u);
+    size_t mask = CWT_AB_HT_CAP - 1u;
+    size_t pos = (size_t)h & mask;
+    for (;;) {
+        int32_t idx = ctx->ht[pos];
+        if (idx < 0) return -1;
+        if (memcmp(ctx->nodes[idx].oid, oid, 20u) == 0) return idx;
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void ab_ht_insert(cwt_ab_ctx_t *ctx, const uint8_t oid[20], int32_t idx) {
+    uint64_t h = ag_hash_bytes((const char *)oid, 20u);
+    size_t mask = CWT_AB_HT_CAP - 1u;
+    size_t pos = (size_t)h & mask;
+    while (ctx->ht[pos] >= 0) {
+        pos = (pos + 1u) & mask;
+    }
+    ctx->ht[pos] = idx;
+}
+
+static int32_t ab_touch_node(cwt_ab_ctx_t *ctx, int common_fd, cwt_common_entry_t *ce,
+                             const uint8_t oid[20], uint8_t add_flags, bool allow_new) {
+    int32_t idx = ab_ht_find(ctx, oid);
+    if (idx >= 0) {
+        cwt_ab_node_t *n = &ctx->nodes[idx];
+        uint8_t old_f = n->flags;
+        uint8_t new_f = old_f | add_flags;
+        if ((new_f & (CWT_AB_LOCAL | CWT_AB_REMOTE)) == (CWT_AB_LOCAL | CWT_AB_REMOTE)) {
+            new_f |= CWT_AB_COMMON;
+        }
+        if (new_f == old_f) return idx;
+
+        bool was_common = (old_f & CWT_AB_COMMON) != 0;
+        bool now_common = (new_f & CWT_AB_COMMON) != 0;
+        n->flags = new_f;
+        if (n->in_heap) {
+            if (!was_common && now_common) {
+                ctx->non_common_in_heap--;
+            }
+        } else {
+            n->in_heap = 1u;
+            ab_heap_push(ctx, (uint16_t)idx);
+            if (!now_common) {
+                ctx->non_common_in_heap++;
+            }
+        }
+        return idx;
+    }
+
+    if (!allow_new) return -1;
+    if (ctx->node_count >= CWT_AB_MAX_VISITED) {
+        ctx->cap_exceeded = true;
+        return -1;
+    }
+
+    uint8_t parents[CWT_AB_MAX_PARENTS_PER_COMMIT][20];
+    size_t nparents = 0;
+    int64_t ts = 0;
+    if (!read_commit_parents_and_time(common_fd, ce, oid, parents, CWT_AB_MAX_PARENTS_PER_COMMIT,
+                                      &nparents, &ts)) {
+        ctx->cap_exceeded = true;
+        return -1;
+    }
+
+    if (nparents > 0 && ctx->parent_count + nparents > ctx->parent_cap) {
+        size_t ncap = ctx->parent_cap == 0 ? 256u : ctx->parent_cap * 2u;
+        while (ncap < ctx->parent_count + nparents) ncap *= 2u;
+        uint8_t (*npool)[20] = (uint8_t (*)[20])realloc(ctx->parent_pool, ncap * 20u);
+        if (npool == nullptr) {
+            ctx->cap_exceeded = true;
+            return -1;
+        }
+        ctx->parent_pool = npool;
+        ctx->parent_cap = ncap;
+    }
+
+    uint32_t poff = (uint32_t)ctx->parent_count;
+    if (nparents > 0) {
+        memcpy(ctx->parent_pool[poff], parents, nparents * 20u);
+        ctx->parent_count += nparents;
+    }
+
+    int32_t new_idx = (int32_t)ctx->node_count++;
+    cwt_ab_node_t *n = &ctx->nodes[new_idx];
+    memcpy(n->oid, oid, 20u);
+    n->ts = ts;
+    n->parent_off = poff;
+    n->nparents = (uint16_t)nparents;
+    n->flags = add_flags;
+    n->in_heap = 1u;
+
+    ab_ht_insert(ctx, oid, new_idx);
+    ab_heap_push(ctx, (uint16_t)new_idx);
+    if ((add_flags & CWT_AB_COMMON) == 0) {
+        ctx->non_common_in_heap++;
+    }
+    return new_idx;
+}
+
+static bool compute_ahead_behind(int common_fd, cwt_common_entry_t *ce, const char *head_sha_hex,
+                                 const char *up_sha_hex, uint32_t *ahead_out,
+                                 uint32_t *behind_out) {
+    uint8_t head_oid[20];
+    uint8_t up_oid[20];
+    if (!hex_to_oid20(head_sha_hex, head_oid) || !hex_to_oid20(up_sha_hex, up_oid)) {
+        return false;
+    }
+    if (memcmp(head_oid, up_oid, 20u) == 0) {
+        *ahead_out = 0;
+        *behind_out = 0;
+        return true;
+    }
+
+    cwt_ab_ctx_t *ctx = (cwt_ab_ctx_t *)calloc(1, sizeof(cwt_ab_ctx_t));
+    if (ctx == nullptr) return false;
+    for (size_t i = 0; i < CWT_AB_HT_CAP; ++i) {
+        ctx->ht[i] = -1;
+    }
+
+    (void)ab_touch_node(ctx, common_fd, ce, head_oid, CWT_AB_LOCAL, true);
+    if (!ctx->cap_exceeded) {
+        (void)ab_touch_node(ctx, common_fd, ce, up_oid, CWT_AB_REMOTE, true);
+    }
+
+    while (ctx->heap_len > 0 && ctx->non_common_in_heap > 0 && !ctx->cap_exceeded) {
+        uint16_t idx = ab_heap_pop(ctx);
+        cwt_ab_node_t *n = &ctx->nodes[idx];
+        n->in_heap = 0;
+        uint8_t f = n->flags;
+        if ((f & CWT_AB_COMMON) == 0) {
+            ctx->non_common_in_heap--;
+        }
+        uint8_t prop = (f & CWT_AB_COMMON) ? CWT_AB_COMMON : f;
+        uint32_t poff = n->parent_off;
+        uint16_t np = n->nparents;
+        for (uint16_t pi = 0; pi < np && !ctx->cap_exceeded; ++pi) {
+            uint8_t poid[20];
+            memcpy(poid, ctx->parent_pool[poff + pi], 20u);
+            (void)ab_touch_node(ctx, common_fd, ce, poid, prop, true);
+        }
+    }
+
+    // Drain any remaining COMMON nodes into already-visited nodes (handles clock skew)
+    while (ctx->heap_len > 0 && !ctx->cap_exceeded) {
+        uint16_t idx = ab_heap_pop(ctx);
+        cwt_ab_node_t *n = &ctx->nodes[idx];
+        n->in_heap = 0;
+        if ((n->flags & CWT_AB_COMMON) == 0) continue;
+        uint32_t poff = n->parent_off;
+        uint16_t np = n->nparents;
+        for (uint16_t pi = 0; pi < np; ++pi) {
+            uint8_t poid[20];
+            memcpy(poid, ctx->parent_pool[poff + pi], 20u);
+            (void)ab_touch_node(ctx, common_fd, ce, poid, CWT_AB_COMMON, false);
+        }
+    }
+
+    bool ok = !ctx->cap_exceeded;
+    if (ok) {
+        uint32_t ahead = 0;
+        uint32_t behind = 0;
+        for (size_t i = 0; i < ctx->node_count; ++i) {
+            uint8_t f = ctx->nodes[i].flags;
+            if ((f & CWT_AB_COMMON) != 0) continue;
+            if ((f & CWT_AB_LOCAL) != 0) {
+                ahead++;
+            } else if ((f & CWT_AB_REMOTE) != 0) {
+                behind++;
+            }
+        }
+        *ahead_out = ahead;
+        *behind_out = behind;
+    }
+
+    free(ctx->parent_pool);
+    free(ctx);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Submodule Gitlink (0160000) HEAD-Drift Detection
+// ---------------------------------------------------------------------------
+
+static bool check_gitlink_drift(int wt_fd, const char *sub_path, const uint8_t expected_oid[20]) {
+    int sub_fd = openat(wt_fd, sub_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sub_fd < 0) {
+        return false;
+    }
+
+    int dotgit_fd = openat(sub_fd, ".git", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (dotgit_fd < 0) {
+        close(sub_fd);
+        return false; // Uninitialized empty submodule directory -> clean
+    }
+
+    struct stat st;
+    if (fstat(dotgit_fd, &st) != 0) {
+        close(dotgit_fd);
+        close(sub_fd);
+        return false;
+    }
+
+    int sub_git_fd = -1;
+    int sub_common_fd = -1;
+    bool close_common = false;
+
+    if (S_ISDIR(st.st_mode)) {
+        sub_git_fd = dotgit_fd;
+        sub_common_fd = dotgit_fd;
+    } else if (S_ISREG(st.st_mode)) {
+        char buf[CWT_MAX_PATH];
+        size_t blen = 0;
+        while (blen + 1 < sizeof(buf)) {
+            ssize_t n = read(dotgit_fd, buf + blen, sizeof(buf) - 1 - blen);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                blen = 0;
+                break;
+            }
+            if (n == 0) break;
+            blen += (size_t)n;
+        }
+        close(dotgit_fd);
+        buf[blen] = '\0';
+        blen = trim_trailing_ws(buf, blen);
+        if (blen < 7u || memcmp(buf, "gitdir:", 7u) != 0) {
+            close(sub_fd);
+            return false;
+        }
+        const char *raw_dir = buf + 7;
+        size_t raw_rem = blen - 7u;
+        while (raw_rem > 0 && (*raw_dir == ' ' || *raw_dir == '\t')) {
+            raw_dir++;
+            raw_rem--;
+        }
+        if (raw_rem == 0 || has_ctl_or_nul(raw_dir, raw_rem)) {
+            close(sub_fd);
+            return false;
+        }
+        sub_git_fd = openat(sub_fd, raw_dir, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
+        if (sub_git_fd < 0) {
+            close(sub_fd);
+            return false;
+        }
+        if (!has_regular_file_at(sub_git_fd, "HEAD")) {
+            close(sub_git_fd);
+            close(sub_fd);
+            return false;
+        }
+        char cbuf[CWT_MAX_PATH];
+        size_t clen = 0;
+        if (read_small_file_at(sub_git_fd, "commondir", cbuf, sizeof(cbuf), &clen, nullptr)) {
+            clen = trim_trailing_ws(cbuf, clen);
+            if (clen > 0 && !has_ctl_or_nul(cbuf, clen)) {
+                int cfd = openat(sub_git_fd, cbuf, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
+                if (cfd >= 0) {
+                    sub_common_fd = cfd;
+                    close_common = true;
+                }
+            }
+        }
+        if (sub_common_fd < 0) {
+            sub_common_fd = sub_git_fd;
+        }
+    } else {
+        close(dotgit_fd);
+        close(sub_fd);
+        return false;
+    }
+
+    close(sub_fd);
+
+    bool drifted = false;
+    char head_buf[512];
+    size_t head_len = 0;
+    if (read_small_file_at(sub_git_fd, "HEAD", head_buf, sizeof(head_buf), &head_len, nullptr)) {
+        head_len = trim_trailing_ws(head_buf, head_len);
+        char sub_sha[CWT_MAX_SHA];
+        sub_sha[0] = '\0';
+        if (head_len > 4u && memcmp(head_buf, "ref:", 4u) == 0) {
+            const char *ref_name = head_buf + 4;
+            while (*ref_name == ' ' || *ref_name == '\t') ref_name++;
+            (void)resolve_ref(sub_git_fd, sub_common_fd, nullptr, ref_name, sub_sha,
+                              sizeof(sub_sha), nullptr, 0);
+        } else if (is_hex_str(head_buf, head_len) && head_len < sizeof(sub_sha)) {
+            memcpy(sub_sha, head_buf, head_len + 1);
+        }
+        uint8_t actual_oid[20];
+        if (strlen(sub_sha) == 40u && hex_to_oid20(sub_sha, actual_oid)) {
+            drifted = (memcmp(actual_oid, expected_oid, 20u) != 0);
+        }
+    }
+
+    if (close_common) {
+        close(sub_common_fd);
+    }
+    close(sub_git_fd);
+    return drifted;
+}
+
+// ---------------------------------------------------------------------------
 // Cache-Tree (TREE extension) Pruned HEAD-vs-Index Staged Diff
 // ---------------------------------------------------------------------------
 
@@ -4933,7 +5374,13 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                     }
                     stage0_non_ita++;
                     if ((flags & 0x8000u) != 0 || (ext_flags & 0x4000u) != 0) continue;
-                    if ((mode & 0170000u) == 0160000u || is_sparse_dir) continue;
+                    if ((mode & 0170000u) == 0160000u) {
+                        if (oid_len == 20u && check_gitlink_drift(wt_fd, entry_path, entry_oid)) {
+                            out->modified_count++;
+                        }
+                        continue;
+                    }
+                    if (is_sparse_dir) continue;
 
                     size_t dlen = 0;
                     const char *base_name = entry_path;
@@ -5272,9 +5719,15 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
             }
 
             uint32_t obj_type = mode & 0170000u;
-            if (obj_type == 0160000u || obj_type == 0040000u) {
-                // Gitlink / submodule (0160000) or sparse-index tree entry (0040000):
-                // directory on disk (or sparse cone), don't compare file mtime/size
+            if (obj_type == 0160000u) {
+                // Gitlink / submodule (0160000): compare submodule HEAD against index OID
+                if (oid_len == 20u && check_gitlink_drift(wt_fd, entry_path, entry_oid)) {
+                    out->modified_count++;
+                }
+                continue;
+            }
+            if (obj_type == 0040000u) {
+                // Sparse-index tree entry (0040000): don't compare file mtime/size
                 continue;
             }
 
@@ -5609,6 +6062,105 @@ static void extract_basename(const char *path, char *out, size_t out_cap) {
     out[blen] = '\0';
 }
 
+static void read_lock_file_at(int git_fd, bool *locked_out, char *reason_out, size_t reason_cap) {
+    char lbuf[256];
+    size_t llen = 0;
+    if (!read_small_file_at(git_fd, "locked", lbuf, sizeof(lbuf), &llen, nullptr)) {
+        return;
+    }
+    *locked_out = true;
+    if (reason_out == nullptr || reason_cap == 0) {
+        return;
+    }
+    llen = trim_trailing_ws(lbuf, llen);
+    size_t w = 0;
+    for (size_t i = 0; i < llen && w + 1 < reason_cap; ++i) {
+        unsigned char c = (unsigned char)lbuf[i];
+        reason_out[w++] = (c < 0x20u || c == 0x7Fu) ? ' ' : (char)c;
+    }
+    reason_out[w] = '\0';
+}
+
+bool cwt_is_jj_workspace(const char *dir_path) {
+    if (dir_path == nullptr || dir_path[0] == '\0') {
+        return false;
+    }
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) {
+        return false;
+    }
+    int jj_fd = openat(dfd, ".jj", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
+    close(dfd);
+    if (jj_fd < 0) {
+        return false;
+    }
+    struct stat st;
+    bool ok = (fstatat(jj_fd, "repo", &st, 0) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)));
+    close(jj_fd);
+    return ok;
+}
+
+static bool inspect_jj_workspace(const char *wt_path, cwt_entry_t *out) {
+    int wt_fd = open(wt_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (wt_fd < 0) {
+        return false;
+    }
+    int jj_fd = openat(wt_fd, ".jj", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
+    if (jj_fd < 0) {
+        close(wt_fd);
+        return false;
+    }
+    struct stat repo_st;
+    if (fstatat(jj_fd, "repo", &repo_st, 0) != 0 ||
+        (!S_ISDIR(repo_st.st_mode) && !S_ISREG(repo_st.st_mode))) {
+        close(jj_fd);
+        close(wt_fd);
+        return false;
+    }
+
+    bool is_linked_jj = false;
+    if (S_ISREG(repo_st.st_mode)) {
+        char ptr_buf[CWT_MAX_PATH];
+        size_t plen = 0;
+        if (!read_small_file_at(jj_fd, "repo", ptr_buf, sizeof(ptr_buf), &plen, nullptr)) {
+            close(jj_fd);
+            close(wt_fd);
+            return false;
+        }
+        plen = trim_trailing_ws(ptr_buf, plen);
+        if (plen == 0 || has_ctl_or_nul(ptr_buf, plen)) {
+            close(jj_fd);
+            close(wt_fd);
+            return false;
+        }
+        is_linked_jj = true;
+    }
+
+    int64_t max_mtime = stat_mtime_sec(&repo_st);
+    struct stat st;
+    if (fstat(wt_fd, &st) == 0 && stat_mtime_sec(&st) > max_mtime) {
+        max_mtime = stat_mtime_sec(&st);
+    }
+    if (fstat(jj_fd, &st) == 0 && stat_mtime_sec(&st) > max_mtime) {
+        max_mtime = stat_mtime_sec(&st);
+    }
+    if (fstatat(jj_fd, "working_copy", &st, 0) == 0 && stat_mtime_sec(&st) > max_mtime) {
+        max_mtime = stat_mtime_sec(&st);
+    }
+
+    close(jj_fd);
+    close(wt_fd);
+
+    out->is_jj = true;
+    out->has_jj = true;
+    out->is_linked = is_linked_jj;
+    memcpy(out->branch, "jj", 3u);
+    out->mtime = max_mtime;
+    out->dirty = false;
+    out->ok = true;
+    return true;
+}
+
 bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry_t *out,
                          ag_arena_t *scratch, cwt_common_cache_t *cache, int intra_threads) {
     if (wt_path == nullptr || cfg == nullptr || out == nullptr) {
@@ -5619,14 +6171,30 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
     const char *hint_git = out->hint_git_dir;
     const char *hint_common = out->hint_common_dir;
     bool hint_linked = out->hint_is_linked;
+    bool hint_locked = out->hint_is_locked;
+    bool hint_prunable = out->hint_is_prunable;
+    bool hint_jj = out->hint_is_jj;
+    char saved_lock_reason[sizeof(out->lock_reason)];
+    memcpy(saved_lock_reason, out->lock_reason, sizeof(saved_lock_reason));
+
     memset(out, 0, sizeof(*out));
     out->path = saved_path;
     out->hint_git_dir = hint_git;
     out->hint_common_dir = hint_common;
     out->hint_is_linked = hint_linked;
+    out->hint_is_locked = hint_locked;
+    out->hint_is_prunable = hint_prunable;
+    out->hint_is_jj = hint_jj;
+    out->is_locked = hint_locked;
+    out->is_prunable = hint_prunable;
+    memcpy(out->lock_reason, saved_lock_reason, sizeof(out->lock_reason));
     out->state = CWT_STATE_NORMAL;
     out->upstream = CWT_UPSTREAM_UNKNOWN;
     extract_basename(wt_path, out->name, sizeof(out->name));
+
+    if (hint_jj) {
+        return inspect_jj_workspace(wt_path, out);
+    }
 
     char git_dir[CWT_MAX_PATH];
     char common_dir[CWT_MAX_PATH];
@@ -5639,8 +6207,10 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
         size_t hglen = strlen(hint_git);
         size_t hclen = strlen(hint_common);
         if (hglen < sizeof(git_dir) && hclen < sizeof(common_dir)) {
-            wt_fd = open(wt_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (wt_fd >= 0) {
+            if (!hint_prunable) {
+                wt_fd = open(wt_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            }
+            if (wt_fd >= 0 || hint_prunable) {
                 git_fd = open(hint_git, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
                 if (git_fd >= 0) {
                     memcpy(git_dir, hint_git, hglen + 1);
@@ -5648,8 +6218,10 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
                     is_linked = hint_linked;
                     resolved_via_hint = true;
                 } else {
-                    close(wt_fd);
-                    wt_fd = -1;
+                    if (wt_fd >= 0) {
+                        close(wt_fd);
+                        wt_fd = -1;
+                    }
                 }
             }
         }
@@ -5658,10 +6230,17 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
     if (!resolved_via_hint) {
         if (!resolve_dirs_keep_fds(wt_path, git_dir, sizeof(git_dir), common_dir,
                                    sizeof(common_dir), &is_linked, &wt_fd, &git_fd)) {
-            return false;
+            // Fall back to pure Jujutsu (.jj) workspace inspection
+            return inspect_jj_workspace(wt_path, out);
         }
     }
     out->is_linked = is_linked;
+    if (wt_fd >= 0 && has_dir_at(wt_fd, ".jj")) {
+        out->has_jj = true;
+    }
+    if (!out->is_locked) {
+        read_lock_file_at(git_fd, &out->is_locked, out->lock_reason, sizeof(out->lock_reason));
+    }
 
     cwt_common_entry_t *ce = cwt_common_cache_get(cache, common_dir);
     int common_fd = -1;
@@ -5674,7 +6253,7 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
         common_fd = open(common_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (common_fd < 0) {
             close(git_fd);
-            close(wt_fd);
+            if (wt_fd >= 0) close(wt_fd);
             return false;
         }
         close_common = true;
@@ -5682,7 +6261,9 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
 
     int64_t max_mtime = 0;
     struct stat wt_st;
-    if (fstat(wt_fd, &wt_st) == 0) {
+    if (wt_fd >= 0 && fstat(wt_fd, &wt_st) == 0) {
+        max_mtime = stat_mtime_sec(&wt_st);
+    } else if (fstat(git_fd, &wt_st) == 0) {
         max_mtime = stat_mtime_sec(&wt_st);
     }
 
@@ -5735,7 +6316,7 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
                            cfg->check_ahead_behind ? configured_upstream : nullptr,
                            sizeof(configured_upstream));
 
-    // Optional upstream comparison without spawning git
+    // Optional upstream comparison + exact bounded ahead/behind walk without spawning git
     if (cfg->check_ahead_behind) {
         if (out->is_detached || out->branch[0] == '\0' || out->sha[0] == '\0') {
             out->upstream = CWT_UPSTREAM_NONE;
@@ -5749,40 +6330,58 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
             char up_sha[CWT_MAX_SHA];
             up_sha[0] = '\0';
             if (resolve_ref(git_fd, common_fd, ce, up_ref, up_sha, sizeof(up_sha), nullptr, 0)) {
-                out->upstream =
-                    (strcmp(up_sha, out->sha) == 0) ? CWT_UPSTREAM_SYNCED : CWT_UPSTREAM_DIVERGED;
+                if (strcmp(up_sha, out->sha) == 0) {
+                    out->upstream = CWT_UPSTREAM_SYNCED;
+                    out->ahead_count = 0;
+                    out->behind_count = 0;
+                    out->has_ahead_behind = true;
+                } else {
+                    out->upstream = CWT_UPSTREAM_DIVERGED;
+                    uint32_t ahead = 0, behind = 0;
+                    if (strlen(out->sha) == 40u && strlen(up_sha) == 40u &&
+                        compute_ahead_behind(common_fd, ce, out->sha, up_sha, &ahead, &behind)) {
+                        out->ahead_count = ahead;
+                        out->behind_count = behind;
+                        out->has_ahead_behind = true;
+                    }
+                }
             } else {
                 out->upstream = CWT_UPSTREAM_NONE;
             }
         }
     }
 
-    // Native Git index v2/v3/v4 scan for staged/modified/deleted (and optional untracked)
-    size_t oid_len = (strlen(out->sha) == 64) ? 32 : 20;
-    ag_arena_t local_arena;
-    ag_arena_t *use_arena = scratch;
-    if (use_arena == nullptr) {
-        ag_arena_init(&local_arena, 131072);
-        use_arena = &local_arena;
-    }
+    // Native Git index v2/v3/v4 scan for staged/modified/deleted (skip when prunable/missing)
+    if (wt_fd >= 0 && !out->is_prunable) {
+        size_t oid_len = (strlen(out->sha) == 64) ? 32 : 20;
+        ag_arena_t local_arena;
+        ag_arena_t *use_arena = scratch;
+        if (use_arena == nullptr) {
+            ag_arena_init(&local_arena, 131072);
+            use_arena = &local_arena;
+        }
 
-    (void)scan_git_index(wt_fd, git_fd, common_fd, ce, cfg, oid_len, check_filemode, out,
-                         &max_mtime, use_arena, intra_threads);
+        (void)scan_git_index(wt_fd, git_fd, common_fd, ce, cfg, oid_len, check_filemode, out,
+                             &max_mtime, use_arena, intra_threads);
 
-    if (scratch == nullptr) {
-        ag_arena_destroy(&local_arena);
+        if (scratch == nullptr) {
+            ag_arena_destroy(&local_arena);
+        }
     }
 
     out->mtime = max_mtime;
-    out->dirty = (out->staged_count > 0 || out->modified_count > 0 || out->deleted_count > 0 ||
-                  out->untracked_count > 0 || out->state != CWT_STATE_NORMAL);
+    out->dirty = (!out->is_prunable &&
+                  (out->staged_count > 0 || out->modified_count > 0 || out->deleted_count > 0 ||
+                   out->untracked_count > 0 || out->state != CWT_STATE_NORMAL));
     out->ok = true;
 
     if (close_common) {
         close(common_fd);
     }
     close(git_fd);
-    close(wt_fd);
+    if (wt_fd >= 0) {
+        close(wt_fd);
+    }
     return true;
 }
 

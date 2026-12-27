@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!cfg.hidden && !cfg.full_path) {
+    if (!cfg.hidden && !cfg.full_path && !cfg.invert_match) {
         for (size_t i = 0; i < cfg.num_patterns; ++i) {
             const char *pat = cfg.patterns[i];
             bool leading_dot = false;

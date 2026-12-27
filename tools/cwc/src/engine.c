@@ -538,6 +538,131 @@ static void write_err_msg(int err_fd, const char *msg) {
     (void)ag_write_all_fd(err_fd, msg, strlen(msg));
 }
 
+// RFC 8259 JSON string escaping that is safe for arbitrary raw/non-UTF-8 byte paths.
+static void append_json_str_safe(ag_buf_t *out, const char *s, size_t len) {
+    static const char k_hex[] = "0123456789abcdef";
+    (void)ag_buf_append_ch(out, '"');
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80u) {
+            if (c == '"') {
+                (void)ag_buf_append(out, "\\\"", 2u);
+            } else if (c == '\\') {
+                (void)ag_buf_append(out, "\\\\", 2u);
+            } else if (c == '\b') {
+                (void)ag_buf_append(out, "\\b", 2u);
+            } else if (c == '\f') {
+                (void)ag_buf_append(out, "\\f", 2u);
+            } else if (c == '\n') {
+                (void)ag_buf_append(out, "\\n", 2u);
+            } else if (c == '\r') {
+                (void)ag_buf_append(out, "\\r", 2u);
+            } else if (c == '\t') {
+                (void)ag_buf_append(out, "\\t", 2u);
+            } else if (c < 0x20u || c == 0x7fu) {
+                char esc[6] = {'\\', 'u', '0', '0', k_hex[c >> 4], k_hex[c & 0xfu]};
+                (void)ag_buf_append(out, esc, 6u);
+            } else {
+                (void)ag_buf_append_ch(out, (char)c);
+            }
+            i++;
+            continue;
+        }
+
+        // Validate UTF-8 sequence; replace invalid byte with \ufffd so output is valid UTF-8 JSON.
+        size_t seq_len = 0;
+        if (c >= 0xC2u && c <= 0xDFu && i + 1u < len) {
+            unsigned char b1 = (unsigned char)s[i + 1u];
+            if ((b1 & 0xC0u) == 0x80u) {
+                seq_len = 2u;
+            }
+        } else if (c >= 0xE0u && c <= 0xEFu && i + 2u < len) {
+            unsigned char b1 = (unsigned char)s[i + 1u];
+            unsigned char b2 = (unsigned char)s[i + 2u];
+            bool b1_ok = (c == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                         : (c == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu)
+                                        : ((b1 & 0xC0u) == 0x80u);
+            if (b1_ok && (b2 & 0xC0u) == 0x80u) {
+                seq_len = 3u;
+            }
+        } else if (c >= 0xF0u && c <= 0xF4u && i + 3u < len) {
+            unsigned char b1 = (unsigned char)s[i + 1u];
+            unsigned char b2 = (unsigned char)s[i + 2u];
+            unsigned char b3 = (unsigned char)s[i + 3u];
+            bool b1_ok = (c == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu)
+                         : (c == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu)
+                                        : ((b1 & 0xC0u) == 0x80u);
+            if (b1_ok && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                seq_len = 4u;
+            }
+        }
+
+        if (seq_len > 0u) {
+            (void)ag_buf_append(out, s + i, seq_len);
+            i += seq_len;
+        } else {
+            (void)ag_buf_append(out, "\\ufffd", 6u);
+            i++;
+        }
+    }
+    (void)ag_buf_append_ch(out, '"');
+}
+
+static void append_json_metric_fields(ag_buf_t *out, const cwc_counts_t *c, uint32_t flags,
+                                      bool *first) {
+    if ((flags & CWC_FLAG_LINES) != 0u) {
+        if (!*first) (void)ag_buf_append_ch(out, ',');
+        *first = false;
+        (void)ag_buf_append_str(out, "\"lines\":");
+        (void)ag_buf_append_u64(out, c->lines);
+    }
+    if ((flags & CWC_FLAG_WORDS) != 0u) {
+        if (!*first) (void)ag_buf_append_ch(out, ',');
+        *first = false;
+        (void)ag_buf_append_str(out, "\"words\":");
+        (void)ag_buf_append_u64(out, c->words);
+    }
+    if ((flags & CWC_FLAG_CHARS) != 0u) {
+        if (!*first) (void)ag_buf_append_ch(out, ',');
+        *first = false;
+        (void)ag_buf_append_str(out, "\"chars\":");
+        (void)ag_buf_append_u64(out, c->chars);
+    }
+    if ((flags & CWC_FLAG_BYTES) != 0u) {
+        if (!*first) (void)ag_buf_append_ch(out, ',');
+        *first = false;
+        (void)ag_buf_append_str(out, "\"bytes\":");
+        (void)ag_buf_append_u64(out, c->bytes);
+    }
+    if ((flags & CWC_FLAG_MAX_LINE) != 0u) {
+        if (!*first) (void)ag_buf_append_ch(out, ',');
+        *first = false;
+        (void)ag_buf_append_str(out, "\"max_line_length\":");
+        (void)ag_buf_append_u64(out, c->max_line_len);
+    }
+}
+
+static void append_json_file_obj(ag_buf_t *out, const cwc_counts_t *c, uint32_t flags,
+                                 const char *path) {
+    (void)ag_buf_append_str(out, "{\"path\":");
+    if (path == nullptr) {
+        (void)ag_buf_append_str(out, "null");
+    } else {
+        append_json_str_safe(out, path, strlen(path));
+    }
+    bool first = false;
+    append_json_metric_fields(out, c, flags, &first);
+    (void)ag_buf_append_ch(out, '}');
+}
+
+static void append_json_total_obj(ag_buf_t *out, const cwc_counts_t *c, uint32_t flags) {
+    (void)ag_buf_append_ch(out, '{');
+    bool first = true;
+    append_json_metric_fields(out, c, flags, &first);
+    (void)ag_buf_append_ch(out, '}');
+}
+
 // Parse NUL-terminated filenames from --files0-from=F into an allocated array.
 static int load_files0_list(const char *src, ag_buf_t *storage, const char ***out_paths,
                             size_t *out_count, int err_fd) {
@@ -652,18 +777,35 @@ int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, i
             write_err_msg(err_fd, ebuf);
             exit_rc = 1;
         } else {
-            uint32_t nf = count_selected_fields(flags);
-            int width = 1;
-            if (cfg->total_mode != CWC_TOTAL_ONLY && nf > 1u) {
-                width = 7;
-            }
-            if (cfg->total_mode != CWC_TOTAL_ONLY) {
-                append_counts_row(&out_buf, &c, flags, width, nullptr);
-            }
-            if (cfg->total_mode == CWC_TOTAL_ALWAYS) {
-                append_counts_row(&out_buf, &c, flags, width, "total");
-            } else if (cfg->total_mode == CWC_TOTAL_ONLY) {
-                append_counts_row(&out_buf, &c, flags, 1, nullptr);
+            if (cfg->json_output) {
+                if (cfg->total_mode == CWC_TOTAL_ONLY) {
+                    (void)ag_buf_append_str(&out_buf, "{\"total\":");
+                    append_json_total_obj(&out_buf, &c, flags);
+                    (void)ag_buf_append_str(&out_buf, "}\n");
+                } else {
+                    (void)ag_buf_append_str(&out_buf, "{\"files\":[");
+                    append_json_file_obj(&out_buf, &c, flags, nullptr);
+                    (void)ag_buf_append_ch(&out_buf, ']');
+                    if (cfg->total_mode == CWC_TOTAL_ALWAYS) {
+                        (void)ag_buf_append_str(&out_buf, ",\"total\":");
+                        append_json_total_obj(&out_buf, &c, flags);
+                    }
+                    (void)ag_buf_append_str(&out_buf, "}\n");
+                }
+            } else {
+                uint32_t nf = count_selected_fields(flags);
+                int width = 1;
+                if (cfg->total_mode != CWC_TOTAL_ONLY && nf > 1u) {
+                    width = 7;
+                }
+                if (cfg->total_mode != CWC_TOTAL_ONLY) {
+                    append_counts_row(&out_buf, &c, flags, width, nullptr);
+                }
+                if (cfg->total_mode == CWC_TOTAL_ALWAYS) {
+                    append_counts_row(&out_buf, &c, flags, width, "total");
+                } else if (cfg->total_mode == CWC_TOTAL_ONLY) {
+                    append_counts_row(&out_buf, &c, flags, 1, nullptr);
+                }
             }
             if (!ag_write_all_fd(out_fd, out_buf.data, out_buf.len)) {
                 exit_rc = 1;
@@ -676,10 +818,25 @@ int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, i
     // Case 2: Empty --files0-from list
     if (path_count == 0 && using_files0) {
         cwc_counts_t zero = {0, 0, 0, 0, 0};
-        if (cfg->total_mode == CWC_TOTAL_ALWAYS) {
-            append_counts_row(&out_buf, &zero, flags, 1, "total");
-        } else if (cfg->total_mode == CWC_TOTAL_ONLY) {
-            append_counts_row(&out_buf, &zero, flags, 1, nullptr);
+        if (cfg->json_output) {
+            if (cfg->total_mode == CWC_TOTAL_ONLY) {
+                (void)ag_buf_append_str(&out_buf, "{\"total\":");
+                append_json_total_obj(&out_buf, &zero, flags);
+                (void)ag_buf_append_str(&out_buf, "}\n");
+            } else {
+                (void)ag_buf_append_str(&out_buf, "{\"files\":[]");
+                if (cfg->total_mode == CWC_TOTAL_ALWAYS) {
+                    (void)ag_buf_append_str(&out_buf, ",\"total\":");
+                    append_json_total_obj(&out_buf, &zero, flags);
+                }
+                (void)ag_buf_append_str(&out_buf, "}\n");
+            }
+        } else {
+            if (cfg->total_mode == CWC_TOTAL_ALWAYS) {
+                append_counts_row(&out_buf, &zero, flags, 1, "total");
+            } else if (cfg->total_mode == CWC_TOTAL_ONLY) {
+                append_counts_row(&out_buf, &zero, flags, 1, nullptr);
+            }
         }
         if (out_buf.len > 0 && !ag_write_all_fd(out_fd, out_buf.data, out_buf.len)) {
             exit_rc = 1;
@@ -818,7 +975,28 @@ int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, i
         width = count_digits_u64(max_printed);
     }
 
+    bool show_total = false;
+    switch (cfg->total_mode) {
+    case CWC_TOTAL_AUTO:
+        show_total = (path_count > 1u);
+        break;
+    case CWC_TOTAL_ALWAYS:
+        show_total = true;
+        break;
+    case CWC_TOTAL_ONLY:
+        show_total = true;
+        break;
+    case CWC_TOTAL_NEVER:
+        show_total = false;
+        break;
+    }
+
+    if (cfg->json_output && cfg->total_mode != CWC_TOTAL_ONLY) {
+        (void)ag_buf_append_str(&out_buf, "{\"files\":[");
+    }
+
     // Emit errors and rows in exact input order
+    bool json_first_file = true;
     for (size_t i = 0; i < path_count; ++i) {
         if (slots[i].is_empty_name) {
             char ebuf[512];
@@ -844,27 +1022,32 @@ int cwc_run(const cwc_cfg_t *cfg, const char *const *paths, size_t path_count, i
             // GNU wc prints 0 counts for directories after the diagnostic
         }
         if (cfg->total_mode != CWC_TOTAL_ONLY) {
-            append_counts_row(&out_buf, &slots[i].counts, flags, width, slots[i].path);
+            if (cfg->json_output) {
+                if (!json_first_file) {
+                    (void)ag_buf_append_ch(&out_buf, ',');
+                }
+                json_first_file = false;
+                append_json_file_obj(&out_buf, &slots[i].counts, flags, slots[i].path);
+            } else {
+                append_counts_row(&out_buf, &slots[i].counts, flags, width, slots[i].path);
+            }
         }
     }
 
-    bool show_total = false;
-    switch (cfg->total_mode) {
-    case CWC_TOTAL_AUTO:
-        show_total = (path_count > 1u);
-        break;
-    case CWC_TOTAL_ALWAYS:
-        show_total = true;
-        break;
-    case CWC_TOTAL_ONLY:
-        show_total = true;
-        break;
-    case CWC_TOTAL_NEVER:
-        show_total = false;
-        break;
-    }
-
-    if (show_total) {
+    if (cfg->json_output) {
+        if (cfg->total_mode == CWC_TOTAL_ONLY) {
+            (void)ag_buf_append_str(&out_buf, "{\"total\":");
+            append_json_total_obj(&out_buf, &total, flags);
+            (void)ag_buf_append_str(&out_buf, "}\n");
+        } else {
+            (void)ag_buf_append_ch(&out_buf, ']');
+            if (show_total) {
+                (void)ag_buf_append_str(&out_buf, ",\"total\":");
+                append_json_total_obj(&out_buf, &total, flags);
+            }
+            (void)ag_buf_append_str(&out_buf, "}\n");
+        }
+    } else if (show_total) {
         const char *label = (cfg->total_mode == CWC_TOTAL_ONLY) ? nullptr : "total";
         append_counts_row(&out_buf, &total, flags, width, label);
     }

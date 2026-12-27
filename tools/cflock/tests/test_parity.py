@@ -314,6 +314,112 @@ class CflockConformance:
         rc_v, out_v, _ = run([self.cflock, "--version"])
         self.check(rc_v == 0 and "cflock" in out_v, f"--version: rc={rc_v} out={out_v!r}")
 
+    def test_fcntl_and_explicit_fd_modes(self, tmp):
+        # 1. --fcntl exclusive contention, timeout expiry, mid-wait acquire, --status --fcntl, --no-meta
+        lf = str(Path(tmp) / "fcntl.lock")
+        holder = subprocess.Popen(
+            [self.cflock, "--fcntl", "-o", "--label", "fcntl-w1", lf, "-c", "printf R; exec cat >/dev/null"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            self.check(wait_for_ready(holder), "--fcntl exclusive holder acquired")
+
+            # Nonblock conflict with custom exit code
+            rc_nb, _, _ = run([self.cflock, "--fcntl", "-n", "-E", "43", lf, "true"])
+            self.check(rc_nb == 43, f"--fcntl -n conflict expected 43, got {rc_nb}")
+
+            # Shared nonblock blocked by exclusive fcntl lock
+            rc_sh, _, _ = run([self.cflock, "--fcntl", "-s", "-n", "-E", "44", lf, "true"])
+            self.check(rc_sh == 44, f"--fcntl -s -n blocked by -x expected 44, got {rc_sh}")
+
+            # --status --fcntl --json detects lock & metadata
+            rc_st, out_st, _ = run([self.cflock, "--fcntl", "--status", "--json", lf])
+            info = json.loads(out_st)
+            self.check(rc_st == 1 and info["locked"] is True and info["holder"]["label"] == "fcntl-w1",
+                       f"--fcntl --status --json: rc={rc_st} info={info}")
+
+            # Fractional timeout expiry (-w 0.12)
+            t0 = time.monotonic()
+            rc_to, _, _ = run([self.cflock, "--fcntl", "-w", "0.12", "-E", "67", lf, "true"])
+            dt = time.monotonic() - t0
+            self.check(rc_to == 67 and 0.08 <= dt < 2.0, f"--fcntl -w 0.12: rc={rc_to} dt={dt:.3f}s")
+
+            # Mid-wait acquisition
+            waiter = subprocess.Popen(
+                [self.cflock, "--fcntl", "-w", "3.0", "-E", "68", lf, "echo", "fcntl-midwait"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            time.sleep(0.12)
+            holder.stdin.close()
+            holder.wait(timeout=5)
+            out_w, err_w = waiter.communicate(timeout=5)
+            self.check(waiter.returncode == 0 and out_w.decode() == "fcntl-midwait\n",
+                       f"--fcntl mid-wait: rc={waiter.returncode} out={out_w!r} err={err_w!r}")
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait()
+
+        # --fcntl --no-meta preserves precious file data
+        data_f = Path(tmp) / "fcntl_preserve.dat"
+        data_f.write_text("keep-me-fcntl\n")
+        rc_nm, out_nm, _ = run([self.cflock, "--fcntl", "--no-meta", str(data_f), "echo", "ok"])
+        self.check(rc_nm == 0 and out_nm == "ok\n" and data_f.read_text() == "keep-me-fcntl\n",
+                   f"--fcntl --no-meta: rc={rc_nm} data={data_f.read_text()!r}")
+
+        # --fcntl shared concurrent readers block exclusive writer
+        sf = str(Path(tmp) / "fcntl_shared.lock")
+        r1 = subprocess.Popen(
+            [self.cflock, "--fcntl", "-s", sf, "-c", "printf R; exec cat >/dev/null"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            self.check(wait_for_ready(r1), "--fcntl shared reader 1 acquired")
+            rc_s2, out_s2, _ = run([self.cflock, "--fcntl", "-s", "-n", sf, "echo", "s2"])
+            self.check(rc_s2 == 0 and out_s2 == "s2\n", f"--fcntl concurrent shared: rc={rc_s2}")
+            rc_wx, _, _ = run([self.cflock, "--fcntl", "-x", "-n", "-E", "53", sf, "true"])
+            self.check(rc_wx == 53, f"--fcntl -x blocked by -s: rc={rc_wx}")
+        finally:
+            r1.stdin.close()
+            r1.wait(timeout=5)
+
+        # 2. --fd N standalone, --fd N -- cmd, unlock, literal filename "3", and invalid --fd rejection
+        fd_lf = str(Path(tmp) / "fd_flag.lock")
+        script = (
+            f'set -e\n'
+            f'exec 7>"{fd_lf}"\n'
+            f'"{self.cflock}" -n --fd 7 -- echo ran-under-fd7\n'
+            f'"{self.cflock}" -n "{fd_lf}" true\n'
+            f'"{self.cflock}" --fd 7\n'
+            f'if "{self.cflock}" -n -E 45 "{fd_lf}" true; then exit 92; fi\n'
+            f'"{self.cflock}" -u --fd 7\n'
+            f'"{self.cflock}" -n "{fd_lf}" true\n'
+        )
+        rc_sc, out_sc, err_sc = run(["/bin/sh", "-c", script])
+        self.check(rc_sc == 0 and out_sc == "ran-under-fd7\n",
+                   f"--fd script: rc={rc_sc} out={out_sc!r} err={err_sc!r}")
+
+        # Locking a regular file literally named "3" (no ambiguity with fd 3!)
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            rc_f3, out_f3, err_f3 = run([self.cflock, "-n", "3", "echo", "literal-3"])
+            self.check(rc_f3 == 0 and out_f3 == "literal-3\n" and (Path(tmp) / "3").is_file(),
+                       f"literal file '3': rc={rc_f3} out={out_f3!r} err={err_f3!r}")
+        finally:
+            os.chdir(old_cwd)
+
+        # Reject invalid/negative --fd cleanly with EX_USAGE (64)
+        for bad_fd in (["--fd", "-1"], ["--fd=-5"], ["--fd", "abc"], ["--fd="], ["--fd"], ["--status", "--fd", "3"]):
+            rc_b, _, err_b = run([self.cflock, *bad_fd])
+            self.check(rc_b == 64 and "cflock:" in err_b,
+                       f"invalid {bad_fd}: expected 64, got rc={rc_b} err={err_b!r}")
+
     def run_all(self):
         with tempfile.TemporaryDirectory(prefix="cflock_parity_") as tmp:
             self.test_exclusive_nonblock_and_conflict_codes(tmp)
@@ -323,6 +429,7 @@ class CflockConformance:
             self.test_shell_command_and_no_fork(tmp)
             self.test_status_metadata_nometa_and_fd_unlock(tmp)
             self.test_invalid_flags_and_error_exit_codes(tmp)
+            self.test_fcntl_and_explicit_fd_modes(tmp)
         print(f"cflock_parity_tests: {self.passed} passed, {self.failed} failed")
         return 0 if self.failed == 0 else 1
 

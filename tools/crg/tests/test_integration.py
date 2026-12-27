@@ -17,6 +17,7 @@ import argparse
 import base64
 import concurrent.futures
 import difflib
+import gzip
 import json
 import os
 import shutil
@@ -2415,6 +2416,294 @@ def suite_round5_upstream_regressions(h: Harness) -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def suite_wishlist_features(h: Harness) -> None:
+    cat = "wishlist_features"
+    root = tempfile.mkdtemp(prefix="crg_wishlist_")
+    cdir = tempfile.mkdtemp(prefix="crg_wishlist_cache_")
+    try:
+        # 1. --and (repeatable file-level boolean AND, incl. -l, -c, -n, --json, --cache)
+        d_and = os.path.join(root, "and_dir")
+        os.makedirs(d_and, exist_ok=True)
+        with open(os.path.join(d_and, "both.txt"), "w", encoding="utf-8") as fp:
+            fp.write("line1: alpha_tok\nline2: beta_tok\nline3: gamma_tok\n")
+        with open(os.path.join(d_and, "two.txt"), "w", encoding="utf-8") as fp:
+            fp.write("line1: alpha_tok\nline2: beta_tok\n")
+        with open(os.path.join(d_and, "one.txt"), "w", encoding="utf-8") as fp:
+            fp.write("line1: alpha_tok only\n")
+        with open(os.path.join(d_and, "big_both.txt"), "w", encoding="utf-8") as fp:
+            fp.write("alpha_tok start\n" + ("padding_line_for_large_file\n" * 12000) + "beta_tok end\n")
+        with open(os.path.join(d_and, "big_one.txt"), "w", encoding="utf-8") as fp:
+            fp.write("alpha_tok start\n" + ("padding_line_for_large_file\n" * 12000) + "no_other\n")
+
+        def t_and_boolean() -> None:
+            r = h.run(["-l", "--sort", "path", "alpha_tok", "--and", "beta_tok"], cwd=d_and)
+            assert_lines(r, ["big_both.txt", "both.txt", "two.txt"], "2-way --and -l")
+
+            r3 = h.run(["-l", "alpha_tok", "--and", "beta_tok", "--and", "gamma_tok"], cwd=d_and)
+            assert_lines(r3, ["both.txt"], "3-way --and -l")
+
+            rn = h.run(["-n", "alpha_tok", "--and", "beta_tok", "--and", "gamma_tok"], cwd=d_and)
+            assert_lines(rn, ["both.txt:1:line1: alpha_tok"], "3-way --and -n output")
+
+            rc = h.run(["-c", "--sort", "path", "alpha_tok", "--and", "gamma_tok"], cwd=d_and)
+            assert_lines(rc, ["both.txt:1"], "--and -c")
+
+            rjson = h.run(["--json", "alpha_tok", "--and", "gamma_tok"], cwd=d_and)
+            assert_rc(rjson, 0, "--and --json")
+            evts = [json.loads(line) for line in rjson.text().splitlines() if line.strip()]
+            matches = [e for e in evts if e["type"] == "match"]
+            assert_eq(len(matches), 1, "--and --json 1 match")
+            assert_true(matches[0]["data"]["path"]["text"] == "both.txt", "--and --json path")
+
+            # Case-insensitive & word-regexp inherited by --and
+            rci = h.run(["-i", "-w", "-l", "ALPHA_TOK", "--and", "GAMMA_TOK"], cwd=d_and)
+            assert_lines(rci, ["both.txt"], "--and inherits -i -w")
+
+            # --files-without-match with --and
+            rfwm = h.run(["--files-without-match", "--sort", "path", "alpha_tok", "--and", "gamma_tok"], cwd=d_and)
+            assert_lines(rfwm, ["big_both.txt", "big_one.txt", "one.txt", "two.txt"], "--and --files-without-match")
+
+            # Stdin with --and
+            rs_hit = h.run(["alpha_tok", "--and", "beta_tok"], stdin_data=b"alpha_tok\nbeta_tok\n")
+            assert_rc(rs_hit, 0, "--and stdin hit")
+            assert_lines(rs_hit, ["alpha_tok"], "--and stdin output")
+            rs_miss = h.run(["alpha_tok", "--and", "beta_tok"], stdin_data=b"alpha_tok only\n")
+            assert_rc(rs_miss, 1, "--and stdin miss")
+
+            # --cache cold + warm intersection with --and
+            env_c = {"CRG_CACHE_DIR": cdir}
+            rc1 = h.run(["--cache", "-l", "--sort", "path", "alpha_tok", "--and", "beta_tok", d_and], env=env_c)
+            assert_rc(rc1, 0, "--cache --and cold")
+            c1_names = [os.path.basename(x) for x in rc1.text().splitlines()]
+            assert_eq(c1_names, ["big_both.txt", "both.txt", "two.txt"], "--cache --and cold names")
+
+            rc2 = h.run(["--cache", "-l", "--sort", "path", "alpha_tok", "--and", "gamma_tok", d_and], env=env_c)
+            assert_rc(rc2, 0, "--cache --and warm")
+            c2_names = [os.path.basename(x) for x in rc2.text().splitlines()]
+            assert_eq(c2_names, ["both.txt"], "--cache --and warm names")
+
+        h.test(cat, "and_boolean_and_cache", t_and_boolean)
+
+        # 2. --max-bytes (small read, streaming, mmap, parallel pread, stdin, suffixes)
+        d_mb = os.path.join(root, "maxbytes_dir")
+        os.makedirs(d_mb, exist_ok=True)
+        small_f = os.path.join(d_mb, "small.txt")
+        with open(small_f, "w", encoding="utf-8") as fp:
+            fp.write("EARLY_HIT\n" + ("x" * 100) + "\nLATE_HIT\n")
+        med_f = os.path.join(d_mb, "med.txt")
+        with open(med_f, "w", encoding="utf-8") as fp:
+            fp.write("MED_EARLY\n" + ("a" * 300000) + "\nMED_LATE\n")
+        huge_f = os.path.join(d_mb, "huge.txt")
+        with open(huge_f, "w", encoding="utf-8") as fp:
+            fp.write(("h" * (1024 * 1024)) + "\nHUGE_EARLY\n" + ("h" * (3 * 1024 * 1024)) + "\nHUGE_LATE\n")
+
+        def t_max_bytes() -> None:
+            assert_rc(h.run(["--max-bytes", "32", "EARLY_HIT", small_f]), 0, "small early hit")
+            assert_rc(h.run(["--max-bytes", "32", "LATE_HIT", small_f]), 1, "small late truncated")
+            assert_rc(h.run(["--max-bytes", "0", "EARLY_HIT", small_f]), 1, "max-bytes 0")
+
+            # Streaming path (> 256 KiB) + --mmap + --no-mmap
+            for mode in ([], ["--mmap"], ["--no-mmap"]):
+                assert_rc(h.run([*mode, "--max-bytes", "1K", "MED_EARLY", med_f]), 0, f"med early {mode}")
+                assert_rc(h.run([*mode, "--max-bytes", "1K", "MED_LATE", med_f]), 1, f"med late {mode}")
+                assert_rc(h.run([*mode, "--max-bytes", "1M", "MED_LATE", med_f]), 0, f"med 1M late {mode}")
+
+            # Parallel pread path (>= 4 MiB)
+            assert_rc(h.run(["-j", "4", "--max-bytes", "4M", "HUGE_EARLY", huge_f]), 0, "huge 4M early")
+            assert_rc(h.run(["-j", "4", "--max-bytes", "4M", "HUGE_LATE", huge_f]), 1, "huge 4M late truncated")
+            assert_rc(h.run(["-j", "4", "--max-bytes", "5M", "HUGE_LATE", huge_f]), 0, "huge 5M late")
+
+            # Stdin
+            assert_rc(h.run(["--max-bytes", "16", "FIRST"], stdin_data=b"FIRST\n" + b"z" * 100 + b"\nSECOND\n"), 0, "stdin early")
+            assert_rc(h.run(["--max-bytes", "16", "SECOND"], stdin_data=b"FIRST\n" + b"z" * 100 + b"\nSECOND\n"), 1, "stdin late")
+
+            # Validation errors
+            assert_error(h.run(["--max-bytes", "2k", "x", small_f]), 2, "lowercase k rejected")
+            assert_error(h.run(["--max-bytes", "notanum", "x", small_f]), 2, "non-numeric rejected")
+
+        h.test(cat, "max_bytes_all_io_paths", t_max_bytes)
+
+        # 3. --in / --in0
+        d_in = os.path.join(root, "in_dir")
+        os.makedirs(os.path.join(d_in, "sub"), exist_ok=True)
+        with open(os.path.join(d_in, "a.txt"), "w", encoding="utf-8") as fp:
+            fp.write("target_word in a\n")
+        with open(os.path.join(d_in, "b.txt"), "w", encoding="utf-8") as fp:
+            fp.write("target_word in b\n")
+        with open(os.path.join(d_in, "c.txt"), "w", encoding="utf-8") as fp:
+            fp.write("target_word in c\n")
+        with open(os.path.join(d_in, "sub", "d.txt"), "w", encoding="utf-8") as fp:
+            fp.write("target_word in sub/d\n")
+        space_name = "with space.txt"
+        with open(os.path.join(d_in, space_name), "w", encoding="utf-8") as fp:
+            fp.write("target_word in space\n")
+
+        list_nl = os.path.join(root, "list_nl.txt")
+        with open(list_nl, "wb") as fp:
+            fp.write(b"\r\na.txt\r\n\nsub\n\n")
+        list_nl2 = os.path.join(root, "list_nl2.txt")
+        with open(list_nl2, "w", encoding="utf-8") as fp:
+            fp.write("b.txt\n")
+        list_nul = os.path.join(root, "list_nul.bin")
+        with open(list_nul, "wb") as fp:
+            fp.write(b"a.txt\x00\x00with space.txt\x00")
+        list_empty = os.path.join(root, "list_empty.txt")
+        with open(list_empty, "w", encoding="utf-8") as fp:
+            fp.write("\n\n")
+
+        def t_in_and_in0() -> None:
+            r1 = h.run(["-l", "--sort", "path", "target_word", "--in", list_nl], cwd=d_in)
+            assert_lines(r1, ["a.txt", "sub/d.txt"], "--in skips empty lines and searches dirs")
+
+            r_rep = h.run(["-l", "--sort", "path", "target_word", "--in", list_nl, "--in", list_nl2], cwd=d_in)
+            assert_lines(r_rep, ["a.txt", "b.txt", "sub/d.txt"], "repeatable --in")
+
+            r_stdin = h.run(["-l", "--sort", "path", "target_word", "--in", "-"], cwd=d_in, stdin_data=b"b.txt\n\nc.txt\n")
+            assert_lines(r_stdin, ["b.txt", "c.txt"], "--in - from stdin")
+
+            r_nul = h.run(["-l", "--sort", "path", "target_word", "--in0", list_nul], cwd=d_in)
+            assert_lines(r_nul, ["a.txt", "with space.txt"], "--in0 NUL-delimited")
+
+            r_nul_stdin = h.run(["-l", "--sort", "path", "target_word", "--in0", "-"], cwd=d_in, stdin_data=b"c.txt\x00with space.txt\x00")
+            assert_lines(r_nul_stdin, ["c.txt", "with space.txt"], "--in0 - from stdin")
+
+            # Empty --in must NOT fall back to "."
+            r_empty = h.run(["-l", "target_word", "--in", list_empty], cwd=d_in)
+            assert_rc(r_empty, 1, "empty --in searches 0 files and exits 1")
+            assert_eq(r_empty.stdout, b"", "empty --in prints nothing")
+
+            assert_error(h.run(["target_word", "--in", os.path.join(root, "no_such_list")], cwd=d_in), 2, "missing --in file")
+
+        h.test(cat, "in_and_in0_path_lists", t_in_and_in0)
+
+        # 4. Centered match excerpts (--excerpt / --excerpt=N / -M N --excerpt)
+        d_ex = os.path.join(root, "excerpt_dir")
+        os.makedirs(d_ex, exist_ok=True)
+        ex_f = os.path.join(d_ex, "long.txt")
+        long_mid = ("L" * 100) + "CENTER_MATCH" + ("R" * 100)
+        long_start = "START_MATCH" + ("S" * 150)
+        long_end = ("E" * 150) + "END_MATCH"
+        short_line = "short CENTER_MATCH line"
+        utf8_line = ("é" * 40) + "UTF8_HIT" + ("é" * 40)
+        with open(ex_f, "w", encoding="utf-8") as fp:
+            fp.write(f"{long_mid}\n{long_start}\n{long_end}\n{short_line}\n{utf8_line}\n")
+
+        def t_centered_excerpt() -> None:
+            r_mid = h.run(["--excerpt=32", "CENTER_MATCH", ex_f])
+            assert_rc(r_mid, 0, "--excerpt=32")
+            lines = r_mid.text().splitlines()
+            assert_eq(len(lines), 2, "2 lines matching CENTER_MATCH")
+            assert_true(lines[0].startswith("...") and lines[0].endswith("...") and "CENTER_MATCH" in lines[0],
+                        f"expected centered ellipsis around CENTER_MATCH, got: {lines[0]!r}")
+            assert_eq(lines[1], short_line, "short line unchanged under --excerpt")
+
+            r_start = h.run(["-M", "32", "--excerpt", "START_MATCH", ex_f])
+            assert_rc(r_start, 0, "-M 32 --excerpt start")
+            s0 = r_start.text().splitlines()[0]
+            assert_true(s0.startswith("START_MATCH") and s0.endswith("..."), f"start excerpt: {s0!r}")
+
+            r_end = h.run(["-M", "32", "--excerpt", "END_MATCH", ex_f])
+            assert_rc(r_end, 0, "-M 32 --excerpt end")
+            e0 = r_end.text().splitlines()[0]
+            assert_true(e0.startswith("...") and e0.endswith("END_MATCH"), f"end excerpt: {e0!r}")
+
+            # Valid UTF-8 boundary snapping
+            r_u8 = h.run(["--excerpt=25", "UTF8_HIT", ex_f])
+            assert_rc(r_u8, 0, "--excerpt UTF-8")
+            u8_str = r_u8.stdout.decode("utf-8")
+            assert_true("UTF8_HIT" in u8_str and u8_str.startswith("..."), f"utf8 excerpt: {u8_str!r}")
+
+            # ANSI color inside excerpt
+            r_col = h.run(["--excerpt=32", "--color=always", "CENTER_MATCH", ex_f])
+            assert_rc(r_col, 0, "--excerpt color")
+            assert_true(b"\x1b[1;31mCENTER_MATCH\x1b[0m" in r_col.stdout, "color highlight inside excerpt")
+
+        h.test(cat, "centered_excerpt", t_centered_excerpt)
+
+        # 5. -z / --search-zip (.gz stored/fixed/dynamic, multi-member, stdin, --max-bytes, bomb, optional .zst)
+        d_zip = os.path.join(root, "zip_dir")
+        os.makedirs(d_zip, exist_ok=True)
+        with open(os.path.join(d_zip, "plain.txt"), "w", encoding="utf-8") as fp:
+            fp.write("zip_needle in plain\n")
+        with open(os.path.join(d_zip, "stored.txt.gz"), "wb") as fp:
+            fp.write(gzip.compress(b"zip_needle in stored\nother_and_tok\n", compresslevel=0))
+        with open(os.path.join(d_zip, "dynamic.txt.gz"), "wb") as fp:
+            payload = "".join(f"row {i}: alpha beta gamma delta zip_needle_{i}\n" for i in range(60)).encode()
+            fp.write(gzip.compress(payload, compresslevel=9))
+        with open(os.path.join(d_zip, "multi.txt.gz"), "wb") as fp:
+            fp.write(gzip.compress(b"member1 first\n") + gzip.compress(b"member2 zip_needle\n"))
+
+        bad_gz = os.path.join(root, "bad.gz")
+        with open(bad_gz, "wb") as fp:
+            fp.write(gzip.compress(b"hello world\n")[:-5])
+
+        bomb_gz = os.path.join(root, "bomb.gz")
+        with open(bomb_gz, "wb") as fp:
+            # 4 MiB of zeros compresses to ~4 KiB (~1000x ratio > 256x bomb guard once > 1 MiB)
+            fp.write(gzip.compress(b"\x00" * (4 * 1024 * 1024), compresslevel=9))
+
+        def t_search_zip() -> None:
+            r = h.run(["-z", "-l", "--sort", "path", "zip_needle"], cwd=d_zip)
+            assert_lines(r, ["dynamic.txt.gz", "multi.txt.gz", "plain.txt", "stored.txt.gz"], "-z finds plain + all .gz")
+
+            # Without -z, .gz files are binary and skipped in recursive walk
+            r_no_z = h.run(["-l", "zip_needle"], cwd=d_zip)
+            assert_lines(r_no_z, ["plain.txt"], "without -z only plain.txt matches")
+
+            # -z with --and
+            r_zand = h.run(["-z", "-l", "zip_needle", "--and", "other_and_tok"], cwd=d_zip)
+            assert_lines(r_zand, ["stored.txt.gz"], "-z + --and")
+
+            # -z with --max-bytes (caps decompressed output cleanly!)
+            r_zmb_hit = h.run(["-z", "--max-bytes", "80", "zip_needle_0", os.path.join(d_zip, "dynamic.txt.gz")])
+            assert_rc(r_zmb_hit, 0, "-z --max-bytes early hit")
+            r_zmb_miss = h.run(["-z", "--max-bytes", "80", "zip_needle_50", os.path.join(d_zip, "dynamic.txt.gz")])
+            assert_rc(r_zmb_miss, 1, "-z --max-bytes late truncated")
+
+            # -z on stdin
+            gz_stdin = gzip.compress(b"alpha\nstdin_zip_hit\nomega\n")
+            r_zs = h.run(["-z", "stdin_zip_hit"], stdin_data=gz_stdin)
+            assert_rc(r_zs, 0, "-z stdin")
+            assert_lines(r_zs, ["stdin_zip_hit"], "-z stdin output")
+
+            # Corrupt/truncated .gz reports error cleanly
+            r_bad = h.run(["-z", "hello", bad_gz])
+            assert_error(r_bad, 2, "truncated .gz returns exit 2 with error")
+
+            # Gzip bomb aborted cleanly by expansion ratio protection
+            r_bomb = h.run(["-z", "hello", bomb_gz])
+            assert_error(r_bomb, 2, "gzip bomb rejected with exit 2")
+            assert_true(b"zip-bomb" in r_bomb.stderr or b"limit" in r_bomb.stderr,
+                        f"expected bomb diagnostic, got: {r_bomb.stderr!r}")
+
+            # Optional .zst test when zstd CLI is installed
+            zstd_bin = shutil.which("zstd")
+            if zstd_bin:
+                zst_f = os.path.join(root, "sample.txt.zst")
+                zst_src = b"line one\nzstd_magic_needle here\nline three\n" * 10
+                p = subprocess.run([zstd_bin, "-q", "-c"], input=zst_src, capture_output=True, check=True)
+                with open(zst_f, "wb") as fp:
+                    fp.write(p.stdout)
+                r_zst = h.run(["-z", "-c", "zstd_magic_needle", zst_f])
+                assert_rc(r_zst, 0, "-z .zst file")
+                assert_lines(r_zst, ["10"], "-z .zst count")
+
+                r_zst_stdin = h.run(["-z", "-c", "zstd_magic_needle"], stdin_data=p.stdout)
+                assert_rc(r_zst_stdin, 0, "-z .zst stdin")
+                assert_lines(r_zst_stdin, ["10"], "-z .zst stdin count")
+
+                # Truncated .zst reports error cleanly
+                bad_zst = os.path.join(root, "bad.zst")
+                with open(bad_zst, "wb") as fp:
+                    fp.write(p.stdout[:10])
+                assert_error(h.run(["-z", "zstd", bad_zst]), 2, "truncated .zst returns exit 2")
+
+        h.test(cat, "search_zip_gz_and_zst", t_search_zip)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(cdir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -2483,6 +2772,7 @@ def main() -> int:
         ("huge_ring_flush", suite_huge_ring_flush),
         ("trigram_cache", suite_trigram_cache),
         ("round5_upstream", suite_round5_upstream_regressions),
+        ("wishlist_features", suite_wishlist_features),
     ]
 
     try:

@@ -576,7 +576,73 @@ static void fmt_match_line_one(crg_buf_t *b, const crg_config_t *cfg, const char
     size_t trim_off = cfg->trim ? leading_ascii_ws(line, line_len) : 0;
     size_t eff_len = line_len - trim_off;
 
-    if (CRG_UNLIKELY(cfg->max_columns > 0 && eff_len > cfg->max_columns)) {
+    if (CRG_UNLIKELY(cfg->excerpt)) {
+        size_t win = (cfg->excerpt_len > 0)
+                         ? (size_t)cfg->excerpt_len
+                         : ((cfg->max_columns > 0) ? (size_t)cfg->max_columns : 80u);
+        if (eff_len > win) {
+            size_t m_start = trim_off;
+            size_t m_end = trim_off;
+            if (spans != nullptr && span_count > 0) {
+                m_start = spans[0].start;
+                m_end = spans[0].end;
+                if (m_start < trim_off) {
+                    m_start = trim_off;
+                }
+                if (m_start > line_len) {
+                    m_start = line_len;
+                }
+                if (m_end < m_start) {
+                    m_end = m_start;
+                }
+                if (m_end > line_len) {
+                    m_end = line_len;
+                }
+            }
+
+            size_t m_len = m_end - m_start;
+            size_t win_start = trim_off;
+            size_t win_end = line_len;
+            if (m_len >= win) {
+                win_start = m_start;
+                win_end = (m_start + win <= line_len) ? (m_start + win) : line_len;
+            } else {
+                size_t left_ctx = (win - m_len) / 2u;
+                win_start = (m_start >= trim_off + left_ctx) ? (m_start - left_ctx) : trim_off;
+                win_end = win_start + win;
+                if (win_end > line_len) {
+                    win_end = line_len;
+                    win_start = (win_end >= trim_off + win) ? (win_end - win) : trim_off;
+                }
+            }
+
+            if (win_start > trim_off) {
+                while (win_start < win_end && (((unsigned char)line[win_start] & 0xC0u) == 0x80u)) {
+                    win_start++;
+                }
+            }
+            if (win_end < line_len && win_end > win_start) {
+                size_t rel = utf8_floor_boundary(line + win_start, win_end - win_start);
+                win_end = win_start + rel;
+            }
+
+            if (win_start > trim_off) {
+                CRG_APPEND_LIT(b, "...");
+            }
+            if (cfg->use_color && spans != nullptr && span_count > 0) {
+                append_highlighted_slice(b, line, win_start, win_end, spans, span_count);
+            } else if (win_end > win_start) {
+                (void)crg_buf_append(b, line + win_start, win_end - win_start);
+            }
+            if (win_end < line_len) {
+                CRG_APPEND_LIT(b, "...");
+            }
+            append_line_term(b, cfg);
+            return;
+        }
+    }
+
+    if (CRG_UNLIKELY(!cfg->excerpt && cfg->max_columns > 0 && eff_len > cfg->max_columns)) {
         bool know_matches =
             !cfg->invert_match &&
             (cfg->use_color || cfg->replacement != nullptr || cfg->only_matching || cfg->vimgrep);
@@ -723,7 +789,22 @@ void crg_fmt_context_line(crg_buf_t *b, const crg_config_t *cfg, const char *pat
     size_t trim_off = cfg->trim ? leading_ascii_ws(line, line_len) : 0;
     size_t eff_len = line_len - trim_off;
 
-    if (CRG_UNLIKELY(cfg->max_columns > 0 && eff_len > cfg->max_columns)) {
+    if (CRG_UNLIKELY(cfg->excerpt)) {
+        size_t win = (cfg->excerpt_len > 0)
+                         ? (size_t)cfg->excerpt_len
+                         : ((cfg->max_columns > 0) ? (size_t)cfg->max_columns : 80u);
+        if (eff_len > win) {
+            size_t trunc_len = utf8_floor_boundary(line + trim_off, win);
+            if (trunc_len > 0) {
+                (void)crg_buf_append(b, line + trim_off, trunc_len);
+            }
+            CRG_APPEND_LIT(b, "...");
+            append_line_term(b, cfg);
+            return;
+        }
+    }
+
+    if (CRG_UNLIKELY(!cfg->excerpt && cfg->max_columns > 0 && eff_len > cfg->max_columns)) {
         if (!cfg->max_columns_preview) {
             CRG_APPEND_LIT(b, "[Omitted long context line]");
         } else {

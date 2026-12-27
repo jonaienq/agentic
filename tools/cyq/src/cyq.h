@@ -208,9 +208,16 @@ cyq_fmt_t cyq_detect_fmt_path(const char *path);
 cyq_fmt_t cyq_detect_fmt_content(const char *src, size_t len);
 
 // Emitters (emit.c)
+typedef enum : uint8_t {
+    CYQ_QUOTE_PLAIN = 0,
+    CYQ_QUOTE_DOUBLE,
+    CYQ_QUOTE_SINGLE,
+} cyq_quote_style_t;
+
 bool cyq_emit_val(const cyq_val_t *v, const cyq_emit_opts_t *opts, ag_buf_t *out, cyq_err_t *err);
 bool cyq_emit_docs(const cyq_val_list_t *docs, const cyq_emit_opts_t *opts, ag_buf_t *out,
                    cyq_err_t *err);
+bool cyq_emit_yaml_scalar_styled(const cyq_val_t *v, cyq_quote_style_t style, ag_buf_t *out);
 
 // Query & Update engine (query.c)
 typedef struct cyq_expr cyq_expr_t;
@@ -220,12 +227,35 @@ typedef struct {
     size_t len;
 } cyq_path_seg_t;
 
+typedef struct {
+    const char *name;
+    size_t name_len;
+    cyq_val_t *val;
+} cyq_var_t;
+
+typedef enum : uint8_t {
+    CYQ_EDIT_NONE = 0,
+    CYQ_EDIT_SET_SCALAR,
+    CYQ_EDIT_DEL_KEY,
+} cyq_edit_kind_t;
+
+typedef struct {
+    cyq_edit_kind_t kind;
+    cyq_path_seg_t segs[16];
+    size_t nsegs;
+    cyq_val_t *val;
+} cyq_simple_edit_t;
+
 [[nodiscard]] cyq_expr_t *cyq_query_compile(ag_arena_t *a, const char *src, size_t len,
                                             cyq_err_t *err);
 bool cyq_query_eval(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input, cyq_val_list_t *out,
                     cyq_err_t *err);
+bool cyq_query_eval_vars(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input,
+                         const cyq_var_t *vars, size_t nvars, cyq_val_list_t *out, cyq_err_t *err);
 bool cyq_query_extract_dotted_path(const cyq_expr_t *expr, cyq_path_seg_t *segs, size_t max_segs,
                                    size_t *out_n);
+bool cyq_query_extract_simple_edit(ag_arena_t *a, const cyq_expr_t *expr, const cyq_var_t *vars,
+                                   size_t nvars, cyq_simple_edit_t *out);
 
 // Zero-DOM streaming fast paths (fast_path.c)
 typedef enum : uint8_t {
@@ -239,6 +269,10 @@ cyq_fp_status_t cyq_fast_path_yaml(const char *src, size_t len, const cyq_expr_t
                                    const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
                                    bool *last_truthy, cyq_err_t *err);
 
+cyq_fp_status_t cyq_fast_path_yaml_inplace_patch(const char *src, size_t len,
+                                                 const cyq_simple_edit_t *edit, int64_t doc_idx,
+                                                 ag_buf_t *out, cyq_err_t *err);
+
 cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_seg_t *segs,
                                    size_t nsegs, const cyq_emit_opts_t *eo, ag_buf_t *out,
                                    bool *any_emitted, bool *last_truthy, cyq_err_t *err);
@@ -247,3 +281,7 @@ cyq_fp_status_t cyq_fast_path_toml(const char *src, size_t len, const cyq_path_s
 bool cyq_stream_yaml_eval(const char *src, size_t len, const cyq_expr_t *expr, int64_t doc_idx,
                           const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
                           bool *last_truthy, cyq_err_t *err);
+bool cyq_stream_yaml_eval_vars(const char *src, size_t len, const cyq_expr_t *expr,
+                               const cyq_var_t *vars, size_t nvars, int64_t doc_idx,
+                               const cyq_emit_opts_t *eo, ag_buf_t *out, bool *any_emitted,
+                               bool *last_truthy, cyq_err_t *err);

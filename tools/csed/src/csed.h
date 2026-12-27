@@ -185,6 +185,7 @@ typedef struct {
 
     bool quiet;
     bool extended;
+    bool sandbox;
     bool uses_dollar;
     char delim;
 } csed_prog_t;
@@ -194,6 +195,8 @@ typedef struct {
     bool extended;
     bool null_data;
     bool unbuffered;
+    bool separate;
+    bool sandbox;
     bool in_place;
     const char *in_place_suffix;
 } csed_run_opts_t;
@@ -229,6 +232,10 @@ typedef struct {
     int fd;
     bool unbuffered;
     bool write_err;
+    bool wrote_any;
+    char last_byte;
+    bool pending_delim;
+    char pending_delim_ch;
     char *buf;
     size_t len;
     size_t cap;

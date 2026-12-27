@@ -439,6 +439,64 @@ static bool push_repl_seg(csd_repl_seg_t **segs, size_t *count, size_t *cap, csd
     return true;
 }
 
+AG_INLINE char csd_ascii_upper(char c) {
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+AG_INLINE char csd_ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static bool csd_buf_append_cased(ag_buf_t *out, const char *src, size_t len, int *mode, int *one,
+                                 size_t max_out) {
+    if (len == 0u) {
+        return true;
+    }
+    size_t next_len = 0;
+    if (ckd_add(&next_len, out->len, len) || next_len > max_out) {
+        return false;
+    }
+    if (*mode == 0 && *one == 0) {
+        return csd_buf_append_raw(out, src, len);
+    }
+    if (AG_UNLIKELY(out->cap - out->len <= len)) {
+        if (!csd_buf_reserve_tight(out, len)) {
+            return false;
+        }
+    }
+    char *dst = out->data + out->len;
+    for (size_t i = 0; i < len; ++i) {
+        char c = src[i];
+        int eff = (*one != 0) ? *one : *mode;
+        *one = 0;
+        if (eff == 1) {
+            c = csd_ascii_upper(c);
+        } else if (eff == 2) {
+            c = csd_ascii_lower(c);
+        }
+        dst[i] = c;
+    }
+    out->len += len;
+    return true;
+}
+
+static bool flush_repl_lit_seg(const ag_buf_t *lit, size_t *cur_lit_start, csd_repl_seg_t **segs,
+                               size_t *seg_count, size_t *seg_cap) {
+    if (lit->len > *cur_lit_start) {
+        csd_repl_seg_t lseg = {
+            .kind = CSD_SEG_LIT,
+            .off = *cur_lit_start,
+            .len = lit->len - *cur_lit_start,
+            .grp = 0,
+        };
+        if (!push_repl_seg(segs, seg_count, seg_cap, lseg)) {
+            return false;
+        }
+        *cur_lit_start = lit->len;
+    }
+    return true;
+}
+
 static bool compile_replacement(csd_engine_t *eng, const char *repl, size_t repl_len,
                                 bool fixed_strings) {
     ag_buf_t lit;
@@ -447,6 +505,7 @@ static bool compile_replacement(csd_engine_t *eng, const char *repl, size_t repl
     size_t seg_count = 0;
     size_t seg_cap = 0;
     bool has_group = false;
+    bool has_case = false;
 
     if (fixed_strings) {
         if (repl_len > 0 && !ag_buf_append(&lit, repl, repl_len)) {
@@ -458,6 +517,7 @@ static bool compile_replacement(csd_engine_t *eng, const char *repl, size_t repl
         eng->repl_segs = nullptr;
         eng->repl_seg_count = 0;
         eng->repl_is_plain = true;
+        eng->repl_has_case = false;
         return true;
     }
 
@@ -471,6 +531,23 @@ static bool compile_replacement(csd_engine_t *eng, const char *repl, size_t repl
                 if (!ag_buf_append_ch(&lit, out_c)) {
                     goto oom;
                 }
+                i += 2;
+                continue;
+            }
+            if (nx == 'u' || nx == 'l' || nx == 'U' || nx == 'L' || nx == 'E') {
+                if (!flush_repl_lit_seg(&lit, &cur_lit_start, &segs, &seg_count, &seg_cap)) {
+                    goto oom;
+                }
+                csd_repl_seg_kind_t ck = CSD_SEG_CASE_END;
+                if (nx == 'u') ck = CSD_SEG_UPPER_ONE;
+                else if (nx == 'l') ck = CSD_SEG_LOWER_ONE;
+                else if (nx == 'U') ck = CSD_SEG_UPPER_ALL;
+                else if (nx == 'L') ck = CSD_SEG_LOWER_ALL;
+                csd_repl_seg_t cseg = {.kind = ck, .off = 0, .len = 0, .grp = 0};
+                if (!push_repl_seg(&segs, &seg_count, &seg_cap, cseg)) {
+                    goto oom;
+                }
+                has_case = true;
                 i += 2;
                 continue;
             }
@@ -565,17 +642,8 @@ static bool compile_replacement(csd_engine_t *eng, const char *repl, size_t repl
             }
 
             if (matched_cap) {
-                if (lit.len > cur_lit_start) {
-                    csd_repl_seg_t lseg = {
-                        .kind = CSD_SEG_LIT,
-                        .off = cur_lit_start,
-                        .len = lit.len - cur_lit_start,
-                        .grp = 0,
-                    };
-                    if (!push_repl_seg(&segs, &seg_count, &seg_cap, lseg)) {
-                        goto oom;
-                    }
-                    cur_lit_start = lit.len;
+                if (!flush_repl_lit_seg(&lit, &cur_lit_start, &segs, &seg_count, &seg_cap)) {
+                    goto oom;
                 }
                 csd_repl_seg_t gseg = {
                     .kind = CSD_SEG_GROUP_NUM,
@@ -598,16 +666,61 @@ static bool compile_replacement(csd_engine_t *eng, const char *repl, size_t repl
         i++;
     }
 
-    if (has_group && lit.len > cur_lit_start) {
-        csd_repl_seg_t lseg = {
-            .kind = CSD_SEG_LIT,
-            .off = cur_lit_start,
-            .len = lit.len - cur_lit_start,
-            .grp = 0,
-        };
-        if (!push_repl_seg(&segs, &seg_count, &seg_cap, lseg)) {
-            goto oom;
+    if ((has_group || has_case) &&
+        !flush_repl_lit_seg(&lit, &cur_lit_start, &segs, &seg_count, &seg_cap)) {
+        goto oom;
+    }
+
+    // If only literal text + case modifiers (no captures), fold at compile time for zero runtime cost!
+    if (!has_group && has_case) {
+        ag_buf_t folded;
+        ag_buf_init(&folded);
+        int mode = 0;
+        int one = 0;
+        for (size_t s = 0; s < seg_count; ++s) {
+            const csd_repl_seg_t *seg = &segs[s];
+            switch (seg->kind) {
+            case CSD_SEG_LIT:
+                if (!csd_buf_append_cased(&folded, lit.data + seg->off, seg->len, &mode, &one,
+                                          SIZE_MAX)) {
+                    ag_buf_destroy(&folded);
+                    goto oom;
+                }
+                break;
+            case CSD_SEG_UPPER_ONE:
+                one = 1;
+                break;
+            case CSD_SEG_LOWER_ONE:
+                one = 2;
+                break;
+            case CSD_SEG_UPPER_ALL:
+                mode = 1;
+                one = 0;
+                break;
+            case CSD_SEG_LOWER_ALL:
+                mode = 2;
+                one = 0;
+                break;
+            case CSD_SEG_CASE_END:
+                mode = 0;
+                one = 0;
+                break;
+            default:
+                break;
+            }
         }
+        if (folded.data != nullptr) {
+            folded.data[folded.len] = '\0';
+        }
+        ag_buf_destroy(&lit);
+        free(segs);
+        eng->repl_lit_buf = folded.data;
+        eng->repl_lit_len = folded.len;
+        eng->repl_segs = nullptr;
+        eng->repl_seg_count = 0;
+        eng->repl_is_plain = true;
+        eng->repl_has_case = false;
+        return true;
     }
 
     eng->repl_lit_buf = lit.data;
@@ -617,10 +730,12 @@ static bool compile_replacement(csd_engine_t *eng, const char *repl, size_t repl
         eng->repl_segs = nullptr;
         eng->repl_seg_count = 0;
         eng->repl_is_plain = true;
+        eng->repl_has_case = false;
     } else {
         eng->repl_segs = segs;
         eng->repl_seg_count = seg_count;
         eng->repl_is_plain = false;
+        eng->repl_has_case = has_case;
     }
     return true;
 
@@ -2706,6 +2821,54 @@ static size_t count_literal_matches(const csd_engine_t *eng, const char *input, 
 }
 
 #if defined(AGENTIC_HAVE_PCRE2) && AGENTIC_HAVE_PCRE2
+static bool append_pcre2_repl_cased(const csd_engine_t *eng, const char *input,
+                                    const PCRE2_SIZE *ovector, int rc, ag_buf_t *out,
+                                    size_t max_out) {
+    int mode = 0;
+    int one = 0;
+    for (size_t i = 0; i < eng->repl_seg_count; ++i) {
+        const csd_repl_seg_t *seg = &eng->repl_segs[i];
+        switch (seg->kind) {
+        case CSD_SEG_LIT:
+            if (!csd_buf_append_cased(out, eng->repl_lit_buf + seg->off, seg->len, &mode, &one,
+                                      max_out)) {
+                return false;
+            }
+            break;
+        case CSD_SEG_GROUP_NUM:
+            if (seg->grp < (uint32_t)rc) {
+                PCRE2_SIZE s = ovector[2u * seg->grp];
+                PCRE2_SIZE e = ovector[2u * seg->grp + 1u];
+                if (s != PCRE2_UNSET && e != PCRE2_UNSET && e > s) {
+                    if (!csd_buf_append_cased(out, input + s, e - s, &mode, &one, max_out)) {
+                        return false;
+                    }
+                }
+            }
+            break;
+        case CSD_SEG_UPPER_ONE:
+            one = 1;
+            break;
+        case CSD_SEG_LOWER_ONE:
+            one = 2;
+            break;
+        case CSD_SEG_UPPER_ALL:
+            mode = 1;
+            one = 0;
+            break;
+        case CSD_SEG_LOWER_ALL:
+            mode = 2;
+            one = 0;
+            break;
+        case CSD_SEG_CASE_END:
+            mode = 0;
+            one = 0;
+            break;
+        }
+    }
+    return true;
+}
+
 AG_INLINE bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
                                  const PCRE2_SIZE *ovector, int rc, ag_buf_t *out,
                                  size_t max_out) {
@@ -2718,6 +2881,9 @@ AG_INLINE bool append_pcre2_repl(const csd_engine_t *eng, const char *input,
             return false;
         }
         return csd_buf_append_raw(out, eng->repl_lit_buf, eng->repl_lit_len);
+    }
+    if (AG_UNLIKELY(eng->repl_has_case)) {
+        return append_pcre2_repl_cased(eng, input, ovector, rc, out, max_out);
     }
     for (size_t i = 0; i < eng->repl_seg_count; ++i) {
         const csd_repl_seg_t *seg = &eng->repl_segs[i];
@@ -3028,6 +3194,58 @@ finalize:
 }
 #endif // AGENTIC_HAVE_PCRE2
 
+static bool append_posix_repl_cased(const csd_engine_t *eng, const char *base,
+                                    const regmatch_t *pmatch, size_t nmatch, ag_buf_t *out,
+                                    size_t max_out) {
+    int mode = 0;
+    int one = 0;
+    for (size_t i = 0; i < eng->repl_seg_count; ++i) {
+        const csd_repl_seg_t *seg = &eng->repl_segs[i];
+        switch (seg->kind) {
+        case CSD_SEG_LIT:
+            if (!csd_buf_append_cased(out, eng->repl_lit_buf + seg->off, seg->len, &mode, &one,
+                                      max_out)) {
+                return false;
+            }
+            break;
+        case CSD_SEG_GROUP_NUM:
+            if (seg->grp < nmatch) {
+                regoff_t s = pmatch[seg->grp].rm_so;
+                regoff_t e = pmatch[seg->grp].rm_eo;
+                if (s >= 0 && e > s) {
+                    if (!csd_buf_append_cased(out, base + s, (size_t)(e - s), &mode, &one,
+                                              max_out)) {
+                        return false;
+                    }
+                }
+            }
+            break;
+        case CSD_SEG_UPPER_ONE:
+            one = 1;
+            break;
+        case CSD_SEG_LOWER_ONE:
+            one = 2;
+            break;
+        case CSD_SEG_UPPER_ALL:
+            mode = 1;
+            one = 0;
+            break;
+        case CSD_SEG_LOWER_ALL:
+            mode = 2;
+            one = 0;
+            break;
+        case CSD_SEG_CASE_END:
+            mode = 0;
+            one = 0;
+            break;
+        }
+    }
+    if (out->data != nullptr) {
+        out->data[out->len] = '\0';
+    }
+    return true;
+}
+
 static bool append_posix_repl(const csd_engine_t *eng, const char *base, const regmatch_t *pmatch,
                               size_t nmatch, ag_buf_t *out, size_t max_out) {
     if (eng->repl_is_plain) {
@@ -3039,6 +3257,9 @@ static bool append_posix_repl(const csd_engine_t *eng, const char *base, const r
             return false;
         }
         return ag_buf_append(out, eng->repl_lit_buf, eng->repl_lit_len);
+    }
+    if (AG_UNLIKELY(eng->repl_has_case)) {
+        return append_posix_repl_cased(eng, base, pmatch, nmatch, out, max_out);
     }
     for (size_t i = 0; i < eng->repl_seg_count; ++i) {
         const csd_repl_seg_t *seg = &eng->repl_segs[i];
@@ -3239,6 +3460,96 @@ bool csd_engine_replace(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const c
                                     out_replacements);
 }
 
+static bool csd_engines_replace_with_budgets(const csd_engine_t *engines, size_t engine_count,
+                                             csd_worker_ctx_t *wctxs, const char *input,
+                                             size_t input_len, size_t *expr_counts, ag_buf_t *out,
+                                             ag_buf_t *scratch, size_t *out_replacements) {
+    *out_replacements = 0;
+    if (engine_count == 0) {
+        return true;
+    }
+    if (engine_count == 1) {
+        size_t max_r = engines[0].max_replacements;
+        if (expr_counts != nullptr && max_r > 0) {
+            if (expr_counts[0] >= max_r) {
+                return true;
+            }
+            max_r -= expr_counts[0];
+        }
+        size_t cnt = 0;
+        if (!csd_engine_replace_limit(&engines[0], wctxs != nullptr ? &wctxs[0] : nullptr, input,
+                                      input_len, max_r, out, &cnt)) {
+            return false;
+        }
+        if (expr_counts != nullptr) {
+            expr_counts[0] += cnt;
+        }
+        *out_replacements = cnt;
+        return true;
+    }
+
+    ag_buf_t local_scratch;
+    ag_buf_init(&local_scratch);
+    ag_buf_t *scr = (scratch != nullptr) ? scratch : &local_scratch;
+
+    const char *cur_data = input;
+    size_t cur_len = input_len;
+    int cur_owner = -1; // -1 = input, 0 = out, 1 = scr
+    size_t total = 0;
+    bool ok = true;
+
+    for (size_t e = 0; e < engine_count; ++e) {
+        size_t max_r = engines[e].max_replacements;
+        if (expr_counts != nullptr && max_r > 0) {
+            if (expr_counts[e] >= max_r) {
+                continue;
+            }
+            max_r -= expr_counts[e];
+        }
+        ag_buf_t *dst = (cur_owner == 0) ? scr : out;
+        size_t cnt = 0;
+        if (!csd_engine_replace_limit(&engines[e], wctxs != nullptr ? &wctxs[e] : nullptr, cur_data,
+                                      cur_len, max_r, dst, &cnt)) {
+            ok = false;
+            break;
+        }
+        if (cnt > 0) {
+            total += cnt;
+            if (expr_counts != nullptr) {
+                expr_counts[e] += cnt;
+            }
+            cur_data = dst->data;
+            cur_len = dst->len;
+            cur_owner = (dst == out) ? 0 : 1;
+        }
+    }
+
+    if (ok && total > 0 && cur_owner == 1) {
+        ag_buf_t tmp = *out;
+        *out = *scr;
+        *scr = tmp;
+    }
+    ag_buf_destroy(&local_scratch);
+    if (ok) {
+        *out_replacements = total;
+    }
+    return ok;
+}
+
+bool csd_engines_replace(const csd_engine_t *engines, size_t engine_count, csd_worker_ctx_t *wctxs,
+                         const char *input, size_t input_len, ag_buf_t *out, ag_buf_t *scratch,
+                         size_t *out_replacements) {
+    return csd_engines_replace_with_budgets(engines, engine_count, wctxs, input, input_len, nullptr,
+                                            out, scratch, out_replacements);
+}
+
+bool csd_validate_backup_suffix(const char *suffix) {
+    if (suffix == nullptr || suffix[0] == '\0') {
+        return false;
+    }
+    return strchr(suffix, '/') == nullptr;
+}
+
 // ============================================================================
 // Streaming 256 KiB Chunked Replacement (O(1) RSS for Stdin, Pipes & Large Files)
 // ============================================================================
@@ -3299,6 +3610,209 @@ static bool probe_fd_is_binary(int fd, bool *out_is_bin, char *err_buf, size_t e
     return true;
 }
 
+static bool copy_fd_all(int src_fd, int dst_fd, const char *orig_path, const char *bak_path,
+                        char *err_buf, size_t err_cap) {
+    char buf[65536];
+    for (;;) {
+        ssize_t n = read(src_fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "backup read failed for %s: %s", orig_path,
+                               strerror(errno));
+            }
+            return false;
+        }
+        if (n == 0) {
+            return true;
+        }
+        if (!ag_write_all_fd(dst_fd, buf, (size_t)n)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "backup write failed for %s: %s", bak_path,
+                               strerror(errno));
+            }
+            return false;
+        }
+    }
+}
+
+static bool csd_create_backup_file(const char *orig_path, const char *backup_suffix,
+                                   const struct stat *expected_st, char *err_buf, size_t err_cap) {
+    if (backup_suffix == nullptr || backup_suffix[0] == '\0') {
+        return true;
+    }
+    if (!csd_validate_backup_suffix(backup_suffix)) {
+        set_err(err_buf, err_cap, "invalid backup suffix");
+        return false;
+    }
+
+    size_t plen = strlen(orig_path);
+    size_t slen = strlen(backup_suffix);
+    size_t total = 0;
+    if (ckd_add(&total, plen, slen) || ckd_add(&total, total, 1u)) {
+        set_err(err_buf, err_cap, "backup path too long");
+        return false;
+    }
+
+    char *bak_path = (char *)malloc(total);
+    if (bak_path == nullptr) {
+        set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+    memcpy(bak_path, orig_path, plen);
+    memcpy(bak_path + plen, backup_suffix, slen);
+    bak_path[plen + slen] = '\0';
+
+    struct stat bst;
+    bool bak_exists = false;
+    if (lstat(bak_path, &bst) == 0) {
+        if (S_ISLNK(bst.st_mode)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "refusing to create backup over symlink %s",
+                               bak_path);
+            }
+            free(bak_path);
+            return false;
+        }
+        if (!S_ISREG(bst.st_mode)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "refusing to create backup over non-regular file %s",
+                               bak_path);
+            }
+            free(bak_path);
+            return false;
+        }
+        bak_exists = true;
+    } else if (errno != ENOENT) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "lstat failed for backup %s: %s", bak_path,
+                           strerror(errno));
+        }
+        free(bak_path);
+        return false;
+    }
+
+    int sfd = open(orig_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (sfd < 0) {
+        int saved = errno;
+        if (err_buf != nullptr && err_cap > 0) {
+            if (saved == ELOOP) {
+                (void)snprintf(err_buf, err_cap, "refusing to back up symlink %s", orig_path);
+            } else {
+                (void)snprintf(err_buf, err_cap, "backup open failed for %s: %s", orig_path,
+                               strerror(saved));
+            }
+        }
+        free(bak_path);
+        return false;
+    }
+
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) ||
+        (expected_st != nullptr &&
+         (sst.st_dev != expected_st->st_dev || sst.st_ino != expected_st->st_ino))) {
+        close(sfd);
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "refusing to back up changed or non-regular file %s",
+                           orig_path);
+        }
+        free(bak_path);
+        return false;
+    }
+
+    mode_t bmode = (expected_st != nullptr ? expected_st->st_mode : sst.st_mode) & (mode_t)0777;
+    bool ok = false;
+
+    if (!bak_exists) {
+        int bfd = open(bak_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, bmode);
+        if (bfd < 0) {
+            int saved = errno;
+            close(sfd);
+            if (err_buf != nullptr && err_cap > 0) {
+                if (saved == ELOOP || saved == EEXIST) {
+                    (void)snprintf(err_buf, err_cap,
+                                   "refusing to create backup over existing/symlink path %s",
+                                   bak_path);
+                } else {
+                    (void)snprintf(err_buf, err_cap, "backup create failed for %s: %s", bak_path,
+                                   strerror(saved));
+                }
+            }
+            free(bak_path);
+            return false;
+        }
+        ok = copy_fd_all(sfd, bfd, orig_path, bak_path, err_buf, err_cap);
+        if (ok && fchmod(bfd, bmode) != 0) {
+            int saved = errno;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "backup fchmod failed for %s: %s", bak_path,
+                               strerror(saved));
+            }
+            ok = false;
+        }
+        if (close(bfd) != 0 && ok) {
+            int saved = errno;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "backup close failed for %s: %s", bak_path,
+                               strerror(saved));
+            }
+            ok = false;
+        }
+        if (!ok) {
+            (void)unlink(bak_path);
+        }
+    } else {
+        char *bak_tmp = nullptr;
+        int tfd = open_atomic_tmp(bak_path, &bak_tmp, err_buf, err_cap);
+        if (tfd >= 0) {
+            ok = copy_fd_all(sfd, tfd, orig_path, bak_path, err_buf, err_cap);
+            if (ok && fchmod(tfd, bmode) != 0) {
+                int saved = errno;
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "backup fchmod failed for %s: %s", bak_path,
+                                   strerror(saved));
+                }
+                ok = false;
+            }
+            if (close(tfd) != 0 && ok) {
+                int saved = errno;
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "backup close failed for %s: %s", bak_path,
+                                   strerror(saved));
+                }
+                ok = false;
+            }
+            if (ok) {
+                struct stat post_bst;
+                if (lstat(bak_path, &post_bst) != 0 || !S_ISREG(post_bst.st_mode) ||
+                    post_bst.st_dev != bst.st_dev || post_bst.st_ino != bst.st_ino) {
+                    if (err_buf != nullptr && err_cap > 0) {
+                        (void)snprintf(err_buf, err_cap,
+                                       "refusing to overwrite changed or symlink backup %s",
+                                       bak_path);
+                    }
+                    ok = false;
+                } else if (rename(bak_tmp, bak_path) != 0) {
+                    int saved = errno;
+                    if (err_buf != nullptr && err_cap > 0) {
+                        (void)snprintf(err_buf, err_cap, "backup rename failed for %s: %s",
+                                       bak_path, strerror(saved));
+                    }
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                (void)unlink(bak_tmp);
+            }
+            free(bak_tmp);
+        }
+    }
+
+    close(sfd);
+    free(bak_path);
+    return ok;
+}
+
 typedef enum {
     SW_FD = 0,
     SW_LAZY_TMP,
@@ -3310,6 +3824,7 @@ typedef struct {
     int fd;
     int src_fd;
     const char *target_path;
+    const char *backup_suffix;
     mode_t target_mode;
     uid_t target_uid;
     gid_t target_gid;
@@ -3336,12 +3851,13 @@ static bool sw_init_fd(stream_writer_t *sw, int fd) {
 }
 
 static void sw_init_lazy_tmp(stream_writer_t *sw, int src_fd, const char *target_path,
-                             const struct stat *target_st) {
+                             const struct stat *target_st, const char *backup_suffix) {
     memset(sw, 0, sizeof(*sw));
     sw->kind = SW_LAZY_TMP;
     sw->fd = -1;
     sw->src_fd = src_fd;
     sw->target_path = target_path;
+    sw->backup_suffix = backup_suffix;
     if (target_st != nullptr) {
         sw->target_mode = target_st->st_mode;
         sw->target_uid = target_st->st_uid;
@@ -3566,6 +4082,11 @@ static bool sw_finish(stream_writer_t *sw, bool ok, char *err_buf, size_t err_ca
                                        "refusing to replace changed or non-regular target %s",
                                        sw->target_path);
                     }
+                    ok = false;
+                } else if (sw->backup_suffix != nullptr &&
+                           !csd_create_backup_file(sw->target_path, sw->backup_suffix, &post_st,
+                                                   err_buf, err_cap)) {
+                    unlink(sw->tmp_path);
                     ok = false;
                 } else if (rename(sw->tmp_path, sw->target_path) != 0) {
                     int saved = errno;
@@ -4028,7 +4549,8 @@ static bool stream_dispatch_sink(const csd_engine_t *eng, int in_fd, stream_writ
 
 static bool stream_file_fd(const csd_engine_t *eng, int in_fd, csd_fast_mode_t mode,
                            const char *path, const struct stat *target_st, int out_fd,
-                           size_t *out_replacements, char *err_buf, size_t err_cap) {
+                           const char *backup_suffix, size_t *out_replacements, char *err_buf,
+                           size_t err_cap) {
     stream_writer_t sw;
     if (mode == CSD_FAST_STDOUT) {
         if (!sw_init_fd(&sw, out_fd)) {
@@ -4036,7 +4558,7 @@ static bool stream_file_fd(const csd_engine_t *eng, int in_fd, csd_fast_mode_t m
             return false;
         }
     } else if (mode == CSD_FAST_IN_PLACE) {
-        sw_init_lazy_tmp(&sw, in_fd, path, target_st);
+        sw_init_lazy_tmp(&sw, in_fd, path, target_st, backup_suffix);
     } else {
         sw_init_count_only(&sw);
     }
@@ -4055,7 +4577,7 @@ bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
     *out_replacements = 0;
 
     if (eng->can_stream_lines) {
-        return stream_file_fd(eng, in_fd, CSD_FAST_STDOUT, nullptr, nullptr, out_fd,
+        return stream_file_fd(eng, in_fd, CSD_FAST_STDOUT, nullptr, nullptr, out_fd, nullptr,
                               out_replacements, err_buf, err_cap);
     }
 
@@ -4094,13 +4616,285 @@ bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
     return ok;
 }
 
+static bool engines_all_stream_lines(const csd_engine_t *engines, size_t engine_count) {
+    for (size_t e = 0; e < engine_count; ++e) {
+        if (!engines[e].can_stream_lines) {
+            return false;
+        }
+    }
+    return engine_count > 0;
+}
+
+static bool stream_multi_lines_sink(const csd_engine_t *engines, size_t engine_count,
+                                    csd_worker_ctx_t *wctxs, int in_fd, stream_writer_t *sw,
+                                    size_t *out_replacements, char *err_buf, size_t err_cap) {
+    ag_buf_t in_buf;
+    ag_buf_t out_buf;
+    ag_buf_t scratch_buf;
+    ag_buf_init(&in_buf);
+    ag_buf_init(&out_buf);
+    ag_buf_init(&scratch_buf);
+
+    csd_worker_ctx_t *local_wctxs = nullptr;
+    if (wctxs == nullptr) {
+        local_wctxs = (csd_worker_ctx_t *)calloc(engine_count, sizeof(csd_worker_ctx_t));
+        if (local_wctxs == nullptr) {
+            set_err(err_buf, err_cap, "out of memory");
+            return false;
+        }
+        for (size_t e = 0; e < engine_count; ++e) {
+            csd_worker_ctx_init(&local_wctxs[e], &engines[e]);
+        }
+        wctxs = local_wctxs;
+    }
+
+    size_t *expr_counts = (size_t *)calloc(engine_count, sizeof(size_t));
+    if (expr_counts == nullptr || !ag_buf_reserve(&in_buf, CSD_STREAM_CHUNK - 1u)) {
+        free(expr_counts);
+        if (local_wctxs != nullptr) {
+            for (size_t e = 0; e < engine_count; ++e) {
+                csd_worker_ctx_destroy(&local_wctxs[e]);
+            }
+            free(local_wctxs);
+        }
+        ag_buf_destroy(&in_buf);
+        set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+
+    size_t total_count = 0;
+    size_t file_off = 0;
+    bool ok = true;
+
+    for (;;) {
+        if (in_buf.cap - in_buf.len < 65536u) {
+            if (!ag_buf_reserve(&in_buf, CSD_STREAM_CHUNK)) {
+                set_err(err_buf, err_cap, "out of memory");
+                ok = false;
+                break;
+            }
+        }
+        size_t to_read = in_buf.cap - in_buf.len - 1u;
+        if (to_read > CSD_STREAM_CHUNK) {
+            to_read = CSD_STREAM_CHUNK;
+        }
+        ssize_t n = read(in_fd, in_buf.data + in_buf.len, to_read);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+            }
+            ok = false;
+            break;
+        }
+        bool is_eof = (n == 0);
+        in_buf.len += (size_t)n;
+        in_buf.data[in_buf.len] = '\0';
+
+        size_t cut = in_buf.len;
+        if (!is_eof) {
+            while (cut > 0 && in_buf.data[cut - 1] != '\n') {
+                cut--;
+            }
+        }
+        if (cut > 0) {
+            bool strip_tail_nl = (!is_eof && in_buf.data[cut - 1] == '\n');
+            size_t proc_len = strip_tail_nl ? (cut - 1) : cut;
+            size_t chunk_count = 0;
+            if (!csd_engines_replace_with_budgets(engines, engine_count, wctxs, in_buf.data,
+                                                  proc_len, expr_counts, &out_buf, &scratch_buf,
+                                                  &chunk_count)) {
+                set_err(err_buf, err_cap, "out of memory");
+                ok = false;
+                break;
+            }
+
+            if (sw->kind == SW_LAZY_TMP && !sw->activated && chunk_count > 0) {
+                if (!sw_activate_lazy_tmp(sw, file_off, true, err_buf, err_cap)) {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if (sw->activated) {
+                const char *src = chunk_count > 0 ? out_buf.data : in_buf.data;
+                size_t slen = chunk_count > 0 ? out_buf.len : proc_len;
+                if (strip_tail_nl && chunk_count > 0) {
+                    if (!csd_buf_append_raw(&out_buf, "\n", 1u)) {
+                        set_err(err_buf, err_cap, "out of memory");
+                        ok = false;
+                        break;
+                    }
+                    out_buf.data[out_buf.len] = '\0';
+                    src = out_buf.data;
+                    slen = out_buf.len;
+                } else if (strip_tail_nl) {
+                    slen = cut;
+                }
+                if (slen > 0 && !sw_write_chunk(sw, src, slen)) {
+                    if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+                        (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                    }
+                    ok = false;
+                    break;
+                }
+            }
+
+            total_count += chunk_count;
+            file_off += cut;
+
+            size_t rem = in_buf.len - cut;
+            if (rem > 0) {
+                memmove(in_buf.data, in_buf.data + cut, rem);
+            }
+            in_buf.len = rem;
+            in_buf.data[rem] = '\0';
+
+            shrink_in_buf(&in_buf);
+            if (out_buf.cap > CSD_STREAM_CHUNK * 2u) {
+                ag_buf_destroy(&out_buf);
+            }
+            if (scratch_buf.cap > CSD_STREAM_CHUNK * 2u) {
+                ag_buf_destroy(&scratch_buf);
+            }
+
+            bool all_capped = true;
+            for (size_t e = 0; e < engine_count; ++e) {
+                if (engines[e].max_replacements == 0 ||
+                    expr_counts[e] < engines[e].max_replacements) {
+                    all_capped = false;
+                    break;
+                }
+            }
+            if (all_capped) {
+                if (sw->activated) {
+                    if (in_buf.len > 0 && !sw_write(sw, in_buf.data, in_buf.len)) {
+                        if (err_buf != nullptr && err_cap > 0 && err_buf[0] == '\0') {
+                            (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                        }
+                        ok = false;
+                        break;
+                    }
+                    size_t pt_cap = in_buf.cap > 1 ? in_buf.cap - 1 : 65536u;
+                    if (pt_cap > CSD_STREAM_CHUNK) {
+                        pt_cap = CSD_STREAM_CHUNK;
+                    }
+                    if (!is_eof &&
+                        !stream_passthrough_rest(in_fd, sw, in_buf.data, pt_cap, err_buf, err_cap)) {
+                        ok = false;
+                    }
+                }
+                break;
+            }
+        }
+        if (is_eof) {
+            break;
+        }
+    }
+
+    free(expr_counts);
+    if (local_wctxs != nullptr) {
+        for (size_t e = 0; e < engine_count; ++e) {
+            csd_worker_ctx_destroy(&local_wctxs[e]);
+        }
+        free(local_wctxs);
+    }
+    ag_buf_destroy(&in_buf);
+    ag_buf_destroy(&out_buf);
+    ag_buf_destroy(&scratch_buf);
+    if (ok) {
+        *out_replacements = total_count;
+    }
+    return ok;
+}
+
+static bool stream_multi_file_fd(const csd_engine_t *engines, size_t engine_count,
+                                 csd_worker_ctx_t *wctxs, int in_fd, csd_fast_mode_t mode,
+                                 const char *path, const struct stat *target_st, int out_fd,
+                                 const char *backup_suffix, size_t *out_replacements, char *err_buf,
+                                 size_t err_cap) {
+    stream_writer_t sw;
+    if (mode == CSD_FAST_STDOUT) {
+        if (!sw_init_fd(&sw, out_fd)) {
+            set_err(err_buf, err_cap, "out of memory");
+            return false;
+        }
+    } else if (mode == CSD_FAST_IN_PLACE) {
+        sw_init_lazy_tmp(&sw, in_fd, path, target_st, backup_suffix);
+    } else {
+        sw_init_count_only(&sw);
+    }
+
+    size_t count = 0;
+    bool ok = stream_multi_lines_sink(engines, engine_count, wctxs, in_fd, &sw, &count, err_buf,
+                                      err_cap);
+    ok = sw_finish(&sw, ok, err_buf, err_cap);
+    if (ok) {
+        *out_replacements = count;
+    }
+    return ok;
+}
+
+bool csd_engines_stream_fd(const csd_engine_t *engines, size_t engine_count, int in_fd, int out_fd,
+                           size_t *out_replacements, char *err_buf, size_t err_cap) {
+    *out_replacements = 0;
+    if (engine_count == 0) {
+        return true;
+    }
+    if (engine_count == 1) {
+        return csd_engine_stream_fd(&engines[0], in_fd, out_fd, out_replacements, err_buf, err_cap);
+    }
+    if (engines_all_stream_lines(engines, engine_count)) {
+        return stream_multi_file_fd(engines, engine_count, nullptr, in_fd, CSD_FAST_STDOUT, nullptr,
+                                    nullptr, out_fd, nullptr, out_replacements, err_buf, err_cap);
+    }
+
+    ag_buf_t in_buf;
+    ag_buf_t out_buf;
+    ag_buf_t scratch_buf;
+    ag_buf_init(&in_buf);
+    ag_buf_init(&out_buf);
+    ag_buf_init(&scratch_buf);
+    if (!ag_read_all_fd(in_fd, &in_buf)) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "read failed: %s", strerror(errno));
+        }
+        ag_buf_destroy(&in_buf);
+        return false;
+    }
+
+    size_t count = 0;
+    bool ok = csd_engines_replace(engines, engine_count, nullptr, in_buf.data, in_buf.len, &out_buf,
+                                  &scratch_buf, &count);
+    if (!ok) {
+        set_err(err_buf, err_cap, "replacement failed (out of memory)");
+    } else {
+        const char *src = count > 0 ? out_buf.data : in_buf.data;
+        size_t slen = count > 0 ? out_buf.len : in_buf.len;
+        if (slen > 0 && !ag_write_all_fd(out_fd, src, slen)) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+            }
+            ok = false;
+        }
+    }
+    ag_buf_destroy(&in_buf);
+    ag_buf_destroy(&out_buf);
+    ag_buf_destroy(&scratch_buf);
+    if (ok) {
+        *out_replacements = count;
+    }
+    return ok;
+}
+
 // ============================================================================
 // Atomic File Write, Mmap In-Place, & Parallel Chunked Single-File Engine
 // ============================================================================
 
 static bool csd_atomic_write_file_checked(const char *path, const char *data, size_t len,
                                           mode_t mode, const struct stat *expected_st,
-                                          char *err_buf, size_t err_cap) {
+                                          const char *backup_suffix, char *err_buf,
+                                          size_t err_cap) {
     struct stat pre_st;
     const struct stat *exp = expected_st;
     if (exp == nullptr) {
@@ -4165,6 +4959,7 @@ static bool csd_atomic_write_file_checked(const char *path, const char *data, si
     }
 
     struct stat post_st;
+    bool have_post_st = false;
     if (exp != nullptr) {
         if (lstat(path, &post_st) != 0 || !S_ISREG(post_st.st_mode) ||
             post_st.st_dev != exp->st_dev || post_st.st_ino != exp->st_ino) {
@@ -4176,13 +4971,25 @@ static bool csd_atomic_write_file_checked(const char *path, const char *data, si
             }
             return false;
         }
-    } else if (lstat(path, &post_st) == 0 && !S_ISREG(post_st.st_mode)) {
-        unlink(tmpl);
-        free(tmpl);
-        if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "refusing to overwrite non-regular file %s", path);
+        have_post_st = true;
+    } else if (lstat(path, &post_st) == 0) {
+        if (!S_ISREG(post_st.st_mode)) {
+            unlink(tmpl);
+            free(tmpl);
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "refusing to overwrite non-regular file %s", path);
+            }
+            return false;
         }
-        return false;
+        have_post_st = true;
+    }
+
+    if (backup_suffix != nullptr && have_post_st) {
+        if (!csd_create_backup_file(path, backup_suffix, &post_st, err_buf, err_cap)) {
+            unlink(tmpl);
+            free(tmpl);
+            return false;
+        }
     }
 
     if (rename(tmpl, path) != 0) {
@@ -4201,7 +5008,7 @@ static bool csd_atomic_write_file_checked(const char *path, const char *data, si
 
 bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_t mode,
                            char *err_buf, size_t err_cap) {
-    return csd_atomic_write_file_checked(path, data, len, mode, nullptr, err_buf, err_cap);
+    return csd_atomic_write_file_checked(path, data, len, mode, nullptr, nullptr, err_buf, err_cap);
 }
 
 static bool csd_open_in_place_target(const char *path, int *fd_out, struct stat *st_out,
@@ -4262,10 +5069,10 @@ static bool csd_open_in_place_target(const char *path, int *fd_out, struct stat 
     return true;
 }
 
-bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *path,
-                               bool skip_binary, ag_buf_t *in_buf, ag_buf_t *out_buf,
-                               size_t *out_replacements, bool *out_skipped_binary, char *err_buf,
-                               size_t err_cap) {
+bool csd_process_file_in_place_ex(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *path,
+                                  bool skip_binary, const char *backup_suffix, ag_buf_t *in_buf,
+                                  ag_buf_t *out_buf, size_t *out_replacements,
+                                  bool *out_skipped_binary, char *err_buf, size_t err_cap) {
     *out_replacements = 0;
     if (out_skipped_binary != nullptr) {
         *out_skipped_binary = false;
@@ -4292,8 +5099,8 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
                 return true;
             }
         }
-        bool ok = stream_file_fd(eng, fd, CSD_FAST_IN_PLACE, path, &st, -1, out_replacements,
-                                 err_buf, err_cap);
+        bool ok = stream_file_fd(eng, fd, CSD_FAST_IN_PLACE, path, &st, -1, backup_suffix,
+                                 out_replacements, err_buf, err_cap);
         close(fd);
         return ok;
     }
@@ -4358,7 +5165,15 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
     }
 
     return csd_atomic_write_file_checked(path, out_buf->data, out_buf->len, st.st_mode, &st,
-                                         err_buf, err_cap);
+                                         backup_suffix, err_buf, err_cap);
+}
+
+bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *path,
+                               bool skip_binary, ag_buf_t *in_buf, ag_buf_t *out_buf,
+                               size_t *out_replacements, bool *out_skipped_binary, char *err_buf,
+                               size_t err_cap) {
+    return csd_process_file_in_place_ex(eng, wctx, path, skip_binary, nullptr, in_buf, out_buf,
+                                        out_replacements, out_skipped_binary, err_buf, err_cap);
 }
 
 // ============================================================================
@@ -4790,12 +5605,13 @@ static void *csd_ring_worker_main(void *arg) {
 static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t fsize,
                                     csd_fast_mode_t mode, const char *path,
                                     const struct stat *target_st, int out_fd, size_t threads,
-                                    size_t *out_replacements, char *err_buf, size_t err_cap) {
+                                    const char *backup_suffix, size_t *out_replacements,
+                                    char *err_buf, size_t err_cap) {
     uint32_t want_workers = csd_detect_ring_workers(threads);
     size_t total_slices = (fsize > 0u) ? ((fsize - 1u) / CSD_RING_SLICE_SIZE + 1u) : 0u;
     if (want_workers < 2u || total_slices < 2u) {
-        return stream_file_fd(eng, in_fd, mode, path, target_st, out_fd, out_replacements, err_buf,
-                              err_cap);
+        return stream_file_fd(eng, in_fd, mode, path, target_st, out_fd, backup_suffix,
+                              out_replacements, err_buf, err_cap);
     }
     if ((size_t)want_workers > total_slices) {
         want_workers = (uint32_t)total_slices;
@@ -4867,8 +5683,8 @@ static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t f
         (void)pthread_cond_destroy(&ctx->cv_ready);
         (void)pthread_mutex_destroy(&ctx->wait_mu);
         free(ctx);
-        return stream_file_fd(eng, in_fd, mode, path, target_st, out_fd, out_replacements, err_buf,
-                              err_cap);
+        return stream_file_fd(eng, in_fd, mode, path, target_st, out_fd, backup_suffix,
+                              out_replacements, err_buf, err_cap);
     }
 
     stream_writer_t sw;
@@ -4894,7 +5710,7 @@ static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t f
             return false;
         }
     } else if (mode == CSD_FAST_IN_PLACE) {
-        sw_init_lazy_tmp(&sw, in_fd, path, target_st);
+        sw_init_lazy_tmp(&sw, in_fd, path, target_st, backup_suffix);
     } else {
         sw_init_count_only(&sw);
     }
@@ -5018,9 +5834,10 @@ static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t f
     return ok;
 }
 
-bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_mode_t mode,
-                           bool skip_binary, int out_fd, size_t threads, size_t *out_replacements,
-                           bool *out_skipped_binary, char *err_buf, size_t err_cap) {
+bool csd_process_file_fast_ex(const csd_engine_t *eng, const char *path, csd_fast_mode_t mode,
+                              bool skip_binary, int out_fd, size_t threads,
+                              const char *backup_suffix, size_t *out_replacements,
+                              bool *out_skipped_binary, char *err_buf, size_t err_cap) {
     *out_replacements = 0;
     if (out_skipped_binary != nullptr) {
         *out_skipped_binary = false;
@@ -5074,10 +5891,10 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
             bool ok = false;
             if (fsize >= CSD_PARALLEL_MIN_SIZE && eng->max_replacements == 0u && threads != 1u) {
                 ok = run_parallel_pread_ring(eng, fd, fsize, mode, path, &st, out_fd, threads,
-                                             out_replacements, err_buf, err_cap);
+                                             backup_suffix, out_replacements, err_buf, err_cap);
             } else {
-                ok = stream_file_fd(eng, fd, mode, path, &st, out_fd, out_replacements, err_buf,
-                                    err_cap);
+                ok = stream_file_fd(eng, fd, mode, path, &st, out_fd, backup_suffix,
+                                    out_replacements, err_buf, err_cap);
             }
             close(fd);
             return ok;
@@ -5111,7 +5928,7 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
             *out_replacements = cnt;
             if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
                 ok = csd_atomic_write_file_checked(path, out_buf.data, out_buf.len, st.st_mode,
-                                                   &st, err_buf, err_cap);
+                                                   &st, backup_suffix, err_buf, err_cap);
             } else if (mode == CSD_FAST_STDOUT) {
                 const char *src = cnt > 0 ? out_buf.data : (const char *)mapped;
                 size_t slen = cnt > 0 ? out_buf.len : fsize;
@@ -5166,7 +5983,7 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
         *out_replacements = cnt;
         if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
             ok = csd_atomic_write_file_checked(path, out_buf.data, out_buf.len, st.st_mode, &st,
-                                               err_buf, err_cap);
+                                               backup_suffix, err_buf, err_cap);
         } else if (mode == CSD_FAST_STDOUT) {
             const char *src = cnt > 0 ? out_buf.data : in_buf.data;
             size_t slen = cnt > 0 ? out_buf.len : in_buf.len;
@@ -5180,5 +5997,174 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
     }
     ag_buf_destroy(&in_buf);
     ag_buf_destroy(&out_buf);
+    return ok;
+}
+
+bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_mode_t mode,
+                           bool skip_binary, int out_fd, size_t threads, size_t *out_replacements,
+                           bool *out_skipped_binary, char *err_buf, size_t err_cap) {
+    return csd_process_file_fast_ex(eng, path, mode, skip_binary, out_fd, threads, nullptr,
+                                    out_replacements, out_skipped_binary, err_buf, err_cap);
+}
+
+bool csd_process_file_multi(const csd_engine_t *engines, size_t engine_count,
+                            csd_worker_ctx_t *wctxs, const char *path, csd_fast_mode_t mode,
+                            bool skip_binary, int out_fd, const char *backup_suffix,
+                            ag_buf_t *in_buf, ag_buf_t *out_buf, ag_buf_t *scratch_buf,
+                            size_t *out_replacements, bool *out_skipped_binary, char *err_buf,
+                            size_t err_cap) {
+    *out_replacements = 0;
+    if (out_skipped_binary != nullptr) {
+        *out_skipped_binary = false;
+    }
+    if (engine_count == 0) {
+        return true;
+    }
+    if (engine_count == 1) {
+        return csd_process_file_fast_ex(&engines[0], path, mode, skip_binary, out_fd, 0,
+                                        backup_suffix, out_replacements, out_skipped_binary,
+                                        err_buf, err_cap);
+    }
+
+    int fd = -1;
+    struct stat st;
+    if (mode == CSD_FAST_IN_PLACE) {
+        if (!csd_open_in_place_target(path, &fd, &st, err_buf, err_cap)) {
+            return false;
+        }
+    } else {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "open failed for %s: %s", path, strerror(errno));
+            }
+            return false;
+        }
+        if (fstat(fd, &st) != 0) {
+            int saved = errno;
+            close(fd);
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "fstat failed for %s: %s", path, strerror(saved));
+            }
+            return false;
+        }
+    }
+
+    bool all_stream = engines_all_stream_lines(engines, engine_count);
+    if (S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size >= CSD_STREAM_CHUNK &&
+        all_stream) {
+        if (skip_binary) {
+            bool is_bin = false;
+            if (!probe_fd_is_binary(fd, &is_bin, err_buf, err_cap)) {
+                close(fd);
+                return false;
+            }
+            if (is_bin) {
+                close(fd);
+                if (out_skipped_binary != nullptr) {
+                    *out_skipped_binary = true;
+                }
+                return true;
+            }
+        }
+        bool ok = stream_multi_file_fd(engines, engine_count, wctxs, fd, mode, path, &st, out_fd,
+                                       backup_suffix, out_replacements, err_buf, err_cap);
+        close(fd);
+        return ok;
+    }
+
+    if (!S_ISREG(st.st_mode) && mode == CSD_FAST_STDOUT && all_stream) {
+        bool ok = csd_engines_stream_fd(engines, engine_count, fd, out_fd, out_replacements,
+                                        err_buf, err_cap);
+        close(fd);
+        return ok;
+    }
+
+    ag_buf_t local_in;
+    ag_buf_t local_out;
+    ag_buf_t local_scr;
+    ag_buf_init(&local_in);
+    ag_buf_init(&local_out);
+    ag_buf_init(&local_scr);
+    ag_buf_t *ib = (in_buf != nullptr) ? in_buf : &local_in;
+    ag_buf_t *ob = (out_buf != nullptr) ? out_buf : &local_out;
+    ag_buf_t *sb = (scratch_buf != nullptr) ? scratch_buf : &local_scr;
+
+    const char *src = nullptr;
+    size_t src_len = 0;
+    void *mapped = nullptr;
+    size_t mapped_len = 0;
+
+    if (S_ISREG(st.st_mode) && st.st_size > 0) {
+        mapped = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) {
+#ifdef MADV_SEQUENTIAL
+            (void)madvise(mapped, (size_t)st.st_size, MADV_SEQUENTIAL);
+#endif
+            src = (const char *)mapped;
+            src_len = (size_t)st.st_size;
+            mapped_len = (size_t)st.st_size;
+            close(fd);
+        } else {
+            mapped = nullptr;
+        }
+    }
+
+    if (mapped == nullptr) {
+        ib->len = 0;
+        bool read_ok = ag_read_all_fd(fd, ib);
+        int read_err = errno;
+        close(fd);
+        if (!read_ok) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "read failed for %s: %s", path, strerror(read_err));
+            }
+            ag_buf_destroy(&local_in);
+            ag_buf_destroy(&local_out);
+            ag_buf_destroy(&local_scr);
+            return false;
+        }
+        src = ib->data;
+        src_len = ib->len;
+    }
+
+    if (skip_binary && csd_is_binary(src, src_len)) {
+        if (mapped != nullptr) (void)munmap(mapped, mapped_len);
+        if (out_skipped_binary != nullptr) {
+            *out_skipped_binary = true;
+        }
+        ag_buf_destroy(&local_in);
+        ag_buf_destroy(&local_out);
+        ag_buf_destroy(&local_scr);
+        return true;
+    }
+
+    size_t cnt = 0;
+    bool ok = csd_engines_replace(engines, engine_count, wctxs, src, src_len, ob, sb, &cnt);
+    if (!ok) {
+        set_err(err_buf, err_cap, "replacement failed (out of memory)");
+    } else {
+        *out_replacements = cnt;
+        if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
+            ok = csd_atomic_write_file_checked(path, ob->data, ob->len, st.st_mode, &st,
+                                               backup_suffix, err_buf, err_cap);
+        } else if (mode == CSD_FAST_STDOUT) {
+            const char *wsrc = cnt > 0 ? ob->data : src;
+            size_t wlen = cnt > 0 ? ob->len : src_len;
+            if (wlen > 0 && !ag_write_all_fd(out_fd, wsrc, wlen)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "write failed: %s", strerror(errno));
+                }
+                ok = false;
+            }
+        }
+    }
+
+    if (mapped != nullptr) {
+        (void)munmap(mapped, mapped_len);
+    }
+    ag_buf_destroy(&local_in);
+    ag_buf_destroy(&local_out);
+    ag_buf_destroy(&local_scr);
     return ok;
 }

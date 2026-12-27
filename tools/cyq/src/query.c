@@ -12,6 +12,7 @@
 typedef enum : uint8_t {
     EX_IDENT,      // .
     EX_LITERAL,    // null, bool, int, float, str
+    EX_VAR,        // $name
     EX_FIELD,      // base.key (optional ?)
     EX_INDEX,      // base[idx_expr] (optional ?)
     EX_SLICE,      // base[start:end] (optional ?)
@@ -67,6 +68,10 @@ struct cyq_expr {
     bool optional;
     union {
         cyq_val_t *lit;
+        struct {
+            const char *name;
+            size_t len;
+        } var;
         struct {
             cyq_expr_t *base;
             const char *name;
@@ -148,6 +153,7 @@ typedef enum : uint8_t {
     TK_SLASH_EQ,
     TK_ALT_EQ,
     TK_IDENT,
+    TK_VAR,
     TK_INT,
     TK_FLOAT,
     TK_STRING,
@@ -373,6 +379,21 @@ static bool qp_next_tok(q_parser_t *p, tok_t *out) {
         return true;
     }
 
+    if (c == '$') {
+        size_t dollar_pos = p->pos;
+        p->pos++;
+        if (p->pos >= p->len || !is_ident_start(p->src[p->pos])) {
+            cyq_err_set(p->err, 1, dollar_pos + 1, "query: expected variable name after '$'");
+            return false;
+        }
+        size_t start = p->pos;
+        while (p->pos < p->len && is_ident_cont(p->src[p->pos])) p->pos++;
+        out->kind = TK_VAR;
+        out->ptr = p->src + start;
+        out->len = p->pos - start;
+        return true;
+    }
+
     if (is_ident_start(c)) {
         size_t start = p->pos;
         while (p->pos < p->len && is_ident_cont(p->src[p->pos])) p->pos++;
@@ -487,6 +508,20 @@ static cyq_expr_t *qp_parse_object(q_parser_t *p, int depth) {
             }
             pair.val_expr = qp_parse_assign(p, depth + 1);
             if (pair.val_expr == nullptr) { free(pairs); return nullptr; }
+        } else if (t.kind == TK_VAR) {
+            (void)qp_consume(p, &t);
+            pair.key = ag_arena_strndup(p->arena, t.ptr, t.len);
+            if (pair.key == nullptr) {
+                free(pairs);
+                cyq_err_set(p->err, 1, t.pos + 1, "query: out of memory");
+                return nullptr;
+            }
+            pair.key_len = t.len;
+            cyq_expr_t *ve = ex_alloc(p->arena, EX_VAR);
+            if (ve == nullptr) { free(pairs); return nullptr; }
+            ve->u.var.name = pair.key;
+            ve->u.var.len = pair.key_len;
+            pair.val_expr = ve;
         } else if (t.kind == TK_IDENT || t.kind == TK_STRING) {
             (void)qp_consume(p, &t);
             pair.key = ag_arena_strndup(p->arena, t.ptr, t.len);
@@ -640,6 +675,17 @@ static cyq_expr_t *qp_parse_primary(q_parser_t *p, int depth) {
         cyq_expr_t *e = ex_alloc(p->arena, EX_LITERAL);
         if (e == nullptr) return nullptr;
         e->u.lit = cyq_val_str_owned(p->arena, t.ptr, t.len);
+        return qp_parse_postfix_chain(p, e, depth + 1);
+    }
+    if (t.kind == TK_VAR) {
+        cyq_expr_t *e = ex_alloc(p->arena, EX_VAR);
+        if (e == nullptr) return nullptr;
+        e->u.var.name = ag_arena_strndup(p->arena, t.ptr, t.len);
+        if (e->u.var.name == nullptr) {
+            cyq_err_set(p->err, 1, t.pos + 1, "query: out of memory");
+            return nullptr;
+        }
+        e->u.var.len = t.len;
         return qp_parse_postfix_chain(p, e, depth + 1);
     }
     if (t.kind == TK_LPAREN) {
@@ -1132,7 +1178,20 @@ cyq_expr_t *cyq_query_compile(ag_arena_t *a, const char *src, size_t len, cyq_er
 typedef struct {
     ag_arena_t *arena;
     cyq_err_t *err;
+    const cyq_var_t *vars;
+    size_t nvars;
 } q_eval_t;
+
+static cyq_val_t *lookup_var(const cyq_var_t *vars, size_t nvars, const char *name,
+                             size_t name_len) {
+    for (size_t i = nvars; i > 0; --i) {
+        if (vars[i - 1].name_len == name_len &&
+            memcmp(vars[i - 1].name, name, name_len) == 0) {
+            return vars[i - 1].val;
+        }
+    }
+    return nullptr;
+}
 
 static bool eval_expr(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_val_list_t *out,
                       int depth);
@@ -2346,6 +2405,15 @@ static bool eval_expr(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_val_
         return cyq_list_push(out, in != nullptr ? in : cyq_val_null(ev->arena));
     case EX_LITERAL:
         return cyq_list_push(out, e->u.lit);
+    case EX_VAR: {
+        cyq_val_t *v = lookup_var(ev->vars, ev->nvars, e->u.var.name, e->u.var.len);
+        if (v == nullptr) {
+            cyq_err_set(ev->err, 0, 0, "query: undefined variable '$%.*s'", (int)e->u.var.len,
+                        e->u.var.name);
+            return false;
+        }
+        return cyq_list_push(out, v);
+    }
     case EX_OPTIONAL: {
         cyq_err_t saved_err = {};
         cyq_err_t *orig_err = ev->err;
@@ -2716,13 +2784,20 @@ static bool eval_expr(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_val_
     return false;
 }
 
-bool cyq_query_eval(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input, cyq_val_list_t *out,
-                    cyq_err_t *err) {
+bool cyq_query_eval_vars(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input,
+                         const cyq_var_t *vars, size_t nvars, cyq_val_list_t *out, cyq_err_t *err) {
     q_eval_t ev = {
         .arena = a,
         .err = err,
+        .vars = vars,
+        .nvars = nvars,
     };
     return eval_expr(&ev, expr, input, out, 0);
+}
+
+bool cyq_query_eval(ag_arena_t *a, const cyq_expr_t *expr, cyq_val_t *input, cyq_val_list_t *out,
+                    cyq_err_t *err) {
+    return cyq_query_eval_vars(a, expr, input, nullptr, 0, out, err);
 }
 
 bool cyq_query_extract_dotted_path(const cyq_expr_t *expr, cyq_path_seg_t *segs, size_t max_segs,
@@ -2751,4 +2826,115 @@ bool cyq_query_extract_dotted_path(const cyq_expr_t *expr, cyq_path_seg_t *segs,
     }
     *out_n = n;
     return true;
+}
+
+static bool extract_edit_path(const cyq_expr_t *expr, const cyq_var_t *vars, size_t nvars,
+                              cyq_path_seg_t *segs, size_t max_segs, size_t *out_n) {
+    if (expr == nullptr || segs == nullptr || max_segs == 0 || out_n == nullptr) {
+        return false;
+    }
+    cyq_path_seg_t rev[16];
+    size_t cap = max_segs < 16 ? max_segs : 16;
+    size_t n = 0;
+    const cyq_expr_t *cur = expr;
+    while (cur != nullptr) {
+        if (cur->kind == EX_FIELD) {
+            if (cur->optional || n >= cap) return false;
+            rev[n].ptr = cur->u.field.name;
+            rev[n].len = cur->u.field.len;
+            n++;
+            cur = cur->u.field.base;
+        } else if (cur->kind == EX_INDEX) {
+            if (cur->optional || n >= cap) return false;
+            const cyq_expr_t *idx = cur->u.index.idx;
+            if (idx == nullptr) return false;
+            const cyq_val_t *kv = nullptr;
+            if (idx->kind == EX_LITERAL) {
+                kv = idx->u.lit;
+            } else if (idx->kind == EX_VAR) {
+                kv = lookup_var(vars, nvars, idx->u.var.name, idx->u.var.len);
+            }
+            if (kv == nullptr || (kv->type != CYQ_STR && kv->type != CYQ_DATETIME)) {
+                return false;
+            }
+            rev[n].ptr = kv->u.s.ptr;
+            rev[n].len = kv->u.s.len;
+            n++;
+            cur = cur->u.index.base;
+        } else {
+            break;
+        }
+    }
+    if (cur == nullptr || cur->kind != EX_IDENT || n == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        segs[i] = rev[n - 1 - i];
+    }
+    *out_n = n;
+    return true;
+}
+
+bool cyq_query_extract_simple_edit(ag_arena_t *a, const cyq_expr_t *expr, const cyq_var_t *vars,
+                                   size_t nvars, cyq_simple_edit_t *out) {
+    if (expr == nullptr || out == nullptr) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (expr->kind == EX_ASSIGN && expr->op == OP_SET) {
+        if (!extract_edit_path(expr->u.bin.lhs, vars, nvars, out->segs, 16, &out->nsegs)) {
+            return false;
+        }
+        const cyq_expr_t *rhs = expr->u.bin.rhs;
+        if (rhs == nullptr) return false;
+        cyq_val_t *val = nullptr;
+        if (rhs->kind == EX_LITERAL) {
+            val = rhs->u.lit;
+        } else if (rhs->kind == EX_UNARY && rhs->op == OP_NEG && rhs->u.un.arg != nullptr &&
+                   rhs->u.un.arg->kind == EX_LITERAL) {
+            const cyq_val_t *lit = rhs->u.un.arg->u.lit;
+            if (lit == nullptr) return false;
+            if (lit->type == CYQ_INT) {
+                if (lit->u.i == INT64_MIN) {
+                    val = cyq_val_float(a, -(double)lit->u.i);
+                } else {
+                    val = cyq_val_int(a, -lit->u.i);
+                }
+            } else if (lit->type == CYQ_FLOAT) {
+                val = cyq_val_float(a, -lit->u.f);
+            } else {
+                return false;
+            }
+        } else if (rhs->kind == EX_VAR) {
+            val = lookup_var(vars, nvars, rhs->u.var.name, rhs->u.var.len);
+        } else {
+            return false;
+        }
+        if (val == nullptr || val->type == CYQ_ARRAY || val->type == CYQ_MAP) {
+            return false;
+        }
+        if (val->type == CYQ_STR || val->type == CYQ_DATETIME) {
+            // Multiline strings need block-scalar formatting -> fall back to full DOM emit
+            if (memchr(val->u.s.ptr, '\n', val->u.s.len) != nullptr ||
+                memchr(val->u.s.ptr, '\r', val->u.s.len) != nullptr) {
+                return false;
+            }
+        }
+        out->kind = CYQ_EDIT_SET_SCALAR;
+        out->val = val;
+        return true;
+    }
+
+    if (expr->kind == EX_CALL && expr->u.call.name_len == 3 &&
+        memcmp(expr->u.call.name, "del", 3) == 0 && expr->u.call.nargs == 1) {
+        if (!extract_edit_path(expr->u.call.args[0], vars, nvars, out->segs, 16, &out->nsegs)) {
+            return false;
+        }
+        out->kind = CYQ_EDIT_DEL_KEY;
+        out->val = nullptr;
+        return true;
+    }
+
+    return false;
 }

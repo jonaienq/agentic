@@ -286,6 +286,18 @@ int cjq_cli_parse(int argc, char **argv, cjq_config_t *cfg) {
                     cfg->stream = true;
                     continue;
                 }
+                if (strcmp(arg, "--jsonc") == 0) {
+                    cfg->jsonc = true;
+                    continue;
+                }
+                if (strcmp(arg, "--inplace") == 0) {
+                    cfg->inplace = true;
+                    continue;
+                }
+                if (strcmp(arg, "--quiet") == 0) {
+                    cfg->quiet = true;
+                    continue;
+                }
                 if (strcmp(arg, "--exit-status") == 0) {
                     cfg->exit_status = true;
                     continue;
@@ -438,6 +450,12 @@ int cjq_cli_parse(int argc, char **argv, cjq_config_t *cfg) {
                 case 'n':
                     cfg->null_input = true;
                     break;
+                case 'i':
+                    cfg->inplace = true;
+                    break;
+                case 'q':
+                    cfg->quiet = true;
+                    break;
                 case 'e':
                     cfg->exit_status = true;
                     break;
@@ -524,6 +542,26 @@ int cjq_cli_parse(int argc, char **argv, cjq_config_t *cfg) {
         cfg->filter_len = 1;
     }
 
+    if (cfg->inplace) {
+        if (cfg->file_count == 0) {
+            if (cfg->null_input) {
+                fprintf(stderr,
+                        "cjq: -i/--inplace cannot be used with --null-input without file arguments\n");
+            } else {
+                fprintf(stderr, "cjq: -i/--inplace requires at least one file argument\n");
+            }
+            cjq_config_destroy(cfg);
+            return 2;
+        }
+        for (size_t i = 0; i < cfg->file_count; ++i) {
+            if (strcmp(cfg->files[i], "-") == 0) {
+                fprintf(stderr, "cjq: -i/--inplace cannot edit stdin ('-')\n");
+                cjq_config_destroy(cfg);
+                return 2;
+            }
+        }
+    }
+
     // Finalize formatting options
     cfg->fmt.compact = cfg->compact;
     cfg->fmt.raw_output = cfg->raw_output;
@@ -532,7 +570,7 @@ int cjq_cli_parse(int argc, char **argv, cjq_config_t *cfg) {
     bool no_color_env = (getenv("NO_COLOR") != nullptr);
     if (cfg->force_color) {
         cfg->fmt.use_color = true;
-    } else if (cfg->monochrome) {
+    } else if (cfg->monochrome || cfg->inplace) {
         cfg->fmt.use_color = false;
     } else {
         cfg->fmt.use_color = (isatty(STDOUT_FILENO) != 0) && !cfg->raw_output && !no_color_env;
@@ -581,6 +619,9 @@ void cjq_cli_print_help(void) {
           "  -R, --raw-input          read each line as string instead of JSON\n"
           "  -n, --null-input         use `null` as the single input value\n"
           "      --stream             parse input in stream fashion, outputting [path, leaf] arrays\n"
+          "      --jsonc              accept JSONC input (// and /* */ comments, trailing commas)\n"
+          "  -i, --inplace            edit regular file(s) in-place atomically\n"
+          "  -q, --quiet              suppress normal stdout output (pairs with -e)\n"
           "  -e, --exit-status        set exit status code based on the output\n"
           "  -C, --color-output       colorize JSON output\n"
           "  -M, --monochrome-output  disable colored output\n"

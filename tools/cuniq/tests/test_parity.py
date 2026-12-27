@@ -571,6 +571,58 @@ def run_unsorted_and_top_tests(r: Runner) -> None:
     )
 
 
+def run_group_tests(r: Runner) -> None:
+    """Test GNU uniq --group[=separate|prepend|append|both] with live guniq parity."""
+    sample = b"a\na\nb\nc\nc\n"
+    no_nl = b"a\nb"
+    single = b"solo\n"
+
+    # Empty input produces empty output in ALL 4 modes
+    for flag in ("--group", "--group=separate", "--group=prepend", "--group=append", "--group=both"):
+        r.assert_case(f"group_empty_{flag}", [flag], b"", b"")
+
+    # Standard inputs
+    r.assert_case("group_default", ["--group"], sample, b"a\na\n\nb\n\nc\nc\n")
+    r.assert_case("group_separate", ["--group=separate"], sample, b"a\na\n\nb\n\nc\nc\n")
+    r.assert_case("group_prepend", ["--group=prepend"], sample, b"\na\na\n\nb\n\nc\nc\n")
+    r.assert_case("group_append", ["--group=append"], sample, b"a\na\n\nb\n\nc\nc\n\n")
+    r.assert_case("group_both", ["--group=both"], sample, b"\na\na\n\nb\n\nc\nc\n\n")
+
+    # Single group
+    r.assert_case("group_single_sep", ["--group=separate"], single, b"solo\n")
+    r.assert_case("group_single_pre", ["--group=prepend"], single, b"\nsolo\n")
+    r.assert_case("group_single_app", ["--group=append"], single, b"solo\n\n")
+    r.assert_case("group_single_both", ["--group=both"], single, b"\nsolo\n\n")
+
+    # Missing trailing newline
+    r.assert_case("group_nonl_sep", ["--group=separate"], no_nl, b"a\n\nb\n")
+    r.assert_case("group_nonl_both", ["--group=both"], no_nl, b"\na\n\nb\n\n")
+
+    # Combined with -z, -i, -f, -s, -w
+    r.assert_case("group_zero_both", ["-z", "--group=both"], b"a\x00a\x00b\x00", b"\x00a\x00a\x00\x00b\x00\x00")
+    r.assert_case("group_icase_f1", ["-i", "-f", "1", "--group=separate"],
+                  b"1 foo\n2 FOO\n3 bar\n4 BAR\n", b"1 foo\n2 FOO\n\n3 bar\n4 BAR\n")
+    r.assert_case("group_s1_w2", ["-s", "1", "-w", "2", "--group=prepend"],
+                  b"xab1\nyab2\nzcd3\n", b"\nxab1\nyab2\n\nzcd3\n")
+
+    # Reject combining --group with -c / -d / -D / -u and invalid --group values
+    for bad_args in (
+        ["--group", "-c"],
+        ["--group", "-d"],
+        ["--group", "-D"],
+        ["--group", "-u"],
+        ["--group=both", "-c"],
+        ["--group=invalid"],
+        ["--group="],
+    ):
+        res = r._run(r.cuniq, bad_args, sample)
+        r.check(
+            res.returncode != 0 and len(res.stderr) > 0,
+            f"group_reject_{'_'.join(bad_args)}",
+            f"rc={res.returncode} stderr={res.stderr!r}",
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="GNU coreutils uniq parity test suite for cuniq")
     ap.add_argument("cuniq", help="Path to cuniq binary")
@@ -587,6 +639,7 @@ def main() -> int:
     run_long_lines_and_io_tests(runner)
     run_large_parallel_stitch_tests(runner)
     run_unsorted_and_top_tests(runner)
+    run_group_tests(runner)
 
     print(
         f"cuniq_parity_tests: {runner.passed} passed, {runner.failed} failed"

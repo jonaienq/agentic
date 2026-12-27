@@ -2058,6 +2058,291 @@ def suite_parallel_cli(h: Harness) -> None:
     )
 
 
+def suite_wishlist_features(h: Harness) -> None:
+    cat = "wishlist_features"
+
+    # 1. --sort <path|size|mtime>[:asc|desc] + --reverse (fd#1875)
+    def t_sort_and_reverse() -> None:
+        root = mk_temp_dir("cfd_sort_")
+        try:
+            mkdir_p(root, "sub")
+            p_b = write_file(root, "b_mid.txt", "x" * 200)
+            p_a = write_file(root, "a_big.txt", "x" * 500)
+            p_c = write_file(root, "c_small.txt", "x" * 50)
+            p_t = write_file(root, "sub/d_tie.txt", "x" * 50)
+            now = int(time.time())
+            os.utime(p_a, (now - 300, now - 300))
+            os.utime(p_b, (now - 100, now - 100))
+            os.utime(p_c, (now - 200, now - 200))
+            os.utime(p_t, (now - 200, now - 200))
+
+            # Path asc / desc / --reverse (preserve exact raw emission order!)
+            r_pa = h.run(["-C", root, "-t", "f", "-j", "4", "--sort", "path"])
+            assert_rc(r_pa, 0)
+            assert_eq(r_pa.raw_lines(), ["a_big.txt", "b_mid.txt", "c_small.txt", "sub/d_tie.txt"])
+
+            r_pd = h.run(["-C", root, "-t", "f", "-j", "4", "--sort", "path:desc"])
+            assert_rc(r_pd, 0)
+            assert_eq(r_pd.raw_lines(), ["sub/d_tie.txt", "c_small.txt", "b_mid.txt", "a_big.txt"])
+
+            r_rev = h.run(["-C", root, "-t", "f", "--reverse"])
+            assert_rc(r_rev, 0)
+            assert_eq(r_rev.raw_lines(), ["sub/d_tie.txt", "c_small.txt", "b_mid.txt", "a_big.txt"])
+
+            # Size asc / desc (tie broken deterministically by path asc)
+            r_sa = h.run(["-C", root, "-t", "f", "--sort", "size"])
+            assert_rc(r_sa, 0)
+            assert_eq(r_sa.raw_lines(), ["c_small.txt", "sub/d_tie.txt", "b_mid.txt", "a_big.txt"])
+
+            r_sd = h.run(["-C", root, "-t", "f", "--sort", "size:desc"])
+            assert_rc(r_sd, 0)
+            assert_eq(r_sd.raw_lines(), ["a_big.txt", "b_mid.txt", "c_small.txt", "sub/d_tie.txt"])
+
+            r_srev = h.run(["-C", root, "-t", "f", "--sort", "size", "--reverse"])
+            assert_rc(r_srev, 0)
+            assert_eq(r_srev.raw_lines(), ["a_big.txt", "b_mid.txt", "c_small.txt", "sub/d_tie.txt"])
+
+            # --sort size:desc -1 returns the largest file
+            r_top1 = h.run(["-C", root, "-t", "f", "--sort", "size:desc", "-1"])
+            assert_rc(r_top1, 0)
+            assert_eq(r_top1.raw_lines(), ["a_big.txt"])
+
+            # Mtime asc / desc (tie at now-200 broken by path asc)
+            r_ma = h.run(["-C", root, "-t", "f", "--sort", "mtime"])
+            assert_rc(r_ma, 0)
+            assert_eq(r_ma.raw_lines(), ["a_big.txt", "c_small.txt", "sub/d_tie.txt", "b_mid.txt"])
+
+            r_md = h.run(["-C", root, "-t", "f", "--sort", "mtime:desc"])
+            assert_rc(r_md, 0)
+            assert_eq(r_md.raw_lines(), ["b_mid.txt", "c_small.txt", "sub/d_tie.txt", "a_big.txt"])
+
+            # Works with -0, --format, -l, -x, -X
+            r_z = h.run(["-C", root, "-t", "f", "--sort", "size:desc", "-0"])
+            assert_rc(r_z, 0)
+            assert_eq(
+                r_z.stdout.split(b"\x00")[:-1],
+                [b"./a_big.txt", b"./b_mid.txt", b"./c_small.txt", b"./sub/d_tie.txt"],
+            )
+
+            r_fmt = h.run(["-C", root, "-t", "f", "--sort", "size:desc", "--format", "{/}"])
+            assert_rc(r_fmt, 0)
+            assert_eq(r_fmt.raw_lines(), ["a_big.txt", "b_mid.txt", "c_small.txt", "d_tie.txt"])
+
+            r_ld = h.run(["-C", root, "-t", "f", "--sort", "size:desc", "-l"])
+            assert_rc(r_ld, 0)
+            ld_lines = r_ld.raw_lines()
+            assert_eq(len(ld_lines), 4)
+            assert_true(ld_lines[0].endswith("a_big.txt"))
+            assert_true(ld_lines[1].endswith("b_mid.txt"))
+
+            r_x = h.run(["-C", root, "-t", "f", "--sort", "size:desc", "-x", "echo", "{/}", ";"])
+            assert_rc(r_x, 0)
+            assert_eq(r_x.raw_lines(), ["a_big.txt", "b_mid.txt", "c_small.txt", "d_tie.txt"])
+
+            r_X = h.run(["-C", root, "-t", "f", "--sort", "size:desc", "-X", "echo", "{/}", ";"])
+            assert_rc(r_X, 0)
+            assert_eq(r_X.raw_lines(), ["a_big.txt b_mid.txt c_small.txt d_tie.txt"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.test(cat, "sort_and_reverse", t_sort_and_reverse)
+
+    # 2. -v / --invert-match (fd#1207)
+    def t_invert_match() -> None:
+        root = mk_temp_dir("cfd_inv_")
+        try:
+            mkdir_p(root, ".git")
+            mkdir_p(root, "sub")
+            write_file(root, ".gitignore", "ignored.rs\n")
+            write_file(root, "ignored.rs", "x" * 20)
+            write_file(root, "alpha.rs", "x" * 20)
+            write_file(root, "alpha_test.rs", "x" * 20)
+            write_file(root, "beta.rs", "x" * 20)
+            write_file(root, "beta.txt", "x" * 20)
+            write_file(root, "sub/gamma_test.rs", "x" * 20)
+            write_file(root, "sub/gamma.rs", "x" * 5)
+
+            # Inverts pattern while keeping -t f, -e rs, .gitignore intact
+            assert_lines(
+                h.run(["-C", root, "-v", "-t", "f", "-e", "rs", "test"]),
+                ["alpha.rs", "beta.rs", "sub/gamma.rs"],
+            )
+            # Keeps -S size filter and -d depth filter intact
+            assert_lines(
+                h.run(["-C", root, "--invert-match", "-t", "f", "-e", "rs", "-S", "+10b", "test"]),
+                ["alpha.rs", "beta.rs"],
+            )
+            assert_lines(
+                h.run(["-C", root, "-v", "-t", "f", "-e", "rs", "-d", "1", "alpha"]),
+                ["beta.rs"],
+            )
+            # Full-path -p inversion
+            assert_lines(
+                h.run(["-C", root, "-v", "-p", "-t", "f", "-e", "rs", "sub/"]),
+                ["alpha.rs", "alpha_test.rs", "beta.rs"],
+            )
+            # Empty match-all pattern inverted matches nothing
+            assert_lines(h.run(["-C", root, "-v", ""]), [])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.test(cat, "invert_match", t_invert_match)
+
+    # 3. --ctime / --changed-within-ctime / --changed-before-ctime (fd#1437)
+    def t_ctime_filters() -> None:
+        root = mk_temp_dir("cfd_ctime_")
+        try:
+            p_old = write_file(root, "old_birth.txt", "old")
+            now = int(time.time())
+            # On macOS APFS, backdating mtime also backdates birthtime; advancing mtime back
+            # to `now` leaves birthtime at `now - 7200` while mtime == `now`.
+            os.utime(p_old, (now - 7200, now - 7200))
+            os.utime(p_old, (now, now))
+            p_new = write_file(root, "fresh.txt", "new")
+
+            st_old = os.stat(p_old)
+            btime_old = getattr(st_old, "st_birthtime", None)
+            if btime_old is not None and (now - btime_old) >= 3600:
+                # mtime filter sees BOTH files as recent
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--changed-within", "10min"]),
+                    ["fresh.txt", "old_birth.txt"],
+                )
+                # --ctime modifies --changed-within / --changed-before to use birthtime
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--ctime", "--changed-within", "10min"]),
+                    ["fresh.txt"],
+                )
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--ctime", "--changed-before", "10min"]),
+                    ["old_birth.txt"],
+                )
+                # Direct --changed-within-ctime / --changed-before-ctime and --created-* aliases
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--changed-within-ctime", "10min"]),
+                    ["fresh.txt"],
+                )
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--changed-before-ctime", "10min"]),
+                    ["old_birth.txt"],
+                )
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--created-within", "10min"]),
+                    ["fresh.txt"],
+                )
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--created-before", "10min"]),
+                    ["old_birth.txt"],
+                )
+            else:
+                # Fallback check on filesystems without backdatable birthtime
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--changed-within-ctime", "1h"]),
+                    ["fresh.txt", "old_birth.txt"],
+                )
+                assert_lines(
+                    h.run(["-C", root, "-t", "f", "--changed-before-ctime", "1d"]),
+                    [],
+                )
+            _ = p_new
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.test(cat, "ctime_birth_filters", t_ctime_filters)
+
+    # 4. {.ext} & {/.ext} extension placeholders (fd#1818)
+    def t_ext_placeholders() -> None:
+        root = mk_temp_dir("cfd_ext_tpl_")
+        try:
+            write_file(root, "bar.tar.gz", "a")
+            write_file(root, ".bashrc", "b")
+            write_file(root, "Makefile", "c")
+            write_file(root, ".env.local", "d")
+
+            r = h.run([
+                "-C", root, "-H", "-t", "f", "--sort", "path",
+                "--format", "{/}=[{.ext}][{/.ext}]",
+            ])
+            assert_rc(r, 0)
+            assert_eq(
+                r.raw_lines(),
+                [
+                    ".bashrc=[][]",
+                    ".env.local=[local][.local]",
+                    "Makefile=[][]",
+                    "bar.tar.gz=[gz][.gz]",
+                ],
+            )
+
+            # Also works inside -x and -X
+            rx = h.run([
+                "-C", root, "-t", "f", "--sort", "path",
+                "-x", "echo", "{/}:{.ext}:{/.ext}", ";",
+            ])
+            assert_rc(rx, 0)
+            assert_eq(rx.raw_lines(), ["Makefile::", "bar.tar.gz:gz:.gz"])
+
+            rX = h.run([
+                "-C", root, "-t", "f", "--sort", "path",
+                "-X", "echo", "{/.ext}", ";",
+            ])
+            assert_rc(rX, 0)
+            assert_eq(rX.raw_lines(), [" .gz"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.test(cat, "ext_placeholders", t_ext_placeholders)
+
+    # 5. .jj (Jujutsu VCS) ignore support (fd#1817)
+    def t_jj_vcs_ignore() -> None:
+        root = mk_temp_dir("cfd_jj_")
+        try:
+            # Non-colocated Jujutsu repository: has .jj/ ONLY (no .git!)
+            mkdir_p(root, ".jj/repo")
+            mkdir_p(root, "src")
+            write_file(root, ".jj/repo/store", "internal")
+            write_file(root, ".gitignore", "*.log\nbuild/\n")
+            write_file(root, "keep.rs", "fn main() {}")
+            write_file(root, "drop.log", "noise")
+            mkdir_p(root, "build")
+            write_file(root, "build/out.o", "obj")
+            write_file(root, "src/lib.rs", "pub fn x() {}")
+            write_file(root, "src/debug.log", "noise")
+
+            # Root of .jj repo respects .gitignore and hides .jj
+            assert_lines(
+                h.run(["-C", root, "-t", "f"]),
+                ["keep.rs", "src/lib.rs"],
+            )
+            # Subdirectory inside .jj repo inherits parent .jj VCS root & .gitignore
+            assert_lines(
+                h.run(["-C", os.path.join(root, "src"), "-t", "f"]),
+                ["lib.rs"],
+            )
+            # --no-ignore-vcs bypasses .gitignore in .jj repo
+            assert_lines(
+                h.run(["-C", root, "-t", "f", "--no-ignore-vcs"]),
+                ["build/out.o", "drop.log", "keep.rs", "src/debug.log", "src/lib.rs"],
+            )
+            # Nested non-colocated .jj repo inside a non-VCS parent
+            outer = mk_temp_dir("cfd_jj_outer_")
+            try:
+                mkdir_p(outer, "nested/.jj")
+                write_file(outer, "nested/.gitignore", "*.tmp\n")
+                write_file(outer, "nested/good.txt", "ok")
+                write_file(outer, "nested/bad.tmp", "skip")
+                assert_lines(
+                    h.run(["-C", outer, "-t", "f"]),
+                    ["nested/good.txt"],
+                )
+            finally:
+                shutil.rmtree(outer, ignore_errors=True)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.test(cat, "jj_vcs_ignore", t_jj_vcs_ignore)
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -2117,6 +2402,7 @@ def main() -> int:
         ("format_color_exec", suite_format_color_exec),
         ("tracked", suite_tracked),
         ("parallel_cli", suite_parallel_cli),
+        ("wishlist_features", suite_wishlist_features),
     ]
 
     try:

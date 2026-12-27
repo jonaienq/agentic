@@ -3,7 +3,7 @@
 cawk \- high-speed SIMD bytecode-VM C23 POSIX AWK implementation
 .SH SYNOPSIS
 .B cawk
-[\fB\-F\fR \fIfs\fR] [\fB\-v\fR \fIvar=val\fR] [\fB\-f\fR \fIprogfile\fR | \fIprogram\fR] [\fIfile\fR...]
+[\fB\-F\fR \fIfs\fR] [\fB\-v\fR \fIvar=val\fR] [\fB\-\-csv\fR] [\fB\-f\fR \fIprogfile\fR | \fIprogram\fR] [\fIfile\fR...]
 .SH DESCRIPTION
 .B cawk
 is a modern C23 POSIX AWK interpreter built around a computed-goto bytecode virtual machine,
@@ -20,6 +20,10 @@ Read AWK program text from \fIprogfile\fR. May be specified multiple times.
 .TP
 .BI \-v " var=val"
 Assign \fIval\fR to variable \fIvar\fR before executing \fBBEGIN\fR blocks.
+.TP
+.B \-\-csv
+Enable RFC-4180 CSV input mode (quoted fields, \fB""\fR escapes, CRLF/LF endings,
+and multiline quoted fields).
 .TP
 .B \-\-posix
 Enable strict POSIX AWK compatibility behavior.

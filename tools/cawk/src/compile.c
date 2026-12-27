@@ -447,7 +447,8 @@ static void analyze_expr(const cawk_expr_t *e, const cawk_func_def_t *fn, bool i
                          is_name_eq(nm, nl, "sqrt") || is_name_eq(nm, nl, "int") ||
                          is_name_eq(nm, nl, "rand") || is_name_eq(nm, nl, "srand") ||
                          is_name_eq(nm, nl, "system") || is_name_eq(nm, nl, "close") ||
-                         is_name_eq(nm, nl, "fflush");
+                         is_name_eq(nm, nl, "fflush") || is_name_eq(nm, nl, "systime") ||
+                         is_name_eq(nm, nl, "mktime") || is_name_eq(nm, nl, "strftime");
             if (!is_bi) {
                 // Conservative: user function might observe $0/$k/NF/NR or call getline
                 an->observes_record = true;
@@ -808,7 +809,8 @@ static bool compile_builtin_call(compiler_t *cc, const cawk_expr_t *e) {
         {"sqrt", CAWK_BI_SQRT, 1, 1},       {"int", CAWK_BI_INT, 1, 1},
         {"rand", CAWK_BI_RAND, 0, 0},       {"srand", CAWK_BI_SRAND, 0, 1},
         {"system", CAWK_BI_SYSTEM, 1, 1},   {"close", CAWK_BI_CLOSE, 1, 1},
-        {"fflush", CAWK_BI_FFLUSH, 0, 1},
+        {"fflush", CAWK_BI_FFLUSH, 0, 1},   {"systime", CAWK_BI_SYSTIME, 0, 0},
+        {"mktime", CAWK_BI_MKTIME, 1, 2},   {"strftime", CAWK_BI_STRFTIME, 0, 3},
     };
 
     for (size_t i = 0; i < sizeof(k_builtins) / sizeof(k_builtins[0]); ++i) {

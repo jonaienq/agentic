@@ -243,10 +243,13 @@ static bool is_builtin_func(const char *name, uint32_t len) {
                memcmp(name, "split", 5) == 0 || memcmp(name, "srand", 5) == 0;
     case 6:
         return memcmp(name, "fflush", 6) == 0 || memcmp(name, "length", 6) == 0 ||
-               memcmp(name, "substr", 6) == 0 || memcmp(name, "system", 6) == 0;
+               memcmp(name, "mktime", 6) == 0 || memcmp(name, "substr", 6) == 0 ||
+               memcmp(name, "system", 6) == 0;
     case 7:
-        return memcmp(name, "sprintf", 7) == 0 || memcmp(name, "tolower", 7) == 0 ||
-               memcmp(name, "toupper", 7) == 0;
+        return memcmp(name, "sprintf", 7) == 0 || memcmp(name, "systime", 7) == 0 ||
+               memcmp(name, "tolower", 7) == 0 || memcmp(name, "toupper", 7) == 0;
+    case 8:
+        return memcmp(name, "strftime", 8) == 0;
     default:
         return false;
     }

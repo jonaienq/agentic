@@ -1245,15 +1245,33 @@ static void frame_finalize_links(cfd_ignore_frame_t *f) {
     }
 }
 
-static bool dir_has_git_entry(const char *dir_path) {
+static bool dir_has_vcs_entry(const char *dir_path, bool *has_git_out) {
+    const char *pfx = (dir_path[0] == '/' && dir_path[1] == '\0') ? "" : dir_path;
     char buf[PATH_MAX];
-    int n = snprintf(buf, sizeof(buf), "%s/.git",
-                     (dir_path[0] == '/' && dir_path[1] == '\0') ? "" : dir_path);
-    if (n <= 0 || (size_t)n >= sizeof(buf)) {
-        return false;
-    }
     struct stat st;
-    return lstat(buf, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode));
+
+    int n = snprintf(buf, sizeof(buf), "%s/.git", pfx);
+    if (n > 0 && (size_t)n < sizeof(buf) && lstat(buf, &st) == 0 &&
+        (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) {
+        if (has_git_out != nullptr) {
+            *has_git_out = true;
+        }
+        return true;
+    }
+
+    // Recognize Jujutsu (.jj) VCS root marker alongside .git (fd#1817)
+    n = snprintf(buf, sizeof(buf), "%s/.jj", pfx);
+    if (n > 0 && (size_t)n < sizeof(buf) && lstat(buf, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (has_git_out != nullptr) {
+            *has_git_out = false;
+        }
+        return true;
+    }
+
+    if (has_git_out != nullptr) {
+        *has_git_out = false;
+    }
+    return false;
 }
 
 // Compute search root's relative path under search CWD (with trailing '/') for --ignore-file anchoring.
@@ -1345,14 +1363,17 @@ cfd_ignore_frame_t *cfd_ignore_init_root(cfd_ignore_ctx_t *ctx, const char *root
         cur_len = (slash == 0) ? 1 : slash;
     }
 
-    // Locate nearest enclosing git repository root
+    // Locate nearest enclosing VCS repository root (.git or .jj)
     int git_root_idx = -1;
+    bool git_root_has_git = false;
     char tmp_dir[PATH_MAX];
     for (size_t i = 0; i < num_dirs; ++i) {
         memcpy(tmp_dir, norm_root, dir_lens[i]);
         tmp_dir[dir_lens[i]] = '\0';
-        if (dir_has_git_entry(tmp_dir)) {
+        bool has_git = false;
+        if (dir_has_vcs_entry(tmp_dir, &has_git)) {
             git_root_idx = (int)i;
+            git_root_has_git = has_git;
             break;
         }
     }
@@ -1364,7 +1385,7 @@ cfd_ignore_frame_t *cfd_ignore_init_root(cfd_ignore_ctx_t *ctx, const char *root
     size_t start_i = ctx->no_ignore_parent ? 0 : (num_dirs - 1);
 
     // If --no-ignore-parent is set, still load .git/info/exclude from git_root_idx if above root
-    if (ctx->no_ignore_parent && git_root_idx > 0 && !ctx->no_ignore_vcs) {
+    if (ctx->no_ignore_parent && git_root_idx > 0 && git_root_has_git && !ctx->no_ignore_vcs) {
         size_t gi = (size_t)git_root_idx;
         memcpy(tmp_dir, norm_root, dir_lens[gi]);
         tmp_dir[dir_lens[gi]] = '\0';
@@ -1426,7 +1447,7 @@ cfd_ignore_frame_t *cfd_ignore_init_root(cfd_ignore_ctx_t *ctx, const char *root
                 any_loaded = true;
             }
         }
-        if (is_git_here && !ctx->no_ignore_vcs) {
+        if (is_git_here && git_root_has_git && !ctx->no_ignore_vcs) {
             if (load_git_exclude_at(&f->arena, dfd, &f->git_exclude, ctx->show_errors, tmp_dir)) {
                 any_loaded = true;
             }
@@ -1472,29 +1493,30 @@ cfd_ignore_frame_t *cfd_ignore_init_root(cfd_ignore_ctx_t *ctx, const char *root
 
 cfd_ignore_frame_t *cfd_ignore_push_dir(const cfd_ignore_ctx_t *ctx, cfd_ignore_frame_t *parent,
                                         int dirfd, const char *dir_rel, uint32_t dir_rel_len,
-                                        bool has_git, bool has_gitignore, bool has_ignore,
-                                        bool has_fdignore) {
+                                        bool has_git, bool has_jj, bool has_gitignore,
+                                        bool has_ignore, bool has_fdignore) {
     if (CFD_LIKELY(ctx == nullptr || ctx->no_ignore)) {
         return parent;
     }
-    if (CFD_LIKELY(!(has_git || has_gitignore || has_ignore || has_fdignore))) {
+    bool has_vcs = has_git || has_jj;
+    if (CFD_LIKELY(!(has_vcs || has_gitignore || has_ignore || has_fdignore))) {
         return parent;
     }
 
     bool parent_in_git = (parent != nullptr) ? parent->in_git : false;
-    bool now_in_git = parent_in_git || has_git;
+    bool now_in_git = parent_in_git || has_vcs;
     bool want_git_exclude = has_git && !ctx->no_ignore_vcs;
     bool want_gitignore =
         has_gitignore && !ctx->no_ignore_vcs && (now_in_git || !ctx->require_git);
     bool want_ignore = has_ignore;
     bool want_fdignore = has_fdignore;
-    bool git_boundary = has_git;
+    bool vcs_boundary = has_vcs;
 
-    if (!(want_git_exclude || want_gitignore || want_ignore || want_fdignore || git_boundary)) {
+    if (!(want_git_exclude || want_gitignore || want_ignore || want_fdignore || vcs_boundary)) {
         return parent;
     }
 
-    cfd_ignore_frame_t *f = alloc_frame(parent, now_in_git, has_git);
+    cfd_ignore_frame_t *f = alloc_frame(parent, now_in_git, vcs_boundary);
     if (CFD_UNLIKELY(f == nullptr)) {
         return parent;
     }
@@ -1529,7 +1551,7 @@ cfd_ignore_frame_t *cfd_ignore_push_dir(const cfd_ignore_ctx_t *ctx, cfd_ignore_
         any_loaded = true;
     }
 
-    if (!any_loaded && !git_boundary) {
+    if (!any_loaded && !vcs_boundary) {
         cfd_ignore_frame_unref(f);
         return parent;
     }

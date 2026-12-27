@@ -17,6 +17,7 @@ typedef enum {
     CT_FMT_BRIEF = 1,
     CT_FMT_JSON = 2,
     CT_FMT_SILENT = 3,
+    CT_FMT_SARIF = 4,
 } ct_format_t;
 
 typedef enum {
@@ -114,6 +115,7 @@ typedef struct {
     bool sort_output;
     int threads;          // 0 = auto
     const char *config_path;
+    const char *stdin_filename;
 } ct_opts_t;
 
 typedef struct {

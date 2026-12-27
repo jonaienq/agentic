@@ -568,6 +568,180 @@ def main():
                 "ring lazy in-place mismatch",
             )
 
+        # 10. Wishlist: Case-conversion modifiers (\U, \L, \u, \l, \E)
+        check_stdin(
+            "case_U_E_capture",
+            ["fn ([a-z_]+)", r"fn \U$1\E"],
+            "fn foo_bar() fn baz_qux()\n",
+            "fn FOO_BAR() fn BAZ_QUX()\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "case_u_capitalize",
+            ["([a-z]+)", r"\u$1"],
+            "hello world\n",
+            "Hello World\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "case_l_lower_one",
+            ["([A-Z]+)", r"\l$1"],
+            "HELLO WORLD\n",
+            "hELLO wORLD\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "case_L_E_named",
+            ["(?<k>[A-Z]+)=(?<v>[a-z]+)", r"\L${k}\E=\U${v}\E"],
+            "HOST=localhost PORT=http\n",
+            "host=LOCALHOST port=HTTP\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "case_L_u_title",
+            ["([A-Z]+)", r"\L\u$1"],
+            "HELLO WORLD\n",
+            "Hello World\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "case_zero_and_amp",
+            ["[a-z]+", r"\U$0\E/$&"],
+            "abc\n",
+            "ABC/abc\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "case_disabled_in_string_mode_s",
+            ["-s", "foo", r"\U$1\E"],
+            "foo\n",
+            r"\U$1\E" + "\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "case_disabled_in_fixed_F",
+            ["-F", "foo", r"\ubar\E"],
+            "foo\n",
+            r"\ubar\E" + "\n",
+            compare_sd=False,
+        )
+
+        # 11. Wishlist: Multiple -e / --expr pairs in one pass
+        check_stdin(
+            "multi_expr_stdin",
+            ["-e", "foo", "bar", "-e", "baz", "qux"],
+            "foo and baz\n",
+            "bar and qux\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "multi_expr_chained_long",
+            ["--expr", "foo", "bar", "--expr", "bar", "FINAL"],
+            "foo bar\n",
+            "FINAL FINAL\n",
+            compare_sd=False,
+        )
+        check_stdin(
+            "multi_expr_fixed_icase",
+            ["-F", "-f", "i", "-e", "a+b", "X", "-e", "foo", "BAR"],
+            "A+B FOO\n",
+            "X BAR\n",
+            compare_sd=False,
+        )
+        # Multi-expr streaming > 300 KiB stdin
+        multi_big_in = ("alpha foo beta baz\n" * 16000)
+        multi_big_exp = multi_big_in.replace("foo", "FOO").replace("baz", "BAZ")
+        check_stdin(
+            "multi_expr_stream_big_stdin",
+            ["-F", "-e", "foo", "FOO", "-e", "baz", "BAZ"],
+            multi_big_in,
+            multi_big_exp,
+            compare_sd=False,
+        )
+
+        # Multi-expr on files: in-place, -p/--preview, --check, -r, -b
+        mdir = os.path.join(td, "multi_dir")
+        os.makedirs(os.path.join(mdir, "sub"))
+        mf1 = os.path.join(mdir, "a.txt")
+        mf2 = os.path.join(mdir, "sub", "b.txt")
+        mf3 = os.path.join(mdir, "c_nomatch.txt")
+        with open(mf1, "w", encoding="utf-8") as f:
+            f.write("foo=1 baz=2\n")
+        with open(mf2, "w", encoding="utf-8") as f:
+            f.write("baz=3 fn hello()\n")
+        with open(mf3, "w", encoding="utf-8") as f:
+            f.write("untouched line\n")
+
+        # Preview does not modify files
+        rc, out, err = run_cmd([csd_bin, "-p", "-e", "foo", "BAR", "-e", "baz", "QUX", mf1])
+        check("multi_expr_preview", rc == 0 and b"-foo=1 baz=2\n+BAR=1 QUX=2\n" in out, f"rc={rc} out={out!r} err={err!r}")
+        with open(mf1, "r", encoding="utf-8") as f:
+            check("multi_expr_preview_untouched", f.read() == "foo=1 baz=2\n", "modified on -p")
+
+        # --check returns 1 when matches exist, 0 when none
+        rc, _, _ = run_cmd([csd_bin, "--check", "-e", "foo", "BAR", "-e", "baz", "QUX", mf1])
+        check("multi_expr_check_hit", rc == 1, f"rc={rc}")
+        rc, _, _ = run_cmd([csd_bin, "--check", "-e", "foo", "BAR", "-e", "baz", "QUX", mf3])
+        check("multi_expr_check_miss", rc == 0, f"rc={rc}")
+
+        # Recursive -r + -b + multi-expr (including case conversion!)
+        st_mf3_before = os.stat(mf3)
+        rc, out, err = run_cmd(
+            [csd_bin, "-r", "-b.orig", "-e", "foo", "BAR", "-e", "baz", "QUX", "-e", "fn ([a-z]+)", r"fn \U$1\E", mdir]
+        )
+        check("multi_expr_recursive_backup_rc", rc == 0, f"rc={rc} err={err!r}")
+        with open(mf1, "r", encoding="utf-8") as f:
+            check("multi_expr_mf1_new", f.read() == "BAR=1 QUX=2\n", "mf1 mismatch")
+        with open(mf1 + ".orig", "r", encoding="utf-8") as f:
+            check("multi_expr_mf1_bak", f.read() == "foo=1 baz=2\n", "mf1.orig mismatch")
+        with open(mf2, "r", encoding="utf-8") as f:
+            check("multi_expr_mf2_new", f.read() == "QUX=3 fn HELLO()\n", "mf2 mismatch")
+        with open(mf2 + ".orig", "r", encoding="utf-8") as f:
+            check("multi_expr_mf2_bak", f.read() == "baz=3 fn hello()\n", "mf2.orig mismatch")
+        check("multi_expr_mf3_no_bak", not os.path.exists(mf3 + ".orig"), "nomatch created backup")
+        check("multi_expr_mf3_inode", os.stat(mf3).st_ino == st_mf3_before.st_ino, "nomatch changed inode")
+
+        # 12. Wishlist: -b / --backup standalone + parallel >= 4.6 MiB ring + symlink safety
+        bfile = os.path.join(td, "bak_single.txt")
+        with open(bfile, "w", encoding="utf-8") as f:
+            f.write("alpha beta\n")
+        os.chmod(bfile, 0o750)
+        st_b0 = os.stat(bfile)
+        # No match -> no .bak, inode preserved
+        rc, _, err = run_cmd([csd_bin, "-b", "NOMATCH", "X", bfile])
+        check("backup_nomatch_cli", rc == 0 and not os.path.exists(bfile + ".bak") and os.stat(bfile).st_ino == st_b0.st_ino, f"rc={rc} err={err!r}")
+        # Match -> creates .bak with 0750 perms
+        rc, _, err = run_cmd([csd_bin, "--backup", "alpha", "ALPHA", bfile])
+        check("backup_default_cli_rc", rc == 0, f"rc={rc} err={err!r}")
+        check("backup_default_cli_perms", stat.S_IMODE(os.stat(bfile + ".bak").st_mode) == 0o750, "bak perms")
+        with open(bfile + ".bak", "r", encoding="utf-8") as f:
+            check("backup_default_cli_orig", f.read() == "alpha beta\n", "bak content")
+        with open(bfile, "r", encoding="utf-8") as f:
+            check("backup_default_cli_new", f.read() == "ALPHA beta\n", "new content")
+
+        # Custom --backup=.custom with symlink target refusal
+        victim_f = os.path.join(td, "bak_victim.txt")
+        with open(victim_f, "w", encoding="utf-8") as f:
+            f.write("DO_NOT_TOUCH\n")
+        os.symlink(victim_f, bfile + ".custom")
+        rc, _, err = run_cmd([csd_bin, "--backup=.custom", "ALPHA", "GAMMA", bfile])
+        check("backup_symlink_refused_cli", rc != 0 and b"symlink" in err.lower(), f"rc={rc} err={err!r}")
+        with open(victim_f, "r", encoding="utf-8") as f:
+            check("backup_symlink_victim_safe", f.read() == "DO_NOT_TOUCH\n", "victim modified")
+        with open(bfile, "r", encoding="utf-8") as f:
+            check("backup_symlink_src_safe", f.read() == "ALPHA beta\n", "src modified on refused backup")
+
+        # Parallel >= 4.6 MiB ring with -b.ringbak
+        ring_bak_path = os.path.join(td, "ring_bak_4_6m.txt")
+        with open(ring_bak_path, "wb") as f:
+            f.write(ring_bytes)
+        rc, _, err = run_cmd([csd_bin, "-b.ringbak", "-F", "LATE_RING_MARK", "LATE_OK", ring_bak_path])
+        check("backup_ring4m_rc", rc == 0, f"rc={rc} err={err!r}")
+        with open(ring_bak_path + ".ringbak", "rb") as f:
+            check("backup_ring4m_orig", f.read() == ring_bytes, "ring backup mismatch")
+        with open(ring_bak_path, "rb") as f:
+            check("backup_ring4m_new", f.read() == ring_bytes.replace(b"LATE_RING_MARK", b"LATE_OK"), "ring new mismatch")
+
     sd_note = f" (diff vs {sd_bin})" if sd_bin else " (standalone)"
     print(f"csd_parity_tests{sd_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Differential parity test suite for cjsonl against jaq/jq and exact Python R-7 stats."""
 
+import csv
+import gzip
+import io
 import json
 import math
 import os
@@ -436,6 +439,8 @@ class ParityRunner:
         for extra in (
             ["-w", "status>=500", "-c"],
             ["-w", "status>=500", "-f", "id,svc,lat"],
+            ["-w", "svc=~^svc-0[0-5]$", "-c"],
+            ["--schema", "--json"],
             ["--stats", "lat", "-g", "svc", "--json"],
             ["-c", "-g", "svc", "--json"],
             ["-w", "status>=500", "--tail", "50", "-f", "id,lat"],
@@ -445,6 +450,182 @@ class ParityRunner:
             self.check(rc1 == 0 and rc8 == 0 and o1 == o8,
                        f"parallel vs serial {extra}: rc=({rc1},{rc8}) match={o1 == o8} err=({e1!r},{e8!r})")
 
+    def test_wishlist_features(self, tmp):
+        # 1. Regex predicates (=~, !=~, !~=) + backward compat with ~ / !~
+        rf = Path(tmp) / "regex.ndjson"
+        rrows = [
+            {"id": 1, "svc": "api-01", "msg": "ERR_503 upstream failed"},
+            {"id": 2, "svc": "api-02", "msg": "OK 200 completed"},
+            {"id": 3, "svc": "auth-99", "msg": "ERR_401 unauthorized"},
+            {"id": 4, "svc": "worker-1", "msg": "ERR_500 crash"},
+            {"id": 5, "svc": "api-x", "msg": "ERR_504 timeout"},
+        ]
+        rf.write_text("\n".join(json.dumps(r) for r in rrows) + "\n", encoding="utf-8")
+
+        rc, out, err = run([self.cjsonl, "-w", "svc=~^(api|auth)-[0-9]+$", "-w", "msg=~ERR_[45][0-9]{2}", "-f", "id", str(rf)])
+        self.check(rc == 0 and [json.loads(x)["id"] for x in out.splitlines()] == [1, 3],
+                   f"regex =~ match: rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run([self.cjsonl, "-w", "msg!=~^ERR_5", "-f", "id", str(rf)])
+        self.check(rc == 0 and [json.loads(x)["id"] for x in out.splitlines()] == [2, 3],
+                   f"regex !=~ match: rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run([self.cjsonl, "-w", "svc!~=^worker", "-w", "msg!~401", "-f", "id", str(rf)])
+        self.check(rc == 0 and [json.loads(x)["id"] for x in out.splitlines()] == [1, 2, 5],
+                   f"regex !~= + !~ substr: rc={rc} out={out!r} err={err!r}")
+
+        # Invalid regex returns exit code 2
+        rc, _, _ = run([self.cjsonl, "-w", "svc=~[bad", str(rf)])
+        self.check(rc == 2, f"invalid regex exit code: {rc}")
+
+        # 2. --csv RFC-4180 export with header row & tricky escaping (round-trip via Python csv.reader!)
+        cf = Path(tmp) / "csv_src.ndjson"
+        crows = [
+            {"id": 1, "name": 'Alice "A", Jr.', "bio": "line1\nline2\r\nend", "meta": {"k": "v"}},
+            {"id": 2, "name": "Bob", "bio": None},
+            {"id": 3, "name": "Carol,MD", "bio": "plain", "meta": [1, 2]},
+        ]
+        cf.write_text("\n".join(json.dumps(r) for r in crows) + "\n", encoding="utf-8")
+
+        rc, out_csv, err_csv = run([self.cjsonl, "-f", "id,name,bio,meta", "--csv", str(cf)])
+        self.check(rc == 0, f"csv rc={rc} err={err_csv!r}")
+        parsed_csv = list(csv.reader(io.StringIO(out_csv)))
+        self.check(parsed_csv == [
+            ["id", "name", "bio", "meta"],
+            ["1", 'Alice "A", Jr.', "line1\nline2\r\nend", '{"k": "v"}'],
+            ["2", "Bob", "", ""],
+            ["3", "Carol,MD", "plain", "[1, 2]"],
+        ], f"csv roundtrip mismatch: {parsed_csv!r}")
+
+        # --csv with --tail 2 still emits header first!
+        rc, out_csv_t, _ = run([self.cjsonl, "-f", "id,name", "--csv", "--tail", "2", str(cf)])
+        self.check(rc == 0 and list(csv.reader(io.StringIO(out_csv_t))) == [
+            ["id", "name"], ["2", "Bob"], ["3", "Carol,MD"]
+        ], f"csv + tail mismatch: {out_csv_t!r}")
+
+        # --csv without -f returns exit code 2
+        rc, _, _ = run([self.cjsonl, "--csv", str(cf)])
+        self.check(rc == 2, f"csv without -f exit code: {rc}")
+
+        # 3. --schema streaming inference (JSON & human table)
+        sf = Path(tmp) / "schema.ndjson"
+        srows = [
+            {"id": 1, "score": 10, "ok": True, "user": {"name": "a"}, "tags": ["x"]},
+            {"id": 2, "score": 12.5, "ok": False, "user": {"name": "b", "age": 30}},
+            {"id": 3, "score": None, "user": {"name": "c"}},
+            {"id": 4, "user": {"name": "d"}},
+        ]
+        sf.write_text("\n".join(json.dumps(r) for r in srows) + "\n", encoding="utf-8")
+
+        rc, out_sj, err_sj = run([self.cjsonl, "--schema", "--json", str(sf)])
+        self.check(rc == 0, f"schema json rc={rc} err={err_sj!r}")
+        sc = json.loads(out_sj)
+        self.check(sc["records"] == 4, f"schema records: {sc}")
+        by_path = {x["path"]: x for x in sc["fields"]}
+        self.check(by_path["score"]["types"] == ["integer", "number", "null"] and
+                   by_path["score"]["present"] == 3 and by_path["score"]["nulls"] == 1 and
+                   by_path["score"]["missing"] == 1, f"schema score: {by_path.get('score')}")
+        self.check(by_path["user.name"]["types"] == ["string"] and by_path["user.name"]["present"] == 4,
+                   f"schema user.name: {by_path.get('user.name')}")
+        self.check(by_path["user.age"]["types"] == ["integer"] and by_path["user.age"]["missing"] == 3,
+                   f"schema user.age: {by_path.get('user.age')}")
+        self.check(by_path["tags"]["types"] == ["array"] and by_path["tags"]["present"] == 1,
+                   f"schema tags: {by_path.get('tags')}")
+
+        rc, out_st, _ = run([self.cjsonl, "--schema", str(sf)])
+        self.check(rc == 0 and "PATH" in out_st and "user.name" in out_st and "integer|number|null" in out_st,
+                   f"schema table: {out_st!r}")
+
+        # 4. --distinct, --top N, and nulls/missing in --stats
+        df = Path(tmp) / "distinct_top.ndjson"
+        drows = [
+            {"svc": "b", "lat": 10},
+            {"svc": "a", "lat": 20},
+            {"svc": "b", "lat": None},
+            {"svc": "c", "lat": 30},
+            {"svc": "a"},
+            {"svc": "b", "lat": 40},
+            {"svc": "d", "lat": 50},
+            {"svc": "a", "lat": 60},
+            {"svc": "b", "lat": 70},
+        ]
+        df.write_text("\n".join(json.dumps(r) for r in drows) + "\n", encoding="utf-8")
+
+        # Order-preserving --distinct svc
+        rc, out_d, err_d = run([self.cjsonl, "--distinct", "svc", "-f", "svc", "-r", str(df)])
+        self.check(rc == 0 and out_d.splitlines() == ["b", "a", "c", "d"],
+                   f"distinct svc: rc={rc} out={out_d!r} err={err_d!r}")
+
+        # --distinct svc --top 2 --json (sorted by count desc: b=4, a=3)
+        rc, out_dt, err_dt = run([self.cjsonl, "--distinct", "svc", "--top", "2", "--json", str(df)])
+        self.check(rc == 0 and json.loads(out_dt) == [{"group": "b", "count": 4}, {"group": "a", "count": 3}],
+                   f"distinct top 2: rc={rc} out={out_dt!r} err={err_dt!r}")
+
+        # -g svc --top 2 --json
+        rc, out_gt, err_gt = run([self.cjsonl, "-g", "svc", "--top", "2", "--json", str(df)])
+        self.check(rc == 0 and json.loads(out_gt) == [{"group": "b", "count": 4}, {"group": "a", "count": 3}],
+                   f"group-by top 2: rc={rc} out={out_gt!r} err={err_gt!r}")
+
+        # --distinct -c (distinct cardinality count)
+        rc, out_dc, _ = run([self.cjsonl, "--distinct", "svc", "-c", str(df)])
+        self.check(rc == 0 and out_dc.strip() == "4", f"distinct count: {out_dc!r}")
+
+        # --stats lat --json reports nulls=1, missing=1
+        rc, out_sn, err_sn = run([self.cjsonl, "--stats", "lat", "--json", str(df)])
+        self.check(rc == 0, f"stats nulls/missing rc={rc} err={err_sn!r}")
+        sn = json.loads(out_sn)
+        self.check(sn["count"] == 7 and sn["nulls"] == 1 and sn["missing"] == 1,
+                   f"stats nulls/missing: {sn}")
+
+        # 5. Transparent .gz decompression (multi-member gzip, large dynamic Huffman, stdin pipe, zip-bomb guard)
+        gz_f = Path(tmp) / "compressed.ndjson.gz"
+        part1 = "".join(json.dumps({"id": i, "svc": f"svc-{i % 5}", "lat": float(i % 100), "msg": f"req-{i}-" + ("abcde" * 6)}) + "\n" for i in range(2500))
+        part2 = "".join(json.dumps({"id": i, "svc": f"svc-{i % 5}", "lat": float(i % 100), "msg": f"req-{i}-tail"}) + "\n" for i in range(2500, 3500))
+        # Concatenated 2-member gzip stream!
+        gz_bytes = gzip.compress(part1.encode("utf-8")) + gzip.compress(part2.encode("utf-8"))
+        gz_f.write_bytes(gz_bytes)
+
+        rc, out_gz_c, err_gz = run([self.cjsonl, "-c", str(gz_f)])
+        self.check(rc == 0 and out_gz_c.strip() == "3500", f"gz count: rc={rc} out={out_gz_c!r} err={err_gz!r}")
+
+        rc, out_gz_w, err_gz = run([self.cjsonl, "-w", "svc=~^svc-[01]$", "-w", "lat>=90", "-c", str(gz_f)])
+        exp_w = sum(1 for i in range(3500) if (i % 5) in (0, 1) and (i % 100) >= 90)
+        self.check(rc == 0 and out_gz_w.strip() == str(exp_w), f"gz filter count: got={out_gz_w!r} exp={exp_w} err={err_gz!r}")
+
+        rc, out_gz_st, _ = run([self.cjsonl, "--stats", "lat", "--json", str(gz_f)])
+        self.check(rc == 0 and json.loads(out_gz_st)["count"] == 3500, f"gz stats: {out_gz_st!r}")
+
+        rc, out_gz_sc, _ = run([self.cjsonl, "--schema", "--json", str(gz_f)])
+        self.check(rc == 0 and json.loads(out_gz_sc)["records"] == 3500, f"gz schema: {out_gz_sc!r}")
+
+        rc, out_gz_csv, _ = run([self.cjsonl, "-f", "id,svc", "--csv", "--head", "3", str(gz_f)])
+        self.check(rc == 0 and out_gz_csv.splitlines() == ["id,svc", "0,svc-0", "1,svc-1", "2,svc-2"],
+                   f"gz csv head: {out_gz_csv!r}")
+
+        # Transparent .gz via stdin pipe!
+        rc, out_gz_stdin, err_gz_stdin = run([self.cjsonl, "-c"], stdin_data=gz_bytes)
+        self.check(rc == 0 and out_gz_stdin.strip() == "3500",
+                   f"gz stdin count: rc={rc} out={out_gz_stdin!r} err={err_gz_stdin!r}")
+
+        # Zip-bomb guard: 2 MiB of zero bytes compresses ~1000:1 (>512:1 cap) -> must fail cleanly!
+        bomb_f = Path(tmp) / "bomb.ndjson.gz"
+        bomb_f.write_bytes(gzip.compress(b"\n" * (2 * 1024 * 1024), compresslevel=9))
+        rc_b, _, err_b = run([self.cjsonl, "-c", str(bomb_f)])
+        self.check(rc_b != 0 and "zip-bomb" in err_b, f"gz zip-bomb guard: rc={rc_b} err={err_b!r}")
+
+        # Optional .zst parity if zstd CLI is installed on system
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            plain_z = Path(tmp) / "z_in.ndjson"
+            zst_f = Path(tmp) / "z_in.ndjson.zst"
+            plain_z.write_text(part1, encoding="utf-8")
+            zrc, _, _ = run([zstd_bin, "-q", "-f", str(plain_z), "-o", str(zst_f)])
+            if zrc == 0 and zst_f.exists():
+                rc_z, out_z, err_z = run([self.cjsonl, "-c", str(zst_f)])
+                if "requires libzstd" not in err_z:
+                    self.check(rc_z == 0 and out_z.strip() == "2500",
+                               f"zst count: rc={rc_z} out={out_z!r} err={err_z!r}")
+
     def run_all(self):
         with tempfile.TemporaryDirectory(prefix="cjsonl_parity_") as tmp:
             self.test_nested_types_escapes_and_ops(tmp)
@@ -452,6 +633,7 @@ class ParityRunner:
             self.test_stats_and_groupby_r7(tmp)
             self.test_malformed_empty_and_huge_lines(tmp)
             self.test_parallel_vs_serial_parity(tmp)
+            self.test_wishlist_features(tmp)
         oracle_names = ", ".join(n for n, _ in self.oracles) or "standalone-py"
         print(f"cjsonl_parity_tests ({oracle_names}): {self.passed} passed, {self.failed} failed")
         return 0 if self.failed == 0 else 1

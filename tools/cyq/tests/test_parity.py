@@ -738,6 +738,271 @@ def test_inplace_security():
               f"rc={r_reg.returncode} mode={oct(st_mode)} content={reg.read_text()!r}")
 
 
+def test_wishlist_indent():
+    """Verify -I / --indent N for YAML and JSON output + invalid value rejection."""
+    sample = "a:\n  b: 1\n  c:\n    - name: x\n      val: 2\n"
+    want_yaml_4 = "a:\n    b: 1\n    c:\n        - name: x\n          val: 2\n"
+    want_json_4 = (
+        '{\n'
+        '    "a": {\n'
+        '        "b": 1,\n'
+        '        "c": [\n'
+        '            {\n'
+        '                "name": "x",\n'
+        '                "val": 2\n'
+        '            }\n'
+        '        ]\n'
+        '    }\n'
+        '}\n'
+    )
+
+    for label, flags in [
+        ("indent_yaml_short", ["-I", "4", "."]),
+        ("indent_yaml_attached", ["-I4", "."]),
+        ("indent_yaml_long", ["--indent", "4", "."]),
+        ("indent_yaml_long_eq", ["--indent=4", "."]),
+    ]:
+        r = run_cmd([CYQ] + flags, stdin_data=sample)
+        check_eq(label, (r.returncode, r.stdout), (0, want_yaml_4))
+
+    for label, flags in [
+        ("indent_json_short", ["-j", "-I", "4", "."]),
+        ("indent_json_bundled", ["-jI4", "."]),
+        ("indent_json_long", ["-o", "json", "--indent=4", "."]),
+    ]:
+        r = run_cmd([CYQ] + flags, stdin_data=sample)
+        check_eq(label, (r.returncode, r.stdout), (0, want_json_4))
+
+    # Boundary widths 1 and 16
+    r1 = run_cmd([CYQ, "-I", "1", "."], stdin_data="a:\n  b: 1\n")
+    check_eq("indent_yaml_1", (r1.returncode, r1.stdout), (0, "a:\n b: 1\n"))
+    r16 = run_cmd([CYQ, "-I", "16", "."], stdin_data="a:\n  b: 1\n")
+    check_eq("indent_yaml_16", (r16.returncode, r16.stdout), (0, "a:\n" + (" " * 16) + "b: 1\n"))
+
+    # Invalid indent values must fail with exit code 2
+    for bad in ("0", "-1", "-4", "17", "999", "abc", "", "+4", " 4"):
+        r = run_cmd([CYQ, "-I", bad, "."], stdin_data="a: 1\n")
+        check(f"indent_invalid_short_{bad!r}", r.returncode == 2, f"rc={r.returncode} stderr={r.stderr!r}")
+        rl = run_cmd([CYQ, f"--indent={bad}", "."], stdin_data="a: 1\n")
+        check(f"indent_invalid_long_{bad!r}", rl.returncode == 2, f"rc={rl.returncode} stderr={rl.stderr!r}")
+
+    # Differential parity against Go yq v4 if installed
+    if YQ is not None:
+        rc = run_cmd([CYQ, "-I", "4", "."], stdin_data=sample)
+        ry = run_cmd([YQ, "-I", "4", "."], stdin_data=sample)
+        check_eq("yq_diff_indent_yaml", (rc.returncode, rc.stdout), (ry.returncode, ry.stdout))
+        rcj = run_cmd([CYQ, "-o", "json", "-I", "4", "."], stdin_data=sample)
+        ryj = run_cmd([YQ, "-o", "json", "-I", "4", "."], stdin_data=sample)
+        check_eq("yq_diff_indent_json", (rcj.returncode, rcj.stdout), (ryj.returncode, ryj.stdout))
+
+
+def test_wishlist_arg_and_argjson():
+    """Verify repeatable --arg and --argjson flags in queries, assignments, dynamic keys & errors."""
+    # String assignment via --arg (numeric-looking string stays string!)
+    r = run_cmd([CYQ, "--arg", "ver", "2.0", "-o", "json", "-c", ".version = $ver"],
+                stdin_data="version: \"1.0\"\n")
+    check_eq("arg_set_str", (r.returncode, json.loads(r.stdout)), (0, {"version": "2.0"}))
+
+    # JSON int/bool/array/object via --argjson
+    r = run_cmd(
+        [CYQ, "--argjson", "n", "42", "--argjson", "ok", "true", "--argjson", "tags", '["a","b"]',
+         "-o", "json", "-c", ".replicas = $n | .enabled = $ok | .tags = $tags"],
+        stdin_data="replicas: 1\n",
+    )
+    check_eq("argjson_multi", (r.returncode, json.loads(r.stdout)),
+             (0, {"replicas": 42, "enabled": True, "tags": ["a", "b"]}))
+
+    # Dynamic key access .[$k] and assignment .[$k] = $v
+    r = run_cmd([CYQ, "--arg", "k", "foo", "-r", ".[$k]"], stdin_data="foo: hello\nbar: world\n")
+    check_eq("arg_dyn_key_get", (r.returncode, r.stdout), (0, "hello\n"))
+
+    r = run_cmd([CYQ, "--arg", "k", "foo", "--argjson", "v", "99", "-o", "json", "-c", ".[$k] = $v"],
+                stdin_data="foo: 1\nbar: 2\n")
+    check_eq("arg_dyn_key_set", (r.returncode, json.loads(r.stdout)), (0, {"foo": 99, "bar": 2}))
+
+    # Null-input & object shorthand + >8 vars (exercises heap spill)
+    many_flags = []
+    for i in range(12):
+        many_flags.extend(["--argjson", f"v{i}", str(i + 1)])
+    r = run_cmd(
+        [CYQ, "-n", "-o", "json", "-c"] + many_flags + ["[$v0,$v1,$v2,$v3,$v4,$v5,$v6,$v7,$v8,$v9,$v10,$v11] | add"],
+    )
+    check_eq("argjson_heap_spill_12", (r.returncode, r.stdout), (0, "78\n"))
+
+    # Later binding overrides earlier binding with same name
+    r = run_cmd([CYQ, "-n", "-r", "--arg", "x", "first", "--arg", "x", "second", "$x"])
+    check_eq("arg_override", (r.returncode, r.stdout), (0, "second\n"))
+
+    # Large (>=32 KiB) streaming YAML with --arg
+    big = "".join(f"---\nidx: {i}\npad: {'x' * 120}\n" for i in range(320))
+    assert len(big) >= 32768
+    r = run_cmd([CYQ, "-d", "5", "--argjson", "bump", "100", ".idx + $bump"], stdin_data=big)
+    check_eq("arg_streaming_yaml_doc5", (r.returncode, r.stdout), (0, "105\n"))
+
+    # Error cases: undefined var, invalid JSON, invalid var name, missing args
+    r_undef = run_cmd([CYQ, ".a = $nope"], stdin_data="a: 1\n")
+    check("arg_undefined_err", r_undef.returncode != 0 and "undefined variable" in r_undef.stderr, r_undef.stderr)
+
+    r_badjson = run_cmd([CYQ, "--argjson", "x", "{bad}", "$x"], stdin_data="a: 1\n")
+    check("argjson_invalid_err", r_badjson.returncode == 2, f"rc={r_badjson.returncode}")
+
+    for bad_name in ("", "1bad", "$x", "a-b"):
+        rn = run_cmd([CYQ, "--arg", bad_name, "v", "."], stdin_data="a: 1\n")
+        check(f"arg_bad_name_{bad_name!r}", rn.returncode == 2, f"rc={rn.returncode}")
+
+    r_short = run_cmd([CYQ, "--arg", "onlyname"])
+    check("arg_missing_value", r_short.returncode == 2, f"rc={r_short.returncode}")
+
+
+def test_wishlist_inplace_yaml_comments():
+    """Verify -i surgical span-patching preserves comments, blank lines, quotes & indentation."""
+    with tempfile.TemporaryDirectory(prefix="cyq_patch_") as td:
+        tmp = Path(td)
+
+        # 1. Realistic commented YAML with 4-space indent, quotes, blank lines, inline comments
+        src = (
+            "# Service configuration\n"
+            "\n"
+            "app:\n"
+            "    name: billing # service name\n"
+            "    version: \"1.2.3\"  # pinned release\n"
+            "    env: 'staging' # target env\n"
+            "    note: # currently null\n"
+            "\n"
+            "    # Scaling section\n"
+            "    replicas: 2 # baseline\n"
+            "    deprecated:\n"
+            "        flag: true\n"
+            "        # nested comment\n"
+            "        old_list:\n"
+            "            - one\n"
+            "            - two\n"
+            "\n"
+            "    # Keep this comment before timeout\n"
+            "    timeout: 30\n"
+        )
+        f = tmp / "config.yaml"
+        f.write_text(src)
+
+        # Edit 1: plain int via --argjson
+        r = run_cmd([CYQ, "-i", "--argjson", "n", "5", ".app.replicas = $n", str(f)])
+        check("patch_replicas_rc", r.returncode == 0, r.stderr)
+        # Edit 2: double-quoted string via --arg
+        r = run_cmd([CYQ, "-i", "--arg", "v", "2.0.0", ".app.version = $v", str(f)])
+        check("patch_version_rc", r.returncode == 0, r.stderr)
+        # Edit 3: single-quoted string
+        r = run_cmd([CYQ, "-i", ".app.env = \"production\"", str(f)])
+        check("patch_env_rc", r.returncode == 0, r.stderr)
+        # Edit 4: empty/null scalar assigned string
+        r = run_cmd([CYQ, "-i", "--arg", "msg", "ready", ".app.note = $msg", str(f)])
+        check("patch_note_rc", r.returncode == 0, r.stderr)
+        # Edit 5: delete nested block key
+        r = run_cmd([CYQ, "-i", "del(.app.deprecated)", str(f)])
+        check("patch_del_rc", r.returncode == 0, r.stderr)
+
+        expected = (
+            "# Service configuration\n"
+            "\n"
+            "app:\n"
+            "    name: billing # service name\n"
+            "    version: \"2.0.0\"  # pinned release\n"
+            "    env: 'production' # target env\n"
+            "    note: ready # currently null\n"
+            "\n"
+            "    # Scaling section\n"
+            "    replicas: 5 # baseline\n"
+            "\n"
+            "    # Keep this comment before timeout\n"
+            "    timeout: 30\n"
+        )
+        check_eq("patch_exact_preservation", f.read_text(), expected)
+
+        # Verify patched file parses cleanly to expected structure
+        parsed = json.loads(run_cmd([CYQ, "-o", "json", "-c", ".", str(f)]).stdout)
+        check_eq("patch_parsed_struct", parsed, {
+            "app": {
+                "name": "billing",
+                "version": "2.0.0",
+                "env": "production",
+                "note": "ready",
+                "replicas": 5,
+                "timeout": 30,
+            }
+        })
+
+        # 2. Multi-doc YAML with -d 1 preserves comments in both docs
+        md = tmp / "multi.yaml"
+        md.write_text(
+            "---\n"
+            "# Doc 0\n"
+            "spec:\n"
+            "  replicas: 1 # doc0\n"
+            "---\n"
+            "# Doc 1\n"
+            "spec:\n"
+            "  replicas: 2 # doc1\n"
+        )
+        r = run_cmd([CYQ, "-i", "-d", "1", ".spec.replicas = 9", str(md)])
+        check_eq("patch_multidoc_d1", (r.returncode, md.read_text()), (
+            0,
+            "---\n"
+            "# Doc 0\n"
+            "spec:\n"
+            "  replicas: 1 # doc0\n"
+            "---\n"
+            "# Doc 1\n"
+            "spec:\n"
+            "  replicas: 9 # doc1\n",
+        ))
+
+        # 3. Fallback cases still succeed via full DOM emit!
+        # 3a. Adding a new key
+        fb1 = tmp / "fb_add.yaml"
+        fb1.write_text("# comment\na:\n  b: 1\n")
+        r = run_cmd([CYQ, "-i", ".a.new_key = 42", str(fb1)])
+        check_eq("patch_fallback_add_key",
+                 (r.returncode, json.loads(run_cmd([CYQ, "-o", "json", "-c", ".", str(fb1)]).stdout)),
+                 (0, {"a": {"b": 1, "new_key": 42}}))
+
+        # 3b. Flow map on path
+        fb2 = tmp / "fb_flow.yaml"
+        fb2.write_text("a: {b: 1, c: 2}\n")
+        r = run_cmd([CYQ, "-i", ".a.b = 9", str(fb2)])
+        check_eq("patch_fallback_flow",
+                 (r.returncode, json.loads(run_cmd([CYQ, "-o", "json", "-c", ".", str(fb2)]).stdout)),
+                 (0, {"a": {"b": 9, "c": 2}}))
+
+        # 3c. Anchor / alias on path
+        fb3 = tmp / "fb_anchor.yaml"
+        fb3.write_text("base: &b\n  k: 1\nref: *b\n")
+        r = run_cmd([CYQ, "-i", ".base.k = 2", str(fb3)])
+        check_eq("patch_fallback_anchor",
+                 (r.returncode, json.loads(run_cmd([CYQ, "-o", "json", "-c", ".", str(fb3)]).stdout)),
+                 (0, {"base": {"k": 2}, "ref": {"k": 1}}))
+
+        # 3d. Complex expression (+=)
+        fb4 = tmp / "fb_complex.yaml"
+        fb4.write_text("a:\n  count: 10\n")
+        r = run_cmd([CYQ, "-i", ".a.count += 5", str(fb4)])
+        check_eq("patch_fallback_complex",
+                 (r.returncode, json.loads(run_cmd([CYQ, "-o", "json", "-c", ".", str(fb4)]).stdout)),
+                 (0, {"a": {"count": 15}}))
+
+        # 3e. Deleting only key in nested map falls back cleanly to `{}`
+        fb5 = tmp / "fb_del_only.yaml"
+        fb5.write_text("a:\n  only: 1\nother: 2\n")
+        r = run_cmd([CYQ, "-i", "del(.a.only)", str(fb5)])
+        check_eq("patch_fallback_del_only",
+                 (r.returncode, json.loads(run_cmd([CYQ, "-o", "json", "-c", ".", str(fb5)]).stdout)),
+                 (0, {"a": {}, "other": 2}))
+
+        # 3f. Explicit -I 4 with -i re-indents via DOM emit
+        fb6 = tmp / "fb_indent.yaml"
+        fb6.write_text("a:\n  b: 1\n")
+        r = run_cmd([CYQ, "-i", "-I", "4", ".a.b = 2", str(fb6)])
+        check_eq("patch_explicit_indent_reindents", (r.returncode, fb6.read_text()), (0, "a:\n    b: 2\n"))
+
+
 if __name__ == "__main__":
     test_toml_valid()
     test_toml_invalid()
@@ -745,6 +1010,9 @@ if __name__ == "__main__":
     test_json_multidoc()
     test_yaml_parallel_multidoc()
     test_inplace_security()
+    test_wishlist_indent()
+    test_wishlist_arg_and_argjson()
+    test_wishlist_inplace_yaml_comments()
     test_yq_differential()
     print(f"cyq_parity_tests: {PASS} passed, {FAIL} failed, {SKIP} skipped")
     sys.exit(1 if FAIL > 0 else 0)

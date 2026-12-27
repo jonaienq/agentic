@@ -47,6 +47,9 @@ typedef struct {
     bool raw_input;        // -R
     bool null_input;       // -n
     bool stream;           // --stream
+    bool jsonc;            // --jsonc
+    bool inplace;          // -i / --inplace
+    bool quiet;            // -q / --quiet
     bool exit_status;      // -e
     uint32_t threads;      // --threads (0 = auto)
 

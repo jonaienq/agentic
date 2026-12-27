@@ -1813,6 +1813,12 @@ static bool ring_write_slot(csed_writer_t *w, const char *data, size_t len) {
     if (len == 0u) {
         return true;
     }
+    if (AG_UNLIKELY(w->pending_delim)) {
+        w->pending_delim = false;
+        if (!csed_writer_write_ch(w, w->pending_delim_ch)) {
+            return false;
+        }
+    }
     if (w->mem_out == nullptr && len >= (128u * 1024u)) {
         if (w->len > 0u && !csed_writer_flush(w)) {
             return false;
@@ -1821,6 +1827,8 @@ static bool ring_write_slot(csed_writer_t *w, const char *data, size_t len) {
             w->write_err = true;
             return false;
         }
+        w->wrote_any = true;
+        w->last_byte = data[len - 1];
         return true;
     }
     return csed_writer_write(w, data, len);
@@ -2095,6 +2103,11 @@ bool csed_fast_try_files(const csed_prog_t *prog, const csed_run_opts_t *opts,
         }
         if (*io_err_out) {
             return true;
+        }
+        if (opts->separate && eff_count > 1 && writer->wrote_any &&
+            writer->last_byte != prog->delim) {
+            writer->pending_delim = true;
+            writer->pending_delim_ch = prog->delim;
         }
     }
 

@@ -895,6 +895,164 @@ static void test_round3_security_and_guard_pages(void) {
     }
 }
 
+static void test_inline_ignore_directives(void) {
+    ct_config_t cfg;
+    ASSERT_TRUE(ct_config_init(&cfg));
+    ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER, .diff_mode = true};
+
+    const char *src =
+        "int teh = 1; // typos:ignore\n"
+        "int recieve = 2; # TYPOS:DISABLE-LINE\n"
+        "// typos:ignore-next-line\n"
+        "int seperate = 3;\n"
+        "int paramter = 4;\n"
+        "# SpellChecker:Disable-Next-Line\n"
+        "int lenght = 5;\n"
+        "/* typos:off */\n"
+        "int occured = 6;\n"
+        "int funtion = 7;\n"
+        "/* typos:on */\n"
+        "int configuartion = 8;\n"
+        "/* Typos:Disable */ int teh2 = 9; /* Typos:Enable */ int bufer = 10;\n"
+        "// my_typos:ignore\n"
+        "int teh3 = 11; // typos:ignored\n"
+        "// spellchecker:disable\n"
+        "int recieve2 = 12;\n";
+
+    ct_results_t res;
+    ct_results_init(&res);
+    ag_buf_t fixed;
+    ag_buf_init(&fixed);
+
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "inline.c", 8, src, strlen(src), &res, &fixed));
+
+    // Only non-ignored typos: paramter (line 5), configuartion (line 12), bufer (line 13), teh3 (line 15)
+    ASSERT_EQ_U64(res.len, 4);
+    ASSERT_STREQ(res.items[0].typo, "paramter");
+    ASSERT_EQ_U64(res.items[0].line_num, 5);
+    ASSERT_STREQ(res.items[1].typo, "configuartion");
+    ASSERT_EQ_U64(res.items[1].line_num, 12);
+    ASSERT_STREQ(res.items[2].typo, "bufer");
+    ASSERT_EQ_U64(res.items[2].line_num, 13);
+    ASSERT_STREQ(res.items[3].typo, "teh");
+    ASSERT_EQ_U64(res.items[3].line_num, 15);
+
+    // Fixed buffer must NOT touch ignored lines, and MUST fix non-ignored lines
+    ASSERT_TRUE(strstr(fixed.data, "int teh = 1; // typos:ignore\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int recieve = 2; # TYPOS:DISABLE-LINE\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int seperate = 3;\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int parameter = 4;\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int lenght = 5;\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int occured = 6;\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int configuration = 8;\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "/* Typos:Disable */ int teh2 = 9; /* Typos:Enable */ int buffer = 10;\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int the3 = 11; // typos:ignored\n") != nullptr);
+    ASSERT_TRUE(strstr(fixed.data, "int recieve2 = 12;\n") != nullptr);
+
+    // Diff must only contain hunks for non-ignored lines
+    ASSERT_TRUE(strstr(res.diff_buf.data, "paramter") != nullptr);
+    ASSERT_TRUE(strstr(res.diff_buf.data, "seperate") == nullptr);
+    ASSERT_TRUE(strstr(res.diff_buf.data, "occured") == nullptr);
+
+    ag_buf_destroy(&fixed);
+    ct_results_destroy(&res);
+
+    // Trailing typos:ignore-next-line at EOF without a following line must not crash
+    ct_results_init(&res);
+    const char *eof_dir = "// typos:ignore-next-line";
+    ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "eof.c", 5, eof_dir, strlen(eof_dir), &res,
+                               nullptr));
+    ASSERT_EQ_U64(res.len, 0);
+    ct_results_destroy(&res);
+
+    // Guard-page test with inline directive strings against PROT_NONE pages
+    {
+        long ps_raw = sysconf(_SC_PAGESIZE);
+        size_t ps = (ps_raw > 0) ? (size_t)ps_raw : 4096u;
+        uint8_t *mem = (uint8_t *)mmap(nullptr, 3u * ps, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_TRUE(mem != MAP_FAILED);
+        ASSERT_TRUE(mprotect(mem, ps, PROT_NONE) == 0);
+        ASSERT_TRUE(mprotect(mem + 2u * ps, ps, PROT_NONE) == 0);
+        uint8_t *hi_guard = mem + 2u * ps;
+
+        const char *tag = "teh // typos:ignore";
+        size_t tlen = strlen(tag);
+        for (size_t pad = 0; pad <= 80; ++pad) {
+            size_t total = pad + tlen;
+            char *buf = (char *)(hi_guard - total);
+            memset(buf, ':', pad);
+            memcpy(buf + pad, tag, tlen);
+            ct_results_t gres;
+            ct_results_init(&gres);
+            ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "gd.c", 4, buf, total, &gres, nullptr));
+            ASSERT_EQ_U64(gres.len, 0);
+            ct_results_destroy(&gres);
+        }
+        munmap(mem, 3u * ps);
+    }
+
+    ct_config_destroy(&cfg);
+}
+
+static void test_dot_config_and_sarif(void) {
+    // 1. .config/typos.toml auto-discovery & precedence
+    {
+        char tmpdir[] = "/tmp/ctypos_dotcfg_XXXXXX";
+        ASSERT_TRUE(mkdtemp(tmpdir) != nullptr);
+
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/.config", tmpdir);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/sub", tmpdir);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.config/typos.toml", tmpdir);
+        ASSERT_TRUE(write_str_file(p, "[default.extend-words]\nfuntion = \"funtion\"\n"));
+
+        char nested_file[PATH_MAX];
+        snprintf(nested_file, sizeof(nested_file), "%s/sub/nonexistent_virtual.c", tmpdir);
+
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        char err[256] = {0};
+        ASSERT_TRUE(ct_config_discover_and_load(&cfg, nested_file, err, sizeof(err)));
+
+        ct_opts_t opts = {.format = CT_FMT_SARIF, .color = CT_COLOR_ALWAYS};
+        ct_results_t res;
+        ct_results_init(&res);
+        const char *src = "int funtion = 1; // Teh \"quoted\"\n";
+        ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "dir/a\"b\\c\tc.c", 13, src, strlen(src),
+                                   &res, nullptr));
+        ASSERT_EQ_U64(res.len, 1);
+        ASSERT_STREQ(res.items[0].typo, "Teh");
+
+        ag_buf_t sarif;
+        ag_buf_init(&sarif);
+        ASSERT_TRUE(ct_format_results(&res, &opts, &sarif));
+        ASSERT_TRUE(strstr(sarif.data, "\"version\":\"2.1.0\"") != nullptr);
+        ASSERT_TRUE(strstr(sarif.data, "\"name\":\"ctypos\"") != nullptr);
+        ASSERT_TRUE(strstr(sarif.data, "\"ruleId\":\"typo\"") != nullptr);
+        ASSERT_TRUE(strstr(sarif.data, "\"level\":\"warning\"") != nullptr);
+        ASSERT_TRUE(strstr(sarif.data, "\"uri\":\"dir/a\\\"b\\\\c\\tc.c\"") != nullptr);
+        ASSERT_TRUE(strstr(sarif.data, "\"startLine\":1,\"startColumn\":21,\"endColumn\":24") != nullptr);
+        ASSERT_TRUE(strstr(sarif.data, "\x1b[") == nullptr);
+
+        // Empty results still produce valid SARIF 2.1.0 with empty results array
+        ct_results_t empty_res;
+        ct_results_init(&empty_res);
+        sarif.len = 0;
+        ASSERT_TRUE(ct_format_results(&empty_res, &opts, &sarif));
+        ASSERT_TRUE(strstr(sarif.data, "\"version\":\"2.1.0\"") != nullptr);
+        ASSERT_TRUE(strstr(sarif.data, "\"results\":[]") != nullptr);
+
+        ag_buf_destroy(&sarif);
+        ct_results_destroy(&empty_res);
+        ct_results_destroy(&res);
+        ct_config_destroy(&cfg);
+        rm_rf_tmp(tmpdir);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_builtin_dict_invariants);
     RUN_TEST(test_case_preservation);
@@ -906,6 +1064,8 @@ int main(void) {
     RUN_TEST(test_fuzz_regressions);
     RUN_TEST(test_simd_primitives_and_boundary_chunks);
     RUN_TEST(test_round3_security_and_guard_pages);
+    RUN_TEST(test_inline_ignore_directives);
+    RUN_TEST(test_dot_config_and_sarif);
 
     printf("ctypos_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

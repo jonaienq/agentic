@@ -16,12 +16,22 @@ typedef struct {
     bool is_mmap;
 } cyq_input_t;
 
+typedef struct {
+    mode_t mode;
+    uid_t uid;
+    gid_t gid;
+    dev_t dev;
+    ino_t ino;
+    bool valid;
+} cyq_file_meta_t;
+
 static bool cyq_input_load(const char *fpath, bool is_stdin, bool nofollow, cyq_input_t *in,
-                           mode_t *out_mode) {
+                           cyq_file_meta_t *out_meta) {
     memset(in, 0, sizeof(*in));
     ag_buf_init(&in->heap_buf);
-    if (out_mode != nullptr) {
-        *out_mode = 0644;
+    if (out_meta != nullptr) {
+        memset(out_meta, 0, sizeof(*out_meta));
+        out_meta->mode = 0644;
     }
     if (!is_stdin) {
         int flags = O_RDONLY | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0);
@@ -39,8 +49,13 @@ static bool cyq_input_load(const char *fpath, bool is_stdin, bool nofollow, cyq_
             errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
             return false;
         }
-        if (out_mode != nullptr) {
-            *out_mode = st.st_mode & (mode_t)0777;
+        if (out_meta != nullptr) {
+            out_meta->mode = st.st_mode & (mode_t)0777;
+            out_meta->uid = st.st_uid;
+            out_meta->gid = st.st_gid;
+            out_meta->dev = st.st_dev;
+            out_meta->ino = st.st_ino;
+            out_meta->valid = S_ISREG(st.st_mode);
         }
         if (S_ISREG(st.st_mode) && st.st_size >= 4096) {
             void *p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -96,7 +111,10 @@ static void print_help(void) {
         "  -n, --null-input         Use null as input instead of reading files/stdin\n"
         "  -s, --slurp              Collect all input documents into an array\n"
         "  -d, --doc N              Select 0-based YAML document index N\n"
+        "  -I, --indent N           Set indentation width 1..16 (default: 2)\n"
         "  -S, --sort-keys          Sort mapping keys on output\n"
+        "  --arg NAME VALUE         Bind string variable $NAME to VALUE\n"
+        "  --argjson NAME JSON      Bind variable $NAME to parsed JSON value\n"
         "  -V, --version            Print version and exit\n"
         "  -h, --help               Show this help and exit\n";
     (void)ag_write_all_fd(STDOUT_FILENO, usage, sizeof(usage) - 1);
@@ -131,7 +149,132 @@ static bool parse_input_docs(ag_arena_t *arena, const char *data, size_t len, cy
     return cyq_parse_yaml(arena, data, len, docs, err);
 }
 
-static bool write_atomic_inplace(const char *path, mode_t target_mode, const char *data,
+static bool parse_indent(const char *v, int *out) {
+    if (v == nullptr || v[0] < '0' || v[0] > '9') return false;
+    char *ep = nullptr;
+    errno = 0;
+    long long n = strtoll(v, &ep, 10);
+    if (errno != 0 || ep == v || *ep != '\0' || n < 1 || n > 16) return false;
+    *out = (int)n;
+    return true;
+}
+
+static bool is_valid_var_name(const char *s) {
+    if (s == nullptr || s[0] == '\0') return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) return false;
+    for (size_t i = 1; s[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    const char *name;
+    const char *raw_val;
+    bool is_json;
+} cli_var_spec_t;
+
+typedef struct {
+    cli_var_spec_t inline_specs[8];
+    cli_var_spec_t *specs;
+    cyq_var_t inline_vars[8];
+    cyq_var_t *vars;
+    size_t len;
+    size_t cap;
+    bool specs_heap;
+    bool vars_heap;
+} cli_var_bag_t;
+
+static void cli_var_bag_init(cli_var_bag_t *bag) {
+    memset(bag, 0, sizeof(*bag));
+    bag->specs = bag->inline_specs;
+    bag->vars = bag->inline_vars;
+    bag->cap = 8;
+}
+
+static void cli_var_bag_destroy(cli_var_bag_t *bag) {
+    if (bag->specs_heap) free(bag->specs);
+    if (bag->vars_heap) free(bag->vars);
+    bag->specs = nullptr;
+    bag->vars = nullptr;
+    bag->len = 0;
+    bag->cap = 0;
+    bag->specs_heap = false;
+    bag->vars_heap = false;
+}
+
+static bool cli_var_bag_push(cli_var_bag_t *bag, const char *name, const char *raw_val,
+                             bool is_json) {
+    // Override earlier binding with the same name
+    for (size_t i = 0; i < bag->len; ++i) {
+        if (strcmp(bag->specs[i].name, name) == 0) {
+            bag->specs[i].raw_val = raw_val;
+            bag->specs[i].is_json = is_json;
+            return true;
+        }
+    }
+    if (bag->len == bag->cap) {
+        size_t ncap = bag->cap * 2;
+        cli_var_spec_t *ns = (cli_var_spec_t *)malloc(ncap * sizeof(cli_var_spec_t));
+        if (ns == nullptr) return false;
+        memcpy(ns, bag->specs, bag->len * sizeof(cli_var_spec_t));
+        if (bag->specs_heap) free(bag->specs);
+        bag->specs = ns;
+        bag->specs_heap = true;
+        bag->cap = ncap;
+    }
+    bag->specs[bag->len++] = (cli_var_spec_t){
+        .name = name,
+        .raw_val = raw_val,
+        .is_json = is_json,
+    };
+    return true;
+}
+
+static bool cli_var_bag_bind(cli_var_bag_t *bag, ag_arena_t *arena, cyq_err_t *err) {
+    if (bag->len == 0) return true;
+    if (bag->len > 8) {
+        cyq_var_t *nv = (cyq_var_t *)malloc(bag->len * sizeof(cyq_var_t));
+        if (nv == nullptr) {
+            cyq_err_set(err, 0, 0, "out of memory");
+            return false;
+        }
+        bag->vars = nv;
+        bag->vars_heap = true;
+    }
+    for (size_t i = 0; i < bag->len; ++i) {
+        const cli_var_spec_t *sp = &bag->specs[i];
+        cyq_val_t *v = nullptr;
+        if (sp->is_json) {
+            v = cyq_parse_json(arena, sp->raw_val, strlen(sp->raw_val), err);
+            if (v == nullptr) {
+                char detail[192];
+                snprintf(detail, sizeof(detail), "%s", err->msg);
+                cyq_err_set(err, 0, 0, "invalid JSON for --argjson '%s': %s", sp->name, detail);
+                return false;
+            }
+        } else {
+            v = cyq_val_str_cstr(arena, sp->raw_val);
+            if (v == nullptr) {
+                cyq_err_set(err, 0, 0, "out of memory");
+                return false;
+            }
+        }
+        bag->vars[i] = (cyq_var_t){
+            .name = sp->name,
+            .name_len = strlen(sp->name),
+            .val = v,
+        };
+    }
+    return true;
+}
+
+static bool write_atomic_inplace(const char *path, const cyq_file_meta_t *orig, const char *data,
                                  size_t len, cyq_err_t *err) {
     struct stat st;
     if (lstat(path, &st) != 0) {
@@ -146,8 +289,12 @@ static bool write_atomic_inplace(const char *path, mode_t target_mode, const cha
         cyq_err_set(err, 0, 0, "cannot edit non-regular file '%s' in-place", path);
         return false;
     }
+    if (orig != nullptr && orig->valid && (st.st_dev != orig->dev || st.st_ino != orig->ino)) {
+        cyq_err_set(err, 0, 0, "refusing to edit '%s': file identity changed", path);
+        return false;
+    }
     // Strip SUID, SGID, and sticky bits; preserve only rwxrwxrwx permission bits
-    mode_t mode = target_mode & (mode_t)0777;
+    mode_t mode = (orig != nullptr ? orig->mode : (st.st_mode & (mode_t)0777)) & (mode_t)0777;
 
     static const char k_suffix[] = ".cyq.tmp.XXXXXX";
     const char *slash = strrchr(path, '/');
@@ -183,6 +330,10 @@ static bool write_atomic_inplace(const char *path, mode_t target_mode, const cha
         cyq_err_set(err, 0, 0, "write error for '%s': %s", path, strerror(saved));
         return false;
     }
+    // Best-effort ownership preservation (before fchmod so permission bits stay exact)
+    if (orig != nullptr && orig->valid) {
+        (void)fchown(fd, orig->uid, orig->gid);
+    }
     // Deferred fchmod: keep temp file 0600 until all data is written
     if (fchmod(fd, mode) != 0) {
         int saved = errno;
@@ -206,6 +357,13 @@ static bool write_atomic_inplace(const char *path, mode_t target_mode, const cha
         free(tmpl);
         cyq_err_set(err, 0, 0, "refusing to replace non-regular file '%s': %s", path,
                     strerror(saved));
+        return false;
+    }
+    if (orig != nullptr && orig->valid &&
+        (st2.st_dev != orig->dev || st2.st_ino != orig->ino)) {
+        unlink(tmpl);
+        free(tmpl);
+        cyq_err_set(err, 0, 0, "refusing to replace '%s': file identity changed", path);
         return false;
     }
     if (rename(tmpl, path) != 0) {
@@ -237,11 +395,17 @@ int main(int argc, char **argv) {
     bool null_input = false;
     bool slurp = false;
     bool sort_keys = false;
+    int indent = 2;
+    bool explicit_indent = false;
     int64_t doc_idx = -1;
+
+    cli_var_bag_t var_bag;
+    cli_var_bag_init(&var_bag);
 
     const char **pos_args = (const char **)malloc((size_t)(argc + 1) * sizeof(const char *));
     if (pos_args == nullptr) {
         fprintf(stderr, "cyq: out of memory\n");
+        cli_var_bag_destroy(&var_bag);
         return 2;
     }
     int npos = 0;
@@ -257,11 +421,13 @@ int main(int argc, char **argv) {
             if (arg[1] == '-') {
                 if (strcmp(arg, "--help") == 0) {
                     print_help();
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 0;
                 }
                 if (strcmp(arg, "--version") == 0) {
                     printf("cyq %s\n", AGENTIC_VERSION);
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 0;
                 }
@@ -277,6 +443,7 @@ int main(int argc, char **argv) {
                     const char *v = arg[14] == '=' ? arg + 15 : (++i < argc ? argv[i] : nullptr);
                     if (v == nullptr || !parse_fmt(v, &in_fmt, false)) {
                         fprintf(stderr, "cyq: invalid input format '%s'\n", v ? v : "");
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -287,6 +454,44 @@ int main(int argc, char **argv) {
                     const char *v = arg[15] == '=' ? arg + 16 : (++i < argc ? argv[i] : nullptr);
                     if (v == nullptr || !parse_fmt(v, &out_fmt, true)) {
                         fprintf(stderr, "cyq: invalid output format '%s'\n", v ? v : "");
+                        cli_var_bag_destroy(&var_bag);
+                        free(pos_args);
+                        return 2;
+                    }
+                    continue;
+                }
+                if (strcmp(arg, "--indent") == 0 || strncmp(arg, "--indent=", 9) == 0) {
+                    const char *v = arg[8] == '=' ? arg + 9 : (++i < argc ? argv[i] : nullptr);
+                    if (!parse_indent(v, &indent)) {
+                        fprintf(stderr, "cyq: invalid --indent '%s' (must be 1..16)\n",
+                                v ? v : "");
+                        cli_var_bag_destroy(&var_bag);
+                        free(pos_args);
+                        return 2;
+                    }
+                    explicit_indent = true;
+                    continue;
+                }
+                if (strcmp(arg, "--arg") == 0 || strcmp(arg, "--argjson") == 0) {
+                    bool is_json = (arg[5] != '\0');
+                    if (i + 2 >= argc) {
+                        fprintf(stderr, "cyq: %s requires NAME and %s\n", arg,
+                                is_json ? "JSON" : "VALUE");
+                        cli_var_bag_destroy(&var_bag);
+                        free(pos_args);
+                        return 2;
+                    }
+                    const char *vname = argv[++i];
+                    const char *vval = argv[++i];
+                    if (!is_valid_var_name(vname)) {
+                        fprintf(stderr, "cyq: invalid variable name '%s' for %s\n", vname, arg);
+                        cli_var_bag_destroy(&var_bag);
+                        free(pos_args);
+                        return 2;
+                    }
+                    if (!cli_var_bag_push(&var_bag, vname, vval, is_json)) {
+                        fprintf(stderr, "cyq: out of memory\n");
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -296,6 +501,7 @@ int main(int argc, char **argv) {
                     const char *v = arg[5] == '=' ? arg + 6 : (++i < argc ? argv[i] : nullptr);
                     if (v == nullptr) {
                         fprintf(stderr, "cyq: --doc requires an integer index\n");
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -304,6 +510,7 @@ int main(int argc, char **argv) {
                     long long n = strtoll(v, &ep, 10);
                     if (errno != 0 || ep == v || *ep != '\0' || n < 0) {
                         fprintf(stderr, "cyq: invalid --doc index '%s'\n", v);
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -311,6 +518,7 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 fprintf(stderr, "cyq: unknown option '%s'\n", arg);
+                cli_var_bag_destroy(&var_bag);
                 free(pos_args);
                 return 2;
             }
@@ -319,8 +527,12 @@ int main(int argc, char **argv) {
             for (size_t j = 1; arg[j] != '\0'; ++j) {
                 char f = arg[j];
                 switch (f) {
-                case 'h': print_help(); free(pos_args); return 0;
-                case 'V': printf("cyq %s\n", AGENTIC_VERSION); free(pos_args); return 0;
+                case 'h': print_help(); cli_var_bag_destroy(&var_bag); free(pos_args); return 0;
+                case 'V':
+                    printf("cyq %s\n", AGENTIC_VERSION);
+                    cli_var_bag_destroy(&var_bag);
+                    free(pos_args);
+                    return 0;
                 case 'r': raw_output = true; break;
                 case 'c': compact = true; break;
                 case 'i': inplace = true; break;
@@ -330,11 +542,26 @@ int main(int argc, char **argv) {
                 case 'S': sort_keys = true; break;
                 case 'j': out_fmt = CYQ_FMT_JSON; break;
                 case 'y': out_fmt = CYQ_FMT_YAML; break;
+                case 'I': {
+                    const char *v = arg[j + 1] != '\0' ? arg + j + 1
+                                                       : (++i < argc ? argv[i] : nullptr);
+                    if (!parse_indent(v, &indent)) {
+                        fprintf(stderr, "cyq: invalid -I indent '%s' (must be 1..16)\n",
+                                v ? v : "");
+                        cli_var_bag_destroy(&var_bag);
+                        free(pos_args);
+                        return 2;
+                    }
+                    explicit_indent = true;
+                    j = strlen(arg) - 1;
+                    break;
+                }
                 case 'p': {
                     const char *v = arg[j + 1] != '\0' ? arg + j + 1
                                                        : (++i < argc ? argv[i] : nullptr);
                     if (v == nullptr || !parse_fmt(v, &in_fmt, false)) {
                         fprintf(stderr, "cyq: invalid input format '%s'\n", v ? v : "");
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -346,6 +573,7 @@ int main(int argc, char **argv) {
                                                        : (++i < argc ? argv[i] : nullptr);
                     if (v == nullptr || !parse_fmt(v, &out_fmt, true)) {
                         fprintf(stderr, "cyq: invalid output format '%s'\n", v ? v : "");
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -357,6 +585,7 @@ int main(int argc, char **argv) {
                                                        : (++i < argc ? argv[i] : nullptr);
                     if (v == nullptr) {
                         fprintf(stderr, "cyq: -d requires an integer index\n");
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -365,6 +594,7 @@ int main(int argc, char **argv) {
                     long long n = strtoll(v, &ep, 10);
                     if (errno != 0 || ep == v || *ep != '\0' || n < 0) {
                         fprintf(stderr, "cyq: invalid -d index '%s'\n", v);
+                        cli_var_bag_destroy(&var_bag);
                         free(pos_args);
                         return 2;
                     }
@@ -374,6 +604,7 @@ int main(int argc, char **argv) {
                 }
                 default:
                     fprintf(stderr, "cyq: unknown option '-%c'\n", f);
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 2;
                 }
@@ -410,6 +641,7 @@ int main(int argc, char **argv) {
 
     if (inplace && (nfiles == 0 || null_input)) {
         fprintf(stderr, "cyq: -i/--inplace requires at least one file argument\n");
+        cli_var_bag_destroy(&var_bag);
         free(pos_args);
         return 2;
     }
@@ -418,10 +650,21 @@ int main(int argc, char **argv) {
     ag_arena_init(&arena, 4096);
 
     cyq_err_t err = {};
+    if (!cli_var_bag_bind(&var_bag, &arena, &err)) {
+        print_err("arg", &err);
+        ag_arena_destroy(&arena);
+        cli_var_bag_destroy(&var_bag);
+        free(pos_args);
+        return 2;
+    }
+    const cyq_var_t *vars = var_bag.len > 0 ? var_bag.vars : nullptr;
+    size_t nvars = var_bag.len;
+
     cyq_expr_t *expr = cyq_query_compile(&arena, expr_str, strlen(expr_str), &err);
     if (expr == nullptr) {
         print_err("expr", &err);
         ag_arena_destroy(&arena);
+        cli_var_bag_destroy(&var_bag);
         free(pos_args);
         return 2;
     }
@@ -434,13 +677,19 @@ int main(int argc, char **argv) {
     size_t fp_nsegs = 0;
     bool is_dotted_path = cyq_query_extract_dotted_path(expr, fp_segs, 16, &fp_nsegs);
 
+    cyq_simple_edit_t simple_edit = {};
+    bool has_simple_edit =
+        inplace && cyq_query_extract_simple_edit(&arena, expr, vars, nvars, &simple_edit);
+
     if (null_input) {
         cyq_val_list_t results;
         cyq_list_init(&results);
-        if (!cyq_query_eval(&arena, expr, cyq_val_null(&arena), &results, &err)) {
+        if (!cyq_query_eval_vars(&arena, expr, cyq_val_null(&arena), vars, nvars, &results,
+                                 &err)) {
             print_err("eval", &err);
             cyq_list_destroy(&results);
             ag_arena_destroy(&arena);
+            cli_var_bag_destroy(&var_bag);
             free(pos_args);
             return 2;
         }
@@ -449,7 +698,7 @@ int main(int argc, char **argv) {
             .raw_output = raw_output,
             .compact = compact,
             .sort_keys = sort_keys,
-            .indent = 2,
+            .indent = indent,
         };
         ag_buf_t out;
         ag_buf_init(&out);
@@ -458,6 +707,7 @@ int main(int argc, char **argv) {
             ag_buf_destroy(&out);
             cyq_list_destroy(&results);
             ag_arena_destroy(&arena);
+            cli_var_bag_destroy(&var_bag);
             free(pos_args);
             return 2;
         }
@@ -480,6 +730,7 @@ int main(int argc, char **argv) {
         if (slurp_inputs == nullptr) {
             fprintf(stderr, "cyq: out of memory\n");
             ag_arena_destroy(&arena);
+            cli_var_bag_destroy(&var_bag);
             free(pos_args);
             return 2;
         }
@@ -494,6 +745,7 @@ int main(int argc, char **argv) {
                 for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
                 free(slurp_inputs);
                 ag_arena_destroy(&arena);
+                cli_var_bag_destroy(&var_bag);
                 free(pos_args);
                 return 2;
             }
@@ -519,6 +771,7 @@ int main(int argc, char **argv) {
                 for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
                 free(slurp_inputs);
                 ag_arena_destroy(&arena);
+                cli_var_bag_destroy(&var_bag);
                 free(pos_args);
                 return 2;
             }
@@ -531,12 +784,13 @@ int main(int argc, char **argv) {
 
         cyq_val_list_t results;
         cyq_list_init(&results);
-        if (!cyq_query_eval(&arena, expr, slurp_arr, &results, &err)) {
+        if (!cyq_query_eval_vars(&arena, expr, slurp_arr, vars, nvars, &results, &err)) {
             print_err("eval", &err);
             cyq_list_destroy(&results);
             for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
             free(slurp_inputs);
             ag_arena_destroy(&arena);
+            cli_var_bag_destroy(&var_bag);
             free(pos_args);
             return 2;
         }
@@ -545,7 +799,7 @@ int main(int argc, char **argv) {
             .raw_output = raw_output,
             .compact = compact,
             .sort_keys = sort_keys,
-            .indent = 2,
+            .indent = indent,
         };
         ag_buf_t out;
         ag_buf_init(&out);
@@ -556,6 +810,7 @@ int main(int argc, char **argv) {
             for (int k = 0; k < loaded_n; ++k) cyq_input_destroy(&slurp_inputs[k]);
             free(slurp_inputs);
             ag_arena_destroy(&arena);
+            cli_var_bag_destroy(&var_bag);
             free(pos_args);
             return 2;
         }
@@ -582,17 +837,19 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "cyq: cannot use -i/--inplace with stdin\n");
                 ag_buf_destroy(&stdout_buf);
                 ag_arena_destroy(&arena);
+                cli_var_bag_destroy(&var_bag);
                 free(pos_args);
                 return 2;
             }
             cyq_input_t inp;
-            mode_t orig_mode = 0644;
-            if (!cyq_input_load(fpath, is_stdin, inplace, &inp, &orig_mode)) {
+            cyq_file_meta_t orig_meta = {};
+            if (!cyq_input_load(fpath, is_stdin, inplace, &inp, &orig_meta)) {
                 fprintf(stderr, "cyq: cannot read '%s': %s\n", is_stdin ? "<stdin>" : fpath,
                         strerror(errno));
                 cyq_input_destroy(&inp);
                 ag_buf_destroy(&stdout_buf);
                 ag_arena_destroy(&arena);
+                cli_var_bag_destroy(&var_bag);
                 free(pos_args);
                 return 2;
             }
@@ -605,8 +862,47 @@ int main(int argc, char **argv) {
                 .raw_output = raw_output,
                 .compact = compact,
                 .sort_keys = sort_keys,
-                .indent = 2,
+                .indent = indent,
             };
+
+            // Surgical comment- & blank-line-preserving span-patching fast path for -i YAML edits
+            if (inplace && f == CYQ_FMT_YAML && eo.format == CYQ_FMT_YAML && !sort_keys &&
+                !raw_output && !compact && !explicit_indent && has_simple_edit) {
+                ag_buf_t fbuf;
+                ag_buf_init(&fbuf);
+                cyq_fp_status_t pst = cyq_fast_path_yaml_inplace_patch(
+                    inp.data, inp.len, &simple_edit, doc_idx, &fbuf, &err);
+                if (pst == CYQ_FP_HANDLED) {
+                    if (!write_atomic_inplace(fpath, &orig_meta,
+                                              fbuf.data != nullptr ? fbuf.data : "", fbuf.len,
+                                              &err)) {
+                        print_err(fpath, &err);
+                        ag_buf_destroy(&fbuf);
+                        cyq_input_destroy(&inp);
+                        ag_buf_destroy(&stdout_buf);
+                        ag_arena_destroy(&arena);
+                        cli_var_bag_destroy(&var_bag);
+                        free(pos_args);
+                        return 2;
+                    }
+                    ag_buf_destroy(&fbuf);
+                    any_emitted = true;
+                    last_truthy = true;
+                    cyq_input_destroy(&inp);
+                    continue;
+                }
+                ag_buf_destroy(&fbuf);
+                if (pst == CYQ_FP_ERROR) {
+                    print_err(fpath, &err);
+                    cyq_input_destroy(&inp);
+                    ag_buf_destroy(&stdout_buf);
+                    ag_arena_destroy(&arena);
+                    cli_var_bag_destroy(&var_bag);
+                    free(pos_args);
+                    return 2;
+                }
+                // CYQ_FP_FALLBACK: fall through cleanly to full DOM emit
+            }
 
             // Zero-DOM streaming fast path for pure dotted-key path reads on YAML & TOML
             if (!inplace && is_dotted_path && (f == CYQ_FMT_YAML || f == CYQ_FMT_TOML)) {
@@ -636,6 +932,7 @@ int main(int argc, char **argv) {
                     cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 2;
                 }
@@ -651,12 +948,13 @@ int main(int argc, char **argv) {
                 }
                 bool st_any = false;
                 bool st_truthy = false;
-                if (!cyq_stream_yaml_eval(inp.data, inp.len, expr, doc_idx, &eo, &stdout_buf,
-                                          &st_any, &st_truthy, &err)) {
+                if (!cyq_stream_yaml_eval_vars(inp.data, inp.len, expr, vars, nvars, doc_idx, &eo,
+                                               &stdout_buf, &st_any, &st_truthy, &err)) {
                     print_err(is_stdin ? "<stdin>" : fpath, &err);
                     cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 2;
                 }
@@ -683,6 +981,7 @@ int main(int argc, char **argv) {
                 cyq_input_destroy(&inp);
                 ag_buf_destroy(&stdout_buf);
                 ag_arena_destroy(&arena);
+                cli_var_bag_destroy(&var_bag);
                 free(pos_args);
                 return 2;
             }
@@ -696,13 +995,15 @@ int main(int argc, char **argv) {
                     }
                     continue;
                 }
-                if (!cyq_query_eval(&arena, expr, docs.items[di], &results, &err)) {
+                if (!cyq_query_eval_vars(&arena, expr, docs.items[di], vars, nvars, &results,
+                                         &err)) {
                     print_err(is_stdin ? "<stdin>" : fpath, &err);
                     cyq_list_destroy(&results);
                     cyq_list_destroy(&docs);
                     cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 2;
                 }
@@ -718,14 +1019,15 @@ int main(int argc, char **argv) {
                 ag_buf_t fbuf;
                 ag_buf_init(&fbuf);
                 if (!cyq_emit_docs(&results, &eo, &fbuf, &err) ||
-                    !write_atomic_inplace(fpath, orig_mode, fbuf.data != nullptr ? fbuf.data : "",
-                                          fbuf.len, &err)) {
+                    !write_atomic_inplace(fpath, &orig_meta,
+                                          fbuf.data != nullptr ? fbuf.data : "", fbuf.len, &err)) {
                     print_err(fpath, &err);
                     ag_buf_destroy(&fbuf);
                     cyq_list_destroy(&results);
                     cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 2;
                 }
@@ -741,6 +1043,7 @@ int main(int argc, char **argv) {
                     cyq_input_destroy(&inp);
                     ag_buf_destroy(&stdout_buf);
                     ag_arena_destroy(&arena);
+                    cli_var_bag_destroy(&var_bag);
                     free(pos_args);
                     return 2;
                 }
@@ -775,6 +1078,7 @@ int main(int argc, char **argv) {
     _exit(exit_code);
 #else
     ag_arena_destroy(&arena);
+    cli_var_bag_destroy(&var_bag);
     free(pos_args);
     return exit_code;
 #endif

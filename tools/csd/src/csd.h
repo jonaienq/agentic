@@ -30,6 +30,11 @@ typedef struct {
 typedef enum {
     CSD_SEG_LIT = 0,
     CSD_SEG_GROUP_NUM,
+    CSD_SEG_UPPER_ONE, // \u
+    CSD_SEG_LOWER_ONE, // \l
+    CSD_SEG_UPPER_ALL, // \U
+    CSD_SEG_LOWER_ALL, // \L
+    CSD_SEG_CASE_END,  // \E
 } csd_repl_seg_kind_t;
 
 typedef struct {
@@ -71,6 +76,7 @@ typedef struct {
     csd_repl_seg_t *repl_segs;
     size_t repl_seg_count;
     bool repl_is_plain;
+    bool repl_has_case;
 
     // Regex backend opaque handles (PCRE2 or POSIX regex_t)
     void *re_pcre2;
@@ -123,6 +129,17 @@ void csd_worker_ctx_destroy(csd_worker_ctx_t *wctx);
                                       ag_buf_t *out,
                                       size_t *out_replacements);
 
+// Execute sequential multi-expression replacement on an input buffer.
+// Fast path: if *out_replacements == 0, `out` is untouched (zero copy / zero alloc).
+[[nodiscard]] bool csd_engines_replace(const csd_engine_t *engines,
+                                       size_t engine_count,
+                                       csd_worker_ctx_t *wctxs,
+                                       const char *input,
+                                       size_t input_len,
+                                       ag_buf_t *out,
+                                       ag_buf_t *scratch,
+                                       size_t *out_replacements);
+
 // Stream replacement directly from in_fd to out_fd using 256 KiB chunks when safe
 // (O(1) memory for literal and line-based regex stdin pipelines).
 [[nodiscard]] bool csd_engine_stream_fd(const csd_engine_t *eng,
@@ -131,6 +148,18 @@ void csd_worker_ctx_destroy(csd_worker_ctx_t *wctx);
                                         size_t *out_replacements,
                                         char *err_buf,
                                         size_t err_cap);
+
+// Stream sequential multi-expression replacement from in_fd to out_fd.
+[[nodiscard]] bool csd_engines_stream_fd(const csd_engine_t *engines,
+                                         size_t engine_count,
+                                         int in_fd,
+                                         int out_fd,
+                                         size_t *out_replacements,
+                                         char *err_buf,
+                                         size_t err_cap);
+
+// Validate backup suffix (non-empty and contains no '/').
+bool csd_validate_backup_suffix(const char *suffix);
 
 typedef enum {
     CSD_FAST_IN_PLACE = 0,
@@ -151,6 +180,36 @@ typedef enum {
                                          bool *out_skipped_binary,
                                          char *err_buf,
                                          size_t err_cap);
+
+// Same as csd_process_file_fast with optional backup suffix (nullptr = no backup).
+[[nodiscard]] bool csd_process_file_fast_ex(const csd_engine_t *eng,
+                                            const char *path,
+                                            csd_fast_mode_t mode,
+                                            bool skip_binary,
+                                            int out_fd,
+                                            size_t threads,
+                                            const char *backup_suffix,
+                                            size_t *out_replacements,
+                                            bool *out_skipped_binary,
+                                            char *err_buf,
+                                            size_t err_cap);
+
+// Multi-expression single-file processor with optional backup suffix (nullptr = no backup).
+[[nodiscard]] bool csd_process_file_multi(const csd_engine_t *engines,
+                                          size_t engine_count,
+                                          csd_worker_ctx_t *wctxs,
+                                          const char *path,
+                                          csd_fast_mode_t mode,
+                                          bool skip_binary,
+                                          int out_fd,
+                                          const char *backup_suffix,
+                                          ag_buf_t *in_buf,
+                                          ag_buf_t *out_buf,
+                                          ag_buf_t *scratch_buf,
+                                          size_t *out_replacements,
+                                          bool *out_skipped_binary,
+                                          char *err_buf,
+                                          size_t err_cap);
 
 // Binary file detection: returns true if a NUL byte exists in the first 8 KiB.
 bool csd_is_binary(const char *data, size_t len);
@@ -174,6 +233,19 @@ bool csd_is_binary(const char *data, size_t len);
                                              bool *out_skipped_binary,
                                              char *err_buf,
                                              size_t err_cap);
+
+// Same as csd_process_file_in_place with optional backup suffix (nullptr = no backup).
+[[nodiscard]] bool csd_process_file_in_place_ex(const csd_engine_t *eng,
+                                                csd_worker_ctx_t *wctx,
+                                                const char *path,
+                                                bool skip_binary,
+                                                const char *backup_suffix,
+                                                ag_buf_t *in_buf,
+                                                ag_buf_t *out_buf,
+                                                size_t *out_replacements,
+                                                bool *out_skipped_binary,
+                                                char *err_buf,
+                                                size_t err_cap);
 
 // Generate standard unified diff with `context_lines` context and optional ANSI color.
 [[nodiscard]] bool csd_unified_diff(const char *path,

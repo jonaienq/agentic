@@ -355,9 +355,277 @@ def test_color_flag():
                     check(f"{label}_no_ansi", "\x1b[" not in out_txt and "`Teh` should be `The`" in out_txt, repr(out_txt))
 
 
+def test_inline_ignore_directives():
+    src = (
+        "int teh = 1; // typos:ignore\n"
+        "int recieve = 2; # typos:disable-line\n"
+        "# typos:ignore-next-line\n"
+        "int seperate = 3;\n"
+        "int paramter = 4;\n"
+        "// SPELLCHECKER:DISABLE-NEXT-LINE\n"
+        "int lenght = 5;\n"
+        "/* typos:off */\n"
+        "int occured = 6;\n"
+        "int funtion = 7;\n"
+        "/* typos:on */\n"
+        "int configuartion = 8;\n"
+        "// spellchecker:disable\n"
+        "int teh_in_block = 9;\n"
+        "// spellchecker:enable\n"
+        "int bufer = 10;\n"
+        "/* TYPOS:OFF */ int skipped_inline = 11; /* TYPOS:ON */ int recieved = 12;\n"
+        "// typos:off\n"
+        "int eof_ignored_teh = 13;\n"
+    )
+    r = run_cmd([CTYPOS, "--isolated", "--format", "json", "-"], stdin_data=src)
+    check_eq("inline_ignore_rc", r.returncode, 2)
+    got = [(o["line_num"], o["typo"], o["corrections"][0]) for o in parse_json_lines(r.stdout)]
+    want = [
+        (5, "paramter", "parameter"),
+        (12, "configuartion", "configuration"),
+        (16, "bufer", "buffer"),
+        (17, "recieved", "received"),
+    ]
+    check_eq("inline_ignore_findings", got, want)
+
+    # -w (write changes) MUST respect inline ignore directives and never rewrite ignored lines!
+    with tempfile.TemporaryDirectory(prefix="ctypos_inline_w_") as td:
+        root = Path(td)
+        f_mixed = root / "mixed.c"
+        f_mixed.write_text(src)
+        only_ignored_src = (
+            "int teh = 1; // typos:ignore\n"
+            "// typos:ignore-next-line\n"
+            "int recieve = 2;\n"
+            "/* typos:off */\n"
+            "int seperate = 3;\n"
+            "/* typos:on */\n"
+        )
+        f_ignored = root / "only_ignored.c"
+        f_ignored.write_text(only_ignored_src)
+
+        r_only = run_cmd([CTYPOS, "--isolated", str(f_ignored)])
+        check_eq("inline_only_ignored_clean", (r_only.returncode, r_only.stdout), (0, ""))
+
+        r_w = run_cmd([CTYPOS, "--isolated", "-w", str(root)])
+        check_eq("inline_write_rc", r_w.returncode, 0)
+        check_eq("inline_only_ignored_unchanged", f_ignored.read_text(), only_ignored_src)
+        expected_mixed = (
+            "int teh = 1; // typos:ignore\n"
+            "int recieve = 2; # typos:disable-line\n"
+            "# typos:ignore-next-line\n"
+            "int seperate = 3;\n"
+            "int parameter = 4;\n"
+            "// SPELLCHECKER:DISABLE-NEXT-LINE\n"
+            "int lenght = 5;\n"
+            "/* typos:off */\n"
+            "int occured = 6;\n"
+            "int funtion = 7;\n"
+            "/* typos:on */\n"
+            "int configuration = 8;\n"
+            "// spellchecker:disable\n"
+            "int teh_in_block = 9;\n"
+            "// spellchecker:enable\n"
+            "int buffer = 10;\n"
+            "/* TYPOS:OFF */ int skipped_inline = 11; /* TYPOS:ON */ int received = 12;\n"
+            "// typos:off\n"
+            "int eof_ignored_teh = 13;\n"
+        )
+        check_eq("inline_mixed_written", f_mixed.read_text(), expected_mixed)
+
+        # After -w, re-scanning is completely clean (exit 0)!
+        r_after = run_cmd([CTYPOS, "--isolated", str(root)])
+        check_eq("inline_post_write_clean", (r_after.returncode, r_after.stdout), (0, ""))
+
+
+def test_dot_config_discovery():
+    with tempfile.TemporaryDirectory(prefix="ctypos_dotcfg_") as td:
+        root = Path(td)
+        (root / ".git").mkdir()
+        (root / ".config").mkdir()
+        (root / "src" / "deep").mkdir(parents=True)
+        (root / "vendor").mkdir()
+
+        (root / ".config" / "typos.toml").write_text(
+            '[files]\n'
+            'extend-exclude = ["vendor/**"]\n\n'
+            '[default.extend-words]\n'
+            'funtion = "funtion"\n'
+        )
+        (root / "vendor" / "third.c").write_text("teh recieve\n")
+        deep_c = root / "src" / "deep" / "app.c"
+        deep_c.write_text("int funtion = 1; // Teh\n")
+
+        # Auto-discovers .config/typos.toml from repo root and nested subdir
+        r_root = run_cmd([CTYPOS, "--format", "json", "."], cwd=root)
+        check_eq("dotcfg_root_rc", r_root.returncode, 2)
+        items = [(Path(o["path"]).name, o["typo"]) for o in parse_json_lines(r_root.stdout)]
+        check_eq("dotcfg_root_findings", items, [("app.c", "Teh")])
+
+        r_deep = run_cmd([CTYPOS, "--format", "json", str(deep_c)])
+        check_eq("dotcfg_deep_rc", r_deep.returncode, 2)
+        items_deep = [o["typo"] for o in parse_json_lines(r_deep.stdout)]
+        check_eq("dotcfg_deep_findings", items_deep, ["Teh"])
+
+        # --isolated ignores .config/typos.toml -> funtion IS reported
+        r_iso = run_cmd([CTYPOS, "--isolated", "--format", "json", str(deep_c)])
+        check_eq("dotcfg_isolated_findings", [o["typo"] for o in parse_json_lines(r_iso.stdout)], ["funtion", "Teh"])
+
+        # Root _typos.toml takes precedence over .config/typos.toml in same directory
+        (root / "_typos.toml").write_text('[default.extend-words]\nteh = "teh"\n')
+        r_prec = run_cmd([CTYPOS, "--format", "json", str(deep_c)])
+        check_eq("dotcfg_precedence", [o["typo"] for o in parse_json_lines(r_prec.stdout)], ["funtion"])
+
+
+def test_sarif_and_stdin_filename():
+    # --help documents sarif, --stdin-filename, and .config/typos.toml
+    r_help = run_cmd([CTYPOS, "--help"])
+    check(
+        "help_new_features",
+        r_help.returncode == 0
+        and "sarif" in r_help.stdout
+        and "--stdin-filename" in r_help.stdout
+        and ".config/typos.toml" in r_help.stdout,
+        r_help.stdout,
+    )
+
+    # 1. Valid SARIF 2.1.0 on findings
+    sample = "Teh Recieved\nint seperate = 1;\n"
+    r_sarif = run_cmd(
+        [CTYPOS, "--isolated", "--format", "sarif", "--color", "always", "--stdin-filename", "src/app.c", "-"],
+        stdin_data=sample,
+    )
+    check_eq("sarif_rc", r_sarif.returncode, 2)
+    check("sarif_no_ansi", "\x1b[" not in r_sarif.stdout, repr(r_sarif.stdout))
+    doc = json.loads(r_sarif.stdout)
+    check("sarif_schema", isinstance(doc.get("$schema"), str) and "sarif-2.1.0" in doc["$schema"], repr(doc))
+    check_eq("sarif_version", doc.get("version"), "2.1.0")
+    check_eq("sarif_runs_len", len(doc.get("runs", [])), 1)
+    driver = doc["runs"][0]["tool"]["driver"]
+    check_eq("sarif_driver_name", driver.get("name"), "ctypos")
+    check("sarif_driver_version", isinstance(driver.get("version"), str) and len(driver["version"]) > 0, repr(driver))
+    check("sarif_driver_rules", any(rule.get("id") == "typo" for rule in driver.get("rules", [])), repr(driver))
+
+    results = doc["runs"][0]["results"]
+    check_eq("sarif_results_len", len(results), 3)
+    expected_sarif = [
+        ("`Teh` should be `The`", "src/app.c", 1, 1, 4),
+        ("`Recieved` should be `Received`", "src/app.c", 1, 5, 13),
+        ("`seperate` should be `separate`", "src/app.c", 2, 5, 13),
+    ]
+    for idx, (msg, uri, sl, sc, ec) in enumerate(expected_sarif):
+        item = results[idx]
+        check_eq(f"sarif_r{idx}_rule", item.get("ruleId"), "typo")
+        check_eq(f"sarif_r{idx}_level", item.get("level"), "warning")
+        check_eq(f"sarif_r{idx}_msg", item["message"]["text"], msg)
+        phys = item["locations"][0]["physicalLocation"]
+        check_eq(f"sarif_r{idx}_uri", phys["artifactLocation"]["uri"], uri)
+        check_eq(
+            f"sarif_r{idx}_region",
+            (phys["region"]["startLine"], phys["region"]["startColumn"], phys["region"]["endColumn"]),
+            (sl, sc, ec),
+        )
+
+    # 2. Valid SARIF 2.1.0 on 0 findings (exit code 0, results == [])
+    r_empty = run_cmd([CTYPOS, "--isolated", "--format", "sarif", "-"], stdin_data="int clean = 0;\n")
+    check_eq("sarif_empty_rc", r_empty.returncode, 0)
+    empty_doc = json.loads(r_empty.stdout)
+    check_eq("sarif_empty_version", empty_doc.get("version"), "2.1.0")
+    check_eq("sarif_empty_results", empty_doc["runs"][0]["results"], [])
+
+    # 3. SARIF JSON escaping for weird paths with quotes, backslashes, tabs
+    weird_path = 'src/a"b\\c\td.c'
+    r_esc = run_cmd(
+        [CTYPOS, "--isolated", "--format", "sarif", f"--stdin-filename={weird_path}", "-"],
+        stdin_data="teh\n",
+    )
+    check_eq("sarif_esc_rc", r_esc.returncode, 2)
+    esc_doc = json.loads(r_esc.stdout)
+    check_eq(
+        "sarif_esc_uri",
+        esc_doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        weird_path,
+    )
+
+    # 4. --stdin-filename across ALL formats: long, brief, json, sarif, --diff
+    vpath = "pkg/mod/demo.rs"
+    r_long = run_cmd([CTYPOS, "--isolated", "--format", "long", "--stdin-filename", vpath, "-"], stdin_data="teh\n")
+    check("stdin_fn_long", r_long.returncode == 2 and f"--> {vpath}:1:1" in r_long.stdout, r_long.stdout)
+
+    r_brief = run_cmd([CTYPOS, "--isolated", "--format", "brief", "--stdin-filename", vpath, "-"], stdin_data="teh\n")
+    check("stdin_fn_brief", r_brief.returncode == 2 and r_brief.stdout.startswith(f"{vpath}:1:1:"), r_brief.stdout)
+
+    r_json = run_cmd([CTYPOS, "--isolated", "--format", "json", "--stdin-filename", vpath, "-"], stdin_data="teh\n")
+    check_eq("stdin_fn_json", (r_json.returncode, parse_json_lines(r_json.stdout)[0]["path"]), (2, vpath))
+
+    r_diff = run_cmd([CTYPOS, "--isolated", "--diff", "--stdin-filename", vpath, "-"], stdin_data="teh\n")
+    check(
+        "stdin_fn_diff",
+        r_diff.returncode == 2
+        and f"--- {vpath}\toriginal" in r_diff.stdout
+        and f"+++ {vpath}\tfixed" in r_diff.stdout,
+        r_diff.stdout,
+    )
+
+    # 5. --stdin-filename respects config extend-exclude, CLI --exclude, and config discovery!
+    with tempfile.TemporaryDirectory(prefix="ctypos_stdin_fn_") as td:
+        root = Path(td)
+        (root / ".config").mkdir()
+        (root / ".config" / "typos.toml").write_text(
+            '[files]\n'
+            'extend-exclude = ["vendor/**", "*.lock"]\n\n'
+            '[default.extend-words]\n'
+            'funtion = "funtion"\n'
+        )
+        # Excluded via vendor/** -> exit 0, 0 findings
+        r_ex1 = run_cmd(
+            [CTYPOS, "--format", "json", "--stdin-filename", "vendor/gen/foo.c", "-"],
+            stdin_data="teh recieve\n",
+            cwd=root,
+        )
+        check_eq("stdin_fn_exclude_vendor", (r_ex1.returncode, r_ex1.stdout), (0, ""))
+
+        # Excluded via *.lock -> exit 0, 0 findings
+        r_ex2 = run_cmd(
+            [CTYPOS, "--format", "json", "--stdin-filename", "sub/Cargo.lock", "-"],
+            stdin_data="teh recieve\n",
+            cwd=root,
+        )
+        check_eq("stdin_fn_exclude_lock", (r_ex2.returncode, r_ex2.stdout), (0, ""))
+
+        # Excluded via CLI --exclude -> exit 0, 0 findings
+        r_ex3 = run_cmd(
+            [CTYPOS, "--isolated", "--exclude", "*.generated.ts", "--stdin-filename", "web/api.generated.ts", "-"],
+            stdin_data="teh recieve\n",
+        )
+        check_eq("stdin_fn_cli_exclude", (r_ex3.returncode, r_ex3.stdout), (0, ""))
+
+        # Non-excluded virtual path inside root discovers .config/typos.toml even when run from /tmp!
+        virtual_abs = str(root / "src" / "unsaved.c")
+        r_virt = run_cmd(
+            [CTYPOS, "--format", "json", "--stdin-filename", virtual_abs, "-"],
+            stdin_data="funtion teh\n",
+            cwd=tempfile.gettempdir(),
+        )
+        check_eq("stdin_fn_virtual_cfg_rc", r_virt.returncode, 2)
+        virt_items = parse_json_lines(r_virt.stdout)
+        check_eq("stdin_fn_virtual_cfg_items", [(o["path"], o["typo"]) for o in virt_items], [(virtual_abs, "teh")])
+
+    # 6. Invalid --stdin-filename usage exits 1
+    r_missing = run_cmd([CTYPOS, "--isolated", "--stdin-filename"], stdin_data="teh\n")
+    check_eq("stdin_fn_missing_rc", r_missing.returncode, 1)
+    r_empty_val = run_cmd([CTYPOS, "--isolated", "--stdin-filename=", "-"], stdin_data="teh\n")
+    check_eq("stdin_fn_empty_rc", r_empty_val.returncode, 1)
+    r_bad_fmt = run_cmd([CTYPOS, "--isolated", "--format", "bogus", "-"], stdin_data="teh\n")
+    check_eq("format_invalid_rc", r_bad_fmt.returncode, 1)
+
+
 if __name__ == "__main__":
     test_tokenization_and_skips()
     test_fs_configs_and_modes()
     test_color_flag()
+    test_inline_ignore_directives()
+    test_dot_config_discovery()
+    test_sarif_and_stdin_filename()
     print(f"ctypos_parity_tests: {PASS} passed, {FAIL} failed, {SKIP} skipped")
     sys.exit(1 if FAIL > 0 else 0)

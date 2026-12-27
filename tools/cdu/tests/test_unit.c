@@ -4,11 +4,14 @@
 #include "ncdu.h"
 #include "report.h"
 #include "scan.h"
+#include "tui.h"
 
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -550,6 +553,191 @@ static void test_round5_upstream_regressions(void) {
     }
 }
 
+static void test_wishlist_features(void) {
+    // 1. CLI parsing for --shared-blocks & --exclude-firmlinks
+    {
+        cdu_config_t cfg;
+        char *a1[] = {"cdu", "--shared-blocks", "--exclude-firmlinks", "-s", ".", nullptr};
+        CHECK(cdu_cli_parse(5, a1, &cfg) == 0, "parse --shared-blocks and --exclude-firmlinks");
+        CHECK(cfg.shared_blocks && cfg.exclude_firmlinks && !cfg.one_fs,
+              "--exclude-firmlinks is independent of -x/--one-file-system");
+        cdu_config_destroy(&cfg);
+
+        char *bad1[] = {"cdu", "--shared-blocks=1", ".", nullptr};
+        CHECK(cdu_cli_parse(3, bad1, &cfg) == 2, "--shared-blocks rejects value");
+        cdu_config_destroy(&cfg);
+
+        char *bad2[] = {"cdu", "--exclude-firmlinks=1", ".", nullptr};
+        CHECK(cdu_cli_parse(3, bad2, &cfg) == 2, "--exclude-firmlinks rejects value");
+        cdu_config_destroy(&cfg);
+    }
+
+    // 2. TUI Trash helper (cdu_tui_trash_entry) with temp HOME:
+    //    missing trash rejected, atomic move, collision-safe name-2/name-3, forest updated.
+    {
+        char tmp_tpl[] = "/tmp/cdu_trash_unit_XXXXXX";
+        char *tmp_root = mkdtemp(tmp_tpl);
+        CHECK(tmp_root != nullptr, "mkdtemp for trash unit test");
+        if (tmp_root != nullptr) {
+            char fake_home[PATH_MAX];
+            char work_dir[PATH_MAX];
+            char trash_dir[PATH_MAX];
+            snprintf(fake_home, sizeof(fake_home), "%s/home", tmp_root);
+            snprintf(work_dir, sizeof(work_dir), "%s/work", tmp_root);
+            CHECK(mkdir(fake_home, 0755) == 0, "mkdir fake_home");
+            CHECK(mkdir(work_dir, 0755) == 0, "mkdir work_dir");
+
+#if defined(__APPLE__)
+            snprintf(trash_dir, sizeof(trash_dir), "%s/.Trash", fake_home);
+#else
+            char local_dir[PATH_MAX];
+            char share_dir[PATH_MAX];
+            char xdg_trash[PATH_MAX];
+            snprintf(local_dir, sizeof(local_dir), "%s/.local", fake_home);
+            snprintf(share_dir, sizeof(share_dir), "%s/.local/share", fake_home);
+            snprintf(xdg_trash, sizeof(xdg_trash), "%s/.local/share/Trash", fake_home);
+            snprintf(trash_dir, sizeof(trash_dir), "%s/.local/share/Trash/files", fake_home);
+#endif
+
+            // Save & override HOME (and clear XDG_DATA_HOME)
+            const char *old_home = getenv("HOME");
+            char *saved_home = old_home != nullptr ? strdup(old_home) : nullptr;
+            const char *old_xdg = getenv("XDG_DATA_HOME");
+            char *saved_xdg = old_xdg != nullptr ? strdup(old_xdg) : nullptr;
+            setenv("HOME", fake_home, 1);
+            unsetenv("XDG_DATA_HOME");
+
+            // Create work/item.txt and work/subdir/nested.txt
+            char p1[PATH_MAX], p_sub[PATH_MAX], p_sub_file[PATH_MAX];
+            snprintf(p1, sizeof(p1), "%s/item.txt", work_dir);
+            snprintf(p_sub, sizeof(p_sub), "%s/subdir", work_dir);
+            snprintf(p_sub_file, sizeof(p_sub_file), "%s/subdir/nested.txt", work_dir);
+            int fd1 = open(p1, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            CHECK(fd1 >= 0, "create item.txt");
+            if (fd1 >= 0) {
+                (void)write(fd1, "hello1", 6);
+                close(fd1);
+            }
+            CHECK(mkdir(p_sub, 0755) == 0, "mkdir subdir");
+            int fd2 = open(p_sub_file, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            CHECK(fd2 >= 0, "create nested.txt");
+            if (fd2 >= 0) {
+                (void)write(fd2, "nested", 6);
+                close(fd2);
+            }
+
+            cdu_config_t cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.symlink_mode = CDU_SYMLINK_NONE;
+
+            cdu_forest_t f;
+            cdu_forest_init(&f);
+            uint32_t root = cdu_forest_add_node(&f, CDU_NO_NODE, work_dir, strlen(work_dir),
+                                                CDU_NODE_DIR);
+            CHECK(root != CDU_NO_NODE && cdu_forest_add_root(&f, root), "add work root");
+            f.nodes[root].flags |= CDU_NF_ROOT;
+            uint32_t n_item = cdu_forest_add_node(&f, root, "item.txt", 8, CDU_NODE_FILE);
+            f.nodes[n_item].disk_bytes = 4096;
+            f.nodes[n_item].apparent_bytes = 6;
+            uint32_t n_sub = cdu_forest_add_node(&f, root, "subdir", 6, CDU_NODE_DIR);
+            uint32_t n_nested = cdu_forest_add_node(&f, n_sub, "nested.txt", 10, CDU_NODE_FILE);
+            f.nodes[n_nested].disk_bytes = 4096;
+            f.nodes[n_nested].apparent_bytes = 6;
+            cdu_forest_finalize(&f, false);
+
+            char err[160] = "";
+            // 2a. Refuses trashing root
+            CHECK(cdu_tui_trash_entry(&cfg, &f, root, err, sizeof(err)) != 0,
+                  "refuses trashing root");
+
+            // 2b. Missing trash directory is rejected cleanly without modifying disk or forest
+            CHECK(cdu_tui_trash_entry(&cfg, &f, n_item, err, sizeof(err)) != 0,
+                  "rejects missing trash dir");
+            CHECK(strstr(err, "trash unavailable") != nullptr, "missing trash error message");
+            struct stat st;
+            CHECK(lstat(p1, &st) == 0, "item.txt still present after missing trash");
+            CHECK(f.nodes[root].sub_files == 2, "forest unchanged after missing trash");
+
+            // Create trash directory now
+#if !defined(__APPLE__)
+            CHECK(mkdir(local_dir, 0755) == 0 && mkdir(share_dir, 0755) == 0 &&
+                      mkdir(xdg_trash, 0755) == 0,
+                  "mkdir XDG Trash parent dirs");
+#endif
+            CHECK(mkdir(trash_dir, 0755) == 0, "mkdir trash_dir");
+
+            // 2c. Move item.txt to Trash -> <trash>/item.txt + forest updated
+            CHECK(cdu_tui_trash_entry(&cfg, &f, n_item, err, sizeof(err)) == 0,
+                  "trash item.txt succeeds");
+            CHECK(lstat(p1, &st) != 0, "item.txt removed from work_dir");
+            char tr1[PATH_MAX], tr2[PATH_MAX], tr3[PATH_MAX], tr_sub[PATH_MAX];
+            snprintf(tr1, sizeof(tr1), "%s/item.txt", trash_dir);
+            snprintf(tr2, sizeof(tr2), "%s/item.txt-2", trash_dir);
+            snprintf(tr3, sizeof(tr3), "%s/item.txt-3", trash_dir);
+            snprintf(tr_sub, sizeof(tr_sub), "%s/subdir", trash_dir);
+            CHECK(lstat(tr1, &st) == 0, "item.txt exists in Trash");
+            CHECK(f.nodes[root].sub_files == 1 && f.nodes[root].sub_disk_bytes == 4096,
+                  "forest totals updated after trash");
+
+            // 2d. Collision-safe suffixes: name-2 and name-3
+            for (int k = 2; k <= 3; ++k) {
+                int fd = open(p1, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                CHECK(fd >= 0, "recreate colliding item.txt");
+                if (fd >= 0) {
+                    (void)write(fd, "again", 5);
+                    close(fd);
+                }
+                uint32_t nk = cdu_forest_add_node(&f, root, "item.txt", 8, CDU_NODE_FILE);
+                f.nodes[nk].disk_bytes = 4096;
+                f.nodes[nk].apparent_bytes = 5;
+                CHECK(cdu_tui_trash_entry(&cfg, &f, nk, err, sizeof(err)) == 0,
+                      "trash colliding item.txt succeeds");
+            }
+            CHECK(lstat(tr2, &st) == 0, "collision created item.txt-2");
+            CHECK(lstat(tr3, &st) == 0, "collision created item.txt-3");
+
+            // 2e. Move directory subdir/ to Trash atomically
+            CHECK(cdu_tui_trash_entry(&cfg, &f, n_sub, err, sizeof(err)) == 0,
+                  "trash subdir succeeds");
+            CHECK(lstat(p_sub, &st) != 0, "subdir removed from work_dir");
+            CHECK(lstat(tr_sub, &st) == 0 && S_ISDIR(st.st_mode), "subdir moved into Trash");
+            CHECK(f.nodes[root].sub_files == 0 && f.nodes[root].sub_dirs == 0,
+                  "forest emptied after trashing subdir");
+
+            cdu_forest_destroy(&f);
+
+            // Restore env and clean up temp dir
+            if (saved_home != nullptr) {
+                setenv("HOME", saved_home, 1);
+                free(saved_home);
+            } else {
+                unsetenv("HOME");
+            }
+            if (saved_xdg != nullptr) {
+                setenv("XDG_DATA_HOME", saved_xdg, 1);
+                free(saved_xdg);
+            }
+
+            char tr_sub_nested[PATH_MAX];
+            snprintf(tr_sub_nested, sizeof(tr_sub_nested), "%s/subdir/nested.txt", trash_dir);
+            (void)unlink(tr1);
+            (void)unlink(tr2);
+            (void)unlink(tr3);
+            (void)unlink(tr_sub_nested);
+            (void)rmdir(tr_sub);
+            (void)rmdir(trash_dir);
+#if !defined(__APPLE__)
+            (void)rmdir(xdg_trash);
+            (void)rmdir(share_dir);
+            (void)rmdir(local_dir);
+#endif
+            (void)rmdir(fake_home);
+            (void)rmdir(work_dir);
+            (void)rmdir(tmp_root);
+        }
+    }
+}
+
 int main(void) {
     test_glob_matcher();
     test_size_and_block_parsers();
@@ -560,6 +748,7 @@ int main(void) {
     test_fuzz_regressions();
     test_round4_json_top0_and_ncdu_null_names();
     test_round5_upstream_regressions();
+    test_wishlist_features();
     printf("cdu unit tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -4052,6 +4052,100 @@ static bool filter_target_allowed(const crg_config_t *cfg, crg_ignore_ctx_t *fil
     return crg_ignore_file_allowed(filter_ictx, rel_path, rel_len, name, nlen);
 }
 
+static void intersect_sorted_u32(uint32_t *a, size_t *na_io, const uint32_t *b, size_t nb) {
+    size_t na = *na_io;
+    size_t ia = 0, ib = 0, out_n = 0;
+    while (ia < na && ib < nb) {
+        if (a[ia] < b[ib]) {
+            ia++;
+        } else if (a[ia] > b[ib]) {
+            ib++;
+        } else {
+            a[out_n++] = a[ia];
+            ia++;
+            ib++;
+        }
+    }
+    *na_io = out_n;
+}
+
+static bool pattern_has_any_index_literals(const crg_pattern_t *pat) {
+    const char *const *lits = nullptr;
+    const size_t *lens = nullptr;
+    size_t cnt = 0;
+    if (crg_pattern_get_index_literals(pat, &lits, &lens, &cnt)) {
+        return true;
+    }
+    size_t ac = crg_pattern_and_count(pat);
+    for (size_t i = 0; i < ac; ++i) {
+        if (crg_pattern_get_index_literals(crg_pattern_and_get(pat, i), &lits, &lens, &cnt)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool query_index_candidates_with_and(const crg_idx_view_t *v, const crg_pattern_t *pat,
+                                            bool binary_as_text, uint32_t **out_cands,
+                                            size_t *out_count) {
+    *out_cands = nullptr;
+    *out_count = 0;
+
+    bool have_cands = false;
+    uint32_t *cands = nullptr;
+    size_t cand_cnt = 0;
+
+    const char *const *lits = nullptr;
+    const size_t *lens = nullptr;
+    size_t lcnt = 0;
+    if (crg_pattern_get_index_literals(pat, &lits, &lens, &lcnt)) {
+        if (!query_index_candidates(v, lits, lens, lcnt, binary_as_text, &cands, &cand_cnt)) {
+            return false;
+        }
+        have_cands = true;
+    }
+
+    size_t ac = crg_pattern_and_count(pat);
+    for (size_t i = 0; i < ac; ++i) {
+        const crg_pattern_t *ap = crg_pattern_and_get(pat, i);
+        const char *const *alits = nullptr;
+        const size_t *alens = nullptr;
+        size_t alcnt = 0;
+        if (!crg_pattern_get_index_literals(ap, &alits, &alens, &alcnt)) {
+            continue;
+        }
+        if (!have_cands) {
+            if (!query_index_candidates(v, alits, alens, alcnt, binary_as_text, &cands,
+                                        &cand_cnt)) {
+                return false;
+            }
+            have_cands = true;
+        } else if (cand_cnt == 0) {
+            break;
+        } else if (alcnt == 0) {
+            cand_cnt = 0;
+            break;
+        } else {
+            uint32_t *acands = nullptr;
+            size_t acnt = 0;
+            if (!query_index_candidates(v, alits, alens, alcnt, binary_as_text, &acands, &acnt)) {
+                free(cands);
+                return false;
+            }
+            intersect_sorted_u32(cands, &cand_cnt, acands, acnt);
+            free(acands);
+        }
+    }
+
+    if (!have_cands) {
+        free(cands);
+        return false;
+    }
+    *out_cands = cands;
+    *out_count = cand_cnt;
+    return true;
+}
+
 // -----------------------------------------------------------------------------
 // Public Entry Point: crg_cache_try_search()
 // -----------------------------------------------------------------------------
@@ -4067,7 +4161,7 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
         cfg->files_without_match || cfg->passthru || cfg->include_zero || cfg->stats ||
         cfg->json_output || cfg->follow_symlinks || cfg->max_depth != UINT32_MAX ||
         cfg->ignore_file_count > 0 || cfg->no_ignore_parent || cfg->no_ignore_global ||
-        cfg->no_ignore_exclude || cfg->no_ignore_files || cfg->no_require_git) {
+        cfg->no_ignore_exclude || cfg->no_ignore_files || cfg->no_require_git || cfg->search_zip) {
         return false;
     }
     if (cfg->sort_mode == CRG_SORT_MODIFIED || cfg->sort_mode == CRG_SORT_ACCESSED ||
@@ -4080,11 +4174,8 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
         return false;
     }
 
-    // Must extract at least one sound >=3-byte literal (or prove never_matches)
-    const char *const *q_lits = nullptr;
-    const size_t *q_lens = nullptr;
-    size_t q_count = 0;
-    if (!crg_pattern_get_index_literals(pat, &q_lits, &q_lens, &q_count)) {
+    // Must extract at least one sound >=3-byte literal from primary or --and patterns
+    if (!pattern_has_any_index_literals(pat)) {
         return false;
     }
 
@@ -4200,8 +4291,8 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
                     if (idx_view_init(mapped, map_size, root_hash, scope_flags, &view)) {
                         uint32_t *cands = nullptr;
                         size_t cand_cnt = 0;
-                        if (query_index_candidates(&view, q_lits, q_lens, q_count, binary_as_text,
-                                                   &cands, &cand_cnt)) {
+                        if (query_index_candidates_with_and(&view, pat, binary_as_text, &cands,
+                                                            &cand_cnt)) {
                             search_target_t *targets =
                                 (cand_cnt > 0) ? (search_target_t *)malloc(
                                                      cand_cnt * sizeof(search_target_t))
@@ -4259,8 +4350,7 @@ bool crg_cache_try_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg
     // 3. WARM QUERY PATH: Step 3a — Query trigram postings first (~0.2-1.0 ms)
     uint32_t *cands = nullptr;
     size_t cand_cnt = 0;
-    if (!query_index_candidates(&view, q_lits, q_lens, q_count, binary_as_text, &cands,
-                                &cand_cnt)) {
+    if (!query_index_candidates_with_and(&view, pat, binary_as_text, &cands, &cand_cnt)) {
         // Corrupt postings detected -> unlink & rebuild cleanly
         munmap(mapped, map_size);
         (void)unlink(cache_file);

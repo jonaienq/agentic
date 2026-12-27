@@ -34,6 +34,19 @@ Collect all input values into a single JSON array before running the filter.
 .BR \-n ", " \-\-null\-input
 Do not read input; run the filter once with \fBnull\fR.
 .TP
+.B \-\-stream
+Parse input in stream fashion, outputting \fB[path, leaf]\fR arrays.
+.TP
+.B \-\-jsonc
+Accept JSONC input with \fB//\fR single-line comments, \fB/* ... */\fR block comments,
+and trailing commas before \fB]\fR and \fB}\fR.
+.TP
+.BR \-i ", " \-\-inplace
+Edit one or more regular file(s) in-place atomically (refuses symlinks and non-regular files).
+.TP
+.BR \-q ", " \-\-quiet
+Suppress normal stdout output while still evaluating the filter and setting exit status.
+.TP
 .BR \-S ", " \-\-sort\-keys
 Sort object keys lexicographically when printing.
 .TP

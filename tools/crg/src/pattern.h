@@ -31,6 +31,8 @@ typedef struct crg_pattern crg_pattern_t;
 typedef struct {
     const char *const *patterns;
     size_t pattern_count;
+    const char *const *and_patterns;
+    size_t and_pattern_count;
     crg_case_mode_t case_mode;
     bool fixed_strings;      // -F
     bool word_regexp;        // -w
@@ -56,6 +58,12 @@ bool crg_pattern_is_multiline(const crg_pattern_t *p);
 bool crg_pattern_has_word_or_line(const crg_pattern_t *p);
 bool crg_pattern_may_match_nul(const crg_pattern_t *p);
 bool crg_pattern_never_matches(const crg_pattern_t *p);
+
+// File-level boolean AND patterns (--and)
+size_t crg_pattern_and_count(const crg_pattern_t *p);
+const crg_pattern_t *crg_pattern_and_get(const crg_pattern_t *p, size_t idx);
+bool crg_pattern_and_check(const crg_pattern_t *p, crg_pat_scratch_t *scratch, const char *buf,
+                           size_t len, bool crlf);
 
 // Extract a sound disjunction of >=3-byte mandatory literals for trigram index pruning.
 // A file can match `p` ONLY IF it contains at least one literal in `(*out_lits)[0..*out_count-1]`

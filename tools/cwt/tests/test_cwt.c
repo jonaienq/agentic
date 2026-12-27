@@ -1173,6 +1173,285 @@ static void test_round5_upstream_regressions(const char *root) {
     g_passed++;
 }
 
+static void test_wishlist_features(const char *root) {
+    // 1. Exact ahead/behind commit counts (linear ahead, linear behind, diverged, merge commit)
+    {
+        char repo[CWT_MAX_PATH], cmd[CWT_MAX_PATH * 3], fpath[CWT_MAX_PATH];
+        snprintf(repo, sizeof(repo), "%s/wl_ab_repo", root);
+        snprintf(cmd, sizeof(cmd),
+                 "git init -q -b main '%s' && "
+                 "git -C '%s' config user.email t@t && "
+                 "git -C '%s' config user.name t",
+                 repo, repo, repo);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        // Base commit C0
+        snprintf(fpath, sizeof(fpath), "%s/base.txt", repo);
+        ASSERT_TRUE(write_text_file(fpath, "c0\n"));
+        snprintf(cmd, sizeof(cmd), "git -C '%s' add base.txt && git -C '%s' commit -q -m c0", repo,
+                 repo);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        // Create upstream branch with 2 commits (U1, U2)
+        snprintf(cmd, sizeof(cmd), "git -C '%s' checkout -q -b up_side", repo);
+        ASSERT_TRUE(run_cmd(cmd));
+        for (int i = 1; i <= 2; ++i) {
+            snprintf(fpath, sizeof(fpath), "%s/up_%d.txt", repo, i);
+            ASSERT_TRUE(write_text_file(fpath, "up\n"));
+            snprintf(cmd, sizeof(cmd), "git -C '%s' add -A && git -C '%s' commit -q -m u%d", repo,
+                     repo, i);
+            ASSERT_TRUE(run_cmd(cmd));
+        }
+        char up_sha[128];
+        snprintf(cmd, sizeof(cmd), "git -C '%s' rev-parse HEAD", repo);
+        ASSERT_TRUE(run_cmd_capture(cmd, up_sha, sizeof(up_sha)));
+
+        // Switch back to main and make 3 local commits (L1, L2, L3)
+        snprintf(cmd, sizeof(cmd), "git -C '%s' checkout -q main", repo);
+        ASSERT_TRUE(run_cmd(cmd));
+        for (int i = 1; i <= 3; ++i) {
+            snprintf(fpath, sizeof(fpath), "%s/loc_%d.txt", repo, i);
+            ASSERT_TRUE(write_text_file(fpath, "loc\n"));
+            snprintf(cmd, sizeof(cmd), "git -C '%s' add -A && git -C '%s' commit -q -m l%d", repo,
+                     repo, i);
+            ASSERT_TRUE(run_cmd(cmd));
+        }
+        snprintf(cmd, sizeof(cmd),
+                 "git -C '%s' update-ref refs/remotes/origin/main '%s' && "
+                 "git -C '%s' pack-refs --all && git -C '%s' gc --quiet",
+                 repo, up_sha, repo, repo);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        cwt_config_t cfg = default_cfg();
+        cfg.check_ahead_behind = true;
+        cwt_entry_t e;
+        memset(&e, 0, sizeof(e));
+        e.path = repo;
+        ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &e, nullptr));
+        ASSERT_TRUE(e.ok);
+        ASSERT_EQ_U64(e.upstream, CWT_UPSTREAM_DIVERGED);
+        ASSERT_TRUE(e.has_ahead_behind);
+        ASSERT_EQ_U64(e.ahead_count, 3);
+        ASSERT_EQ_U64(e.behind_count, 2);
+
+        // Verify JSON and table formatting for ↑3 ↓2
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {repo};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        cwt_scan_all(&list, &cfg);
+        ag_buf_t json, tbl;
+        ag_buf_init(&json);
+        ag_buf_init(&tbl);
+        ASSERT_TRUE(cwt_format_json(&list, &cfg, &json));
+        ASSERT_TRUE(strstr(json.data, "\"ahead\":3,\"behind\":2") != nullptr);
+        ASSERT_TRUE(cwt_format_table(&list, &cfg, 1900000000, &tbl));
+        ASSERT_TRUE(strstr(tbl.data, "\xe2\x86\x91" "3 \xe2\x86\x93" "2") != nullptr);
+        ag_buf_destroy(&json);
+        ag_buf_destroy(&tbl);
+        cwt_list_destroy(&list);
+    }
+
+    // 2. Submodule HEAD-drift detection (0160000 gitlinks)
+    {
+        char sub_origin[CWT_MAX_PATH], super[CWT_MAX_PATH], cmd[CWT_MAX_PATH * 4],
+            fpath[CWT_MAX_PATH];
+        snprintf(sub_origin, sizeof(sub_origin), "%s/wl_sub_origin", root);
+        snprintf(super, sizeof(super), "%s/wl_super_repo", root);
+        snprintf(cmd, sizeof(cmd),
+                 "git init -q -b main '%s' && "
+                 "git -C '%s' config user.email t@t && git -C '%s' config user.name t && "
+                 "git init -q -b main '%s' && "
+                 "git -C '%s' config user.email t@t && git -C '%s' config user.name t",
+                 sub_origin, sub_origin, sub_origin, super, super, super);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        snprintf(fpath, sizeof(fpath), "%s/lib.txt", sub_origin);
+        ASSERT_TRUE(write_text_file(fpath, "v1\n"));
+        snprintf(cmd, sizeof(cmd),
+                 "git -C '%s' add lib.txt && git -C '%s' commit -q -m sub_v1",
+                 sub_origin, sub_origin);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        snprintf(cmd, sizeof(cmd),
+                 "git -C '%s' -c protocol.file.allow=always submodule -q add '%s' libs/sub && "
+                 "git -C '%s' commit -q -m add_sub",
+                 super, sub_origin, super);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        // Clean initially
+        cwt_config_t cfg = default_cfg();
+        cwt_entry_t e;
+        memset(&e, 0, sizeof(e));
+        ASSERT_TRUE(cwt_git_inspect(super, &cfg, &e, nullptr));
+        ASSERT_TRUE(!e.dirty);
+        ASSERT_EQ_U64(e.modified_count, 0);
+
+        // Advance submodule HEAD -> must detect drift (modified_count == 1, dirty == true)
+        snprintf(fpath, sizeof(fpath), "%s/libs/sub/lib.txt", super);
+        ASSERT_TRUE(write_text_file(fpath, "v2\n"));
+        snprintf(cmd, sizeof(cmd),
+                 "git -C '%s/libs/sub' config user.email t@t && "
+                 "git -C '%s/libs/sub' config user.name t && "
+                 "git -C '%s/libs/sub' add lib.txt && "
+                 "git -C '%s/libs/sub' commit -q -m sub_v2",
+                 super, super, super, super);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        ASSERT_TRUE(cwt_git_inspect(super, &cfg, &e, nullptr));
+        ASSERT_TRUE(e.dirty);
+        ASSERT_EQ_U64(e.modified_count, 1);
+
+        // Uninitialized empty submodule dir (remove .git inside libs/sub) -> stays clean!
+        snprintf(fpath, sizeof(fpath), "%s/libs/sub/.git", super);
+        ASSERT_TRUE(unlink(fpath) == 0);
+        ASSERT_TRUE(cwt_git_inspect(super, &cfg, &e, nullptr));
+        ASSERT_TRUE(!e.dirty);
+        ASSERT_EQ_U64(e.modified_count, 0);
+    }
+
+    // 3. Locked & prunable worktrees
+    {
+        char repo[CWT_MAX_PATH], wt_lock[CWT_MAX_PATH], wt_prune[CWT_MAX_PATH],
+            cmd[CWT_MAX_PATH * 3], fpath[CWT_MAX_PATH];
+        snprintf(repo, sizeof(repo), "%s/wl_lp_main", root);
+        snprintf(wt_lock, sizeof(wt_lock), "%s/wl_lp_locked", root);
+        snprintf(wt_prune, sizeof(wt_prune), "%s/wl_lp_prunable", root);
+        snprintf(cmd, sizeof(cmd),
+                 "git init -q -b main '%s' && "
+                 "git -C '%s' config user.email t@t && git -C '%s' config user.name t",
+                 repo, repo, repo);
+        ASSERT_TRUE(run_cmd(cmd));
+        snprintf(fpath, sizeof(fpath), "%s/a.txt", repo);
+        ASSERT_TRUE(write_text_file(fpath, "a\n"));
+        snprintf(cmd, sizeof(cmd),
+                 "git -C '%s' add a.txt && git -C '%s' commit -q -m init && "
+                 "git -C '%s' worktree add -q -b b_lock '%s' && "
+                 "git -C '%s' worktree lock --reason 'usb drive' '%s' && "
+                 "git -C '%s' worktree add -q -b b_prune '%s'",
+                 repo, repo, repo, wt_lock, repo, wt_lock, repo, wt_prune);
+        ASSERT_TRUE(run_cmd(cmd));
+        rm_rf(wt_prune); // delete directory without pruning
+
+        cwt_config_t cfg = default_cfg();
+        cfg.worktrees_mode = true;
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {repo};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 3);
+        cwt_scan_all(&list, &cfg);
+
+        bool saw_lock = false, saw_prune = false;
+        for (size_t i = 0; i < list.count; ++i) {
+            const cwt_entry_t *it = &list.items[i];
+            ASSERT_TRUE(it->ok);
+            if (strcmp(it->name, "wl_lp_locked") == 0) {
+                saw_lock = true;
+                ASSERT_TRUE(it->is_locked);
+                ASSERT_TRUE(!it->is_prunable);
+                ASSERT_STREQ(it->lock_reason, "usb drive");
+            } else if (strcmp(it->name, "wl_lp_prunable") == 0) {
+                saw_prune = true;
+                ASSERT_TRUE(it->is_prunable);
+                ASSERT_STREQ(it->branch, "b_prune");
+            }
+        }
+        ASSERT_TRUE(saw_lock && saw_prune);
+
+        ag_buf_t json, tbl;
+        ag_buf_init(&json);
+        ag_buf_init(&tbl);
+        ASSERT_TRUE(cwt_format_json(&list, &cfg, &json));
+        ASSERT_TRUE(strstr(json.data, "\"locked\":true") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"lock_reason\":\"usb drive\"") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"prunable\":true") != nullptr);
+        ASSERT_TRUE(cwt_format_table(&list, &cfg, 1900000000, &tbl));
+        ASSERT_TRUE(strstr(tbl.data, "locked") != nullptr);
+        ASSERT_TRUE(strstr(tbl.data, "prunable") != nullptr);
+        ag_buf_destroy(&json);
+        ag_buf_destroy(&tbl);
+        cwt_list_destroy(&list);
+    }
+
+    // 4. .jj (Jujutsu) pure standalone, linked pointer, and colocated .git + .jj workspaces
+    {
+        char jj_cont[CWT_MAX_PATH], jj_main[CWT_MAX_PATH], jj_sec[CWT_MAX_PATH],
+            jj_colo[CWT_MAX_PATH], p[CWT_MAX_PATH], cmd[CWT_MAX_PATH * 3];
+        snprintf(jj_cont, sizeof(jj_cont), "%s/wl_jj_container", root);
+        snprintf(jj_main, sizeof(jj_main), "%s/jj_main", jj_cont);
+        snprintf(jj_sec, sizeof(jj_sec), "%s/jj_secondary", jj_cont);
+        snprintf(jj_colo, sizeof(jj_colo), "%s/jj_colocated", jj_cont);
+        ASSERT_TRUE(mkdir(jj_cont, 0755) == 0);
+
+        // Standalone .jj workspace
+        ASSERT_TRUE(mkdir(jj_main, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.jj", jj_main);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.jj/repo", jj_main);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.jj/working_copy", jj_main);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+
+        // Secondary .jj workspace (.jj/repo pointer file)
+        ASSERT_TRUE(mkdir(jj_sec, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.jj", jj_sec);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.jj/working_copy", jj_sec);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.jj/repo", jj_sec);
+        char target[CWT_MAX_PATH + 16];
+        snprintf(target, sizeof(target), "%s/.jj/repo", jj_main);
+        ASSERT_TRUE(write_text_file(p, target));
+
+        // Colocated .git + .jj repository
+        snprintf(cmd, sizeof(cmd),
+                 "git init -q -b main '%s' && "
+                 "git -C '%s' config user.email t@t && git -C '%s' config user.name t",
+                 jj_colo, jj_colo, jj_colo);
+        ASSERT_TRUE(run_cmd(cmd));
+        snprintf(p, sizeof(p), "%s/hello.txt", jj_colo);
+        ASSERT_TRUE(write_text_file(p, "hi\n"));
+        snprintf(cmd, sizeof(cmd), "git -C '%s' add hello.txt && git -C '%s' commit -q -m init",
+                 jj_colo, jj_colo);
+        ASSERT_TRUE(run_cmd(cmd));
+        snprintf(p, sizeof(p), "%s/.jj", jj_colo);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.jj/repo", jj_colo);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+
+        cwt_config_t cfg = default_cfg();
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {jj_cont};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 3);
+        cwt_scan_all(&list, &cfg);
+        cwt_sort_entries(&list, &cfg);
+
+        // Alphabetical: jj_colocated, jj_main, jj_secondary
+        ASSERT_STREQ(list.items[0].name, "jj_colocated");
+        ASSERT_TRUE(list.items[0].ok && !list.items[0].is_jj && list.items[0].has_jj);
+        ASSERT_STREQ(list.items[0].branch, "main");
+
+        ASSERT_STREQ(list.items[1].name, "jj_main");
+        ASSERT_TRUE(list.items[1].ok && list.items[1].is_jj && !list.items[1].is_linked);
+
+        ASSERT_STREQ(list.items[2].name, "jj_secondary");
+        ASSERT_TRUE(list.items[2].ok && list.items[2].is_jj && list.items[2].is_linked);
+
+        ag_buf_t json;
+        ag_buf_init(&json);
+        ASSERT_TRUE(cwt_format_json(&list, &cfg, &json));
+        ASSERT_TRUE(strstr(json.data, "\"vcs\":\"jj\"") != nullptr);
+        ASSERT_TRUE(strstr(json.data, "\"vcs\":\"git\",\"has_jj\":true") != nullptr);
+        ag_buf_destroy(&json);
+        cwt_list_destroy(&list);
+    }
+
+    g_passed++;
+}
+
 int main(void) {
     test_path_normalize();
 
@@ -1189,6 +1468,7 @@ int main(void) {
     test_parallel_bulk_and_pruned_tree_diff(root);
     test_round3_security_regressions(root);
     test_round5_upstream_regressions(root);
+    test_wishlist_features(root);
 
     rm_rf(root);
 

@@ -169,6 +169,7 @@ typedef struct {
     cfd_obj_kind_t kind;
     bool has_size;
     bool has_mtime;
+    bool has_btime;
     bool has_owner;
     bool has_access;
     bool has_dir_count;
@@ -178,6 +179,7 @@ typedef struct {
     bool is_mountpoint;
     off_t size;
     int64_t mtime_sec;
+    int64_t btime_sec;
     uid_t uid;
     gid_t gid;
     uint32_t access_mask;
@@ -190,6 +192,7 @@ typedef struct {
 // Prescan result for zero-speculative-ENOENT ignore discovery
 typedef struct {
     bool has_git;
+    bool has_jj;
     bool has_gitignore;
     bool has_ignore;
     bool has_fdignore;
@@ -270,6 +273,9 @@ typedef struct cfd_walk_ctx {
     uint16_t base_type_mask;
     bool want_exec;
     bool want_empty;
+    bool need_size;
+    bool need_mtime;
+    bool need_btime;
     bool need_meta;
     bool ignore_disabled;
     bool need_prescan;
@@ -871,8 +877,10 @@ static bool check_dir_is_empty(cfd_walk_ctx_t *ctx, int parent_fd, const char *n
 
 CFD_INLINE void prescan_check_name(const cfd_walk_ctx_t *ctx, const char *name, uint32_t nlen,
                                    cfd_prescan_t *ps) {
-    if (!ctx->ignore_disabled && nlen >= 4 && name[0] == '.') {
-        if (nlen == 4 && memcmp(name, ".git", 4) == 0) {
+    if (!ctx->ignore_disabled && nlen >= 3 && name[0] == '.') {
+        if (nlen == 3 && memcmp(name, ".jj", 3) == 0) {
+            ps->has_jj = true;
+        } else if (nlen == 4 && memcmp(name, ".git", 4) == 0) {
             ps->has_git = true;
         } else if (nlen == 10 && memcmp(name, ".gitignore", 10) == 0) {
             ps->has_gitignore = true;
@@ -954,6 +962,13 @@ CFD_INLINE void statx_to_meta(const struct statx *stx, cfd_entry_meta_t *meta) {
     if ((stx->stx_mask & STATX_MTIME) != 0) {
         meta->mtime_sec = (int64_t)stx->stx_mtime.tv_sec;
         meta->has_mtime = true;
+    }
+    if ((stx->stx_mask & STATX_BTIME) != 0) {
+        meta->btime_sec = (int64_t)stx->stx_btime.tv_sec;
+        meta->has_btime = true;
+    } else if ((stx->stx_mask & STATX_CTIME) != 0) {
+        meta->btime_sec = (int64_t)stx->stx_ctime.tv_sec;
+        meta->has_btime = true;
     }
     if ((stx->stx_mask & (STATX_UID | STATX_GID)) != 0) {
         meta->uid = (uid_t)stx->stx_uid;
@@ -1185,6 +1200,12 @@ static bool populate_stat_meta(const cfd_walk_ctx_t *ctx, int dirfd, const char 
     meta->kind = mode_to_kind(st.st_mode);
     meta->size = st.st_size;
     meta->mtime_sec = (int64_t)st.st_mtime;
+#if defined(__APPLE__)
+    meta->btime_sec = (st.st_birthtimespec.tv_sec > 0) ? (int64_t)st.st_birthtimespec.tv_sec
+                                                       : (int64_t)st.st_ctime;
+#else
+    meta->btime_sec = (int64_t)st.st_ctime;
+#endif
     meta->uid = st.st_uid;
     meta->gid = st.st_gid;
     meta->access_mask = (uint32_t)st.st_mode;
@@ -1192,6 +1213,7 @@ static bool populate_stat_meta(const cfd_walk_ctx_t *ctx, int dirfd, const char 
     meta->ino = st.st_ino;
     meta->has_size = true;
     meta->has_mtime = true;
+    meta->has_btime = true;
     meta->has_owner = true;
     meta->has_access = true;
     meta->has_dev_ino = true;
@@ -1284,10 +1306,22 @@ static bool eval_meta_filters(cfd_walk_ctx_t *ctx, int dirfd, const char *name,
         }
     }
 
-    if (cfg->has_changed_within && meta->mtime_sec < cfg->changed_within_sec) {
+    if (cfg->has_changed_within) {
+        int64_t ts = cfg->use_ctime ? meta->btime_sec : meta->mtime_sec;
+        if (ts < cfg->changed_within_sec) {
+            return false;
+        }
+    }
+    if (cfg->has_changed_before) {
+        int64_t ts = cfg->use_ctime ? meta->btime_sec : meta->mtime_sec;
+        if (ts > cfg->changed_before_sec) {
+            return false;
+        }
+    }
+    if (cfg->has_created_within && meta->btime_sec < cfg->created_within_sec) {
         return false;
     }
-    if (cfg->has_changed_before && meta->mtime_sec > cfg->changed_before_sec) {
+    if (cfg->has_created_before && meta->btime_sec > cfg->created_before_sec) {
         return false;
     }
 
@@ -1432,25 +1466,32 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
         matched = false;
     }
 
-    // 5c. Pattern match (basename or -p full absolute path)
-    if (matched && !ctx->matcher->match_all) {
-        const char *target = name;
-        size_t tlen = nlen;
-        if (CFD_UNLIKELY(cfg->full_path)) {
-            build_match_full_path(ctx, w, dir_path, dir_path_len, name, nlen, &target, &tlen);
+    // 5c. Pattern match (basename or -p full absolute path), with -v/--invert-match
+    if (matched && (!ctx->matcher->match_all || cfg->invert_match)) {
+        bool pat_hit = true;
+        if (!ctx->matcher->match_all) {
+            const char *target = name;
+            size_t tlen = nlen;
+            if (CFD_UNLIKELY(cfg->full_path)) {
+                build_match_full_path(ctx, w, dir_path, dir_path_len, name, nlen, &target, &tlen);
+            }
+            pat_hit = cfd_matcher_match(ctx->matcher, target, tlen, &w->match_scratch);
         }
-        if (!cfd_matcher_match(ctx->matcher, target, tlen, &w->match_scratch)) {
+        if (cfg->invert_match ? pat_hit : !pat_hit) {
             matched = false;
         }
     }
 
-    // 5d. Metadata filters (zero stat if already populated by getattrlistbulk!)
+    // 5d. Metadata filters & --sort metadata population (zero stat if already populated by getattrlistbulk!)
     if (matched && CFD_UNLIKELY(ctx->need_meta)) {
         bool need_stat = false;
-        if (cfg->num_size_filters > 0 && !meta->has_size) {
+        if ((cfg->num_size_filters > 0 || cfg->sort_key == CFD_SORT_SIZE) && !meta->has_size) {
             need_stat = true;
         }
-        if ((cfg->has_changed_within || cfg->has_changed_before) && !meta->has_mtime) {
+        if (ctx->need_mtime && !meta->has_mtime) {
+            need_stat = true;
+        }
+        if (ctx->need_btime && !meta->has_btime) {
             need_stat = true;
         }
         if (cfg->has_owner && !meta->has_owner) {
@@ -1471,8 +1512,15 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
 
     // 6. Emit match
     if (matched) {
-        cfd_output_emit(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len, name, nlen, is_dir,
-                        &w->match_scratch);
+        if (CFD_UNLIKELY(cfg->sort_key != CFD_SORT_NONE)) {
+            uint64_t sz = meta->size > 0 ? (uint64_t)meta->size : 0ULL;
+            cfd_output_emit_meta(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len, name, nlen,
+                                 is_dir, meta->has_size, sz, meta->has_mtime, meta->mtime_sec,
+                                 &w->match_scratch);
+        } else {
+            cfd_output_emit(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len, name, nlen, is_dir,
+                            &w->match_scratch);
+        }
     }
 
     // 7. Queue child directory for descent (unless --prune matched this directory,
@@ -1576,6 +1624,13 @@ static size_t parse_bulk_chunk(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, 
             memcpy(&vt, field, sizeof(vt));
             field += sizeof(vt);
             meta.kind = vtype_to_kind(vt);
+        }
+        if ((ret.commonattr & ATTR_CMN_CRTIME) != 0) {
+            struct timespec ts;
+            memcpy(&ts, field, sizeof(ts));
+            field += sizeof(ts);
+            meta.btime_sec = (int64_t)ts.tv_sec;
+            meta.has_btime = true;
         }
         if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
             struct timespec ts;
@@ -1760,12 +1815,12 @@ static void read_dir_darwin_bulk(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd
     }
 
     if (!ctx->ignore_disabled &&
-        (ps.has_git || ps.has_gitignore || ps.has_ignore || ps.has_fdignore)) {
+        (ps.has_git || ps.has_jj || ps.has_gitignore || ps.has_ignore || ps.has_fdignore)) {
         const char *rel_path = (dir_path_len > rel_offset) ? (dir_path + rel_offset) : "";
         uint32_t rel_len = (dir_path_len > rel_offset) ? (dir_path_len - rel_offset) : 0;
         cfd_ignore_frame_t *nf =
             cfd_ignore_push_dir(ctx->ignore_ctx, *frame_io, dirfd, rel_path, rel_len, ps.has_git,
-                                ps.has_gitignore, ps.has_ignore, ps.has_fdignore);
+                                ps.has_jj, ps.has_gitignore, ps.has_ignore, ps.has_fdignore);
         if (nf != nullptr && nf != *frame_io) {
             cfd_ignore_frame_unref(*frame_io);
             *frame_io = nf;
@@ -2095,12 +2150,12 @@ static void read_dir_darwin_dirent(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dir
     }
 
     if (!ctx->ignore_disabled &&
-        (ps.has_git || ps.has_gitignore || ps.has_ignore || ps.has_fdignore)) {
+        (ps.has_git || ps.has_jj || ps.has_gitignore || ps.has_ignore || ps.has_fdignore)) {
         const char *rel_path = (dir_path_len > rel_offset) ? (dir_path + rel_offset) : "";
         uint32_t rel_len = (dir_path_len > rel_offset) ? (dir_path_len - rel_offset) : 0;
         cfd_ignore_frame_t *nf =
             cfd_ignore_push_dir(ctx->ignore_ctx, *frame_io, dirfd, rel_path, rel_len, ps.has_git,
-                                ps.has_gitignore, ps.has_ignore, ps.has_fdignore);
+                                ps.has_jj, ps.has_gitignore, ps.has_ignore, ps.has_fdignore);
         if (nf != nullptr && nf != *frame_io) {
             cfd_ignore_frame_unref(*frame_io);
             *frame_io = nf;
@@ -2132,9 +2187,9 @@ flush_linux_meta_batch(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const ch
 
     const cfd_config_t *cfg = ctx->cfg;
     const int statx_flags = AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC;
-    const bool only_exec = ctx->want_exec && cfg->num_size_filters == 0 &&
-                           !cfg->has_changed_within && !cfg->has_changed_before &&
-                           !cfg->has_owner && !ctx->want_empty;
+    const bool only_exec = ctx->want_exec && cfg->num_size_filters == 0 && !ctx->need_mtime &&
+                           !ctx->need_btime && cfg->sort_key != CFD_SORT_SIZE && !cfg->has_owner &&
+                           !ctx->want_empty;
 
     struct statx stx_buf[64];
     int rc_buf[64];
@@ -2184,8 +2239,15 @@ flush_linux_meta_batch(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const ch
         }
 
         if (matched) {
-            cfd_output_emit(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len, cands[i].name,
-                            cands[i].nlen, is_dir, &w->match_scratch);
+            if (CFD_UNLIKELY(cfg->sort_key != CFD_SORT_NONE)) {
+                uint64_t sz = meta.size > 0 ? (uint64_t)meta.size : 0ULL;
+                cfd_output_emit_meta(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len,
+                                     cands[i].name, cands[i].nlen, is_dir, meta.has_size, sz,
+                                     meta.has_mtime, meta.mtime_sec, &w->match_scratch);
+            } else {
+                cfd_output_emit(ctx->out, &w->outbuf, dirfd, dir_path, dir_path_len, cands[i].name,
+                                cands[i].nlen, is_dir, &w->match_scratch);
+            }
         }
 
         if (is_dir && can_descend && !(cfg->prune && matched)) {
@@ -2308,13 +2370,18 @@ static void parse_linux_dents_chunk(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int di
             matched = false;
         }
 
-        if (matched && !ctx->matcher->match_all) {
-            const char *target = name;
-            size_t tlen = nlen;
-            if (CFD_UNLIKELY(cfg->full_path)) {
-                build_match_full_path(ctx, w, dir_path, dir_path_len, name, nlen, &target, &tlen);
+        if (matched && (!ctx->matcher->match_all || cfg->invert_match)) {
+            bool pat_hit = true;
+            if (!ctx->matcher->match_all) {
+                const char *target = name;
+                size_t tlen = nlen;
+                if (CFD_UNLIKELY(cfg->full_path)) {
+                    build_match_full_path(ctx, w, dir_path, dir_path_len, name, nlen, &target,
+                                          &tlen);
+                }
+                pat_hit = cfd_matcher_match(ctx->matcher, target, tlen, &w->match_scratch);
             }
-            if (!cfd_matcher_match(ctx->matcher, target, tlen, &w->match_scratch)) {
+            if (cfg->invert_match ? pat_hit : !pat_hit) {
                 matched = false;
             }
         }
@@ -2327,8 +2394,8 @@ static void parse_linux_dents_chunk(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int di
             continue;
         }
 
-        bool need_statx = (cfg->num_size_filters > 0) || cfg->has_changed_within ||
-                          cfg->has_changed_before || cfg->has_owner ||
+        bool need_statx = (cfg->num_size_filters > 0) || ctx->need_mtime || ctx->need_btime ||
+                          (cfg->sort_key == CFD_SORT_SIZE) || cfg->has_owner ||
                           ((ctx->want_empty || ctx->want_exec) && kind == CFD_OBJ_FILE);
         if (!need_statx) {
             if (ctx->want_empty && is_dir && !check_dir_is_empty(ctx, dirfd, name)) {
@@ -2624,12 +2691,12 @@ static void read_dir_linux(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, cons
     }
 
     if (!ctx->ignore_disabled &&
-        (ps.has_git || ps.has_gitignore || ps.has_ignore || ps.has_fdignore)) {
+        (ps.has_git || ps.has_jj || ps.has_gitignore || ps.has_ignore || ps.has_fdignore)) {
         const char *rel_path = (dir_path_len > rel_offset) ? (dir_path + rel_offset) : "";
         uint32_t rel_len = (dir_path_len > rel_offset) ? (dir_path_len - rel_offset) : 0;
         cfd_ignore_frame_t *nf =
             cfd_ignore_push_dir(ctx->ignore_ctx, *frame_io, dirfd, rel_path, rel_len, ps.has_git,
-                                ps.has_gitignore, ps.has_ignore, ps.has_fdignore);
+                                ps.has_jj, ps.has_gitignore, ps.has_ignore, ps.has_fdignore);
         if (nf != nullptr && nf != *frame_io) {
             cfd_ignore_frame_unref(*frame_io);
             *frame_io = nf;
@@ -3683,8 +3750,17 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
     if (ctx.want_empty && (ctx.base_type_mask & (CFD_TYPE_FILE | CFD_TYPE_DIR)) == 0) {
         ctx.base_type_mask |= (uint16_t)(CFD_TYPE_FILE | CFD_TYPE_DIR);
     }
-    ctx.need_meta = (cfg->num_size_filters > 0) || cfg->has_changed_within ||
-                    cfg->has_changed_before || cfg->has_owner || ctx.want_exec || ctx.want_empty;
+    ctx.need_size = (cfg->num_size_filters > 0) || (cfg->sort_key == CFD_SORT_SIZE) ||
+                    (ctx.want_empty &&
+                     (ctx.base_type_mask == 0 || (ctx.base_type_mask & CFD_TYPE_FILE) != 0));
+    ctx.need_mtime =
+        (!cfg->use_ctime && (cfg->has_changed_within || cfg->has_changed_before)) ||
+        (cfg->sort_key == CFD_SORT_MTIME);
+    ctx.need_btime = cfg->has_created_within || cfg->has_created_before ||
+                     (cfg->use_ctime && (cfg->has_changed_within || cfg->has_changed_before));
+    ctx.need_meta = (cfg->num_size_filters > 0) || ctx.need_mtime || ctx.need_btime ||
+                    (cfg->sort_key == CFD_SORT_SIZE) || cfg->has_owner || ctx.want_exec ||
+                    ctx.want_empty;
 
     if (cfg->full_path) {
         if (getcwd(ctx.cwd, sizeof(ctx.cwd)) != nullptr) {
@@ -3701,7 +3777,8 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
     ctx.need_prescan = (!ctx.ignore_disabled && !cfg->no_ignore);
     ctx.ultra_fast = ctx.ignore_disabled && !ctx.need_meta && !cfg->follow_symlinks &&
                      !cfg->prune && !cfg->full_path && !cfg->has_max_depth && cfg->min_depth == 0 &&
-                     !ctx.need_prescan && (cfg->num_ignore_contain == 0);
+                     !ctx.need_prescan && (cfg->num_ignore_contain == 0) && !cfg->invert_match &&
+                     (cfg->sort_key == CFD_SORT_NONE);
 
     if (cfg->num_ignore_contain > 0) {
         ctx.ignore_contain_lens = (size_t *)malloc(cfg->num_ignore_contain * sizeof(size_t));
@@ -3722,7 +3799,10 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
 #endif
     ctx.attr_list.bitmapcount = ATTR_BIT_MAP_COUNT;
     ctx.attr_list.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
-    if (cfg->has_changed_within || cfg->has_changed_before) {
+    if (ctx.need_btime) {
+        ctx.attr_list.commonattr |= ATTR_CMN_CRTIME;
+    }
+    if (ctx.need_mtime) {
         ctx.attr_list.commonattr |= ATTR_CMN_MODTIME;
     }
     if (cfg->has_owner) {
@@ -3738,20 +3818,21 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
         ctx.attr_list.commonattr |= ATTR_CMN_FLAGS;
         ctx.attr_list.dirattr |= ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS;
     }
-    if (cfg->num_size_filters > 0 ||
-        (ctx.want_empty && (ctx.base_type_mask == 0 || (ctx.base_type_mask & CFD_TYPE_FILE) != 0))) {
+    if (ctx.need_size) {
         ctx.attr_list.fileattr |= ATTR_FILE_DATALENGTH;
     }
 #elif defined(__linux__)
     atomic_init(&ctx.use_noatime, 1);
     atomic_init(&ctx.use_openat2, (cfg->one_file_system && !cfg->follow_symlinks) ? 1 : 0);
     uint32_t smask = STATX_TYPE;
-    if (cfg->num_size_filters > 0 ||
-        (ctx.want_empty && (ctx.base_type_mask == 0 || (ctx.base_type_mask & CFD_TYPE_FILE) != 0))) {
+    if (ctx.need_size) {
         smask |= STATX_SIZE;
     }
-    if (cfg->has_changed_within || cfg->has_changed_before) {
+    if (ctx.need_mtime) {
         smask |= STATX_MTIME;
+    }
+    if (ctx.need_btime) {
+        smask |= STATX_BTIME | STATX_CTIME;
     }
     if (cfg->has_owner) {
         smask |= STATX_UID | STATX_GID;

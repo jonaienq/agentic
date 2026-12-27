@@ -14,11 +14,20 @@ typedef enum {
     CUNIQ_ALL_DUP_SEPARATE = 2,
 } cuniq_all_dup_mode_t;
 
+typedef enum {
+    CUNIQ_GROUP_NONE = 0,
+    CUNIQ_GROUP_SEPARATE = 1,
+    CUNIQ_GROUP_PREPEND = 2,
+    CUNIQ_GROUP_APPEND = 3,
+    CUNIQ_GROUP_BOTH = 4,
+} cuniq_group_mode_t;
+
 typedef struct {
     bool count;
     bool repeated;
     bool all_repeated;
     cuniq_all_dup_mode_t all_dup_mode;
+    cuniq_group_mode_t group_mode;
     bool unique;
     bool ignore_case;
     bool zero_terminated;

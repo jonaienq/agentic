@@ -19,6 +19,8 @@ enum {
     CSORT_OPT_FOLD     = 1u << 5,
     CSORT_OPT_BLANKS   = 1u << 6,
     CSORT_OPT_DICT     = 1u << 7,
+    CSORT_OPT_MONTH    = 1u << 8,
+    CSORT_OPT_RANDOM   = 1u << 9,
 };
 
 typedef struct {
@@ -39,6 +41,8 @@ typedef enum {
     CSORT_FAST_NUM,          // -n (with optional -r)
     CSORT_FAST_GNUM,         // -g (with optional -r)
     CSORT_FAST_HNUM,         // -h (with optional -r)
+    CSORT_FAST_MONTH,        // -M (with optional -r)
+    CSORT_FAST_RANDOM,       // -R (with optional -f / -b / -d / -r)
 } csort_fast_mode_t;
 
 typedef struct {
@@ -55,6 +59,8 @@ typedef struct {
     csort_key_t keys[CSORT_MAX_KEYS];
     size_t buffer_size;      // 0 = auto in-memory; >0 = explicit -S budget
     size_t threads;          // 0 = auto, >=1 = explicit -j
+    size_t header_lines;     // --header[=N]: pass first N lines verbatim
+    const char *files0_from; // --files0-from=F (nullptr = normal operands)
     const char *output_path; // -o FILE (nullptr = stdout)
     const char *tmp_dir;     // -T DIR (nullptr = $TMPDIR or /tmp)
     bool fast_exit;          // CLI release-only _exit(0) after stdout flush (off in tests/sanitizers)
@@ -86,8 +92,9 @@ typedef struct {
     bool key0_reverse;
     bool key0_fold;
     bool key0_blanks;
-    bool key0_exact_u64;     // equal u64 key guarantees exact key0 equality (-g single key)
+    bool key0_exact_u64;     // equal u64 key guarantees exact key0 equality (-g / -M single key)
     size_t num_threads;      // resolved worker thread count (>= 1)
+    uint64_t rand_seed[2];   // per-invocation CSPRNG seed for -R / --random-sort
 } csort_plan_t;
 
 // ---- Config & Key API (key.c) ----
@@ -152,6 +159,8 @@ int csort_cmp_numeric(const char *a, size_t alen, const char *b, size_t blen);
 int csort_cmp_gnumeric(const char *a, size_t alen, const char *b, size_t blen);
 int csort_cmp_human(const char *a, size_t alen, const char *b, size_t blen);
 int csort_cmp_version(const char *a, size_t alen, const char *b, size_t blen);
+int csort_parse_month(const char *s, size_t len);
+int csort_cmp_month(const char *a, size_t alen, const char *b, size_t blen);
 int csort_cmp_text(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts);
 
 // Last-resort whole-line compare skipping `skip` already-verified equal prefix bytes.

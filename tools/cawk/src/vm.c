@@ -209,6 +209,7 @@ typedef struct {
     cawk_buf_t tmp3;
     cawk_buf_t fmt_buf;
     cawk_buf_t rebuild_buf;
+    cawk_buf_t csv_buf;
 
     // Input stream state for main rules & default getline
     cawk_input_t *cur_in;
@@ -619,17 +620,17 @@ static void vm_set_record_owned(cawk_vm_t *vm, cawk_str_t *s) {
 }
 
 static bool vm_fields_grow(cawk_vm_t *vm, uint32_t need) {
-    if (need <= vm->fields_cap) {
-        return true;
-    }
     if (need > CAWK_MAX_FIELDS) {
         vm_error(vm, "too many fields (%u)", need);
         return false;
     }
+    if (need <= vm->fields_cap) {
+        return true;
+    }
     uint32_t ncap = vm->fields_cap == 0 ? 64u : vm->fields_cap;
     while (ncap < need) {
-        if (ncap > UINT32_MAX / 2u) {
-            ncap = need;
+        if (ncap > CAWK_MAX_FIELDS / 2u) {
+            ncap = CAWK_MAX_FIELDS;
             break;
         }
         ncap *= 2u;
@@ -670,8 +671,235 @@ CAWK_INLINE const char *find_char_or_nl(const char *p, const char *end, char ch)
     return p;
 }
 
+static void vm_split_csv_fields_to(cawk_vm_t *vm, uint32_t target) {
+    const char *p = vm->scan_pos;
+    const char *end = vm->scan_end;
+    uint32_t nf = vm->fields_split;
+
+    if (nf == 0 && vm->rec_len == 0) {
+        vm->fields_complete = true;
+        cawk_val_release(&vm->globals[CAWK_SLOT_NF]);
+        vm->globals[CAWK_SLOT_NF] = cawk_val_num(0.0);
+        return;
+    }
+
+    while (nf < target) {
+        if (p >= end) {
+            if (vm->scan_trailing_delim) {
+                if (CAWK_UNLIKELY(nf == vm->fields_cap && !vm_fields_grow(vm, nf + 1))) {
+                    vm->scan_pos = p;
+                    vm->fields_split = nf;
+                    vm->fields_complete = true;
+                    return;
+                }
+                vm->fields[nf++] = (cawk_field_t){
+                    .ptr = end,
+                    .len = 0,
+                    .flags = 0,
+                    .owned = nullptr,
+                    .num = 0.0,
+                };
+                vm->scan_trailing_delim = false;
+            }
+            vm->fields_complete = true;
+            break;
+        }
+
+        if (CAWK_UNLIKELY(nf == vm->fields_cap && !vm_fields_grow(vm, nf + 1))) {
+            vm->scan_pos = p;
+            vm->fields_split = nf;
+            vm->fields_complete = true;
+            return;
+        }
+
+        if (*p == '"') {
+            p++; // skip opening quote
+            const char *qstart = p;
+            bool needs_unescape = false;
+            const char *qend = nullptr;
+
+            const char *hit = cawk_simd_memchr(p, '"', (size_t)(end - p));
+            if (hit == nullptr) {
+                qend = end;
+                p = end;
+            } else if ((hit + 1 < end && hit[1] == '"') || (hit + 1 < end && hit[1] != ',')) {
+                needs_unescape = true;
+            } else {
+                qend = hit;
+                p = hit + 1;
+            }
+
+            if (!needs_unescape) {
+                size_t flen = (size_t)(qend - qstart);
+                if (CAWK_UNLIKELY(flen > CAWK_MAX_STRING_BYTES)) {
+                    vm_error(vm, "CSV field length limit exceeded");
+                    vm->scan_pos = p;
+                    vm->fields_split = nf;
+                    vm->fields_complete = true;
+                    return;
+                }
+                vm->fields[nf++] = (cawk_field_t){
+                    .ptr = qstart,
+                    .len = (uint32_t)flen,
+                    .flags = 0,
+                    .owned = nullptr,
+                    .num = 0.0,
+                };
+            } else {
+                vm->csv_buf.len = 0;
+                const char *cur = qstart;
+                while (cur < end) {
+                    const char *q = cawk_simd_memchr(cur, '"', (size_t)(end - cur));
+                    if (q == nullptr) {
+                        size_t chunk = (size_t)(end - cur);
+                        size_t next_len = 0;
+                        if (ckd_add(&next_len, vm->csv_buf.len, chunk) ||
+                            next_len > CAWK_MAX_STRING_BYTES ||
+                            !cawk_buf_append(&vm->csv_buf, cur, chunk)) {
+                            vm_error(vm, "CSV field length limit exceeded");
+                            vm->scan_pos = p;
+                            vm->fields_split = nf;
+                            vm->fields_complete = true;
+                            return;
+                        }
+                        cur = end;
+                        break;
+                    }
+                    if (q > cur) {
+                        size_t chunk = (size_t)(q - cur);
+                        size_t next_len = 0;
+                        if (ckd_add(&next_len, vm->csv_buf.len, chunk) ||
+                            next_len > CAWK_MAX_STRING_BYTES ||
+                            !cawk_buf_append(&vm->csv_buf, cur, chunk)) {
+                            vm_error(vm, "CSV field length limit exceeded");
+                            vm->scan_pos = p;
+                            vm->fields_split = nf;
+                            vm->fields_complete = true;
+                            return;
+                        }
+                    }
+                    if (q + 1 < end && q[1] == '"') {
+                        size_t next_len = 0;
+                        if (ckd_add(&next_len, vm->csv_buf.len, (size_t)1) ||
+                            next_len > CAWK_MAX_STRING_BYTES ||
+                            !cawk_buf_append_ch(&vm->csv_buf, '"')) {
+                            vm_error(vm, "CSV field length limit exceeded");
+                            vm->scan_pos = p;
+                            vm->fields_split = nf;
+                            vm->fields_complete = true;
+                            return;
+                        }
+                        cur = q + 2;
+                    } else {
+                        cur = q + 1;
+                        if (cur < end && *cur != ',') {
+                            const char *comma = cawk_simd_memchr(cur, ',', (size_t)(end - cur));
+                            const char *tail_end = (comma != nullptr) ? comma : end;
+                            size_t chunk = (size_t)(tail_end - cur);
+                            size_t next_len = 0;
+                            if (ckd_add(&next_len, vm->csv_buf.len, chunk) ||
+                                next_len > CAWK_MAX_STRING_BYTES ||
+                                !cawk_buf_append(&vm->csv_buf, cur, chunk)) {
+                                vm_error(vm, "CSV field length limit exceeded");
+                                vm->scan_pos = p;
+                                vm->fields_split = nf;
+                                vm->fields_complete = true;
+                                return;
+                            }
+                            cur = tail_end;
+                        }
+                        break;
+                    }
+                }
+                p = cur;
+                cawk_str_t *owned = cawk_str_new(
+                    vm->csv_buf.data != nullptr ? vm->csv_buf.data : "", vm->csv_buf.len);
+                if (owned == nullptr) {
+                    vm_error(vm, "out of memory splitting CSV field");
+                    vm->scan_pos = p;
+                    vm->fields_split = nf;
+                    vm->fields_complete = true;
+                    return;
+                }
+                vm->fields[nf++] = (cawk_field_t){
+                    .ptr = owned->data,
+                    .len = owned->len,
+                    .flags = 0,
+                    .owned = owned,
+                    .num = 0.0,
+                };
+                vm->fields_dirty = true;
+            }
+
+            if (p < end && *p == ',') {
+                p++;
+                if (p == end) {
+                    vm->scan_trailing_delim = true;
+                }
+            } else if (p >= end) {
+                vm->fields_complete = true;
+                break;
+            }
+        } else {
+            const char *hit = cawk_simd_memchr(p, ',', (size_t)(end - p));
+            if (hit != nullptr && hit < end) {
+                size_t flen = (size_t)(hit - p);
+                if (CAWK_UNLIKELY(flen > CAWK_MAX_STRING_BYTES)) {
+                    vm_error(vm, "CSV field length limit exceeded");
+                    vm->scan_pos = p;
+                    vm->fields_split = nf;
+                    vm->fields_complete = true;
+                    return;
+                }
+                vm->fields[nf++] = (cawk_field_t){
+                    .ptr = p,
+                    .len = (uint32_t)flen,
+                    .flags = 0,
+                    .owned = nullptr,
+                    .num = 0.0,
+                };
+                p = hit + 1;
+                if (p == end) {
+                    vm->scan_trailing_delim = true;
+                }
+            } else {
+                size_t flen = (size_t)(end - p);
+                if (CAWK_UNLIKELY(flen > CAWK_MAX_STRING_BYTES)) {
+                    vm_error(vm, "CSV field length limit exceeded");
+                    vm->scan_pos = p;
+                    vm->fields_split = nf;
+                    vm->fields_complete = true;
+                    return;
+                }
+                vm->fields[nf++] = (cawk_field_t){
+                    .ptr = p,
+                    .len = (uint32_t)flen,
+                    .flags = 0,
+                    .owned = nullptr,
+                    .num = 0.0,
+                };
+                p = end;
+                vm->fields_complete = true;
+                break;
+            }
+        }
+    }
+
+    vm->scan_pos = p;
+    vm->fields_split = nf;
+    if (vm->fields_complete) {
+        cawk_val_release(&vm->globals[CAWK_SLOT_NF]);
+        vm->globals[CAWK_SLOT_NF] = cawk_val_num((double)nf);
+    }
+}
+
 static void vm_split_fields_to(cawk_vm_t *vm, uint32_t target) {
     if (vm->fields_complete || vm->fields_split >= target) {
+        return;
+    }
+
+    if (CAWK_UNLIKELY(vm->cfg->csv_mode)) {
+        vm_split_csv_fields_to(vm, target);
         return;
     }
 
@@ -1295,9 +1523,135 @@ static ssize_t cawk_input_fill(cawk_input_t *in) {
     return 0;
 }
 
+// Read next RFC-4180 CSV record (supports quoted commas, "" escapes, CRLF/LF, and multiline
+// quoted fields). Enforces CAWK_MAX_STRING_BYTES cap to prevent OOM on crafted inputs.
+static int cawk_input_next_csv_record(cawk_input_t *in, const char **out_ptr, size_t *out_len) {
+    size_t rel = 0;
+    bool in_quote = false;
+    bool at_field_start = true;
+
+    for (;;) {
+        size_t rem = in->buf_end - in->buf_start;
+        if (rem == 0) {
+            if (in->eof) {
+                return 0;
+            }
+            ssize_t got = cawk_input_fill(in);
+            if (got < 0) {
+                return -1;
+            }
+            if (got == 0) {
+                return 0;
+            }
+            rem = in->buf_end - in->buf_start;
+        }
+
+        const char *p = in->buf + in->buf_start;
+        while (rel < rem) {
+            unsigned char c = (unsigned char)p[rel];
+            if (!in_quote) {
+                if (c == '\n') {
+                    if (rel > CAWK_MAX_STRING_BYTES) {
+                        errno = EMSGSIZE;
+                        return -1;
+                    }
+                    *out_ptr = p;
+                    *out_len = rel;
+                    in->buf_start += rel + 1;
+                    return 1;
+                }
+                if (c == '\r') {
+                    if (rel + 1 == rem && !in->eof) {
+                        if (rem > CAWK_MAX_STRING_BYTES + 2) {
+                            errno = EMSGSIZE;
+                            return -1;
+                        }
+                        ssize_t got = cawk_input_fill(in);
+                        if (got < 0) {
+                            return -1;
+                        }
+                        p = in->buf + in->buf_start;
+                        rem = in->buf_end - in->buf_start;
+                    }
+                    if (rel + 1 < rem && p[rel + 1] == '\n') {
+                        if (rel > CAWK_MAX_STRING_BYTES) {
+                            errno = EMSGSIZE;
+                            return -1;
+                        }
+                        *out_ptr = p;
+                        *out_len = rel;
+                        in->buf_start += rel + 2;
+                        return 1;
+                    }
+                    at_field_start = false;
+                    rel++;
+                } else if (c == ',') {
+                    at_field_start = true;
+                    rel++;
+                } else if (c == '"' && at_field_start) {
+                    in_quote = true;
+                    at_field_start = false;
+                    rel++;
+                } else {
+                    at_field_start = false;
+                    rel++;
+                }
+            } else {
+                const char *q = cawk_simd_memchr(p + rel, '"', rem - rel);
+                if (q == nullptr) {
+                    rel = rem;
+                    break;
+                }
+                rel = (size_t)(q - p);
+                if (rel + 1 == rem && !in->eof) {
+                    if (rem > CAWK_MAX_STRING_BYTES + 2) {
+                        errno = EMSGSIZE;
+                        return -1;
+                    }
+                    ssize_t got = cawk_input_fill(in);
+                    if (got < 0) {
+                        return -1;
+                    }
+                    p = in->buf + in->buf_start;
+                    rem = in->buf_end - in->buf_start;
+                }
+                if (rel + 1 < rem && p[rel + 1] == '"') {
+                    rel += 2;
+                } else {
+                    in_quote = false;
+                    at_field_start = false;
+                    rel++;
+                }
+            }
+        }
+
+        if (in->eof) {
+            if (rem > CAWK_MAX_STRING_BYTES) {
+                errno = EMSGSIZE;
+                return -1;
+            }
+            *out_ptr = p;
+            *out_len = rem;
+            in->buf_start = in->buf_end;
+            return 1;
+        }
+        if (rem > CAWK_MAX_STRING_BYTES + 2) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+        ssize_t got = cawk_input_fill(in);
+        if (got < 0) {
+            return -1;
+        }
+    }
+}
+
 // Read next record according to vm->rs_mode. Returns 1 on record, 0 on EOF, -1 on error.
 static int cawk_input_next_record(cawk_input_t *in, const cawk_vm_t *vm, const char **out_ptr,
                                   size_t *out_len) {
+    if (CAWK_UNLIKELY(vm->cfg->csv_mode)) {
+        return cawk_input_next_csv_record(in, out_ptr, out_len);
+    }
     // Streaming FD / PIPE reader
     for (;;) {
         char *p = in->buf + in->buf_start;
@@ -2384,6 +2738,211 @@ static int vm_read_next_main_record(cawk_vm_t *vm, const char **out_ptr, size_t 
         (void)cawk_input_close(vm->cur_in);
         vm->cur_in = nullptr;
     }
+}
+
+// ============================================================================
+// Time Builtins (systime, mktime, strftime)
+// ============================================================================
+
+static bool vm_parse_mktime_datespec(const char *s, size_t len, int64_t out_vals[7],
+                                     int *out_count) {
+    if (memchr(s, '\0', len) != nullptr) {
+        return false;
+    }
+    size_t i = 0;
+    int count = 0;
+    while (i < len) {
+        while (i < len && isspace((unsigned char)s[i])) {
+            ++i;
+        }
+        if (i >= len) {
+            break;
+        }
+        if (count >= 7) {
+            return false;
+        }
+        bool neg = false;
+        if (s[i] == '-') {
+            neg = true;
+            ++i;
+        } else if (s[i] == '+') {
+            ++i;
+        }
+        if (i >= len || s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+        uint64_t mag = 0;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            uint64_t digit = (uint64_t)(s[i] - '0');
+            if (mag > 1000000000000ULL) {
+                return false;
+            }
+            mag = mag * 10ULL + digit;
+            ++i;
+        }
+        if (i < len && !isspace((unsigned char)s[i])) {
+            return false;
+        }
+        out_vals[count++] = neg ? -(int64_t)mag : (int64_t)mag;
+    }
+    if (count < 6) {
+        return false;
+    }
+    *out_count = count;
+    return true;
+}
+
+static double vm_eval_mktime(const char *s, size_t len, bool use_utc) {
+    int64_t vals[7] = {0};
+    int count = 0;
+    if (!vm_parse_mktime_datespec(s, len, vals, &count)) {
+        return -1.0;
+    }
+    // Bound all components before narrowing to `int` to guarantee zero UBSan overflow
+    if (vals[0] < -9999 || vals[0] > 9999 || vals[1] < -100000 || vals[1] > 100000 ||
+        vals[2] < -1000000 || vals[2] > 1000000 || vals[3] < -1000000 || vals[3] > 1000000 ||
+        vals[4] < -1000000 || vals[4] > 1000000 || vals[5] < -100000000 || vals[5] > 100000000) {
+        return -1.0;
+    }
+    int isdst = use_utc ? 0 : -1;
+    if (count == 7) {
+        if (vals[6] < -1000000 || vals[6] > 1000000) {
+            return -1.0;
+        }
+        isdst = (vals[6] < 0) ? -1 : ((vals[6] > 0) ? 1 : 0);
+    }
+
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = (int)(vals[0] - 1900);
+    tmv.tm_mon = (int)(vals[1] - 1);
+    tmv.tm_mday = (int)vals[2];
+    tmv.tm_hour = (int)vals[3];
+    tmv.tm_min = (int)vals[4];
+    tmv.tm_sec = (int)vals[5];
+    tmv.tm_isdst = use_utc ? 0 : isdst;
+
+    time_t res = 0;
+    if (use_utc) {
+        res = timegm(&tmv);
+    } else {
+        tzset();
+        res = mktime(&tmv);
+    }
+    return (res == (time_t)-1) ? -1.0 : (double)res;
+}
+
+static cawk_str_t *vm_eval_strftime(cawk_vm_t *vm, const char *fmt_ptr, size_t fmt_len, double ts,
+                                    bool use_utc) {
+    if (fmt_len == 0) {
+        return cawk_str_empty();
+    }
+    if (memchr(fmt_ptr, '\0', fmt_len) != nullptr) {
+        return cawk_str_empty();
+    }
+    if (fmt_len > CAWK_MAX_STRING_BYTES) {
+        vm_error(vm, "strftime output limit exceeded");
+        return nullptr;
+    }
+    if (!isfinite(ts) || ts < -62135596800.0 || ts > 253402300799.0) {
+        return cawk_str_empty();
+    }
+    time_t tt = (time_t)ts;
+    struct tm tmv;
+    struct tm *tm_res = nullptr;
+    if (use_utc) {
+        tm_res = gmtime_r(&tt, &tmv);
+    } else {
+        tzset();
+        tm_res = localtime_r(&tt, &tmv);
+    }
+    if (tm_res == nullptr) {
+        return cawk_str_empty();
+    }
+
+    // Prepend sentinel 'X' so strftime returning 0 unambiguously means buffer-too-small
+    size_t sfmt_size = fmt_len + 2;
+    char small_fmt[256];
+    char *sfmt = small_fmt;
+    if (sfmt_size > sizeof(small_fmt)) {
+        sfmt = (char *)malloc(sfmt_size);
+        if (sfmt == nullptr) {
+            vm_error(vm, "out of memory in strftime()");
+            return nullptr;
+        }
+    }
+    sfmt[0] = 'X';
+    memcpy(sfmt + 1, fmt_ptr, fmt_len);
+    sfmt[fmt_len + 1] = '\0';
+
+    const size_t max_buf = CAWK_MAX_STRING_BYTES + 2;
+    char small_out[256];
+    if (fmt_len < 128) {
+        size_t n = strftime(small_out, sizeof(small_out), sfmt, &tmv);
+        if (n > 0) {
+            if (sfmt != small_fmt) {
+                free(sfmt);
+            }
+            cawk_str_t *out = cawk_str_new(small_out + 1, n - 1);
+            if (out == nullptr) {
+                vm_error(vm, "out of memory in strftime()");
+                return nullptr;
+            }
+            return out;
+        }
+    }
+
+    size_t cap = 512;
+    if (fmt_len >= 256) {
+        size_t doubled = 0;
+        if (ckd_mul(&doubled, fmt_len, (size_t)2) || ckd_add(&cap, doubled, (size_t)64) ||
+            cap > max_buf) {
+            cap = max_buf;
+        }
+    }
+
+    char *heap_out = nullptr;
+    cawk_str_t *result = nullptr;
+    for (;;) {
+        char *nb = (char *)realloc(heap_out, cap);
+        if (nb == nullptr) {
+            free(heap_out);
+            if (sfmt != small_fmt) {
+                free(sfmt);
+            }
+            vm_error(vm, "out of memory in strftime()");
+            return nullptr;
+        }
+        heap_out = nb;
+        size_t n = strftime(heap_out, cap, sfmt, &tmv);
+        if (n > 0) {
+            size_t out_len = n - 1;
+            if (out_len > CAWK_MAX_STRING_BYTES) {
+                vm_error(vm, "strftime output limit exceeded");
+            } else {
+                result = cawk_str_new(heap_out + 1, out_len);
+                if (result == nullptr) {
+                    vm_error(vm, "out of memory in strftime()");
+                }
+            }
+            break;
+        }
+        if (cap >= max_buf) {
+            vm_error(vm, "strftime output limit exceeded");
+            break;
+        }
+        size_t next_cap = 0;
+        if (ckd_mul(&next_cap, cap, (size_t)2) || next_cap > max_buf) {
+            next_cap = max_buf;
+        }
+        cap = next_cap;
+    }
+
+    free(heap_out);
+    if (sfmt != small_fmt) {
+        free(sfmt);
+    }
+    return result;
 }
 
 // ============================================================================
@@ -4571,6 +5130,85 @@ L_OP_BUILTIN: {
         }
         CHECK_STACK(1);
         stack[sp++] = cawk_val_num((double)rc);
+        break;
+    }
+
+    case CAWK_BI_SYSTIME:
+        CHECK_STACK(1);
+        stack[sp++] = cawk_val_num((double)time(nullptr));
+        break;
+
+    case CAWK_BI_MKTIME: {
+        bool use_utc = false;
+        if (argc == 2) {
+            cawk_val_t uv = stack[--sp];
+            double ud = cawk_val_to_num(&uv);
+            use_utc = (!isnan(ud) && ud != 0.0);
+            cawk_val_release(&uv);
+        }
+        cawk_val_t sv = stack[--sp];
+        size_t slen = 0;
+        const char *s = cawk_val_to_str_view(&sv, convfmt, &vm->tmp1, &slen);
+        double res = vm_eval_mktime(s, slen, use_utc);
+        cawk_val_release(&sv);
+        CHECK_STACK(1);
+        stack[sp++] = cawk_val_num(res);
+        break;
+    }
+
+    case CAWK_BI_STRFTIME: {
+        static const char k_default_strftime_fmt[] = "%a %b %e %H:%M:%S %Z %Y";
+        bool use_utc = false;
+        double ts = 0.0;
+        bool has_ts = false;
+        cawk_val_t fmt_v = cawk_val_uninit();
+        bool has_fmt = false;
+
+        if (argc >= 3) {
+            cawk_val_t uv = stack[--sp];
+            double ud = cawk_val_to_num(&uv);
+            use_utc = (!isnan(ud) && ud != 0.0);
+            cawk_val_release(&uv);
+        }
+        if (argc >= 2) {
+            cawk_val_t tv = stack[--sp];
+            ts = cawk_val_to_num(&tv);
+            has_ts = true;
+            cawk_val_release(&tv);
+        }
+        if (argc >= 1) {
+            fmt_v = stack[--sp];
+            has_fmt = true;
+        }
+        if (!has_ts) {
+            ts = (double)time(nullptr);
+        }
+
+        const char *fmt_ptr = k_default_strftime_fmt;
+        size_t fmt_len = sizeof(k_default_strftime_fmt) - 1;
+        if (has_fmt) {
+            fmt_ptr = cawk_val_to_str_view(&fmt_v, convfmt, &vm->tmp1, &fmt_len);
+        } else {
+            int32_t pi_slot = cawk_prog_find_global(vm->prog, "PROCINFO", 8);
+            if (pi_slot >= 0 && vm->global_is_arr[pi_slot]) {
+                cawk_val_t *pe =
+                    cawk_array_get_existing(&vm->global_arrays[pi_slot], "strftime", 8);
+                if (pe != nullptr) {
+                    fmt_ptr = cawk_val_to_str_view(pe, convfmt, &vm->tmp1, &fmt_len);
+                }
+            }
+        }
+
+        cawk_str_t *out = vm_eval_strftime(vm, fmt_ptr, fmt_len, ts, use_utc);
+        if (has_fmt) {
+            cawk_val_release(&fmt_v);
+        }
+        if (CAWK_UNLIKELY(out == nullptr)) {
+            vm->sp = sp;
+            return VM_RUN_ERROR;
+        }
+        CHECK_STACK(1);
+        stack[sp++] = cawk_val_str_owned(out);
         break;
     }
     }
@@ -7334,7 +7972,7 @@ static bool fast_fs_supported(const cawk_vm_t *vm, cawk_fast_kind_t kind) {
 static bool vm_try_run_fused_fast(cawk_vm_t *vm) {
     const cawk_prog_t *prog = vm->prog;
     const cawk_fast_kind_t kind = prog->fast_kind;
-    if (kind == CAWK_FAST_NONE || kind == CAWK_FAST_LIT_FILTER) {
+    if (vm->cfg->csv_mode || kind == CAWK_FAST_NONE || kind == CAWK_FAST_LIT_FILTER) {
         return false;
     }
     if (vm->rs_mode != RS_MODE_NEWLINE || vm->cur_in != nullptr) {
@@ -7894,8 +8532,8 @@ static bool fast_try_lit_filter_parallel(cawk_vm_t *vm, cawk_input_t *in,
 // Returns true if finished all input; returns false if RS mutated mid-stream (caller resumes generic loop).
 static bool vm_try_run_lit_filter_fast(cawk_vm_t *vm) {
     const cawk_prog_t *prog = vm->prog;
-    if (prog->fast_kind != CAWK_FAST_LIT_FILTER || vm->rs_mode != RS_MODE_NEWLINE ||
-        vm->cur_in != nullptr) {
+    if (vm->cfg->csv_mode || prog->fast_kind != CAWK_FAST_LIT_FILTER ||
+        vm->rs_mode != RS_MODE_NEWLINE || vm->cur_in != nullptr) {
         return false;
     }
     const cawk_lit_finder_t *lit = nullptr;
@@ -8237,6 +8875,7 @@ static bool vm_init(cawk_vm_t *vm, const cawk_prog_t *prog, const cawk_config_t 
     cawk_buf_init(&vm->tmp3);
     cawk_buf_init(&vm->fmt_buf);
     cawk_buf_init(&vm->rebuild_buf);
+    cawk_buf_init(&vm->csv_buf);
 
     vm_rng_seed(vm, 1);
 
@@ -8264,6 +8903,13 @@ static bool vm_init(cawk_vm_t *vm, const cawk_prog_t *prog, const cawk_config_t 
     vm->fs_char = ' ';
     vm->rs_mode = RS_MODE_NEWLINE;
     vm->rs_char = '\n';
+
+    if (cfg->csv_mode) {
+        cawk_val_release(&vm->globals[CAWK_SLOT_FS]);
+        vm->globals[CAWK_SLOT_FS] = cawk_val_str_owned(cawk_str_new(",", 1));
+        vm->fs_mode = FS_MODE_SINGLE;
+        vm->fs_char = ',';
+    }
 
     // Populate ARGC / ARGV
     vm->global_is_arr[CAWK_SLOT_ARGV] = 1;
@@ -8360,6 +9006,7 @@ static void vm_destroy(cawk_vm_t *vm) {
     cawk_buf_destroy(&vm->tmp3);
     cawk_buf_destroy(&vm->fmt_buf);
     cawk_buf_destroy(&vm->rebuild_buf);
+    cawk_buf_destroy(&vm->csv_buf);
 }
 
 int cawk_vm_run(const cawk_prog_t *prog, const cawk_config_t *cfg) {
@@ -8393,10 +9040,12 @@ int cawk_vm_run(const cawk_prog_t *prog, const cawk_config_t *cfg) {
     // 2. Run main record loop (unless `exit` was called in BEGIN, or program is BEGIN-only!)
     if (!vm->exiting && (prog->main_ip != UINT32_MAX || prog->end_ip != UINT32_MAX)) {
         bool handled = false;
-        if (prog->fast_kind == CAWK_FAST_LIT_FILTER) {
-            handled = vm_try_run_lit_filter_fast(vm);
-        } else if (prog->fast_kind != CAWK_FAST_NONE) {
-            handled = vm_try_run_fused_fast(vm);
+        if (!cfg->csv_mode) {
+            if (prog->fast_kind == CAWK_FAST_LIT_FILTER) {
+                handled = vm_try_run_lit_filter_fast(vm);
+            } else if (prog->fast_kind != CAWK_FAST_NONE) {
+                handled = vm_try_run_fused_fast(vm);
+            }
         }
 
         if (!handled) {

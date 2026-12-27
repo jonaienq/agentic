@@ -300,6 +300,7 @@ void cawk_cli_print_help(void) {
         "  -v var=val      Assign variable before BEGIN (repeatable, supports C escapes)\n"
         "  -e prog         Add AWK program text (repeatable)\n"
         "  -f progfile     Read AWK program from file ('-' for stdin; repeatable)\n"
+        "  --csv           RFC-4180 CSV input mode (quoted fields, \"\" escapes, multiline)\n"
         "  --posix         Strict POSIX AWK compatibility mode\n"
         "  -safe, --safe   Disable shell commands and file writes\n"
         "  -h, --help      Print this help message and exit\n"
@@ -341,6 +342,11 @@ int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg) {
         if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
             cfg->show_version = true;
             return 0;
+        }
+        if (strcmp(arg, "--csv") == 0) {
+            cfg->csv_mode = true;
+            i++;
+            continue;
         }
         if (strcmp(arg, "--posix") == 0) {
             cfg->posix_mode = true;

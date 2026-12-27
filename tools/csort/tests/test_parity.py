@@ -463,6 +463,157 @@ def run_all_tests(r: ParityRunner) -> None:
             r.diff_checked += 1
             r.check(rza.stdout == gres.stdout, "big_z_vs_gnu")
 
+        # 18. -M / --month-sort (live differential vs LC_ALL=C gsort -M)
+        month_data = (
+            b"DEC\njan\nFEB\nfoo\n  mar\n\tAPR\n\vfeb\nMay\njune\nJULY\naug\nsep\noct\nnov\n"
+            b"\n123\nja\njanX\nJanuary\n"
+        )
+        r.assert_sort("month_core", ["-M"], month_data)
+        r.assert_sort("month_long_opt", ["--month-sort"], month_data)
+        r.assert_sort("month_reverse", ["-M", "-r"], month_data)
+        r.assert_sort("month_unique", ["-M", "-u"], month_data)
+        r.assert_sort("month_key_k2M", ["-t,", "-k2,2M"], b"1,DEC\n2,jan\n3,foo\n4,FEB\n5,  mar\n")
+        r.assert_sort("month_key_k2Mr", ["-t,", "-k2,2Mr", "-k1,1n"], b"2,JAN\n1,JAN\n3,DEC\n4,unknown\n")
+        # Large parallel -M check (20,000 rows)
+        months = ["JAN", "feb", "Mar", "APR", "may", "Jun", "JUL", "aug", "SEP", "oct", "NOV", "DEC", "xxx"]
+        m_big = tdp / "months_20k.csv"
+        m_big.write_text(
+            "".join(f"{i:05d},{months[rng.randrange(len(months))]}\n" for i in range(20000)),
+            encoding="ascii",
+        )
+        rm1 = r._run(r.csort_bin, ["-j", "1", "-t,", "-k2,2M", str(m_big)])
+        rma = r._run(r.csort_bin, ["-t,", "-k2,2M", str(m_big)])
+        r.check(rm1.returncode == 0 and rma.returncode == 0 and rm1.stdout == rma.stdout, "month_20k_j1_auto")
+        if r.gnu_sort is not None:
+            gres = r._run(r.gnu_sort, ["-t,", "-k2,2M", str(m_big)])
+            r.diff_checked += 1
+            r.check(rma.stdout == gres.stdout, "month_20k_vs_gnu")
+
+        # 19. --files0-from=F (live differential vs LC_ALL=C gsort --files0-from)
+        f0a = tdp / "f0_a.txt"
+        f0b = tdp / "f0_b.txt"
+        f0a.write_bytes(b"zebra\napple\n")
+        f0b.write_bytes(b"mango\nbanana\n")
+        f0_list = tdp / "files0.bin"
+        f0_list.write_bytes(str(f0a).encode() + b"\x00" + str(f0b).encode() + b"\x00")
+        r.assert_sort("files0_from_file", [f"--files0-from={f0_list}"], expected=b"apple\nbanana\nmango\nzebra\n")
+        # Without trailing NUL
+        f0_list_notrail = tdp / "files0_notrail.bin"
+        f0_list_notrail.write_bytes(str(f0a).encode() + b"\x00" + str(f0b).encode())
+        r.assert_sort("files0_from_no_trail_nul", [f"--files0-from={f0_list_notrail}"], expected=b"apple\nbanana\nmango\nzebra\n")
+        # From stdin (--files0-from=-)
+        r.assert_sort(
+            "files0_from_stdin",
+            ["--files0-from=-"],
+            stdin_data=str(f0a).encode() + b"\x00" + str(f0b).encode() + b"\x00",
+            expected=b"apple\nbanana\nmango\nzebra\n",
+        )
+        # Error cases: extra operand, empty list, zero-length name, '-' from stdin
+        r.assert_sort("files0_extra_operand", [f"--files0-from={f0_list}", str(f0a)], expected=b"", expected_rc=2)
+        f0_empty = tdp / "files0_empty.bin"
+        f0_empty.write_bytes(b"")
+        r.assert_sort("files0_empty_err", [f"--files0-from={f0_empty}"], expected=b"", expected_rc=2)
+        f0_zlen = tdp / "files0_zlen.bin"
+        f0_zlen.write_bytes(b"\x00" + str(f0a).encode() + b"\x00")
+        r.assert_sort("files0_zerolen_err", [f"--files0-from={f0_zlen}"], expected=b"", expected_rc=2)
+        r.assert_sort("files0_stdin_dash_err", ["--files0-from=-"], stdin_data=b"-\x00", expected=b"", expected_rc=2)
+
+        # 20. --header[=N] across modes: default=1, =2, -o in-place, -u, -k/-t/-r, -z, -c/-C, -S spill
+        csv_hdr = b"z_col1,z_col2\n---\ncharlie,30\nalpha,10\nbravo,20\nalpha,10\n"
+        r.assert_sort(
+            "header_default_1",
+            ["--header"],
+            stdin_data=b"header_z\nb\na\nc\n",
+            expected=b"header_z\na\nb\nc\n",
+            check_gnu=False,
+        )
+        r.assert_sort(
+            "header_2_k_t_u_r",
+            ["--header=2", "-t,", "-k2,2nr", "-u"],
+            stdin_data=csv_hdr,
+            expected=b"z_col1,z_col2\n---\ncharlie,30\nbravo,20\nalpha,10\n",
+            check_gnu=False,
+        )
+        r.assert_sort(
+            "header_zero_term",
+            ["--header=2", "-z"],
+            stdin_data=b"H2\x00H1\x00c\x00a\x00b\x00",
+            expected=b"H2\x00H1\x00a\x00b\x00c\x00",
+            check_gnu=False,
+        )
+        r.assert_sort(
+            "header_check_pass",
+            ["--header=2", "-c"],
+            stdin_data=b"ZZZ\nYYY\na\nb\nc\n",
+            expected=b"",
+            expected_rc=0,
+            check_gnu=False,
+        )
+        r.assert_sort(
+            "header_check_fail",
+            ["--header=2", "-C"],
+            stdin_data=b"ZZZ\nYYY\na\nc\nb\n",
+            expected=b"",
+            expected_rc=1,
+            check_gnu=False,
+        )
+        r.assert_sort(
+            "header_gt_lines",
+            ["--header=10"],
+            stdin_data=b"z\na\n",
+            expected=b"z\na\n",
+            check_gnu=False,
+        )
+        # In-place -o + external spill -S 64K with --header=2
+        hdr_file = tdp / "hdr_spill.csv"
+        hdr_rows = ["ZZZ_HDR1,val\n", "YYY_HDR2,val\n"] + [
+            f"row_{i:05d},{(i * 997) % 5000}\n" for i in range(4000)
+        ]
+        hdr_file.write_text("".join(hdr_rows), encoding="ascii")
+        res_h_mem = r._run(r.csort_bin, ["--header=2", "-t,", "-k2,2n", str(hdr_file)])
+        res_h_ext = r._run(r.csort_bin, ["--header=2", "-S", "64K", "-t,", "-k2,2n", "-o", str(hdr_file), str(hdr_file)])
+        r.check(
+            res_h_mem.returncode == 0 and res_h_ext.returncode == 0
+            and hdr_file.read_bytes() == res_h_mem.stdout
+            and res_h_mem.stdout.startswith(b"ZZZ_HDR1,val\nYYY_HDR2,val\n"),
+            "header_2_external_spill_and_inplace",
+            f"rc={res_h_mem.returncode}/{res_h_ext.returncode}",
+        )
+        # Reject invalid/negative --header values
+        for bad_hdr in ("--header=-1", "--header=abc", "--header=", "--header=+2"):
+            rb = r._run(r.csort_bin, [bad_hdr], b"a\nb\n")
+            r.check(rb.returncode == 2 and len(rb.stderr) > 0, f"header_reject_{bad_hdr}", f"rc={rb.returncode}")
+
+        # 21. -R / --random-sort: identical keys grouped, -u, -k2,2R, external spill -S, non-deterministic seed
+        rand_lines = []
+        for rep in range(4):
+            for k in range(30):
+                rand_lines.append(f"grp_{k:02d}\n".encode())
+        rand_in = b"".join(rand_lines)
+        seen_orders = set()
+        for trial in range(4):
+            rr = r._run(r.csort_bin, ["-R"], rand_in)
+            r.check(rr.returncode == 0, f"random_sort_rc_{trial}")
+            out_lines = rr.stdout.splitlines()
+            r.check(sorted(out_lines) == sorted(rand_in.splitlines()), f"random_sort_multiset_{trial}")
+            # Identical keys must form contiguous groups of 4
+            groups = [out_lines[i : i + 4] for i in range(0, len(out_lines), 4)]
+            r.check(all(len(set(g)) == 1 for g in groups), f"random_sort_grouped_{trial}")
+            seen_orders.add(rr.stdout)
+        r.check(len(seen_orders) > 1, "random_sort_varies_across_invocations")
+
+        # -R -u deduplicates identical keys
+        rru = r._run(r.csort_bin, ["-R", "-u"], rand_in)
+        r.check(rru.returncode == 0 and len(rru.stdout.splitlines()) == 30, "random_sort_unique")
+
+        # -t, -k2,2R groups identical column-2 keys together
+        k2r_in = b"".join(f"{r_i},k{k:02d}\n".encode() for r_i in range(3) for k in range(20))
+        rk2 = r._run(r.csort_bin, ["-t,", "-k2,2R"], k2r_in)
+        r.check(rk2.returncode == 0, "random_sort_k2R_rc")
+        k2_keys = [line.split(b",")[1] for line in rk2.stdout.splitlines()]
+        k2_groups = [k2_keys[i : i + 3] for i in range(0, len(k2_keys), 3)]
+        r.check(len(k2_keys) == 60 and all(len(set(g)) == 1 for g in k2_groups), "random_sort_k2R_grouped")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="GNU coreutils sort parity test suite for csort")

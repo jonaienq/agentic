@@ -1067,6 +1067,241 @@ def suite_stream(binary, tmp):
     return f"{checks} --stream parity checks"
 
 
+def suite_wishlist(binary, tmp):
+    import stat as stat_mod
+
+    d = Path(tmp) / "wishlist"
+    d.mkdir(exist_ok=True)
+    checks = 0
+
+    def tmp_leftovers(directory):
+        return [p.name for p in directory.iterdir() if ".cjq.tmp." in p.name]
+
+    # 1. -i / --inplace: single file & multi-file atomic editing
+    f1 = d / "pkg1.json"
+    f2 = d / "pkg2.json"
+    f1.write_text('{"name":"a","version":"1.0"}\n')
+    f2.write_text('{"name":"b","version":"1.0"}\n')
+    rc, out, err = run_cmd(binary, ["-i", "-c", '.version = "2.0"', str(f1), str(f2)])
+    assert rc == 0 and out == "" and err == "", f"inplace multi: rc={rc} out={out!r} err={err!r}"
+    assert f1.read_text() == '{"name":"a","version":"2.0"}\n'
+    assert f2.read_text() == '{"name":"b","version":"2.0"}\n'
+    assert not tmp_leftovers(d), f"leftover temp files: {tmp_leftovers(d)}"
+    checks += 1
+
+    # --inplace long flag + pretty print + -S sort-keys
+    f_pretty = d / "pretty.json"
+    f_pretty.write_text('{"z":1,"a":2}\n')
+    rc, out, err = run_cmd(binary, ["--inplace", "-S", ".a = 99", str(f_pretty)])
+    assert rc == 0 and out == "" and err == ""
+    assert f_pretty.read_text() == '{\n  "a": 99,\n  "z": 1\n}\n'
+    checks += 1
+
+    # -i refuses stdin / no files / '-' / -n without files
+    for tag, args, inp in [
+        ("inplace_no_files", ["-i", ".a = 1"], '{"a":0}\n'),
+        ("inplace_dash", ["-i", ".a = 1", "-"], '{"a":0}\n'),
+        ("inplace_null_no_files", ["-i", "-n", "{a:1}"], ""),
+    ]:
+        rc, out, err = run_cmd(binary, args, inp)
+        assert rc == 2 and out == "" and err != "", f"{tag}: rc={rc} out={out!r} err={err!r}"
+        checks += 1
+
+    # -i refuses symlinks and leaves symlink + target completely untouched
+    target = d / "real_target.json"
+    target.write_text('{"secret":true}\n')
+    link = d / "link_target.json"
+    os.symlink(target, link)
+    rc, out, err = run_cmd(binary, ["-i", ".secret = false", str(link)])
+    assert rc == 2 and out == "" and "symlink" in err.lower(), f"inplace symlink: rc={rc} err={err!r}"
+    assert link.is_symlink(), "symlink must still be a symlink"
+    assert target.read_text() == '{"secret":true}\n', "symlink target must be untouched"
+    assert not tmp_leftovers(d)
+    checks += 1
+
+    # -i refuses non-regular file (directory)
+    subdir = d / "a_dir"
+    subdir.mkdir()
+    rc, out, err = run_cmd(binary, ["-i", ".", str(subdir)])
+    assert rc == 2 and out == "" and err != "", f"inplace dir: rc={rc} err={err!r}"
+    checks += 1
+
+    # -i parse error & eval error leave original untouched (same content & inode) and unlink temp file
+    bad_f = d / "broken.json"
+    bad_f.write_text('{"a": 1}\n{BROKEN\n')
+    ino_before = bad_f.stat().st_ino
+    rc, out, err = run_cmd(binary, ["-i", "-c", ".a += 1", str(bad_f)])
+    assert rc == 5 and out == "" and str(bad_f) in err and "parse error" in err, (
+        f"inplace parse err: rc={rc} out={out!r} err={err!r}"
+    )
+    assert bad_f.read_text() == '{"a": 1}\n{BROKEN\n'
+    assert bad_f.stat().st_ino == ino_before
+    assert not tmp_leftovers(d)
+    checks += 1
+
+    eval_err_f = d / "eval_err.json"
+    eval_err_f.write_text('{"a":1}\n{"a":"not_a_number"}\n')
+    ino_before = eval_err_f.stat().st_ino
+    rc, out, err = run_cmd(binary, ["-i", "-c", ".a / 2", str(eval_err_f)])
+    assert rc == 5 and out == "" and err != "", f"inplace eval err: rc={rc} err={err!r}"
+    assert eval_err_f.read_text() == '{"a":1}\n{"a":"not_a_number"}\n'
+    assert eval_err_f.stat().st_ino == ino_before
+    assert not tmp_leftovers(d)
+    checks += 1
+
+    # -i preserves permission bits (0640) and strips SUID/SGID/sticky bits (07000)
+    perm_f = d / "perm0640.json"
+    perm_f.write_text('{"k":1}\n')
+    os.chmod(perm_f, 0o640)
+    rc, out, err = run_cmd(binary, ["-i", "-c", ".k = 2", str(perm_f)])
+    assert rc == 0 and out == "" and err == ""
+    assert perm_f.read_text() == '{"k":2}\n'
+    assert stat_mod.S_IMODE(perm_f.stat().st_mode) == 0o640
+    checks += 1
+
+    suid_f = d / "suid_strip.json"
+    suid_f.write_text('{"k":1}\n')
+    os.chmod(suid_f, 0o4755)
+    before_mode = stat_mod.S_IMODE(suid_f.stat().st_mode)
+    if (before_mode & 0o7000) == 0:
+        # Fallback to sticky bit if OS/mount ignores SUID for unprivileged users
+        os.chmod(suid_f, 0o1755)
+        before_mode = stat_mod.S_IMODE(suid_f.stat().st_mode)
+    rc, out, err = run_cmd(binary, ["-i", "-c", ".k = 3", str(suid_f)])
+    assert rc == 0 and out == "" and err == ""
+    assert suid_f.read_text() == '{"k":3}\n'
+    after_mode = stat_mod.S_IMODE(suid_f.stat().st_mode)
+    assert (after_mode & 0o7000) == 0, f"special bits not stripped: {oct(after_mode)}"
+    assert (after_mode & 0o777) == (before_mode & 0o777), (
+        f"perm bits changed: before={oct(before_mode)} after={oct(after_mode)}"
+    )
+    checks += 1
+
+    # 2. -q / --quiet (including pairing with -e, fast-path filters, and --stream)
+    ok_f = d / "ok.json"
+    ok_f.write_text('{"ok":true,"n":42}\n')
+    false_f = d / "false.json"
+    false_f.write_text('{"ok":false,"n":0}\n')
+
+    for tag, args, inp, want_rc in [
+        ("qe_true_file", ["-qe", ".ok == true", str(ok_f)], "", 0),
+        ("qe_false_file", ["-qe", ".ok == true", str(false_f)], "", 1),
+        ("qe_null_file", ["-qe", ".missing", str(ok_f)], "", 1),
+        ("qe_empty_file", ["-qe", "empty", str(ok_f)], "", 4),
+        ("quiet_long_fast", ["--quiet", ".ok", str(ok_f)], "", 0),
+        ("quiet_fast_len", ["-q", "length"], "[1,2,3]\n", 0),
+        ("quiet_stream_e_true", ["-q", "--stream", "-e", "select(length==2) | .[1]"], '{"a":1}\n', 0),
+        ("quiet_stream_e_false", ["-q", "--stream", "-e", "select(length==2) | .[1]"], '{"a":false}\n', 1),
+        ("quiet_stream_e_empty", ["-q", "--stream", "-e", "empty"], '{"a":1}\n', 4),
+    ]:
+        rc, out, err = run_cmd(binary, args, inp)
+        assert rc == want_rc and out == "" and err == "", (
+            f"{tag}: rc={rc} (want {want_rc}) out={out!r} err={err!r}"
+        )
+        checks += 1
+
+    # -q still reports parse error on stderr with rc=5 and zero stdout
+    rc, out, err = run_cmd(binary, ["-qe", ".", str(bad_f)])
+    assert rc == 5 and out == "" and str(bad_f) in err and "parse error" in err
+    checks += 1
+
+    # 3. --jsonc: //, /* */, trailing commas, strings untouched, unterminated /*, multi-doc, stdin, -i
+    jsonc_content = (
+        "// top config comment\n"
+        "{\n"
+        "  /* multi-line\n"
+        "     comment */\n"
+        '  "version": "1.0", // inline\n'
+        '  "url": "https://example.com/path//notcomment/*stillstr*/",\n'
+        '  "arr": [\n'
+        '    "/* literal */",\n'
+        '    "// literal",\n'
+        '    "[1,2,]",\n'
+        "  ],\n"
+        "}\n"
+        "// EOF comment without newline"
+    )
+    jsonc_f = d / "config.jsonc"
+    jsonc_f.write_text(jsonc_content)
+
+    # Strict default MUST reject JSONC
+    rc, out, err = run_cmd(binary, ["-c", ".", str(jsonc_f)])
+    assert rc == 5 and str(jsonc_f) in err and "parse error" in err, f"strict reject: rc={rc} err={err!r}"
+    checks += 1
+
+    # --jsonc accepts file (including fast-path eligible filter `.url`!)
+    rc, out, err = run_cmd(binary, ["--jsonc", "-r", ".url", str(jsonc_f)])
+    assert rc == 0 and err == "" and out == "https://example.com/path//notcomment/*stillstr*/\n", (
+        f"jsonc file .url: rc={rc} out={out!r} err={err!r}"
+    )
+    rc, out, err = run_cmd(binary, ["--jsonc", "-c", ".arr", str(jsonc_f)])
+    assert rc == 0 and err == "" and out == '["/* literal */","// literal","[1,2,]"]\n'
+    checks += 1
+
+    # --jsonc on stdin and multi-doc JSONC
+    multi_jsonc = '// doc1\n{"a": 1,}\n/* doc2 */\n{"a": 2,}\n// tail'
+    rc, out, err = run_cmd(binary, ["--jsonc", "-c", ".a"], multi_jsonc)
+    assert rc == 0 and err == "" and out == "1\n2\n", f"jsonc multi stdin: rc={rc} out={out!r} err={err!r}"
+    rc, out, err = run_cmd(binary, ["--jsonc", "-cs", "map(.a) | add"], multi_jsonc)
+    assert rc == 0 and err == "" and out == "3\n"
+    checks += 2
+
+    # --jsonc rejects unterminated /* block comment
+    unterm_f = d / "unterm.jsonc"
+    unterm_f.write_text('{"a": 1} /* unterminated block comment')
+    rc, out, err = run_cmd(binary, ["--jsonc", "-c", ".", str(unterm_f)])
+    assert rc == 5 and str(unterm_f) in err and "parse error" in err, (
+        f"jsonc unterm: rc={rc} out={out!r} err={err!r}"
+    )
+    checks += 1
+
+    # Large JSONC (> 8 KiB) bypasses strict Stage-1 SIMD and Zero-DOM fast paths cleanly
+    big_jsonc = d / "big.jsonc"
+    big_lines = ["// large jsonc file\n", "{\n"]
+    for i in range(300):
+        big_lines.append(f'  "k_{i:03d}": {i}, /* comment {i} */\n')
+    big_lines.append("}\n")
+    big_jsonc.write_text("".join(big_lines))
+    assert big_jsonc.stat().st_size > 8192
+    rc, out, err = run_cmd(binary, ["--jsonc", "-c", ".k_299", str(big_jsonc)])
+    assert rc == 0 and err == "" and out == "299\n", f"big jsonc: rc={rc} out={out!r} err={err!r}"
+    checks += 1
+
+    # --jsonc combined with -i
+    edit_jsonc = d / "edit.jsonc"
+    edit_jsonc.write_text(jsonc_content)
+    rc, out, err = run_cmd(binary, ["--jsonc", "-i", "-c", '.version = "2.0"', str(edit_jsonc)])
+    assert rc == 0 and out == "" and err == "", f"jsonc -i: rc={rc} out={out!r} err={err!r}"
+    parsed = json.loads(edit_jsonc.read_text())
+    assert parsed["version"] == "2.0"
+    assert parsed["url"] == "https://example.com/path//notcomment/*stillstr*/"
+    assert parsed["arr"] == ["/* literal */", "// literal", "[1,2,]"]
+    checks += 1
+
+    # 4. Filename in parse error messages (named file vs stdin)
+    bad1 = d / "bad_named.json"
+    bad1.write_text('{"a": [1, 2, ]}\n')
+    for tag, args in [
+        ("err_fname_fast_fallback", ["-c", ".a", str(bad1)]),
+        ("err_fname_vm", ["-c", "keys", str(bad1)]),
+        ("err_fname_slurp", ["-cs", ".", str(bad1)]),
+        ("err_fname_stream", ["-c", "--stream", ".", str(bad1)]),
+        ("err_fname_second_file", ["-c", ".", str(ok_f), str(bad1)]),
+    ]:
+        rc, _out, err = run_cmd(binary, args)
+        assert rc == 5 and f"parse error in {bad1}:" in err, f"{tag}: rc={rc} err={err!r}"
+        checks += 1
+
+    # Stdin parse error must NOT include "in -:"
+    rc, _out, err = run_cmd(binary, ["-c", "."], "{bad")
+    assert rc == 5 and "cjq: parse error:" in err and "in -:" not in err, f"stdin err: {err!r}"
+    rc, _out, err = run_cmd(binary, ["-c", ".", "-"], "{bad")
+    assert rc == 5 and "cjq: parse error:" in err and "in -:" not in err, f"dash err: {err!r}"
+    checks += 2
+
+    return f"{checks} wishlist (-i, -q, --jsonc, error filenames) checks"
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: test_integration.py <cjq-binary>", file=sys.stderr)
@@ -1077,6 +1312,7 @@ def main():
         ("cli_and_io", suite_cli_and_io),
         ("fast_paths_and_parallel", suite_fast_paths_and_parallel),
         ("stream", suite_stream),
+        ("wishlist", suite_wishlist),
     ]
     t_start = time.monotonic()
     failures = []
