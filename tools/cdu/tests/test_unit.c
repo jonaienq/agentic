@@ -2,6 +2,7 @@
 #include "common.h"
 #include "model.h"
 #include "ncdu.h"
+#include "report.h"
 #include "scan.h"
 
 #include <limits.h>
@@ -379,6 +380,176 @@ static void test_fuzz_regressions(void) {
     (void)unlink(tmp_path);
 }
 
+static void test_round4_json_top0_and_ncdu_null_names(void) {
+    // 1. --json --by-ext --top 0 must emit empty by_ext array (not 1 item)
+    cdu_forest_t f;
+    cdu_forest_init(&f);
+    uint32_t r = cdu_forest_add_node(&f, CDU_NO_NODE, "root", 4, CDU_NODE_DIR);
+    CHECK(r != CDU_NO_NODE && cdu_forest_add_root(&f, r), "add root for top0 json test");
+    uint32_t c1 = cdu_forest_add_node(&f, r, "a.txt", 5, CDU_NODE_FILE);
+    uint32_t c2 = cdu_forest_add_node(&f, r, "b.log", 5, CDU_NODE_FILE);
+    CHECK(c1 != CDU_NO_NODE && c2 != CDU_NO_NODE, "add child files");
+    f.nodes[c1].disk_bytes = 4096;
+    f.nodes[c1].apparent_bytes = 100;
+    f.nodes[c2].disk_bytes = 8192;
+    f.nodes[c2].apparent_bytes = 200;
+    cdu_forest_finalize(&f, false);
+
+    cdu_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.mode = CDU_MODE_JSON;
+    cfg.json = true;
+    cfg.by_ext = true;
+    cfg.has_top = true;
+    cfg.top_n = 0;
+
+    int pfd[2];
+    CHECK(pipe(pfd) == 0, "create capture pipe for cdu report_json");
+    if (pfd[0] >= 0) {
+        int saved_out = dup(STDOUT_FILENO);
+        CHECK(saved_out >= 0, "dup stdout");
+        if (saved_out >= 0) {
+            (void)dup2(pfd[1], STDOUT_FILENO);
+            int rc = cdu_report_forest(&cfg, &f);
+            (void)dup2(saved_out, STDOUT_FILENO);
+            close(saved_out);
+            close(pfd[1]);
+            CHECK(rc == 0, "cdu_report_forest JSON --by-ext --top 0 rc==0");
+
+            char buf[2048];
+            ssize_t n = read(pfd[0], buf, sizeof(buf) - 1);
+            close(pfd[0]);
+            if (n < 0) n = 0;
+            buf[n] = '\0';
+            CHECK(strstr(buf, "\"entries\":[]") != nullptr, "--top 0 emits empty entries");
+            CHECK(strstr(buf, "\"by_ext\":[]") != nullptr, "--top 0 emits empty by_ext");
+        } else {
+            close(pfd[0]);
+            close(pfd[1]);
+        }
+    }
+
+    // 2. cdu_ncdu_export must not perform nullptr + offset UB when f.names == nullptr
+    cdu_forest_t null_names;
+    cdu_forest_init(&null_names);
+    null_names.nodes = (cdu_node_t *)calloc(1, sizeof(cdu_node_t));
+    null_names.roots = (uint32_t *)calloc(1, sizeof(uint32_t));
+    if (null_names.nodes != nullptr && null_names.roots != nullptr) {
+        null_names.node_count = 1;
+        null_names.node_cap = 1;
+        null_names.root_count = 1;
+        null_names.root_cap = 1;
+        null_names.nodes[0].parent = CDU_NO_NODE;
+        null_names.nodes[0].first_child = CDU_NO_NODE;
+        null_names.nodes[0].next_sibling = CDU_NO_NODE;
+        null_names.nodes[0].kind = CDU_NODE_DIR;
+        null_names.nodes[0].name_off = 4;
+        null_names.nodes[0].name_len = 0;
+        CHECK(cdu_ncdu_export(&cfg, &null_names, "/dev/null") == 0,
+              "cdu_ncdu_export handles null names safely");
+    }
+    cdu_forest_destroy(&null_names);
+    cdu_forest_destroy(&f);
+}
+
+static void test_round5_upstream_regressions(void) {
+    // 1. dundee/gdu#873: validate export destination path before scan (reject EISDIR / missing parent)
+    {
+        CHECK(cdu_ncdu_validate_export_path("-") == 0, "stdout '-' export path valid");
+        CHECK(cdu_ncdu_validate_export_path("/tmp") != 0, "existing directory rejected (EISDIR)");
+        CHECK(cdu_ncdu_validate_export_path("/tmp/cdu_no_such_dir_xyz/") != 0,
+              "trailing slash rejected (EISDIR)");
+        CHECK(cdu_ncdu_validate_export_path("/nonexistent_cdu_parent_xyz/out.json") != 0,
+              "nonexistent parent rejected");
+        CHECK(cdu_ncdu_validate_export_path("") != 0, "empty export path rejected");
+        CHECK(cdu_ncdu_validate_export_path("/dev/null") == 0, "/dev/null export path valid");
+    }
+
+    // 2. dundee/gdu#890: deleting counted hardlink in memory promotes surviving CDU_NF_DUP_ZERO sibling
+    {
+        // Case A: same-directory 2-way hardlink
+        cdu_forest_t f;
+        cdu_forest_init(&f);
+        uint32_t root = cdu_forest_add_node(&f, CDU_NO_NODE, "root", 4, CDU_NODE_DIR);
+        CHECK(root != CDU_NO_NODE && cdu_forest_add_root(&f, root), "add root");
+        uint32_t h1 = cdu_forest_add_node(&f, root, "a_link1", 7, CDU_NODE_FILE);
+        uint32_t h2 = cdu_forest_add_node(&f, root, "b_link2", 7, CDU_NODE_FILE);
+        f.nodes[h1].dev = 7;
+        f.nodes[h1].ino = 1001;
+        f.nodes[h1].disk_bytes = 4096;
+        f.nodes[h1].apparent_bytes = 500;
+        f.nodes[h1].flags |= CDU_NF_HARDLINK;
+        f.nodes[h2].dev = 7;
+        f.nodes[h2].ino = 1001;
+        f.nodes[h2].disk_bytes = 4096;
+        f.nodes[h2].apparent_bytes = 500;
+        f.nodes[h2].flags |= CDU_NF_HARDLINK;
+        cdu_forest_finalize(&f, false);
+
+        CHECK((f.nodes[h1].flags & CDU_NF_DUP_ZERO) == 0, "h1 initially counted");
+        CHECK((f.nodes[h2].flags & CDU_NF_DUP_ZERO) != 0, "h2 initially dup-zero");
+        CHECK(f.nodes[root].sub_disk_bytes == 4096, "root initially 4096");
+
+        cdu_forest_remove_node(&f, h1);
+        CHECK((f.nodes[h2].flags & CDU_NF_DUP_ZERO) == 0, "h2 promoted after deleting h1");
+        CHECK(f.nodes[root].sub_disk_bytes == 4096, "root preserves 4096 disk bytes");
+        CHECK(f.nodes[root].sub_apparent_bytes == 500, "root preserves 500 apparent bytes");
+        CHECK(f.nodes[root].sub_files == 1, "root has 1 remaining file");
+        cdu_forest_destroy(&f);
+
+        // Case B: cross-directory 2-way hardlink with another file in dirA
+        cdu_forest_t f2;
+        cdu_forest_init(&f2);
+        uint32_t r2 = cdu_forest_add_node(&f2, CDU_NO_NODE, "root2", 5, CDU_NODE_DIR);
+        CHECK(r2 != CDU_NO_NODE && cdu_forest_add_root(&f2, r2), "add root2");
+        uint32_t dirA = cdu_forest_add_node(&f2, r2, "dirA", 4, CDU_NODE_DIR);
+        uint32_t dirB = cdu_forest_add_node(&f2, r2, "dirB", 4, CDU_NODE_DIR);
+        uint32_t other = cdu_forest_add_node(&f2, dirA, "other.bin", 9, CDU_NODE_FILE);
+        uint32_t x1 = cdu_forest_add_node(&f2, dirA, "link1", 5, CDU_NODE_FILE);
+        uint32_t x2 = cdu_forest_add_node(&f2, dirB, "link2", 5, CDU_NODE_FILE);
+        f2.nodes[other].dev = 7;
+        f2.nodes[other].ino = 2001;
+        f2.nodes[other].disk_bytes = 4096;
+        f2.nodes[other].apparent_bytes = 100;
+        f2.nodes[x1].dev = 7;
+        f2.nodes[x1].ino = 2002;
+        f2.nodes[x1].disk_bytes = 8192;
+        f2.nodes[x1].apparent_bytes = 900;
+        f2.nodes[x1].flags |= CDU_NF_HARDLINK;
+        f2.nodes[x2].dev = 7;
+        f2.nodes[x2].ino = 2002;
+        f2.nodes[x2].disk_bytes = 8192;
+        f2.nodes[x2].apparent_bytes = 900;
+        f2.nodes[x2].flags |= CDU_NF_HARDLINK;
+        cdu_forest_finalize(&f2, false);
+
+        CHECK(f2.nodes[r2].sub_disk_bytes == 12288, "cross-dir root initially 12288");
+        CHECK(f2.nodes[dirA].sub_disk_bytes == 4096, "dirA initially 4096 (other only)");
+        CHECK(f2.nodes[dirB].sub_disk_bytes == 0, "dirB initially 0");
+
+        cdu_forest_remove_node(&f2, x1);
+        CHECK((f2.nodes[x2].flags & CDU_NF_DUP_ZERO) == 0, "cross-dir x2 promoted");
+        CHECK(f2.nodes[dirA].sub_disk_bytes == 4096, "dirA retains other.bin 4096");
+        CHECK(f2.nodes[dirB].sub_disk_bytes == 8192, "dirB now owns link2 8192");
+        CHECK(f2.nodes[r2].sub_disk_bytes == 12288, "root retains 12288");
+        CHECK(f2.nodes[r2].sub_apparent_bytes == 1000, "root retains 1000 apparent");
+        cdu_forest_destroy(&f2);
+    }
+
+    // 3. ncdu 4 GiB name arena guard (names_len + name_len + 1 > UINT32_MAX rejected cleanly)
+    {
+        cdu_forest_t fg;
+        cdu_forest_init(&fg);
+        fg.names_len = (size_t)UINT32_MAX - 2u;
+        fg.names_cap = (size_t)UINT32_MAX;
+        uint32_t bad = cdu_forest_add_node(&fg, CDU_NO_NODE, "abcd", 4, CDU_NODE_FILE);
+        CHECK(bad == CDU_NO_NODE, "name arena overflow past UINT32_MAX rejected");
+        fg.names_len = 0;
+        fg.names_cap = 0;
+        cdu_forest_destroy(&fg);
+    }
+}
+
 int main(void) {
     test_glob_matcher();
     test_size_and_block_parsers();
@@ -387,6 +558,8 @@ int main(void) {
     test_forest_lca_hardlinks_and_seeded_rollup();
     test_deep_tree_and_path_builder();
     test_fuzz_regressions();
+    test_round4_json_top0_and_ncdu_null_names();
+    test_round5_upstream_regressions();
     printf("cdu unit tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

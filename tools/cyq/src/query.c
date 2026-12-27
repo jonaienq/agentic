@@ -433,6 +433,10 @@ static cyq_expr_t *qp_parse_field_after_dot(q_parser_t *p, cyq_expr_t *base) {
         if (e == nullptr) return nullptr;
         e->u.field.base = base;
         e->u.field.name = ag_arena_strndup(p->arena, t.ptr, t.len);
+        if (e->u.field.name == nullptr) {
+            cyq_err_set(p->err, 1, t.pos + 1, "query: out of memory");
+            return nullptr;
+        }
         e->u.field.len = t.len;
         return e;
     }
@@ -469,12 +473,14 @@ static cyq_expr_t *qp_parse_object(q_parser_t *p, int depth) {
             (void)qp_consume(p, &t);
             pair.key_expr = qp_parse_pipe(p, depth + 1);
             if (pair.key_expr == nullptr) { free(pairs); return nullptr; }
-            if (!qp_consume(p, &t) || t.kind != TK_RPAREN) {
+            if (!qp_consume(p, &t)) { free(pairs); return nullptr; }
+            if (t.kind != TK_RPAREN) {
                 free(pairs);
                 cyq_err_set(p->err, 1, t.pos + 1, "query: expected ')' after dynamic object key");
                 return nullptr;
             }
-            if (!qp_consume(p, &t) || t.kind != TK_COLON) {
+            if (!qp_consume(p, &t)) { free(pairs); return nullptr; }
+            if (t.kind != TK_COLON) {
                 free(pairs);
                 cyq_err_set(p->err, 1, t.pos + 1, "query: expected ':' after dynamic object key");
                 return nullptr;
@@ -484,6 +490,11 @@ static cyq_expr_t *qp_parse_object(q_parser_t *p, int depth) {
         } else if (t.kind == TK_IDENT || t.kind == TK_STRING) {
             (void)qp_consume(p, &t);
             pair.key = ag_arena_strndup(p->arena, t.ptr, t.len);
+            if (pair.key == nullptr) {
+                free(pairs);
+                cyq_err_set(p->err, 1, t.pos + 1, "query: out of memory");
+                return nullptr;
+            }
             pair.key_len = t.len;
             tok_t next;
             if (!qp_peek(p, &next)) { free(pairs); return nullptr; }
@@ -551,7 +562,8 @@ static cyq_expr_t *qp_parse_if(q_parser_t *p, int depth) {
     cyq_expr_t *cond = qp_parse_pipe(p, depth + 1);
     if (cond == nullptr) return nullptr;
     tok_t t;
-    if (!qp_consume(p, &t) || !tok_is_kw(&t, "then")) {
+    if (!qp_consume(p, &t)) return nullptr;
+    if (!tok_is_kw(&t, "then")) {
         cyq_err_set(p->err, 1, t.pos + 1, "query: expected 'then'");
         return nullptr;
     }
@@ -568,7 +580,8 @@ static cyq_expr_t *qp_parse_if(q_parser_t *p, int depth) {
         (void)qp_consume(p, &t);
         else_br = qp_parse_pipe(p, depth + 1);
         if (else_br == nullptr) return nullptr;
-        if (!qp_consume(p, &t) || !tok_is_kw(&t, "end")) {
+        if (!qp_consume(p, &t)) return nullptr;
+        if (!tok_is_kw(&t, "end")) {
             cyq_err_set(p->err, 1, t.pos + 1, "query: expected 'end'");
             return nullptr;
         }
@@ -632,7 +645,8 @@ static cyq_expr_t *qp_parse_primary(q_parser_t *p, int depth) {
     if (t.kind == TK_LPAREN) {
         cyq_expr_t *inner = qp_parse_pipe(p, depth + 1);
         if (inner == nullptr) return nullptr;
-        if (!qp_consume(p, &t) || t.kind != TK_RPAREN) {
+        if (!qp_consume(p, &t)) return nullptr;
+        if (t.kind != TK_RPAREN) {
             cyq_err_set(p->err, 1, t.pos + 1, "query: expected ')'");
             return nullptr;
         }
@@ -648,7 +662,8 @@ static cyq_expr_t *qp_parse_primary(q_parser_t *p, int depth) {
         } else {
             arr->u.arr.inner = qp_parse_pipe(p, depth + 1);
             if (arr->u.arr.inner == nullptr) return nullptr;
-            if (!qp_consume(p, &next) || next.kind != TK_RBRACKET) {
+            if (!qp_consume(p, &next)) return nullptr;
+            if (next.kind != TK_RBRACKET) {
                 cyq_err_set(p->err, 1, next.pos + 1, "query: expected ']'");
                 return nullptr;
             }
@@ -684,6 +699,10 @@ static cyq_expr_t *qp_parse_primary(q_parser_t *p, int depth) {
         cyq_expr_t *call = ex_alloc(p->arena, EX_CALL);
         if (call == nullptr) return nullptr;
         call->u.call.name = ag_arena_strndup(p->arena, t.ptr, t.len);
+        if (call->u.call.name == nullptr) {
+            cyq_err_set(p->err, 1, t.pos + 1, "query: out of memory");
+            return nullptr;
+        }
         call->u.call.name_len = t.len;
 
         tok_t next;
@@ -710,7 +729,8 @@ static cyq_expr_t *qp_parse_primary(q_parser_t *p, int depth) {
                     break;
                 }
             }
-            if (!qp_consume(p, &next) || next.kind != TK_RPAREN) {
+            if (!qp_consume(p, &next)) return nullptr;
+            if (next.kind != TK_RPAREN) {
                 cyq_err_set(p->err, 1, next.pos + 1, "query: expected ')' after arguments");
                 return nullptr;
             }
@@ -737,7 +757,8 @@ static cyq_expr_t *qp_parse_postfix_chain(q_parser_t *p, cyq_expr_t *base, int d
         if (t.kind == TK_DOT) {
             (void)qp_consume(p, &t);
             tok_t fn;
-            if (!qp_consume(p, &fn) || (fn.kind != TK_IDENT && fn.kind != TK_STRING)) {
+            if (!qp_consume(p, &fn)) return nullptr;
+            if (fn.kind != TK_IDENT && fn.kind != TK_STRING) {
                 cyq_err_set(p->err, 1, fn.pos + 1, "query: expected field name after '.'");
                 return nullptr;
             }
@@ -745,6 +766,10 @@ static cyq_expr_t *qp_parse_postfix_chain(q_parser_t *p, cyq_expr_t *base, int d
             if (e == nullptr) return nullptr;
             e->u.field.base = base;
             e->u.field.name = ag_arena_strndup(p->arena, fn.ptr, fn.len);
+            if (e->u.field.name == nullptr) {
+                cyq_err_set(p->err, 1, fn.pos + 1, "query: out of memory");
+                return nullptr;
+            }
             e->u.field.len = fn.len;
             base = e;
             continue;
@@ -770,7 +795,8 @@ static cyq_expr_t *qp_parse_postfix_chain(q_parser_t *p, cyq_expr_t *base, int d
                     end_ex = qp_parse_pipe(p, depth + 1);
                     if (end_ex == nullptr) return nullptr;
                 }
-                if (!qp_consume(p, &next) || next.kind != TK_RBRACKET) {
+                if (!qp_consume(p, &next)) return nullptr;
+                if (next.kind != TK_RBRACKET) {
                     cyq_err_set(p->err, 1, next.pos + 1, "query: expected ']' after slice");
                     return nullptr;
                 }
@@ -793,7 +819,8 @@ static cyq_expr_t *qp_parse_postfix_chain(q_parser_t *p, cyq_expr_t *base, int d
                     end_ex = qp_parse_pipe(p, depth + 1);
                     if (end_ex == nullptr) return nullptr;
                 }
-                if (!qp_consume(p, &next) || next.kind != TK_RBRACKET) {
+                if (!qp_consume(p, &next)) return nullptr;
+                if (next.kind != TK_RBRACKET) {
                     cyq_err_set(p->err, 1, next.pos + 1, "query: expected ']' after slice");
                     return nullptr;
                 }
@@ -805,7 +832,8 @@ static cyq_expr_t *qp_parse_postfix_chain(q_parser_t *p, cyq_expr_t *base, int d
                 base = e;
                 continue;
             }
-            if (!qp_consume(p, &next) || next.kind != TK_RBRACKET) {
+            if (!qp_consume(p, &next)) return nullptr;
+            if (next.kind != TK_RBRACKET) {
                 cyq_err_set(p->err, 1, next.pos + 1, "query: expected ']'");
                 return nullptr;
             }
@@ -1697,6 +1725,42 @@ static size_t utf8_codepoint_len(const char *s, size_t nbytes) {
     return count;
 }
 
+// Length in bytes of the next valid UTF-8 codepoint at s[0..rem-1], or 1 for invalid raw bytes.
+static inline size_t utf8_next_seq_len(const uint8_t *s, size_t rem) {
+    uint8_t b0 = s[0];
+    if (b0 < 0x80u) {
+        return 1;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (rem >= 2 && (s[1] & 0xC0u) == 0x80u) {
+            return 2;
+        }
+        return 1;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (rem >= 3 && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) |
+                          (uint32_t)(s[2] & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                return 3;
+            }
+        }
+        return 1;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (rem >= 4 && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u &&
+            (s[3] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                          ((uint32_t)(s[2] & 0x3Fu) << 6) | (uint32_t)(s[3] & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                return 4;
+            }
+        }
+        return 1;
+    }
+    return 1;
+}
+
 // ---------- Builtin Evaluation ----------
 
 static bool eq_name(const char *name, size_t len, const char *lit) {
@@ -2039,13 +2103,20 @@ static bool eval_builtin(q_eval_t *ev, const cyq_expr_t *e, cyq_val_t *in, cyq_v
             return cyq_list_push(out, res);
         }
         if (is_str_like(in)) {
-            char *buf = (char *)ag_arena_alloc_aligned(ev->arena, in->u.s.len + 1, 1);
+            size_t slen = in->u.s.len;
+            char *buf = (char *)ag_arena_alloc_aligned(ev->arena, slen + 1, 1);
             if (buf == nullptr) return false;
-            for (size_t i = 0; i < in->u.s.len; ++i) {
-                buf[i] = in->u.s.ptr[in->u.s.len - 1 - i];
+            const uint8_t *src = (const uint8_t *)in->u.s.ptr;
+            size_t pos = 0;
+            size_t dst = slen;
+            while (pos < slen) {
+                size_t clen = utf8_next_seq_len(src + pos, slen - pos);
+                dst -= clen;
+                memcpy(buf + dst, src + pos, clen);
+                pos += clen;
             }
-            buf[in->u.s.len] = '\0';
-            return cyq_list_push(out, cyq_val_str_owned(ev->arena, buf, in->u.s.len));
+            buf[slen] = '\0';
+            return cyq_list_push(out, cyq_val_str_owned(ev->arena, buf, slen));
         }
         cyq_err_set(ev->err, 0, 0, "query: reverse requires array or string");
         return false;

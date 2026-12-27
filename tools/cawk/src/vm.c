@@ -2210,14 +2210,18 @@ static bool is_valid_var_assign(const char *s, size_t len, size_t *out_eq) {
 }
 
 static void vm_assign_cli_var(cawk_vm_t *vm, const char *name, size_t nlen, const char *val_str,
-                              size_t vlen) {
+                              size_t vlen, bool do_unescape) {
     int32_t slot = cawk_prog_find_global(vm->prog, name, nlen);
     if (slot < 0) {
         return; // Variable never referenced in compiled program
     }
-    vm_unescape_awk(val_str, vlen, &vm->tmp1);
-    const char *uptr = vm->tmp1.data != nullptr ? vm->tmp1.data : "";
-    size_t ulen = vm->tmp1.len;
+    const char *uptr = val_str;
+    size_t ulen = vlen;
+    if (do_unescape) {
+        vm_unescape_awk(val_str, vlen, &vm->tmp1);
+        uptr = vm->tmp1.data != nullptr ? vm->tmp1.data : "";
+        ulen = vm->tmp1.len;
+    }
     cawk_str_t *cs = cawk_str_new(uptr, ulen);
     if (cs == nullptr) {
         return;
@@ -2274,7 +2278,7 @@ static bool vm_open_next_main_input(cawk_vm_t *vm) {
         }
         size_t eq = 0;
         if (is_valid_var_assign(astr, alen, &eq)) {
-            vm_assign_cli_var(vm, astr, eq, astr + eq + 1, alen - eq - 1);
+            vm_assign_cli_var(vm, astr, eq, astr + eq + 1, alen - eq - 1, true);
             continue;
         }
 
@@ -2645,9 +2649,9 @@ L_OP_LOAD_GLOBAL: {
 
 L_OP_STORE_GLOBAL: {
     uint16_t slot = ins.a;
-    cawk_val_t val = stack[sp - 1];
     if (CAWK_UNLIKELY(slot == CAWK_SLOT_NF)) {
-        vm_set_nf_double(vm, cawk_val_to_num(&val), sp);
+        double nf_val = cawk_val_to_num(&stack[sp - 1]);
+        vm_set_nf_double(vm, nf_val, sp);
         if (vm->had_error) {
             vm->sp = sp;
             return VM_RUN_ERROR;
@@ -2660,6 +2664,7 @@ L_OP_STORE_GLOBAL: {
     if (CAWK_UNLIKELY(slot < CAWK_SLOT_BUILTIN_COUNT)) {
         vm_before_builtin_store(vm, slot, sp);
     }
+    cawk_val_t val = stack[sp - 1];
     if (ins.flags & CAWK_F_POP) {
         --sp;
         cawk_val_t owned = vm_move_to_owned(val);
@@ -2772,11 +2777,14 @@ L_OP_STORE_FIELD: {
         vm->sp = sp;
         return VM_RUN_ERROR;
     }
+    if (!(ins.flags & CAWK_F_POP)) {
+        val = vm_move_to_owned(val);
+    }
     vm_store_field_val(vm, idx, &val, sp);
     if (ins.flags & CAWK_F_POP) {
         cawk_val_release(&val);
     } else {
-        stack[sp++] = vm_move_to_owned(val);
+        stack[sp++] = val;
     }
     if (vm->had_error) {
         vm->sp = sp;
@@ -3996,7 +4004,7 @@ L_OP_GETLINE: {
                 vm_save_record_before_close(vm);
             }
             rc = vm_read_next_main_record(vm, &rptr, &rlen);
-        } else {
+        } else if (in_stream != nullptr) {
             rc = cawk_input_next_record(in_stream, vm, &rptr, &rlen);
         }
     }
@@ -4160,8 +4168,10 @@ L_OP_SUB_GSUB: {
         arr_key = vm_move_to_owned(stack[--sp]);
     }
 
-    // Pop repl and optional dynamic regex
-    cawk_val_t repl_v = stack[--sp];
+    // Pop repl and optional dynamic regex. Materialize repl_v before obtaining the target
+    // string view because vm_dollar0_str_view / vm_load_field_val(0) may rebuild $0 and free
+    // per-field owned strings that repl_v could be borrowing from.
+    cawk_val_t repl_v = vm_move_to_owned(stack[--sp]);
     cawk_val_t pat_v = cawk_val_uninit();
     const cawk_regex_t *re = nullptr;
     if (const_re) {
@@ -8293,7 +8303,7 @@ static bool vm_init(cawk_vm_t *vm, const cawk_prog_t *prog, const cawk_config_t 
     for (size_t i = 0; i < cfg->var_count; ++i) {
         if (cfg->vars[i].name != nullptr && cfg->vars[i].value != nullptr) {
             vm_assign_cli_var(vm, cfg->vars[i].name, strlen(cfg->vars[i].name), cfg->vars[i].value,
-                              strlen(cfg->vars[i].value));
+                              cfg->vars[i].value_len, false);
         }
     }
 

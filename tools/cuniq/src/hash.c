@@ -1,7 +1,10 @@
 #include "cuniq.h"
 
+#include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -81,6 +84,8 @@ static const uint64_t k_wy1 = 0xe7037ed1a0b428dbULL;
 static const uint64_t k_wy2 = 0x8ebc6af09c88c6e3ULL;
 static const uint64_t k_wy3 = 0x589965cc75374cc3ULL;
 
+static _Atomic uint64_t g_cuniq_hash_seed = 0;
+
 AG_INLINE uint64_t wy_mix(uint64_t a, uint64_t b) {
 #if defined(__SIZEOF_INT128__)
     __extension__ typedef unsigned __int128 cuniq_u128_t;
@@ -100,6 +105,49 @@ AG_INLINE uint64_t wy_mix(uint64_t a, uint64_t b) {
     uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
     return lo ^ hi;
 #endif
+}
+
+static uint64_t cuniq_generate_seed(void) {
+    uint64_t s = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&s, sizeof(s));
+#else
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, &s, sizeof(s));
+        close(fd);
+        if (n != (ssize_t)sizeof(s)) {
+            s = 0;
+        }
+    }
+    if (s == 0) {
+        s = (uint64_t)(uintptr_t)&g_cuniq_hash_seed ^ ((uint64_t)getpid() << 32) ^ k_wy0;
+    }
+#endif
+    s ^= k_wy0 ^ wy_mix(k_wy0, k_wy1);
+    if (s == 0) {
+        s = k_wy0 ^ wy_mix(k_wy0, k_wy1);
+    }
+    return s;
+}
+
+__attribute__((constructor)) static void cuniq_init_hash_seed(void) {
+    if (atomic_load_explicit(&g_cuniq_hash_seed, memory_order_relaxed) == 0) {
+        atomic_store_explicit(&g_cuniq_hash_seed, cuniq_generate_seed(), memory_order_relaxed);
+    }
+}
+
+AG_INLINE uint64_t cuniq_get_hash_seed(void) {
+    uint64_t s = atomic_load_explicit(&g_cuniq_hash_seed, memory_order_relaxed);
+    if (AG_UNLIKELY(s == 0)) {
+        s = cuniq_generate_seed();
+        uint64_t expected = 0;
+        if (!atomic_compare_exchange_strong_explicit(&g_cuniq_hash_seed, &expected, s,
+                                                     memory_order_relaxed, memory_order_relaxed)) {
+            s = expected;
+        }
+    }
+    return s;
 }
 
 AG_INLINE uint64_t rd8(const unsigned char *p) {
@@ -137,7 +185,8 @@ AG_INLINE uint64_t rd4_lower(const unsigned char *p) {
 
 uint64_t cuniq_hash_bytes(const char *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
-    uint64_t seed = k_wy0 ^ wy_mix(k_wy0, k_wy1);
+    uint64_t seed = cuniq_get_hash_seed();
+    uint64_t s1 = seed ^ k_wy1;
     uint64_t a = 0;
     uint64_t b = 0;
 
@@ -156,7 +205,7 @@ uint64_t cuniq_hash_bytes(const char *data, size_t len) {
             uint64_t see1 = seed;
             uint64_t see2 = seed;
             do {
-                seed = wy_mix(rd8(p) ^ k_wy1, rd8(p + 8) ^ seed);
+                seed = wy_mix(rd8(p) ^ s1, rd8(p + 8) ^ seed);
                 see1 = wy_mix(rd8(p + 16) ^ k_wy2, rd8(p + 24) ^ see1);
                 see2 = wy_mix(rd8(p + 32) ^ k_wy3, rd8(p + 40) ^ see2);
                 p += 48;
@@ -165,7 +214,7 @@ uint64_t cuniq_hash_bytes(const char *data, size_t len) {
             seed ^= see1 ^ see2;
         }
         while (rem > 16u) {
-            seed = wy_mix(rd8(p) ^ k_wy1, rd8(p + 8) ^ seed);
+            seed = wy_mix(rd8(p) ^ s1, rd8(p + 8) ^ seed);
             p += 16;
             rem -= 16;
         }
@@ -173,12 +222,13 @@ uint64_t cuniq_hash_bytes(const char *data, size_t len) {
         b = rd8(p + rem - 8u);
     }
 
-    return wy_mix(k_wy1 ^ (uint64_t)len, wy_mix(a ^ k_wy1, b ^ seed));
+    return wy_mix(s1 ^ (uint64_t)len, wy_mix(a ^ s1, b ^ seed));
 }
 
 uint64_t cuniq_hash_bytes_icase(const char *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
-    uint64_t seed = k_wy0 ^ wy_mix(k_wy0, k_wy1);
+    uint64_t seed = cuniq_get_hash_seed();
+    uint64_t s1 = seed ^ k_wy1;
     uint64_t a = 0;
     uint64_t b = 0;
 
@@ -199,7 +249,7 @@ uint64_t cuniq_hash_bytes_icase(const char *data, size_t len) {
             uint64_t see1 = seed;
             uint64_t see2 = seed;
             do {
-                seed = wy_mix(rd8_lower(p) ^ k_wy1, rd8_lower(p + 8) ^ seed);
+                seed = wy_mix(rd8_lower(p) ^ s1, rd8_lower(p + 8) ^ seed);
                 see1 = wy_mix(rd8_lower(p + 16) ^ k_wy2, rd8_lower(p + 24) ^ see1);
                 see2 = wy_mix(rd8_lower(p + 32) ^ k_wy3, rd8_lower(p + 40) ^ see2);
                 p += 48;
@@ -208,7 +258,7 @@ uint64_t cuniq_hash_bytes_icase(const char *data, size_t len) {
             seed ^= see1 ^ see2;
         }
         while (rem > 16u) {
-            seed = wy_mix(rd8_lower(p) ^ k_wy1, rd8_lower(p + 8) ^ seed);
+            seed = wy_mix(rd8_lower(p) ^ s1, rd8_lower(p + 8) ^ seed);
             p += 16;
             rem -= 16;
         }
@@ -216,7 +266,7 @@ uint64_t cuniq_hash_bytes_icase(const char *data, size_t len) {
         b = rd8_lower(p + rem - 8u);
     }
 
-    return wy_mix(k_wy1 ^ (uint64_t)len, wy_mix(a ^ k_wy1, b ^ seed));
+    return wy_mix(s1 ^ (uint64_t)len, wy_mix(a ^ s1, b ^ seed));
 }
 
 #if defined(__x86_64__)
@@ -1194,9 +1244,10 @@ bool cuniq_table_insert(cuniq_table_t *t, const char *line, size_t line_len, siz
         return false;
     }
     if (AG_UNLIKELY(t->entry_len == t->entry_cap)) {
-        size_t ncap = 0;
+        size_t ncap = 16u;
         size_t bytes = 0;
-        if (ckd_mul(&ncap, t->entry_cap, 2u) || ckd_mul(&bytes, ncap, sizeof(cuniq_entry_t))) {
+        if ((t->entry_cap > 0u && ckd_mul(&ncap, t->entry_cap, 2u)) ||
+            ckd_mul(&bytes, ncap, sizeof(cuniq_entry_t))) {
             return false;
         }
         cuniq_entry_t *ne = (cuniq_entry_t *)realloc(t->entries, bytes);

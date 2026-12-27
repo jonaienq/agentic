@@ -111,6 +111,63 @@ static const char *extract_group_key(const cjsonl_val_t *v, char *stack_buf, siz
     return v->raw;
 }
 
+static bool append_tsv_escaped(ag_buf_t *out, const char *s, size_t len, bool escape_backslash) {
+    size_t start = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const char *esc = nullptr;
+        switch (s[i]) {
+        case '\t':
+            esc = "\\t";
+            break;
+        case '\n':
+            esc = "\\n";
+            break;
+        case '\r':
+            esc = "\\r";
+            break;
+        case '\0':
+            esc = "\\0";
+            break;
+        case '\\':
+            if (!escape_backslash) continue;
+            esc = "\\\\";
+            break;
+        default:
+            continue;
+        }
+        if (i > start && !ag_buf_append(out, s + start, i - start)) return false;
+        if (!ag_buf_append(out, esc, 2u)) return false;
+        start = i + 1u;
+    }
+    if (start < len) {
+        return ag_buf_append(out, s + start, len - start);
+    }
+    return true;
+}
+
+static bool append_tsv_str(ag_buf_t *out, const cjsonl_val_t *v) {
+    if (v->raw_len < 2u) return true;
+    const char *s = v->raw + 1;
+    size_t slen = v->raw_len - 2u;
+    if (AG_LIKELY(!v->has_escapes)) {
+        return append_tsv_escaped(out, s, slen, true);
+    }
+    char sbuf[1024];
+    char *dst = sbuf;
+    char *heap = nullptr;
+    size_t cap = sizeof(sbuf);
+    if (slen > cap) {
+        heap = (char *)malloc(slen);
+        if (heap == nullptr) return false;
+        dst = heap;
+        cap = slen;
+    }
+    size_t ulen = cjsonl_unescape_json_str(s, slen, dst, cap);
+    bool ok = append_tsv_escaped(out, dst, ulen, true);
+    free(heap);
+    return ok;
+}
+
 static bool append_unescaped_str(ag_buf_t *out, const cjsonl_val_t *v) {
     if (v->raw_len < 2u) return true;
     const char *s = v->raw + 1;
@@ -179,7 +236,7 @@ static bool format_projected_line_cached(const cjsonl_cfg_t *cfg, const proj_cac
     }
 
     if (cfg->out_fmt == CJSONL_OUT_JSONL) {
-        if (AG_LIKELY(pc != nullptr && pc->valid)) {
+        if (AG_LIKELY(pc != nullptr && pc->valid && pc->storage.data != nullptr)) {
             size_t nfields = cfg->field_count;
             size_t need = 2u;  // "}\n"
             for (size_t i = 0; i < nfields; ++i) {
@@ -243,9 +300,17 @@ static bool format_projected_line_cached(const cjsonl_cfg_t *cfg, const proj_cac
             continue;
         }
         if (v->kind == CJSONL_VAL_STRING) {
-            if (!append_unescaped_str(out, v)) return false;
+            if (cfg->out_fmt == CJSONL_OUT_TSV) {
+                if (!append_tsv_str(out, v)) return false;
+            } else {
+                if (!append_unescaped_str(out, v)) return false;
+            }
         } else {
-            if (!ag_buf_append(out, v->raw, v->raw_len)) return false;
+            if (cfg->out_fmt == CJSONL_OUT_TSV) {
+                if (!append_tsv_escaped(out, v->raw, v->raw_len, false)) return false;
+            } else {
+                if (!ag_buf_append(out, v->raw, v->raw_len)) return false;
+            }
         }
     }
     return ag_buf_append_ch(out, '\n');

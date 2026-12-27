@@ -1123,6 +1123,122 @@ static void test_fuzz_regressions(void) {
     rmdir(root);
 }
 
+static void test_round4_cli_and_template_regressions(void) {
+    char err[256];
+    cfd_config_t cfg;
+
+    // 1. --changed-within rejects invalid timezone offsets and empty fractional seconds
+    {
+        char *bad_tz1[] = {"cfd", "--changed-within", "2024-01-01T00:00:00+99:99", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, bad_tz1, &cfg, err, sizeof(err)) != 0);
+
+        char *bad_tz2[] = {"cfd", "--changed-within", "2024-01-01T00:00:00-24:00", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, bad_tz2, &cfg, err, sizeof(err)) != 0);
+
+        char *bad_tz3[] = {"cfd", "--changed-within", "2024-01-01T00:00:00+02:60", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, bad_tz3, &cfg, err, sizeof(err)) != 0);
+
+        char *bad_frac[] = {"cfd", "--changed-within", "2024-01-01T00:00:00.", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, bad_frac, &cfg, err, sizeof(err)) != 0);
+
+        char *good_iso[] = {"cfd", "--changed-within", "2024-01-01T12:34:56.789+02:30", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, good_iso, &cfg, err, sizeof(err)) == 0);
+        cfd_config_destroy(&cfg);
+    }
+
+    // 2. --size overflow rejected, -0b accepted
+    {
+        char *ovf[] = {"cfd", "--size", "+9999999999999999T", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, ovf, &cfg, err, sizeof(err)) != 0);
+
+        char *zlt[] = {"cfd", "--size", "-0b", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, zlt, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.num_size_filters == 1 && cfg.size_filters[0].op == CFD_SIZE_LT &&
+                   cfg.size_filters[0].bytes == 0);
+        cfd_config_destroy(&cfg);
+    }
+
+    // 3. Format template placeholders on trailing-slash path & dotfiles
+    {
+        cfd_config_t fcfg;
+        memset(&fcfg, 0, sizeof(fcfg));
+        fcfg.color = CFD_TRI_NEVER;
+        fcfg.hyperlink = CFD_TRI_NEVER;
+        fcfg.format_tpl = "{/}|{//}|{.}|{/.}";
+
+        cfd_output_t out;
+        _Atomic int stop = 0;
+        TEST_CHECK(cfd_output_init(&out, &fcfg, nullptr, &stop));
+        cfd_outbuf_t ob;
+        TEST_CHECK(cfd_outbuf_init(&ob));
+        cfd_match_scratch_t sc;
+        cfd_match_scratch_init(&sc);
+
+        cfd_output_emit_slow(&out, &ob, -1, "foo", 3, "bar.txt/", 8, true, &sc);
+        TEST_CHECK(ob.len == strlen("bar.txt|foo|foo/bar|bar\n"));
+        if (ob.len == strlen("bar.txt|foo|foo/bar|bar\n")) {
+            TEST_CHECK(memcmp(ob.buf, "bar.txt|foo|foo/bar|bar\n", ob.len) == 0);
+        }
+
+        ob.len = 0;
+        cfd_output_emit_slow(&out, &ob, -1, "dir", 3, ".bashrc", 7, false, &sc);
+        TEST_CHECK(ob.len == strlen(".bashrc|dir|dir/.bashrc|.bashrc\n"));
+        if (ob.len == strlen(".bashrc|dir|dir/.bashrc|.bashrc\n")) {
+            TEST_CHECK(memcmp(ob.buf, ".bashrc|dir|dir/.bashrc|.bashrc\n", ob.len) == 0);
+        }
+
+        cfd_match_scratch_destroy(&sc);
+        cfd_outbuf_destroy(&ob);
+        cfd_output_destroy(&out);
+    }
+}
+
+static void test_round5_upstream_regressions(void) {
+    cfd_config_t cfg;
+    char err[256];
+
+    // 1. sharkdp/fd#2192: -u/--unrestricted applied in argument order
+    {
+        char *a1[] = {"cfd", "--no-hidden", "-u", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a1, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.hidden && cfg.no_ignore);
+        cfd_config_destroy(&cfg);
+
+        char *a2[] = {"cfd", "-u", "--no-hidden", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a2, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(!cfg.hidden && cfg.no_ignore);
+        cfd_config_destroy(&cfg);
+
+        char *a3[] = {"cfd", "--ignore", "-u", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a3, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.hidden && cfg.no_ignore);
+        cfd_config_destroy(&cfg);
+
+        char *a4[] = {"cfd", "-u", "--ignore", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a4, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(cfg.hidden && !cfg.no_ignore);
+        cfd_config_destroy(&cfg);
+
+        char *a5[] = {"cfd", "-u", "--unrestricted=false", nullptr};
+        TEST_CHECK(cfd_cli_parse(3, a5, &cfg, err, sizeof(err)) == 0);
+        TEST_CHECK(!cfg.hidden && !cfg.no_ignore);
+        cfd_config_destroy(&cfg);
+    }
+
+    // 2. sharkdp/fd#2119: stderr control-char / ANSI escape sequence sanitization
+    {
+        const char raw[] = "bad\x1b[31mPWN\x07\n\r\t\x7f\xc2\x9b" "caf\xc3\xa9";
+        char out[256];
+        size_t len = cfd_escape_safe_path(raw, sizeof(raw) - 1, out, sizeof(out));
+        TEST_CHECK(len > 0 && len < sizeof(out));
+        TEST_CHECK(memchr(out, 0x1b, len) == nullptr);
+        TEST_CHECK(memchr(out, 0x07, len) == nullptr);
+        TEST_CHECK(memchr(out, 0x7f, len) == nullptr);
+        TEST_CHECK(strstr(out, "\\x1b[31mPWN\\x07\\n\\r\\t\\x7f\\xc2\\x9b") != nullptr);
+        TEST_CHECK(strstr(out, "caf\xc3\xa9") != nullptr);
+    }
+}
+
 int main(void) {
     printf("Running cfd unit tests...\n");
 
@@ -1134,6 +1250,8 @@ int main(void) {
     test_deque_single();
     test_deque_mt();
     test_fuzz_regressions();
+    test_round4_cli_and_template_regressions();
+    test_round5_upstream_regressions();
 
     if (g_failures == 0) {
         printf("ALL PASS (%d checks)\n", g_checks);

@@ -91,6 +91,7 @@ bool cjq_obj_get(cjq_val_t obj, const char *key, size_t klen, cjq_val_t *out);
 bool cjq_obj_has(cjq_val_t obj, const char *key, size_t klen);
 cjq_val_t cjq_obj_del(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t klen);
 cjq_val_t cjq_val_clone(cjq_arena_t *a, cjq_val_t v);
+cjq_val_t cjq_val_clone_checked(cjq_arena_t *a, cjq_val_t v, bool *too_deep);
 
 // Value semantics
 CJQ_INLINE bool cjq_val_truthy(cjq_val_t v) {

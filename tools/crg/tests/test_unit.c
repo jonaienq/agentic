@@ -1111,6 +1111,93 @@ static void test_round3_security_and_guard_pages(void) {
     }
 }
 
+static void test_round4_static_and_json_regressions(void) {
+    // 1. max_columns_preview + know_matches with spans == nullptr must not NULL-deref
+    {
+        crg_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.use_color = true;
+        cfg.max_columns = 5;
+        cfg.max_columns_preview = true;
+
+        crg_buf_t b;
+        crg_buf_init(&b);
+        const char *long_line = "abcdefghijklmnopqrstuvwxyz";
+        crg_fmt_match_line_col(&b, &cfg, "f.txt", 5, 1, 1, 0, long_line, strlen(long_line),
+                               nullptr, 2, 4);
+        CHECK(b.len > 0);
+        crg_buf_append(&b, "", 1);
+        CHECK(strstr(b.data, "abcde") != nullptr);
+        crg_buf_destroy(&b);
+    }
+
+    // 2. JSON escaping of control chars, quotes, backslashes, NUL, and non-UTF8 -> base64
+    {
+        crg_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.json_output = true;
+        cfg.show_line_number = true;
+        cfg.line_number_set = true;
+
+        crg_buf_t b;
+        crg_buf_init(&b);
+        const char bad_path[] = {'a', '"', '\\', '\x01', '\n', '\r', '\t'};
+        crg_fmt_json_begin(&b, &cfg, bad_path, sizeof(bad_path));
+        CHECK(b.len > 0);
+        CHECK(memchr(b.data, '\x01', b.len) == nullptr);
+        crg_buf_append(&b, "", 1);
+        CHECK(strstr(b.data, "\\u0001") != nullptr);
+        CHECK(strstr(b.data, "\\\"") != nullptr);
+        CHECK(strstr(b.data, "\\\\") != nullptr);
+
+        // Invalid UTF-8 bytes must switch to {"bytes":"<base64>"}
+        crg_buf_reset(&b);
+        const char non_utf8[] = {(char)0xFF, (char)0xFE, '\0', 'A'};
+        crg_match_span_t sp = {0, 2};
+        crg_fmt_json_match(&b, &cfg, non_utf8, sizeof(non_utf8), 1, 0, non_utf8, sizeof(non_utf8),
+                           &sp, 1);
+        crg_buf_append(&b, "", 1);
+        CHECK(strstr(b.data, "\"bytes\":\"") != nullptr);
+        crg_buf_destroy(&b);
+    }
+}
+
+static void test_round5_upstream_regressions(void) {
+    // BurntSushi/ripgrep#3589: deeply nested & chained `{...}` brace globs must stay fast
+    // and never stack-overflow or overrun buffers.
+    {
+        // Deeply nested braces (32 levels)
+        char nested[256];
+        size_t pos = 0;
+        for (int i = 0; i < 32; ++i) {
+            nested[pos++] = '{';
+            nested[pos++] = 'a';
+            nested[pos++] = ',';
+        }
+        nested[pos++] = 'x';
+        for (int i = 0; i < 32; ++i) {
+            nested[pos++] = '}';
+        }
+        nested[pos] = '\0';
+        (void)crg_glob_match(nested, pos, "x", 1, false);
+        (void)crg_glob_match(nested, pos, "a", 1, false);
+        (void)crg_glob_match(nested, pos, "z", 1, false);
+
+        // Chained exponential brace alternation `{a,b}{a,b}...` (20 groups = 2^20 combinations)
+        char chain[128];
+        pos = 0;
+        for (int i = 0; i < 20; ++i) {
+            memcpy(chain + pos, "{a,b}", 5);
+            pos += 5;
+        }
+        chain[pos] = '\0';
+        // Must terminate quickly without exponential blowup or crash
+        CHECK(!crg_glob_match(chain, pos, "aaaaaaaaaaaaaaaaaaaz", 20, false));
+        CHECK(crg_glob_match("{foo,{bar,baz}}.c", 17, "baz.c", 5, false));
+        CHECK(!crg_glob_match("{foo,{bar,baz}}.c", 17, "qux.c", 5, false));
+    }
+}
+
 int main(void) {
     test_simd_memchr_and_nl();
     test_simd_lit_finder();
@@ -1122,6 +1209,8 @@ int main(void) {
     test_fuzz_regressions();
     test_trigram_cache_primitives();
     test_round3_security_and_guard_pages();
+    test_round4_static_and_json_regressions();
+    test_round5_upstream_regressions();
 
     if (g_fails > 0) {
         fprintf(stderr, "crg_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

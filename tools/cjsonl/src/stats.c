@@ -5,6 +5,51 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/random.h>
+#elif !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+#include <fcntl.h>
+#endif
+
+_Atomic uint64_t g_cjsonl_hash_seed = 0x9e3779b97f4a7c15ULL;
+
+__attribute__((constructor)) static void cjsonl_init_hash_seed(void) {
+    uint64_t seed = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&seed, sizeof(seed));
+#else
+    bool ok = false;
+#if defined(__linux__)
+    if (getrandom(&seed, sizeof(seed), 0) == (ssize_t)sizeof(seed)) {
+        ok = true;
+    }
+#endif
+    if (!ok) {
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, &seed, sizeof(seed)) == (ssize_t)sizeof(seed)) {
+                ok = true;
+            }
+            close(fd);
+        }
+    }
+    if (!ok) {
+        seed = ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&seed ^ (uint64_t)time(nullptr);
+    }
+#endif
+    seed ^= 0x9e3779b97f4a7c15ULL;
+    seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
+    seed ^= seed >> 31;
+    if (seed == 0) {
+        seed = 0x9e3779b97f4a7c15ULL;
+    }
+    atomic_store_explicit(&g_cjsonl_hash_seed, seed, memory_order_relaxed);
+}
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -723,7 +768,8 @@ CJSONL_HT_TARGET_AVX2 static cjsonl_ht_slot_t *ht_probe_avx2(const uint8_t *ctrl
 #endif
 
 AG_INLINE uint64_t cjsonl_hash_key(const char *data, size_t len) {
-    uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
+    uint64_t seed = atomic_load_explicit(&g_cjsonl_hash_seed, memory_order_relaxed);
+    uint64_t h = seed ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
     if (AG_LIKELY(len <= 16u)) {
         if (len >= 8u) {
             uint64_t a = 0, b = 0;
@@ -769,6 +815,10 @@ AG_INLINE uint64_t cjsonl_hash_key(const char *data, size_t len) {
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
     return h;
+}
+
+uint64_t cjsonl_hash_key_public(const char *data, size_t len) {
+    return cjsonl_hash_key(data, len);
 }
 
 static cjsonl_ht_slot_t *ht_find_or_insert(cjsonl_ht_t *ht, const char *key, size_t key_len,

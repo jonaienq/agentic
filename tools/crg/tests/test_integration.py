@@ -2351,6 +2351,70 @@ def suite_trigram_cache(h: Harness) -> None:
         shutil.rmtree(cdir, ignore_errors=True)
 
 
+def suite_round5_upstream_regressions(h: Harness) -> None:
+    cat = "round5_upstream"
+    root = tempfile.mkdtemp(prefix="crg_round5_")
+    try:
+        # 1. BurntSushi/ripgrep#3108: --files-without-match exit status (normal, -q, -v, -U, binary)
+        d3108 = os.path.join(root, "r3108")
+        os.makedirs(d3108, exist_ok=True)
+        with open(os.path.join(d3108, "a.txt"), "w", encoding="utf-8") as fp:
+            fp.write("needle here\n")
+        with open(os.path.join(d3108, "b.txt"), "w", encoding="utf-8") as fp:
+            fp.write("another needle\n")
+
+        def t_files_without_match_exit_codes() -> None:
+            # All files match -> 0 files without match -> MUST exit 1 (both normal and -q, -U, -v, --stats)!
+            for extra in ([], ["-q"], ["-U"], ["--stats"], ["-q", "--stats"]):
+                r = h.run(["--files-without-match", *extra, "needle", d3108])
+                assert_rc(r, 1, f"all match {extra} must exit 1")
+            # Binary file matching pattern with --binary --files-without-match -> exit 1
+            bin_dir = os.path.join(root, "r3108_bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            with open(os.path.join(bin_dir, "m.bin"), "wb") as fp:
+                fp.write(b"needle\x00tail\n")
+            rb = h.run(["--binary", "--files-without-match", "needle", bin_dir])
+            assert_rc(rb, 1, "binary all match must exit 1")
+            rbq = h.run(["-q", "--binary", "--files-without-match", "needle", bin_dir])
+            assert_rc(rbq, 1, "quiet binary all match must exit 1")
+
+            # Add one file that does NOT match -> MUST exit 0 (both normal and -q)!
+            with open(os.path.join(d3108, "c.txt"), "w", encoding="utf-8") as fp:
+                fp.write("nothing matching\n")
+            r_some = h.run(["--files-without-match", "needle", d3108])
+            assert_rc(r_some, 0, "one non-matching file exits 0")
+            assert_true(b"c.txt" in r_some.stdout and b"a.txt" not in r_some.stdout,
+                        f"expected only c.txt, got {r_some.stdout!r}")
+            r_some_q = h.run(["-q", "--files-without-match", "needle", d3108])
+            assert_rc(r_some_q, 0, "quiet with one non-matching file exits 0")
+            assert_eq(r_some_q.stdout, b"", "quiet emits no stdout")
+            r_some_u = h.run(["-U", "--files-without-match", "needle", d3108])
+            assert_rc(r_some_u, 0, "multiline with one non-matching file exits 0")
+
+        h.test(cat, "ripgrep_3108_files_without_match_exit_code", t_files_without_match_exit_codes)
+
+        # 2. BurntSushi/ripgrep#2552: -L must NOT emit ENOENT on ignored broken symlinks
+        d2552 = os.path.join(root, "r2552")
+        os.makedirs(os.path.join(d2552, ".git"), exist_ok=True)
+        with open(os.path.join(d2552, ".gitignore"), "w", encoding="utf-8") as fp:
+            fp.write("ignored_broken.lnk\n")
+        with open(os.path.join(d2552, "real.txt"), "w", encoding="utf-8") as fp:
+            fp.write("hello world\n")
+        os.symlink("/nonexistent/target/does/not/exist", os.path.join(d2552, "ignored_broken.lnk"))
+        os.symlink("/nonexistent/target/glob_excluded", os.path.join(d2552, "glob_broken.lnk"))
+
+        def t_follow_ignored_broken_symlinks() -> None:
+            r = h.run(["-L", "-g", "!glob_broken.lnk", "hello", d2552])
+            assert_rc(r, 0, "follow with ignored broken symlinks finds real.txt")
+            assert_true(b"real.txt" in r.stdout or b"hello world" in r.stdout,
+                        f"missing match: {r.stdout!r}")
+            assert_eq(r.stderr, b"", f"ignored broken symlinks must not emit stderr: {r.stderr!r}")
+
+        h.test(cat, "ripgrep_2552_follow_ignored_broken_symlinks", t_follow_ignored_broken_symlinks)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -2418,6 +2482,7 @@ def main() -> int:
         ("rg_bgrep_parity", suite_rg_bgrep_parity),
         ("huge_ring_flush", suite_huge_ring_flush),
         ("trigram_cache", suite_trigram_cache),
+        ("round5_upstream", suite_round5_upstream_regressions),
     ]
 
     try:

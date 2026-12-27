@@ -2779,7 +2779,11 @@ static bool replace_pcre2(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const
     size_t count = 0;
     bool started_out = false;
     bool ok = true;
-    PCRE2_SPTR subj = (PCRE2_SPTR)(input != nullptr ? input : "");
+    if (input == nullptr) {
+        input = "";
+        input_len = 0;
+    }
+    PCRE2_SPTR subj = (PCRE2_SPTR)input;
 
     // Fast path 1: Mandatory literal PREFIX prefilter (e.g. "status=" from "status=([0-9]+)")
     // SIMD jumps straight to candidate prefix offsets before invoking PCRE2 JIT!
@@ -3307,6 +3311,11 @@ typedef struct {
     int src_fd;
     const char *target_path;
     mode_t target_mode;
+    uid_t target_uid;
+    gid_t target_gid;
+    dev_t target_dev;
+    ino_t target_ino;
+    bool has_target_id;
     char *tmp_path;
     char *buf;
     size_t len;
@@ -3327,13 +3336,20 @@ static bool sw_init_fd(stream_writer_t *sw, int fd) {
 }
 
 static void sw_init_lazy_tmp(stream_writer_t *sw, int src_fd, const char *target_path,
-                             mode_t target_mode) {
+                             const struct stat *target_st) {
     memset(sw, 0, sizeof(*sw));
     sw->kind = SW_LAZY_TMP;
     sw->fd = -1;
     sw->src_fd = src_fd;
     sw->target_path = target_path;
-    sw->target_mode = target_mode;
+    if (target_st != nullptr) {
+        sw->target_mode = target_st->st_mode;
+        sw->target_uid = target_st->st_uid;
+        sw->target_gid = target_st->st_gid;
+        sw->target_dev = target_st->st_dev;
+        sw->target_ino = target_st->st_ino;
+        sw->has_target_id = true;
+    }
     sw->activated = false;
 }
 
@@ -3519,6 +3535,9 @@ static bool sw_finish(stream_writer_t *sw, bool ok, char *err_buf, size_t err_ca
     }
     if (sw->kind == SW_LAZY_TMP && sw->fd >= 0) {
         if (ok) {
+            if (sw->has_target_id) {
+                (void)fchown(sw->fd, sw->target_uid, sw->target_gid);
+            }
             if (fchmod(sw->fd, sw->target_mode & (mode_t)0777) != 0) {
                 int saved = errno;
                 close(sw->fd);
@@ -3536,14 +3555,27 @@ static bool sw_finish(stream_writer_t *sw, bool ok, char *err_buf, size_t err_ca
                                    strerror(saved));
                 }
                 ok = false;
-            } else if (rename(sw->tmp_path, sw->target_path) != 0) {
-                int saved = errno;
-                unlink(sw->tmp_path);
-                if (err_buf != nullptr && err_cap > 0) {
-                    (void)snprintf(err_buf, err_cap, "rename failed for %s: %s", sw->target_path,
-                                   strerror(saved));
+            } else {
+                struct stat post_st;
+                if (lstat(sw->target_path, &post_st) != 0 || !S_ISREG(post_st.st_mode) ||
+                    (sw->has_target_id &&
+                     (post_st.st_dev != sw->target_dev || post_st.st_ino != sw->target_ino))) {
+                    unlink(sw->tmp_path);
+                    if (err_buf != nullptr && err_cap > 0) {
+                        (void)snprintf(err_buf, err_cap,
+                                       "refusing to replace changed or non-regular target %s",
+                                       sw->target_path);
+                    }
+                    ok = false;
+                } else if (rename(sw->tmp_path, sw->target_path) != 0) {
+                    int saved = errno;
+                    unlink(sw->tmp_path);
+                    if (err_buf != nullptr && err_cap > 0) {
+                        (void)snprintf(err_buf, err_cap, "rename failed for %s: %s",
+                                       sw->target_path, strerror(saved));
+                    }
+                    ok = false;
                 }
-                ok = false;
             }
         } else {
             close(sw->fd);
@@ -3995,7 +4027,7 @@ static bool stream_dispatch_sink(const csd_engine_t *eng, int in_fd, stream_writ
 }
 
 static bool stream_file_fd(const csd_engine_t *eng, int in_fd, csd_fast_mode_t mode,
-                           const char *path, mode_t file_mode, int out_fd,
+                           const char *path, const struct stat *target_st, int out_fd,
                            size_t *out_replacements, char *err_buf, size_t err_cap) {
     stream_writer_t sw;
     if (mode == CSD_FAST_STDOUT) {
@@ -4004,7 +4036,7 @@ static bool stream_file_fd(const csd_engine_t *eng, int in_fd, csd_fast_mode_t m
             return false;
         }
     } else if (mode == CSD_FAST_IN_PLACE) {
-        sw_init_lazy_tmp(&sw, in_fd, path, file_mode);
+        sw_init_lazy_tmp(&sw, in_fd, path, target_st);
     } else {
         sw_init_count_only(&sw);
     }
@@ -4023,8 +4055,8 @@ bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
     *out_replacements = 0;
 
     if (eng->can_stream_lines) {
-        return stream_file_fd(eng, in_fd, CSD_FAST_STDOUT, nullptr, 0, out_fd, out_replacements,
-                              err_buf, err_cap);
+        return stream_file_fd(eng, in_fd, CSD_FAST_STDOUT, nullptr, nullptr, out_fd,
+                              out_replacements, err_buf, err_cap);
     }
 
     // Whole-buffer fallback (multiline/dotall regex, empty needle, or --across)
@@ -4066,8 +4098,30 @@ bool csd_engine_stream_fd(const csd_engine_t *eng, int in_fd, int out_fd,
 // Atomic File Write, Mmap In-Place, & Parallel Chunked Single-File Engine
 // ============================================================================
 
-bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_t mode,
-                           char *err_buf, size_t err_cap) {
+static bool csd_atomic_write_file_checked(const char *path, const char *data, size_t len,
+                                          mode_t mode, const struct stat *expected_st,
+                                          char *err_buf, size_t err_cap) {
+    struct stat pre_st;
+    const struct stat *exp = expected_st;
+    if (exp == nullptr) {
+        if (lstat(path, &pre_st) == 0) {
+            if (S_ISLNK(pre_st.st_mode)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "refusing to overwrite symlink %s", path);
+                }
+                return false;
+            }
+            if (!S_ISREG(pre_st.st_mode)) {
+                if (err_buf != nullptr && err_cap > 0) {
+                    (void)snprintf(err_buf, err_cap, "refusing to overwrite non-regular file %s",
+                                   path);
+                }
+                return false;
+            }
+            exp = &pre_st;
+        }
+    }
+
     char *tmpl = nullptr;
     int fd = open_atomic_tmp(path, &tmpl, err_buf, err_cap);
     if (fd < 0) {
@@ -4083,6 +4137,10 @@ bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_
             (void)snprintf(err_buf, err_cap, "write failed for %s: %s", path, strerror(saved));
         }
         return false;
+    }
+
+    if (exp != nullptr) {
+        (void)fchown(fd, exp->st_uid, exp->st_gid);
     }
 
     if (fchmod(fd, mode & (mode_t)0777) != 0) {
@@ -4106,6 +4164,27 @@ bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_
         return false;
     }
 
+    struct stat post_st;
+    if (exp != nullptr) {
+        if (lstat(path, &post_st) != 0 || !S_ISREG(post_st.st_mode) ||
+            post_st.st_dev != exp->st_dev || post_st.st_ino != exp->st_ino) {
+            unlink(tmpl);
+            free(tmpl);
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap,
+                               "refusing to replace changed or non-regular target %s", path);
+            }
+            return false;
+        }
+    } else if (lstat(path, &post_st) == 0 && !S_ISREG(post_st.st_mode)) {
+        unlink(tmpl);
+        free(tmpl);
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "refusing to overwrite non-regular file %s", path);
+        }
+        return false;
+    }
+
     if (rename(tmpl, path) != 0) {
         int saved = errno;
         unlink(tmpl);
@@ -4120,19 +4199,42 @@ bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_
     return true;
 }
 
-bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *path,
-                               bool skip_binary, ag_buf_t *in_buf, ag_buf_t *out_buf,
-                               size_t *out_replacements, bool *out_skipped_binary, char *err_buf,
-                               size_t err_cap) {
-    *out_replacements = 0;
-    if (out_skipped_binary != nullptr) {
-        *out_skipped_binary = false;
+bool csd_atomic_write_file(const char *path, const char *data, size_t len, mode_t mode,
+                           char *err_buf, size_t err_cap) {
+    return csd_atomic_write_file_checked(path, data, len, mode, nullptr, err_buf, err_cap);
+}
+
+static bool csd_open_in_place_target(const char *path, int *fd_out, struct stat *st_out,
+                                     char *err_buf, size_t err_cap) {
+    struct stat lst;
+    if (lstat(path, &lst) != 0) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "lstat failed for %s: %s", path, strerror(errno));
+        }
+        return false;
+    }
+    if (S_ISLNK(lst.st_mode)) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "refusing to overwrite symlink %s", path);
+        }
+        return false;
+    }
+    if (!S_ISREG(lst.st_mode)) {
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "refusing to edit non-regular file %s", path);
+        }
+        return false;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
+        int saved = errno;
         if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "open failed for %s: %s", path, strerror(errno));
+            if (saved == ELOOP) {
+                (void)snprintf(err_buf, err_cap, "refusing to overwrite symlink %s", path);
+            } else {
+                (void)snprintf(err_buf, err_cap, "open failed for %s: %s", path, strerror(saved));
+            }
         }
         return false;
     }
@@ -4144,6 +4246,34 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
         if (err_buf != nullptr && err_cap > 0) {
             (void)snprintf(err_buf, err_cap, "fstat failed for %s: %s", path, strerror(saved));
         }
+        return false;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_dev != lst.st_dev || st.st_ino != lst.st_ino) {
+        close(fd);
+        if (err_buf != nullptr && err_cap > 0) {
+            (void)snprintf(err_buf, err_cap, "refusing to edit changed or non-regular file %s",
+                           path);
+        }
+        return false;
+    }
+
+    *fd_out = fd;
+    *st_out = st;
+    return true;
+}
+
+bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, const char *path,
+                               bool skip_binary, ag_buf_t *in_buf, ag_buf_t *out_buf,
+                               size_t *out_replacements, bool *out_skipped_binary, char *err_buf,
+                               size_t err_cap) {
+    *out_replacements = 0;
+    if (out_skipped_binary != nullptr) {
+        *out_skipped_binary = false;
+    }
+
+    int fd = -1;
+    struct stat st;
+    if (!csd_open_in_place_target(path, &fd, &st, err_buf, err_cap)) {
         return false;
     }
 
@@ -4162,7 +4292,7 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
                 return true;
             }
         }
-        bool ok = stream_file_fd(eng, fd, CSD_FAST_IN_PLACE, path, st.st_mode, -1, out_replacements,
+        bool ok = stream_file_fd(eng, fd, CSD_FAST_IN_PLACE, path, &st, -1, out_replacements,
                                  err_buf, err_cap);
         close(fd);
         return ok;
@@ -4227,7 +4357,8 @@ bool csd_process_file_in_place(const csd_engine_t *eng, csd_worker_ctx_t *wctx, 
         return true;
     }
 
-    return csd_atomic_write_file(path, out_buf->data, out_buf->len, st.st_mode, err_buf, err_cap);
+    return csd_atomic_write_file_checked(path, out_buf->data, out_buf->len, st.st_mode, &st,
+                                         err_buf, err_cap);
 }
 
 // ============================================================================
@@ -4376,7 +4507,7 @@ static void csd_ring_process_slot(csd_ring_slot_t *slot, csd_worker_ctx_t *wctx,
     }
     size_t init_want = (slot->raw_end - read_from) + extra;
 
-    if (*work_cap_io < init_want) {
+    if (*work_buf_io == nullptr || *work_cap_io < init_want) {
         size_t ncap = (init_want < CSD_RING_BUF_MIN) ? CSD_RING_BUF_MIN : init_want;
         free(*work_buf_io);
         *work_buf_io = (char *)malloc(ncap);
@@ -4657,13 +4788,13 @@ static void *csd_ring_worker_main(void *arg) {
 }
 
 static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t fsize,
-                                    csd_fast_mode_t mode, const char *path, mode_t file_mode,
-                                    int out_fd, size_t threads, size_t *out_replacements,
-                                    char *err_buf, size_t err_cap) {
+                                    csd_fast_mode_t mode, const char *path,
+                                    const struct stat *target_st, int out_fd, size_t threads,
+                                    size_t *out_replacements, char *err_buf, size_t err_cap) {
     uint32_t want_workers = csd_detect_ring_workers(threads);
     size_t total_slices = (fsize > 0u) ? ((fsize - 1u) / CSD_RING_SLICE_SIZE + 1u) : 0u;
     if (want_workers < 2u || total_slices < 2u) {
-        return stream_file_fd(eng, in_fd, mode, path, file_mode, out_fd, out_replacements, err_buf,
+        return stream_file_fd(eng, in_fd, mode, path, target_st, out_fd, out_replacements, err_buf,
                               err_cap);
     }
     if ((size_t)want_workers > total_slices) {
@@ -4736,7 +4867,7 @@ static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t f
         (void)pthread_cond_destroy(&ctx->cv_ready);
         (void)pthread_mutex_destroy(&ctx->wait_mu);
         free(ctx);
-        return stream_file_fd(eng, in_fd, mode, path, file_mode, out_fd, out_replacements, err_buf,
+        return stream_file_fd(eng, in_fd, mode, path, target_st, out_fd, out_replacements, err_buf,
                               err_cap);
     }
 
@@ -4763,7 +4894,7 @@ static bool run_parallel_pread_ring(const csd_engine_t *eng, int in_fd, size_t f
             return false;
         }
     } else if (mode == CSD_FAST_IN_PLACE) {
-        sw_init_lazy_tmp(&sw, in_fd, path, file_mode);
+        sw_init_lazy_tmp(&sw, in_fd, path, target_st);
     } else {
         sw_init_count_only(&sw);
     }
@@ -4895,22 +5026,28 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
         *out_skipped_binary = false;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "open failed for %s: %s", path, strerror(errno));
-        }
-        return false;
-    }
-
+    int fd = -1;
     struct stat st;
-    if (fstat(fd, &st) != 0) {
-        int saved = errno;
-        close(fd);
-        if (err_buf != nullptr && err_cap > 0) {
-            (void)snprintf(err_buf, err_cap, "fstat failed for %s: %s", path, strerror(saved));
+    if (mode == CSD_FAST_IN_PLACE) {
+        if (!csd_open_in_place_target(path, &fd, &st, err_buf, err_cap)) {
+            return false;
         }
-        return false;
+    } else {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "open failed for %s: %s", path, strerror(errno));
+            }
+            return false;
+        }
+        if (fstat(fd, &st) != 0) {
+            int saved = errno;
+            close(fd);
+            if (err_buf != nullptr && err_cap > 0) {
+                (void)snprintf(err_buf, err_cap, "fstat failed for %s: %s", path, strerror(saved));
+            }
+            return false;
+        }
     }
 
     if (S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -4936,11 +5073,11 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
 
             bool ok = false;
             if (fsize >= CSD_PARALLEL_MIN_SIZE && eng->max_replacements == 0u && threads != 1u) {
-                ok = run_parallel_pread_ring(eng, fd, fsize, mode, path, st.st_mode, out_fd,
-                                             threads, out_replacements, err_buf, err_cap);
+                ok = run_parallel_pread_ring(eng, fd, fsize, mode, path, &st, out_fd, threads,
+                                             out_replacements, err_buf, err_cap);
             } else {
-                ok = stream_file_fd(eng, fd, mode, path, st.st_mode, out_fd, out_replacements,
-                                    err_buf, err_cap);
+                ok = stream_file_fd(eng, fd, mode, path, &st, out_fd, out_replacements, err_buf,
+                                    err_cap);
             }
             close(fd);
             return ok;
@@ -4973,8 +5110,8 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
             }
             *out_replacements = cnt;
             if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
-                ok = csd_atomic_write_file(path, out_buf.data, out_buf.len, st.st_mode, err_buf,
-                                           err_cap);
+                ok = csd_atomic_write_file_checked(path, out_buf.data, out_buf.len, st.st_mode,
+                                                   &st, err_buf, err_cap);
             } else if (mode == CSD_FAST_STDOUT) {
                 const char *src = cnt > 0 ? out_buf.data : (const char *)mapped;
                 size_t slen = cnt > 0 ? out_buf.len : fsize;
@@ -5028,8 +5165,8 @@ bool csd_process_file_fast(const csd_engine_t *eng, const char *path, csd_fast_m
     } else {
         *out_replacements = cnt;
         if (mode == CSD_FAST_IN_PLACE && cnt > 0) {
-            ok = csd_atomic_write_file(path, out_buf.data, out_buf.len, st.st_mode, err_buf,
-                                       err_cap);
+            ok = csd_atomic_write_file_checked(path, out_buf.data, out_buf.len, st.st_mode, &st,
+                                               err_buf, err_cap);
         } else if (mode == CSD_FAST_STDOUT) {
             const char *src = cnt > 0 ? out_buf.data : in_buf.data;
             size_t slen = cnt > 0 ? out_buf.len : in_buf.len;

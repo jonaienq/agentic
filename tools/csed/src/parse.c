@@ -1020,6 +1020,11 @@ bool csed_parse_program(csed_prog_t *prog, const char *script, size_t script_len
         }
 
         case 'r': {
+            if (cmd.addr_count == 1 && cmd.addr1.kind == CSED_ADDR_LINE && cmd.addr1.line == 0 &&
+                cmd.negated) {
+                parse_err(&p, "invalid usage of line address 0");
+                goto fail;
+            }
             const char *fname = nullptr;
             size_t flen = parse_filename_eol(&p, &fname);
             if (flen == 0) {

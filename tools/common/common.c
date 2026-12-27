@@ -98,7 +98,7 @@ bool ag_buf_reserve(ag_buf_t *b, size_t extra) {
     if (ckd_add(&need, b->len, extra) || ckd_add(&need, need, 1)) {
         return false;
     }
-    if (need <= b->cap) {
+    if (b->data != nullptr && need <= b->cap) {
         return true;
     }
     size_t ncap = b->cap == 0 ? 256 : b->cap;

@@ -6084,6 +6084,7 @@ static bool spawn_worker(pthread_t *tid, void *(*fn)(void *), void *arg) {
     if (pthread_attr_init(&attr) != 0) {
         return false;
     }
+    (void)pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
 #ifdef __APPLE__
     (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
 #endif

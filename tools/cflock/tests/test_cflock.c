@@ -913,6 +913,31 @@ static void test_fuzz_regressions(void) {
         CHECK(strstr(out.data, "label=\"ok\\nunlocked\\u001b[31m\"") != nullptr);
         ag_buf_destroy(&out);
     }
+
+    // 6. Round 5 regression: --status on a FIFO must return immediately without hanging
+    {
+        char fifo_path[512];
+        path_in_tmp(fifo_path, sizeof(fifo_path), "probe_status.fifo");
+        CHECK(mkfifo(fifo_path, 0600) == 0);
+
+        bool locked = true;
+        cflock_meta_t meta;
+        errno = 0;
+        int64_t t0 = cflock_now_monotonic_ns();
+        bool ok = cflock_probe_status(fifo_path, &locked, &meta);
+        int64_t elapsed_ms = (cflock_now_monotonic_ns() - t0) / 1000000LL;
+        CHECK(!ok);
+        CHECK_EQ_I64(errno, EINVAL);
+        CHECK(elapsed_ms < 2000);
+
+        char *argv[] = {(char *)CFLOCK_BIN_PATH, (char *)"--status", fifo_path, nullptr};
+        int64_t c0 = cflock_now_monotonic_ns();
+        int rc = run_cmd_capture(argv, nullptr, nullptr);
+        int64_t celapsed_ms = (cflock_now_monotonic_ns() - c0) / 1000000LL;
+        CHECK_EQ_I64(rc, CFLOCK_EX_OSERR);
+        CHECK(celapsed_ms < 2000);
+        unlink(fifo_path);
+    }
 }
 
 static void cleanup_temp_dir(void) {

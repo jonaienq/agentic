@@ -1858,8 +1858,8 @@ static cyq_val_t *yp_parse_block_map(yaml_p_t *p, int map_indent, int depth, siz
                     kptr = ag_arena_strndup(p->arena, kb.data != nullptr ? kb.data : "", kb.len);
                     klen = kb.len;
                     ag_buf_destroy(&kb);
+                    if (kptr == nullptr) return nullptr;
                 }
-                key_quoted = true;
                 yp_skip_blank_and_comments(p);
                 cyq_val_t *val = nullptr;
                 if (p->pos < p->len && yp_col(p) == map_indent && p->src[p->pos] == ':' &&

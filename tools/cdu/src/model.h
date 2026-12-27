@@ -115,6 +115,10 @@ void cdu_forest_build_path(const cdu_forest_t *f, uint32_t idx, cdu_buf_t *out);
 // charging (when count_links == false), and roll up subtree disk/apparent/files/dirs/inodes/mtime.
 void cdu_forest_finalize(cdu_forest_t *f, bool count_links);
 
+// Remove a node (file or directory subtree) from an in-memory forest, updating ancestor totals
+// and promoting any surviving hardlink sibling (CDU_NF_DUP_ZERO) with matching (dev, ino).
+void cdu_forest_remove_node(cdu_forest_t *f, uint32_t target);
+
 // Sum result lifecycle
 void cdu_sum_result_destroy(cdu_sum_result_t *res);
 

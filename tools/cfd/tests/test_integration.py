@@ -1177,11 +1177,52 @@ def suite_depth_hidden_follow_prune(h: Harness) -> None:
                 assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "-H"]), [".gitignore", ".hid", "top.txt"]),
                 assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "-H", "--no-hidden"]), ["top.txt"]),
                 assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "-u"]), [".gitignore", ".hid", "drop.ign", "top.txt"]),
-                assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "--no-hidden", "-u"]), ["drop.ign", "top.txt"]),
+                # fd#2192: -u applies in argument order (`--no-hidden -u` == `--no-hidden -H -I`)
+                assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "--no-hidden", "-u"]), [".gitignore", ".hid", "drop.ign", "top.txt"]),
+                assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "-u", "--no-hidden"]), ["drop.ign", "top.txt"]),
+                assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "--ignore", "-u"]), [".gitignore", ".hid", "drop.ign", "top.txt"]),
                 assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "-u", "--ignore"]), [".gitignore", ".hid", "top.txt"]),
                 assert_lines(h.run(["-C", root, "-d", "1", "-t", "f", "-u", "--unrestricted=false"]), ["top.txt"]),
             ),
         )
+
+        # fd#1017: dangling symlink with --min-depth (both with and without -L)
+        def t_dangling_symlink_min_depth() -> None:
+            d = tempfile.mkdtemp(prefix="cfd_dangling_mindepth_")
+            try:
+                os.makedirs(os.path.join(d, "sub"), exist_ok=True)
+                os.symlink("/nonexistent/fd1017_d1", os.path.join(d, "broken_d1"))
+                os.symlink("/nonexistent/fd1017_d2", os.path.join(d, "sub", "broken_d2"))
+                assert_lines(h.run(["-C", d, "--min-depth", "2"]), ["sub/broken_d2"])
+                assert_lines(h.run(["-C", d, "--min-depth", "2", "-L"]), ["sub/broken_d2"])
+                assert_lines(h.run(["-C", d, "--min-depth", "2", "-t", "l"]), ["sub/broken_d2"])
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+
+        h.test(cat, "dangling_symlink_min_depth_fd1017", t_dangling_symlink_min_depth)
+
+        # fd#2119: stderr path sanitization prevents terminal ANSI escape injection
+        def t_stderr_ansi_sanitization() -> None:
+            d = tempfile.mkdtemp(prefix="cfd_ansi_stderr_")
+            try:
+                # 1. Invalid search path containing ANSI CSI ESC sequence
+                bad_root = os.path.join(d, "evil\x1b[31mRED\x1b[0m_missing")
+                r_miss = h.run(["--show-errors", ".", bad_root])
+                assert_true(r_miss.rc != 0, "missing path returns non-zero")
+                assert_true(b"\x1b" not in r_miss.stderr, f"raw ESC leaked in stderr: {r_miss.stderr!r}")
+                assert_true(b"\\x1b" in r_miss.stderr, f"expected escaped ESC in stderr: {r_miss.stderr!r}")
+
+                # 2. Symlink loop path containing ESC under -L --show-errors
+                evil_dir = os.path.join(d, "dir\x1b[32mLOOP")
+                os.makedirs(evil_dir, exist_ok=True)
+                os.symlink(evil_dir, os.path.join(evil_dir, "back\x1b[31m"))
+                r_loop = h.run(["-L", "--show-errors", "-C", d])
+                assert_true(b"\x1b" not in r_loop.stderr, f"raw ESC leaked in loop stderr: {r_loop.stderr!r}")
+                assert_true(b"\\x1b" in r_loop.stderr, f"expected escaped ESC in loop stderr: {r_loop.stderr!r}")
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+
+        h.test(cat, "stderr_ansi_sanitization_fd2119", t_stderr_ansi_sanitization)
 
         h.test(
             cat,

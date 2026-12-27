@@ -175,6 +175,32 @@ static bool has_dot_git(const char *dir_path) {
     return stat(git_path, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode));
 }
 
+// Detect a bare git repository with linked worktrees (regular file `HEAD` + dirs `objects/` &
+// `worktrees/`), enabling `cwt -w <bare.git>` and container scans.
+static bool is_bare_git_repo_at(int dfd) {
+    struct stat st;
+    if (fstatat(dfd, "HEAD", &st, 0) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    if (fstatat(dfd, "objects", &st, 0) != 0 || !S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    if (fstatat(dfd, "worktrees", &st, 0) != 0 || !S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    return true;
+}
+
+static bool is_bare_git_repo(const char *dir_path) {
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) {
+        return false;
+    }
+    bool ok = is_bare_git_repo_at(dfd);
+    close(dfd);
+    return ok;
+}
+
 static bool add_worktree_candidate_hint(cwt_list_t *out, dev_ino_set_t *seen, const char *raw_path,
                                         const cwt_config_t *cfg, bool apply_glob,
                                         const char *hint_git_dir, const char *hint_common_dir,
@@ -274,9 +300,24 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
     char git_dir[CWT_MAX_PATH];
     char common_dir[CWT_MAX_PATH];
     bool is_linked = false;
+    bool is_bare = false;
     if (!cwt_git_resolve_dirs(repo_path, git_dir, sizeof(git_dir), common_dir, sizeof(common_dir),
                               &is_linked)) {
-        return false;
+        if (!is_bare_git_repo(repo_path)) {
+            return false;
+        }
+        if (repo_path[0] == '/') {
+            if (!cwt_path_normalize(repo_path, common_dir, sizeof(common_dir))) {
+                return false;
+            }
+        } else {
+            char cwd[CWT_MAX_PATH];
+            if (getcwd(cwd, sizeof(cwd)) == nullptr ||
+                !cwt_path_join_normalize(cwd, repo_path, common_dir, sizeof(common_dir))) {
+                return false;
+            }
+        }
+        is_bare = true;
     }
 
     bool apply_glob = (cfg->glob_pattern != nullptr);
@@ -285,31 +326,33 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
     size_t clen = strlen(common_dir);
     const char *stored_common = ag_arena_strndup(&out->arena, common_dir, clen);
 
-    // Add the main worktree first if common_dir ends with "/.git"
-    if (clen > 5 && memcmp(common_dir + clen - 5, "/.git", 5) == 0) {
-        char main_wt[CWT_MAX_PATH];
-        size_t mlen = clen - 5;
-        if (mlen == 0) {
-            main_wt[0] = '/';
-            main_wt[1] = '\0';
-        } else if (mlen < sizeof(main_wt)) {
-            memcpy(main_wt, common_dir, mlen);
-            main_wt[mlen] = '\0';
-        } else {
-            main_wt[0] = '\0';
-        }
-        if (main_wt[0] != '\0') {
-            if (!add_worktree_candidate_hint(out, seen, main_wt, cfg, apply_glob, common_dir,
-                                             stored_common, false)) {
-                return false;
+    if (!is_bare) {
+        // Add the main worktree first if common_dir ends with "/.git"
+        if (clen > 5 && memcmp(common_dir + clen - 5, "/.git", 5) == 0) {
+            char main_wt[CWT_MAX_PATH];
+            size_t mlen = clen - 5;
+            if (mlen == 0) {
+                main_wt[0] = '/';
+                main_wt[1] = '\0';
+            } else if (mlen < sizeof(main_wt)) {
+                memcpy(main_wt, common_dir, mlen);
+                main_wt[mlen] = '\0';
+            } else {
+                main_wt[0] = '\0';
+            }
+            if (main_wt[0] != '\0') {
+                if (!add_worktree_candidate_hint(out, seen, main_wt, cfg, apply_glob, common_dir,
+                                                 stored_common, false)) {
+                    return false;
+                }
             }
         }
-    }
 
-    // Ensure repo_path itself is included (in case of unusual layout)
-    if (!add_worktree_candidate_hint(out, seen, repo_path, cfg, apply_glob, git_dir, stored_common,
-                                     is_linked)) {
-        return false;
+        // Ensure repo_path itself is included (in case of unusual layout)
+        if (!add_worktree_candidate_hint(out, seen, repo_path, cfg, apply_glob, git_dir,
+                                         stored_common, is_linked)) {
+            return false;
+        }
     }
 
     // Read <common_dir>/worktrees/*/gitdir in O(W) reads without spawning git
@@ -325,6 +368,11 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
     DIR *dp = fdopendir(wt_root_fd);
     if (dp == nullptr) {
         close(wt_root_fd);
+        return true;
+    }
+    int dp_fd = dirfd(dp);
+    if (dp_fd < 0) {
+        closedir(dp);
         return true;
     }
 
@@ -348,7 +396,7 @@ static bool discover_repo_worktrees(const char *repo_path, const cwt_config_t *c
         memcpy(rel_gitdir + dlen, "/gitdir", 8);
 
         char raw_target[CWT_MAX_PATH];
-        if (!read_gitdir_file_at(dirfd(dp), rel_gitdir, raw_target, sizeof(raw_target))) {
+        if (!read_gitdir_file_at(dp_fd, rel_gitdir, raw_target, sizeof(raw_target))) {
             continue;
         }
 
@@ -408,27 +456,46 @@ static bool discover_children(const char *parent_dir, const cwt_config_t *cfg, c
             continue;
         }
 
-        // Fast check for <child>/.git relative to parent_dir fd
+        // Fast check for <child>/.git (or bare repo with HEAD + objects/ + worktrees/)
         char rel_git[CWT_MAX_NAME + 8];
-        if (nlen + 6 < sizeof(rel_git)) {
+        int parent_dfd = dirfd(dp);
+        bool child_has_git = false;
+        bool child_is_bare = false;
+        if (parent_dfd >= 0 && nlen + 6 < sizeof(rel_git)) {
             memcpy(rel_git, dname, nlen);
             memcpy(rel_git + nlen, "/.git", 6);
-            if (faccessat(dirfd(dp), rel_git, F_OK, 0) != 0) {
-                continue;
+            if (faccessat(parent_dfd, rel_git, F_OK, 0) == 0) {
+                child_has_git = true;
+            } else {
+                int cfd = openat(parent_dfd, dname, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (cfd >= 0) {
+                    child_is_bare = is_bare_git_repo_at(cfd);
+                    close(cfd);
+                }
             }
         } else {
             char child_full[CWT_MAX_PATH];
-            if (!cwt_path_join_normalize(parent_dir, dname, child_full, sizeof(child_full)) ||
-                !has_dot_git(child_full)) {
-                continue;
+            if (cwt_path_join_normalize(parent_dir, dname, child_full, sizeof(child_full))) {
+                child_has_git = has_dot_git(child_full);
+                if (!child_has_git) {
+                    child_is_bare = is_bare_git_repo(child_full);
+                }
             }
+        }
+        if (!child_has_git && !child_is_bare) {
+            continue;
         }
 
         char child_path[CWT_MAX_PATH];
         if (!cwt_path_join_normalize(parent_dir, dname, child_path, sizeof(child_path))) {
             continue;
         }
-        if (!add_worktree_candidate(out, seen, child_path, cfg, false)) {
+        if (child_is_bare) {
+            if (!discover_repo_worktrees(child_path, cfg, out, seen)) {
+                closedir(dp);
+                return false;
+            }
+        } else if (!add_worktree_candidate(out, seen, child_path, cfg, false)) {
             closedir(dp);
             return false;
         }
@@ -455,7 +522,7 @@ static bool find_ancestor_repo(const char *start_path, char *repo_out, size_t re
     }
 
     for (;;) {
-        if (has_dot_git(cur)) {
+        if (has_dot_git(cur) || is_bare_git_repo(cur)) {
             size_t len = strlen(cur);
             if (len >= repo_cap) {
                 return false;
@@ -494,7 +561,9 @@ bool cwt_discover(const char *const *inputs, size_t input_count, const cwt_confi
         if (arg == nullptr || arg[0] == '\0') {
             continue;
         }
-        bool is_repo = has_dot_git(arg);
+        bool has_git = has_dot_git(arg);
+        bool is_bare = !has_git && is_bare_git_repo(arg);
+        bool is_repo = has_git || is_bare;
         if (cfg->worktrees_mode) {
             if (is_repo) {
                 if (!discover_repo_worktrees(arg, cfg, out, &seen)) {
@@ -511,7 +580,7 @@ bool cwt_discover(const char *const *inputs, size_t input_count, const cwt_confi
                 }
             }
         } else if (is_repo) {
-            if (input_count == 1) {
+            if (input_count == 1 || is_bare) {
                 if (!discover_repo_worktrees(arg, cfg, out, &seen)) {
                     ok = false;
                     break;

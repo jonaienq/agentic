@@ -283,8 +283,12 @@ static bool parse_time_spec(const char *spec, int64_t *out_epoch) {
                     // Optional fractional seconds (.123456)
                     if (pos < len && spec[pos] == '.') {
                         pos++;
+                        size_t frac_start = pos;
                         while (pos < len && isdigit((unsigned char)spec[pos])) {
                             pos++;
+                        }
+                        if (pos == frac_start) {
+                            return false;
                         }
                     }
                 }
@@ -298,12 +302,13 @@ static bool parse_time_spec(const char *spec, int64_t *out_epoch) {
                         int tzh = 0, tzm = 0;
                         if (pos + 5 == len && spec[pos + 2] == ':' &&
                             parse_digits_n(spec + pos, 2, &tzh) &&
-                            parse_digits_n(spec + pos + 3, 2, &tzm)) {
+                            parse_digits_n(spec + pos + 3, 2, &tzm) && tzh <= 23 && tzm <= 59) {
                             tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
                             is_utc = true;
                             pos += 5;
                         } else if (pos + 4 == len && parse_digits_n(spec + pos, 2, &tzh) &&
-                                   parse_digits_n(spec + pos + 2, 2, &tzm)) {
+                                   parse_digits_n(spec + pos + 2, 2, &tzm) && tzh <= 23 &&
+                                   tzm <= 59) {
                             tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
                             is_utc = true;
                             pos += 4;
@@ -676,10 +681,11 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
     size_t size_cap = 0;
     size_t exec_cmds_cap = 0;
 
-    // Match fd/clap precedence: explicit --no-hidden / --ignore override -u regardless of order
-    int hidden_explicit = 0;    // 0=unset, +1=--hidden/-H, -1=--no-hidden
-    int no_ignore_explicit = 0; // 0=unset, +1=--no-ignore/-I, -1=--ignore
-    bool unrestricted = false;
+    // Apply -H/--hidden/--no-hidden, -I/--no-ignore/--ignore, and -u/--unrestricted strictly
+    // in argument order (sharkdp/fd#2192): `--no-hidden -u` behaves like `--no-hidden -H -I`,
+    // while `-u --no-hidden` still disables hidden files.
+    int hidden_explicit = 0;    // 0=unset, +1=--hidden/-H/-u, -1=--no-hidden/--unrestricted=false
+    int no_ignore_explicit = 0; // 0=unset, +1=--no-ignore/-I/-u, -1=--ignore/--unrestricted=false
 
     // Conflict tracking flags
     bool saw_exact_depth = false;
@@ -858,7 +864,8 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
                 }
             } else if (OPT_IS("unrestricted")) {
                 PARSE_BOOL("unrestricted", bval);
-                unrestricted = bval;
+                hidden_explicit = bval ? 1 : -1;
+                no_ignore_explicit = bval ? 1 : -1;
             } else if (OPT_IS("follow")) {
                 PARSE_BOOL("follow", bval);
                 cfg->follow_symlinks = bval;
@@ -1134,7 +1141,8 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
                 no_ignore_explicit = 1;
                 break;
             case 'u':
-                unrestricted = true;
+                hidden_explicit = 1;
+                no_ignore_explicit = 1;
                 break;
             case 'L':
                 cfg->follow_symlinks = true;
@@ -1287,9 +1295,9 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
     end_short_cluster:;
     }
 
-    // Resolve final hidden / no_ignore flags (explicit flags override -u regardless of order)
-    cfg->hidden = (hidden_explicit != 0) ? (hidden_explicit > 0) : unrestricted;
-    cfg->no_ignore = (no_ignore_explicit != 0) ? (no_ignore_explicit > 0) : unrestricted;
+    // Resolve final hidden / no_ignore flags (last flag in argument order wins)
+    cfg->hidden = (hidden_explicit > 0);
+    cfg->no_ignore = (no_ignore_explicit > 0);
 
     // Enforce CLI flag conflicts (all exit 2)
     if (saw_exact_depth && (saw_max_depth || saw_min_depth)) {

@@ -1021,6 +1021,158 @@ static void test_round3_security_regressions(const char *root) {
     g_passed++;
 }
 
+static void test_round5_upstream_regressions(const char *root) {
+    // 1. Nested .git (both directory and linked-worktree file) stops untracked recursion (#5248)
+    {
+        char repo[CWT_MAX_PATH], cmd[CWT_MAX_PATH * 2], p[CWT_MAX_PATH];
+        snprintf(repo, sizeof(repo), "%s/r5_nested_repo", root);
+        ASSERT_TRUE(mkdir(repo, 0755) == 0);
+        snprintf(cmd, sizeof(cmd),
+                 "git -C '%s' init -q -b main && "
+                 "git -C '%s' config user.email t@t && "
+                 "git -C '%s' config user.name t",
+                 repo, repo, repo);
+        ASSERT_TRUE(run_cmd(cmd));
+        snprintf(p, sizeof(p), "%s/top.txt", repo);
+        ASSERT_TRUE(write_text_file(p, "root\n"));
+        snprintf(cmd, sizeof(cmd), "git -C '%s' add top.txt && git -C '%s' commit -q -m init", repo,
+                 repo);
+        ASSERT_TRUE(run_cmd(cmd));
+
+        // Nested repo with .git directory
+        snprintf(p, sizeof(p), "%s/sub_dir_git", repo);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/sub_dir_git/.git", repo);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/sub_dir_git/secret.txt", repo);
+        ASSERT_TRUE(write_text_file(p, "should not count\n"));
+
+        // Nested worktree with .git regular file
+        snprintf(p, sizeof(p), "%s/sub_file_git", repo);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/sub_file_git/.git", repo);
+        ASSERT_TRUE(write_text_file(p, "gitdir: /nonexistent\n"));
+        snprintf(p, sizeof(p), "%s/sub_file_git/nested.txt", repo);
+        ASSERT_TRUE(write_text_file(p, "should not count either\n"));
+
+        // Genuine untracked file in non-git subdir MUST still be counted
+        snprintf(p, sizeof(p), "%s/plain_dir", repo);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/plain_dir/real_untracked.txt", repo);
+        ASSERT_TRUE(write_text_file(p, "count me\n"));
+
+        cwt_config_t cfg = default_cfg();
+        cfg.check_untracked = true;
+        cwt_entry_t entry;
+        memset(&entry, 0, sizeof(entry));
+        ag_arena_t scratch;
+        ag_arena_init(&scratch, 65536);
+        ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+        ASSERT_EQ_U64(entry.untracked_count, 1);
+        ag_arena_destroy(&scratch);
+    }
+
+    // 2. Sparse-index 0040000 tree entry (trailing slash) skipped cleanly without false dirty/missing
+    {
+        char repo[CWT_MAX_PATH], gitdir[CWT_MAX_PATH], p[CWT_MAX_PATH];
+        snprintf(repo, sizeof(repo), "%s/r5_sparse_idx", root);
+        ASSERT_TRUE(mkdir(repo, 0755) == 0);
+        snprintf(gitdir, sizeof(gitdir), "%s/.git", repo);
+        ASSERT_TRUE(mkdir(gitdir, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/HEAD", gitdir);
+        ASSERT_TRUE(write_text_file(p, "ref: refs/heads/main\n"));
+
+        // Build minimal valid DIRC v2 index with 1 sparse-directory entry: mode=0040000, path="cone/"
+        uint8_t idx[128] = {};
+        memcpy(idx, "DIRC", 4);
+        idx[7] = 2; // version 2
+        idx[11] = 1; // 1 entry
+        size_t off = 12;
+        // mode = 0040000 (0x00004000) at offset +24
+        idx[off + 26] = 0x40;
+        idx[off + 27] = 0x00;
+        // flags = name_len = 5 ("cone/") at offset +60 (40 + 20)
+        idx[off + 61] = 5;
+        memcpy(idx + off + 62, "cone/", 5);
+        size_t raw_len = 62 + 5;
+        size_t pad_len = (raw_len + 8u) & ~(size_t)7u;
+        size_t total_len = 12 + pad_len + 20; // +20 byte trailing checksum
+
+        snprintf(p, sizeof(p), "%s/index", gitdir);
+        int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_TRUE(fd >= 0);
+        ASSERT_TRUE(ag_write_all_fd(fd, (const char *)idx, total_len));
+        close(fd);
+
+        cwt_config_t cfg = default_cfg();
+        cfg.check_untracked = true;
+        cwt_entry_t entry;
+        memset(&entry, 0, sizeof(entry));
+        ag_arena_t scratch;
+        ag_arena_init(&scratch, 65536);
+        ASSERT_TRUE(cwt_git_inspect(repo, &cfg, &entry, &scratch));
+        ASSERT_EQ_U64(entry.modified_count, 0);
+        ASSERT_EQ_U64(entry.deleted_count, 0);
+        ASSERT_EQ_U64(entry.untracked_count, 0);
+        ag_arena_destroy(&scratch);
+    }
+
+    // 3. Bare repository discovery (HEAD + objects/ + worktrees/) via -w <bare.git> & container scan
+    {
+        char container[CWT_MAX_PATH], bare[CWT_MAX_PATH], wt[CWT_MAX_PATH], p[CWT_MAX_PATH];
+        snprintf(container, sizeof(container), "%s/r5_bare_container", root);
+        ASSERT_TRUE(mkdir(container, 0755) == 0);
+        snprintf(bare, sizeof(bare), "%s/repo.git", container);
+        ASSERT_TRUE(mkdir(bare, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/HEAD", bare);
+        ASSERT_TRUE(write_text_file(p, "ref: refs/heads/main\n"));
+        snprintf(p, sizeof(p), "%s/objects", bare);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/worktrees", bare);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/worktrees/wt1", bare);
+        ASSERT_TRUE(mkdir(p, 0755) == 0);
+
+        snprintf(wt, sizeof(wt), "%s/r5_bare_wt1", root);
+        ASSERT_TRUE(mkdir(wt, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/.git", wt);
+        char gitfile[CWT_MAX_PATH + 32];
+        snprintf(gitfile, sizeof(gitfile), "gitdir: %s/worktrees/wt1\n", bare);
+        ASSERT_TRUE(write_text_file(p, gitfile));
+
+        snprintf(p, sizeof(p), "%s/worktrees/wt1/HEAD", bare);
+        ASSERT_TRUE(write_text_file(p, "ref: refs/heads/main\n"));
+        snprintf(p, sizeof(p), "%s/worktrees/wt1/commondir", bare);
+        ASSERT_TRUE(write_text_file(p, "../..\n"));
+        snprintf(p, sizeof(p), "%s/worktrees/wt1/gitdir", bare);
+        char target_git[CWT_MAX_PATH + 16];
+        snprintf(target_git, sizeof(target_git), "%s/.git\n", wt);
+        ASSERT_TRUE(write_text_file(p, target_git));
+
+        // Discover directly via -w <bare.git>
+        cwt_config_t cfg = default_cfg();
+        cfg.worktrees_mode = true;
+        cwt_list_t list;
+        cwt_list_init(&list);
+        const char *inputs[1] = {bare};
+        ASSERT_TRUE(cwt_discover(inputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 1);
+        ASSERT_STREQ(list.items[0].path, wt);
+        cwt_list_destroy(&list);
+
+        // Discover via parent container scan
+        cfg.worktrees_mode = false;
+        cwt_list_init(&list);
+        const char *cinputs[1] = {container};
+        ASSERT_TRUE(cwt_discover(cinputs, 1, &cfg, &list));
+        ASSERT_EQ_U64(list.count, 1);
+        ASSERT_STREQ(list.items[0].path, wt);
+        cwt_list_destroy(&list);
+    }
+
+    g_passed++;
+}
+
 int main(void) {
     test_path_normalize();
 
@@ -1036,6 +1188,7 @@ int main(void) {
     test_fuzz_regressions(root);
     test_parallel_bulk_and_pruned_tree_diff(root);
     test_round3_security_regressions(root);
+    test_round5_upstream_regressions(root);
 
     rm_rf(root);
 

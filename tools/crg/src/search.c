@@ -267,11 +267,13 @@ static bool handle_binary_buffer_from_start(const crg_config_t *cfg, const crg_p
     }
 
     if (has_match) {
-        atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+        if (!cfg->files_without_match) {
+            atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+        }
         if (track_stats) {
             atomic_fetch_add_explicit(&out->matched_files, 1, memory_order_relaxed);
         }
-        if (cfg->quiet) {
+        if (cfg->quiet && !cfg->files_without_match) {
             if (!cfg->stats) {
                 atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
             }
@@ -674,7 +676,9 @@ static void finalize_search_result(const crg_config_t *cfg, const crg_pattern_t 
             return;
         }
 
-        atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+        if (!cfg->files_without_match) {
+            atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+        }
         if (track_stats) {
             atomic_fetch_add_explicit(&out->matched_files, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&out->matched_lines, matched_lines, memory_order_relaxed);
@@ -721,11 +725,13 @@ static void finalize_search_result(const crg_config_t *cfg, const crg_pattern_t 
             tail_match = !tail_match;
         }
         if (tail_match) {
-            atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+            if (!cfg->files_without_match) {
+                atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+            }
             if (track_stats) {
                 atomic_fetch_add_explicit(&out->matched_files, 1, memory_order_relaxed);
             }
-            if (cfg->quiet) {
+            if (cfg->quiet && !cfg->files_without_match) {
                 if (!cfg->stats) {
                     atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
                 }

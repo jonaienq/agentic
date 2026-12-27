@@ -114,9 +114,13 @@ void cyq_err_set(cyq_err_t *err, size_t line, size_t col, const char *fmt, ...)
 [[nodiscard]] cyq_val_t *cyq_val_map_cap(ag_arena_t *a, uint32_t initial_cap);
 [[nodiscard]] cyq_val_t *cyq_val_map_from_kvs(ag_arena_t *a, const cyq_kv_t *kvs, uint32_t n);
 
+// Per-process CSPRNG hash seed (initialized once before main() in val.c; 0-overhead relaxed load)
+extern _Atomic uint64_t g_cyq_hash_seed;
+
 // Ultra-fast key hash (shared by val.c and stack-staged map builders)
 AG_INLINE uint32_t cyq_hash32(const char *key, size_t len) {
     const unsigned char *p = (const unsigned char *)key;
+    uint64_t seed = atomic_load_explicit(&g_cyq_hash_seed, memory_order_relaxed);
     if (AG_LIKELY(len <= 8)) {
         uint64_t w = 0;
         if (len >= 4) {
@@ -127,11 +131,11 @@ AG_INLINE uint32_t cyq_hash32(const char *key, size_t len) {
         } else if (len > 0) {
             w = ((uint64_t)p[0]) | ((uint64_t)p[len >> 1] << 8) | ((uint64_t)p[len - 1] << 16);
         }
-        w ^= (uint64_t)len * 0x9E3779B185EBCA87ULL;
+        w ^= seed ^ ((uint64_t)len * 0x9E3779B185EBCA87ULL);
         w *= 0xBF58476D1CE4E5B9ULL;
         return (uint32_t)(w ^ (w >> 32));
     }
-    uint64_t h = (uint64_t)len * 0x9E3779B185EBCA87ULL ^ 0xA0761D6478BD642FULL;
+    uint64_t h = ((uint64_t)len * 0x9E3779B185EBCA87ULL) ^ seed;
     size_t rem = len;
     while (rem >= 8) {
         uint64_t w = 0;

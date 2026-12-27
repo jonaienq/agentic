@@ -551,6 +551,10 @@ static bool build_globals(cjq_arena_t *a, const cjq_config_t *cfg, cjq_var_bind_
         switch (ad->kind) {
         case CJQ_ARG_STR:
             v = cjq_str_view(a, ad->value, strlen(ad->value));
+            if (CJQ_UNLIKELY(v.kind != CJQ_STR)) {
+                fprintf(stderr, "cjq: --arg %s: value too large or out of memory\n", ad->name);
+                return false;
+            }
             break;
         case CJQ_ARG_JSON: {
             const char *p = ad->value;
@@ -578,6 +582,10 @@ static bool build_globals(cjq_arena_t *a, const cjq_config_t *cfg, cjq_var_bind_
                 return false;
             }
             v = cjq_str_view(a, fbuf, flen);
+            if (CJQ_UNLIKELY(v.kind != CJQ_STR)) {
+                fprintf(stderr, "cjq: --rawfile %s: file too large or out of memory\n", ad->value);
+                return false;
+            }
             break;
         }
         case CJQ_ARG_SLURPFILE: {

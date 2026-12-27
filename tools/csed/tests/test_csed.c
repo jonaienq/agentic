@@ -1213,6 +1213,47 @@ static void test_fuzz_regressions(void) {
         const char *in = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!\n";
         run_case_ere("reg_pcre2_backtrack_limit", "s/(a+)+$/X/", in, in);
     }
+
+    // 9. GNU sed 4.9 `0r file`: prepends file contents before line 1
+    {
+        char hdr_path[] = "/tmp/csed_r5_0r_XXXXXX";
+        int hfd = mkstemp(hdr_path);
+        check_true("reg_0r_mkstemp", hfd >= 0);
+        if (hfd >= 0) {
+            const char *hdr = "HEADER1\nHEADER2\n";
+            check_true("reg_0r_write", ag_write_all_fd(hfd, hdr, strlen(hdr)));
+            close(hfd);
+
+            char script[512];
+            snprintf(script, sizeof(script), "0r %s", hdr_path);
+            run_case("reg_0r_normal", script, "line1\nline2\n", "HEADER1\nHEADER2\nline1\nline2\n");
+            run_case("reg_0r_empty_input", script, "", "");
+            run_case_q("reg_0r_quiet", script, "line1\nline2\n", "HEADER1\nHEADER2\n");
+
+            snprintf(script, sizeof(script), "0r %s\n1d", hdr_path);
+            run_case("reg_0r_before_1d", script, "line1\nline2\n", "HEADER1\nHEADER2\nline2\n");
+
+            snprintf(script, sizeof(script), "1d\n0r %s", hdr_path);
+            run_case("reg_0r_after_1d", script, "line1\nline2\n", "line2\n");
+
+            snprintf(script, sizeof(script), "0r %s\n1i\\INSERT", hdr_path);
+            run_case("reg_0r_before_1i", script, "line1\n", "HEADER1\nHEADER2\nINSERT\nline1\n");
+
+            snprintf(script, sizeof(script), "1i\\INSERT\n0r %s", hdr_path);
+            run_case("reg_0r_after_1i", script, "line1\n", "INSERT\nHEADER1\nHEADER2\nline1\n");
+
+            run_case("reg_0r_missing_file", "0r /tmp/csed_definitely_missing_r5_xyz", "a\n", "a\n");
+
+            // Negated 0!r must be rejected at parse time
+            csed_prog_t badp;
+            csed_run_opts_t bopts = {};
+            snprintf(script, sizeof(script), "0!r %s", hdr_path);
+            check_true("reg_0r_negated_rejected",
+                       !csed_parse_program(&badp, script, strlen(script), bopts, err, sizeof(err)));
+
+            (void)unlink(hdr_path);
+        }
+    }
 }
 
 int main(void) {

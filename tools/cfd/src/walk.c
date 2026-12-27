@@ -1400,8 +1400,9 @@ static void handle_entry(cfd_walk_ctx_t *ctx, cfd_worker_t *w, int dirfd, const 
                      has_ancestor_loop(ancestors, meta->dev, meta->ino))) {
         if (cfg->show_errors) {
             bool ns = (dir_path_len > 0 && dir_path[dir_path_len - 1] != '/');
-            fprintf(stderr, "cfd: File system loop found: %.*s%s%.*s points to an ancestor\n",
-                    (int)dir_path_len, dir_path, ns ? "/" : "", (int)nlen, name);
+            cfd_stderr_write_safe_path("cfd: File system loop found: ", dir_path, dir_path_len,
+                                       ns ? "/" : "", name, nlen, " points to an ancestor\n",
+                                       nullptr);
         }
         return;
     }
@@ -2868,7 +2869,8 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
             if (CFD_UNLIKELY(dirfd < 0)) {
                 if (!xdev_skipped && (depth == 0 || cfg->show_errors)) {
                     const char *open_target = (path_len == 0) ? "." : w->cur_path;
-                    fprintf(stderr, "cfd: '%s': %s\n", open_target, strerror(errno));
+                    cfd_stderr_write_safe_path("cfd: '", open_target, strlen(open_target), nullptr,
+                                               nullptr, 0, "': ", strerror(errno));
                 }
                 if (depth == 0) {
                     atomic_store_explicit(&ctx->had_error, 1, memory_order_relaxed);
@@ -2901,9 +2903,9 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
                     if (has_ancestor_loop(ancestors, cur_dev, cur_ino)) {
                         if (cfg->show_errors) {
                             const char *open_target = (path_len == 0) ? "." : w->cur_path;
-                            fprintf(stderr,
-                                    "cfd: File system loop found: %s points to an ancestor\n",
-                                    open_target);
+                            cfd_stderr_write_safe_path("cfd: File system loop found: ", open_target,
+                                                       strlen(open_target), nullptr, nullptr, 0,
+                                                       " points to an ancestor\n", nullptr);
                         }
                         close(dirfd);
                         cfd_ignore_frame_unref(frame);
@@ -3101,8 +3103,9 @@ static void process_job(cfd_walk_ctx_t *ctx, cfd_worker_t *w, cfd_dir_job_t *job
         if (CFD_UNLIKELY(next_fd < 0)) {
             if (!next_xdev_skipped && cfg->show_errors) {
                 bool ns = (path_len > 0 && w->cur_path[path_len - 1] != '/');
-                fprintf(stderr, "cfd: '%s%s%s': %s\n", path_len > 0 ? w->cur_path : "",
-                        ns ? "/" : "", sub0_name, strerror(errno));
+                cfd_stderr_write_safe_path("cfd: '", path_len > 0 ? w->cur_path : "", path_len,
+                                           ns ? "/" : "", sub0_name, sub0_len, "': ",
+                                           strerror(errno));
             }
             cfd_ignore_frame_unref(frame);
             break;
@@ -3858,11 +3861,13 @@ int cfd_walk_run(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_outp
             rc = lstat(raw_root, &rst);
         }
         if (rc != 0) {
-            fprintf(stderr, "cfd: Search path \"%s\" is not a directory.\n", raw_root);
+            cfd_stderr_write_safe_path("cfd: Search path \"", raw_root, strlen(raw_root), nullptr,
+                                       nullptr, 0, "\" is not a directory.\n", nullptr);
             continue;
         }
         if (!S_ISDIR(rst.st_mode)) {
-            fprintf(stderr, "cfd: '%s': is not a directory\n", raw_root);
+            cfd_stderr_write_safe_path("cfd: '", raw_root, strlen(raw_root), nullptr, nullptr, 0,
+                                       "': is not a directory\n", nullptr);
             continue;
         }
         valid_roots++;

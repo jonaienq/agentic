@@ -3,6 +3,51 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/random.h>
+#elif !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+#include <fcntl.h>
+#endif
+
+_Atomic uint64_t g_cyq_hash_seed = 0xA0761D6478BD642FULL;
+
+__attribute__((constructor)) static void cyq_init_hash_seed(void) {
+    uint64_t seed = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&seed, sizeof(seed));
+#else
+    bool ok = false;
+#if defined(__linux__)
+    if (getrandom(&seed, sizeof(seed), 0) == (ssize_t)sizeof(seed)) {
+        ok = true;
+    }
+#endif
+    if (!ok) {
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, &seed, sizeof(seed)) == (ssize_t)sizeof(seed)) {
+                ok = true;
+            }
+            close(fd);
+        }
+    }
+    if (!ok) {
+        seed = ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&seed ^ (uint64_t)time(nullptr);
+    }
+#endif
+    seed ^= 0xA0761D6478BD642FULL;
+    seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
+    seed ^= seed >> 31;
+    if (seed == 0) {
+        seed = 0xA0761D6478BD642FULL;
+    }
+    atomic_store_explicit(&g_cyq_hash_seed, seed, memory_order_relaxed);
+}
 
 constexpr size_t CYQ_MAP_HASH_THRESHOLD = 16;
 

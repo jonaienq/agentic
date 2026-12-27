@@ -1866,6 +1866,186 @@ static void test_round3_security_and_guard_pages(void) {
     }
 }
 
+static void test_round4_deep_builtins_regressions(void) {
+    cjq_arena_t a;
+    cjq_arena_init(&a, 16384);
+    char err[256] = {};
+
+    // 1. implode edge codepoints: negative, > 0x10FFFF, UTF-16 surrogates 0xD800..0xDFFF -> U+FFFD
+    {
+        const char *js = "[-1, 65, 55296, 57343, 1114112, 128640]";
+        const char *pos = js;
+        cjq_val_t doc = cjq_null();
+        CHECK(cjq_json_parse_one(&a, &pos, js + strlen(js), &doc, err, sizeof(err)) == CJQ_PARSE_OK);
+        cjq_ast_t *ast = cjq_filter_parse(&a, "implode | explode", 17, err, sizeof(err));
+        CHECK(ast != nullptr);
+        cjq_eval_ctx_t ctx;
+        cjq_eval_ctx_init(&ctx, &a, nullptr);
+        collect_t col = {.a = &a};
+        CHECK(cjq_eval(&ctx, ast, doc, collect_emit, &col));
+        CHECK(col.count == 1 && col.items[0].kind == CJQ_ARR && col.items[0].u.arr->len == 6);
+        CHECK(col.items[0].u.arr->items[0].u.i64 == 0xFFFD);
+        CHECK(col.items[0].u.arr->items[1].u.i64 == 65);
+        CHECK(col.items[0].u.arr->items[2].u.i64 == 0xFFFD);
+        CHECK(col.items[0].u.arr->items[3].u.i64 == 0xFFFD);
+        CHECK(col.items[0].u.arr->items[4].u.i64 == 0xFFFD);
+        CHECK(col.items[0].u.arr->items[5].u.i64 == 128640);
+    }
+
+    // 2. Formatting empty string array element without NULL pointer arithmetic
+    {
+        cjq_val_t arr = cjq_arr_new(&a, 2);
+        CHECK(cjq_arr_push(&a, arr, cjq_str_view(&a, "", 0)));
+        CHECK(cjq_arr_push(&a, arr, cjq_str_view(&a, "ok", 2)));
+        cjq_buf_t out;
+        cjq_buf_init(&out);
+        cjq_fmt_opts_t opts = {.compact = false, .indent = 2};
+        CHECK(cjq_val_fmt(&out, arr, &opts));
+        CHECK(cjq_buf_append_ch(&out, '\0'));
+        CHECK(out.data != nullptr && strstr(out.data, "\"ok\"") != nullptr);
+        cjq_buf_destroy(&out);
+    }
+
+    // 3. Untested builtins smoke: fromjson/tojson, bsearch, combinations, transpose, label/break, until/while
+    {
+        static const struct {
+            const char *flt;
+            const char *js;
+        } cases[] = {
+            {"tojson | fromjson", "{\"a\":[1,2,{\"b\":\"x\"}]}"},
+            {"bsearch(3)", "[1,2,3,4,5]"},
+            {"[combinations]", "[[1,2],[3,4]]"},
+            {"transpose", "[[1,2],[3,4,5]]"},
+            {"ascii_downcase | ascii_upcase", "\"AbC_123\""},
+            {"indices(\"aa\")", "\"aaaa\""},
+            {"label $o | foreach .[] as $x (0; . + $x; if . > 3 then break $o else . end)", "[1,2,3,4]"},
+            {"until(. >= 5; . + 1)", "0"},
+            {"[limit(4; while(. < 10; . + 2))]", "0"},
+            {"isempty(empty)", "null"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const char *pos = cases[i].js;
+            cjq_val_t doc = cjq_null();
+            CHECK(cjq_json_parse_one(&a, &pos, cases[i].js + strlen(cases[i].js), &doc, err,
+                                     sizeof(err)) == CJQ_PARSE_OK);
+            cjq_ast_t *ast =
+                cjq_filter_parse(&a, cases[i].flt, strlen(cases[i].flt), err, sizeof(err));
+            CHECK(ast != nullptr);
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &a, nullptr);
+            collect_t col = {.a = &a};
+            CHECK(cjq_eval(&ctx, ast, doc, collect_emit, &col));
+            CHECK(col.count >= 1);
+        }
+    }
+
+    cjq_arena_destroy(&a);
+}
+
+static void test_round5_upstream_cve_regressions(void) {
+    cjq_arena_t a;
+    cjq_arena_init(&a, 32768);
+    char err[256] = {};
+
+    // 1. CVE-2026-40164: per-process CSPRNG hash seed initialized & deterministic within process
+    {
+        uint64_t seed = atomic_load_explicit(&g_cjq_hash_seed, memory_order_relaxed);
+        CHECK(seed != 0);
+        uint64_t h1 = cjq_hash_bytes("alpha_key", 9);
+        uint64_t h2 = cjq_hash_bytes("alpha_key", 9);
+        uint64_t h3 = cjq_hash_bytes("alpha_kez", 9);
+        CHECK(h1 == h2);
+        CHECK(h1 != h3);
+        CHECK(cjq_hash_bytes("", 0) == cjq_hash_bytes("", 0));
+    }
+
+    // 2. jqlang/jq#3911: strptime rejects embedded NUL in input AND format
+    {
+        static const struct {
+            const char *js;
+            const char *flt;
+            bool expect_ok;
+        } cases[] = {
+            {"\"2024-01-02\"", "strptime(\"%Y-%m-%d\")", true},
+            {"\"2024-01-02\\u0000trailing\"", "strptime(\"%Y-%m-%d\")", false},
+            {"\"2024-01-02\"", "strptime(\"%Y-%m-%d\\u0000trailing\")", false},
+            {"\"2024-01-02\\u0000\"", "strptime(\"%Y-%m-%d\\u0000\")", false},
+            {"\"\\u0000\"", "strptime(\"\")", false},
+            {"\"\"", "strptime(\"\\u0000\")", false},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const char *pos = cases[i].js;
+            cjq_val_t doc = cjq_null();
+            CHECK(cjq_json_parse_one(&a, &pos, cases[i].js + strlen(cases[i].js), &doc, err,
+                                     sizeof(err)) == CJQ_PARSE_OK);
+            cjq_ast_t *ast =
+                cjq_filter_parse(&a, cases[i].flt, strlen(cases[i].flt), err, sizeof(err));
+            CHECK(ast != nullptr);
+            cjq_eval_ctx_t ctx;
+            cjq_eval_ctx_init(&ctx, &a, nullptr);
+            collect_t col = {.a = &a};
+            bool ok = cjq_eval(&ctx, ast, doc, collect_emit, &col);
+            CHECK(ok == cases[i].expect_ok);
+            if (cases[i].expect_ok) {
+                CHECK(col.count == 1 && col.items[0].kind == CJQ_ARR &&
+                      col.items[0].u.arr->items[0].u.i64 == 2024);
+            }
+        }
+    }
+
+    // 3. CVE-2026-43896: cjq_val_clone depth guard (no stack overflow on >10000-deep structures)
+    {
+        cjq_arena_t dst_a;
+        cjq_arena_init(&dst_a, 32768);
+
+        // Shallow nested clone succeeds
+        cjq_val_t ok_arr = cjq_int(42);
+        for (uint32_t d = 0; d < 64; ++d) {
+            cjq_val_t wrap = cjq_arr_new(&a, 1);
+            CHECK(cjq_arr_push(&a, wrap, ok_arr));
+            ok_arr = wrap;
+        }
+        bool td = false;
+        cjq_val_t cloned_ok = cjq_val_clone_checked(&dst_a, ok_arr, &td);
+        CHECK(!td && cjq_val_eq(ok_arr, cloned_ok));
+
+        // 10005-deep array triggers too_deep without stack overflow
+        cjq_val_t deep_arr = cjq_arr_new(&a, 0);
+        for (uint32_t d = 0; d < 10005; ++d) {
+            cjq_val_t wrap = cjq_arr_new(&a, 1);
+            CHECK(cjq_arr_push(&a, wrap, deep_arr));
+            deep_arr = wrap;
+        }
+        td = false;
+        cjq_val_t cloned_deep = cjq_val_clone_checked(&dst_a, deep_arr, &td);
+        CHECK(td && cloned_deep.kind == CJQ_NULL);
+
+        // 10005-deep object triggers too_deep without stack overflow
+        cjq_val_t deep_obj = cjq_obj_new(&a, 0);
+        for (uint32_t d = 0; d < 10005; ++d) {
+            cjq_val_t wrap = cjq_obj_new(&a, 1);
+            CHECK(cjq_obj_set(&a, wrap, "a", 1, deep_obj));
+            deep_obj = wrap;
+        }
+        td = false;
+        cjq_val_t cloned_obj = cjq_val_clone_checked(&dst_a, deep_obj, &td);
+        CHECK(td && cloned_obj.kind == CJQ_NULL);
+
+        // Verify cjq_val_fmt on deep_obj caps cleanly with "<skipped: too deep>"
+        cjq_buf_t fbuf;
+        cjq_buf_init(&fbuf);
+        cjq_fmt_opts_t fopts = {.compact = false, .sort_keys = true, .indent = 2};
+        CHECK(cjq_val_fmt(&fbuf, deep_obj, &fopts));
+        CHECK(cjq_buf_append_ch(&fbuf, '\0'));
+        CHECK(strstr(fbuf.data, "<skipped: too deep>") != nullptr);
+        cjq_buf_destroy(&fbuf);
+
+        cjq_arena_destroy(&dst_a);
+    }
+
+    cjq_arena_destroy(&a);
+}
+
 int main(void) {
     test_simd();
     test_arena();
@@ -1880,6 +2060,8 @@ int main(void) {
     test_wave2_fusions_and_fast_paths();
     test_security_fuzz_regressions_v036();
     test_round3_security_and_guard_pages();
+    test_round4_deep_builtins_regressions();
+    test_round5_upstream_cve_regressions();
 
     if (g_fails > 0) {
         fprintf(stderr, "cjq_tests: %llu/%llu FAILED\n", (unsigned long long)g_fails,

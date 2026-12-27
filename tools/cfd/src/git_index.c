@@ -464,24 +464,28 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
         const char *raw_root = roots[r];
         struct stat rst;
         if (stat(raw_root, &rst) != 0) {
-            fprintf(stderr, "cfd: '%s': %s\n", raw_root, strerror(errno));
+            cfd_stderr_write_safe_path("cfd: '", raw_root, strlen(raw_root), nullptr, nullptr, 0,
+                                       "': ", strerror(errno));
             continue;
         }
         if (!S_ISDIR(rst.st_mode)) {
-            fprintf(stderr, "cfd: '%s': is not a directory\n", raw_root);
+            cfd_stderr_write_safe_path("cfd: '", raw_root, strlen(raw_root), nullptr, nullptr, 0,
+                                       "': is not a directory\n", nullptr);
             continue;
         }
 
         char root_abs[PATH_MAX];
         if (realpath(raw_root, root_abs) == nullptr) {
-            fprintf(stderr, "cfd: '%s': %s\n", raw_root, strerror(errno));
+            cfd_stderr_write_safe_path("cfd: '", raw_root, strlen(raw_root), nullptr, nullptr, 0,
+                                       "': ", strerror(errno));
             continue;
         }
 
         char repo_root[PATH_MAX];
         char git_dir[PATH_MAX];
         if (!find_git_repo(root_abs, repo_root, sizeof(repo_root), git_dir, sizeof(git_dir))) {
-            fprintf(stderr, "cfd: '%s': not a git repository\n", raw_root);
+            cfd_stderr_write_safe_path("cfd: '", raw_root, strlen(raw_root), nullptr, nullptr, 0,
+                                       "': not a git repository\n", nullptr);
             continue;
         }
 
@@ -564,7 +568,8 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
                 // Brand new git repo with no index yet -> 0 tracked files
                 continue;
             }
-            fprintf(stderr, "cfd: failed to open '%s': %s\n", index_path, strerror(errno));
+            cfd_stderr_write_safe_path("cfd: failed to open '", index_path, strlen(index_path),
+                                       nullptr, nullptr, 0, "': ", strerror(errno));
             had_fatal = true;
             continue;
         }
@@ -576,7 +581,8 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
             if (is_empty_reg) {
                 continue;
             }
-            fprintf(stderr, "cfd: invalid git index '%s'\n", index_path);
+            cfd_stderr_write_safe_path("cfd: invalid git index '", index_path, strlen(index_path),
+                                       nullptr, nullptr, 0, "'\n", nullptr);
             had_fatal = true;
             continue;
         }
@@ -586,7 +592,8 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
             (const unsigned char *)mmap(nullptr, idx_size, PROT_READ, MAP_PRIVATE, idx_fd, 0);
         close(idx_fd);
         if (data == MAP_FAILED) {
-            fprintf(stderr, "cfd: mmap failed for '%s': %s\n", index_path, strerror(errno));
+            cfd_stderr_write_safe_path("cfd: mmap failed for '", index_path, strlen(index_path),
+                                       nullptr, nullptr, 0, "': ", strerror(errno));
             had_fatal = true;
             continue;
         }
@@ -594,7 +601,8 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
         // Validate DIRC header
         if (memcmp(data, "DIRC", 4) != 0) {
             munmap((void *)data, idx_size);
-            fprintf(stderr, "cfd: invalid git index signature in '%s'\n", index_path);
+            cfd_stderr_write_safe_path("cfd: invalid git index signature in '", index_path,
+                                       strlen(index_path), nullptr, nullptr, 0, "'\n", nullptr);
             had_fatal = true;
             continue;
         }
@@ -612,8 +620,9 @@ int cfd_run_tracked(const cfd_config_t *cfg, const cfd_matcher_t *matcher, cfd_o
             repo_fd = open(repo_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (repo_fd < 0) {
                 munmap((void *)data, idx_size);
-                fprintf(stderr, "cfd: failed to open repo root '%s': %s\n", repo_root,
-                        strerror(errno));
+                cfd_stderr_write_safe_path("cfd: failed to open repo root '", repo_root,
+                                           strlen(repo_root), nullptr, nullptr, 0, "': ",
+                                           strerror(errno));
                 had_fatal = true;
                 continue;
             }

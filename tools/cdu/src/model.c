@@ -82,10 +82,10 @@ uint32_t cdu_forest_add_node(cdu_forest_t *f, uint32_t parent, const char *name,
         f->node_cap = new_cap;
     }
 
-    // Reserve name bytes (+1 for NUL terminator)
+    // Reserve name bytes (+1 for NUL terminator); name_off is uint32_t (4 GiB arena ceiling)
     size_t need_names = 0;
     if (ckd_add(&need_names, f->names_len, name_len) ||
-        ckd_add(&need_names, need_names, (size_t)1)) {
+        ckd_add(&need_names, need_names, (size_t)1) || need_names > (size_t)UINT32_MAX) {
         return CDU_NO_NODE;
     }
     if (need_names > f->names_cap) {
@@ -794,6 +794,135 @@ cleanup:
     free(root_of);
     free(dfs_order);
     free(tmp_roots);
+}
+
+void cdu_forest_remove_node(cdu_forest_t *f, uint32_t target) {
+    if (f == nullptr || target >= f->node_count) {
+        return;
+    }
+    cdu_node_t *tn = &f->nodes[target];
+    if ((tn->flags & CDU_NF_EXCLUDED) != 0) {
+        return;
+    }
+    uint32_t parent = tn->parent;
+    if (parent != CDU_NO_NODE && parent < f->node_count) {
+        // Unlink from parent's sibling list
+        uint32_t *link_ptr = &f->nodes[parent].first_child;
+        while (*link_ptr != CDU_NO_NODE) {
+            if (*link_ptr == target) {
+                *link_ptr = tn->next_sibling;
+                break;
+            }
+            link_ptr = &f->nodes[*link_ptr].next_sibling;
+        }
+    }
+    tn->next_sibling = CDU_NO_NODE;
+
+    bool target_is_dir = (tn->kind == CDU_NODE_DIR);
+    bool target_counted_file =
+        !target_is_dir && (tn->flags & CDU_NF_DUP_ZERO) == 0 && tn->ino != 0;
+    uint64_t target_dev = tn->dev;
+    uint64_t target_ino = tn->ino;
+
+    uint64_t rm_disk = target_is_dir
+                           ? tn->sub_disk_bytes
+                           : ((tn->flags & CDU_NF_DUP_ZERO) ? 0ULL : tn->disk_bytes);
+    uint64_t rm_app = target_is_dir
+                          ? tn->sub_apparent_bytes
+                          : ((tn->flags & CDU_NF_DUP_ZERO) ? 0ULL : tn->apparent_bytes);
+    uint64_t rm_files = target_is_dir ? tn->sub_files : 1ULL;
+    uint64_t rm_dirs = target_is_dir ? (tn->sub_dirs + 1ULL) : 0ULL;
+
+    // Subtract totals up the ancestor chain
+    for (uint32_t p = parent; p != CDU_NO_NODE && p < f->node_count; p = f->nodes[p].parent) {
+        cdu_node_t *pn = &f->nodes[p];
+        pn->sub_disk_bytes = sat_sub_u64(pn->sub_disk_bytes, rm_disk);
+        pn->sub_apparent_bytes = sat_sub_u64(pn->sub_apparent_bytes, rm_app);
+        pn->sub_files = sat_sub_u64(pn->sub_files, rm_files);
+        pn->sub_dirs = sat_sub_u64(pn->sub_dirs, rm_dirs);
+    }
+
+    // Mark deleted subtree as excluded iteratively
+    bool dir_deleted_counted_hl = false;
+    size_t cap = 64;
+    uint32_t *stack = malloc(cap * sizeof(uint32_t));
+    if (stack == nullptr) {
+        tn->flags |= CDU_NF_EXCLUDED;
+    } else {
+        size_t sp = 0;
+        stack[sp++] = target;
+        while (sp > 0) {
+            uint32_t cur = stack[--sp];
+            cdu_node_t *cn = &f->nodes[cur];
+            if (target_is_dir && cn->kind != CDU_NODE_DIR &&
+                (cn->flags & CDU_NF_DUP_ZERO) == 0 && cn->ino != 0) {
+                dir_deleted_counted_hl = true;
+            }
+            cn->flags |= CDU_NF_EXCLUDED;
+            for (uint32_t c = cn->first_child; c != CDU_NO_NODE && c < f->node_count;
+                 c = f->nodes[c].next_sibling) {
+                if (sp == cap) {
+                    size_t nc = cap * 2;
+                    uint32_t *ns = realloc(stack, nc * sizeof(uint32_t));
+                    if (ns == nullptr) {
+                        break;
+                    }
+                    stack = ns;
+                    cap = nc;
+                }
+                stack[sp++] = c;
+            }
+        }
+        free(stack);
+    }
+
+    // Hardlink sibling promotion (dundee/gdu#890):
+    // When deleting the counted link of a hardlink group, promote the surviving sibling
+    // CDU_NF_DUP_ZERO node(s) with matching (dev, ino) so remaining hardlinks keep accurate
+    // disk and apparent byte totals.
+    if (target_counted_file) {
+        uint32_t first_sib = CDU_NO_NODE;
+        uint32_t sib_count = 0;
+        for (uint32_t i = 0; i < f->node_count; ++i) {
+            cdu_node_t *sn = &f->nodes[i];
+            if ((sn->flags & CDU_NF_EXCLUDED) != 0 || (sn->flags & CDU_NF_DUP_ZERO) == 0) {
+                continue;
+            }
+            if (sn->dev == target_dev && sn->ino == target_ino) {
+                if (first_sib == CDU_NO_NODE) {
+                    first_sib = i;
+                }
+                sib_count++;
+            }
+        }
+        if (sib_count == 1u && f->nodes[first_sib].parent == parent) {
+            // Fast path: sole surviving sibling shares the same parent, so LCA is unchanged.
+            cdu_node_t *sn = &f->nodes[first_sib];
+            sn->flags &= (uint8_t)~CDU_NF_DUP_ZERO;
+            sn->sub_disk_bytes = sn->disk_bytes;
+            sn->sub_apparent_bytes = sn->apparent_bytes;
+            sn->sub_inodes = 1ULL;
+            for (uint32_t p = sn->parent; p != CDU_NO_NODE && p < f->node_count;
+                 p = f->nodes[p].parent) {
+                cdu_node_t *pn = &f->nodes[p];
+                pn->sub_disk_bytes = sat_add_u64(pn->sub_disk_bytes, sn->disk_bytes);
+                pn->sub_apparent_bytes = sat_add_u64(pn->sub_apparent_bytes, sn->apparent_bytes);
+                pn->sub_inodes = sat_add_u64(pn->sub_inodes, 1ULL);
+            }
+        } else if (sib_count > 0u) {
+            // Cross-directory or multi-sibling hardlink: re-finalize so LCA & every ancestor
+            // directory total (including sibling files) remain exact.
+            cdu_forest_finalize(f, false);
+        }
+    } else if (dir_deleted_counted_hl) {
+        for (uint32_t i = 0; i < f->node_count; ++i) {
+            if ((f->nodes[i].flags & CDU_NF_EXCLUDED) == 0 &&
+                (f->nodes[i].flags & CDU_NF_DUP_ZERO) != 0) {
+                cdu_forest_finalize(f, false);
+                break;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

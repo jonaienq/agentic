@@ -1471,6 +1471,7 @@ typedef struct {
     uint32_t *ht_idx; // 1-based index into files[]
     uint32_t ht_mask;
     bool has_gitignore;
+    bool has_dot_git;
     bool load_failed;
 } bulk_dir_t;
 
@@ -1646,6 +1647,8 @@ static bulk_dir_t *bulk_cache_load(bulk_cache_t *bc, int wt_fd, const char *dir_
 
                 if (nlen == 10 && memcmp(ename, ".gitignore", 10) == 0) {
                     bd->has_gitignore = true;
+                } else if (nlen == 4 && memcmp(ename, ".git", 4) == 0) {
+                    bd->has_dot_git = true;
                 }
 
                 fsobj_type_t otype = VNON;
@@ -1779,7 +1782,7 @@ static bulk_dir_t *bulk_cache_load(bulk_cache_t *bc, int wt_fd, const char *dir_
 // Register pre-parsed directory entries (produced by parallel intra-worktree workers) into bulk_cache
 static void bulk_cache_register(bulk_cache_t *bc, const char *dir_path, size_t dir_len,
                                 bulk_file_t *files, uint32_t file_count, bool has_gitignore,
-                                bool load_failed) {
+                                bool has_dot_git, bool load_failed) {
     if (bc == nullptr || dir_len > UINT32_MAX) return;
     if (bc->cap == 0) {
         if (!bulk_cache_grow_slots(bc, 64u)) return;
@@ -1797,6 +1800,7 @@ static void bulk_cache_register(bulk_cache_t *bc, const char *dir_path, size_t d
     bd->files = files;
     bd->file_count = file_count;
     bd->has_gitignore = has_gitignore;
+    bd->has_dot_git = has_dot_git;
     bd->load_failed = load_failed;
 
     size_t mask = bc->cap - 1u;
@@ -1825,6 +1829,7 @@ typedef struct {
     bool loaded;
     bool load_failed;
     bool has_gitignore;
+    bool has_dot_git;
 } bulk_single_t;
 
 static void bulk_single_init(bulk_single_t *bs, uint8_t *io_buf) {
@@ -1867,6 +1872,7 @@ static bool bulk_single_load(bulk_single_t *bs, int wt_fd, const char *dir_path,
     bs->file_count = 0;
     bs->overflow_len = 0;
     bs->has_gitignore = false;
+    bs->has_dot_git = false;
     bs->ht_mask = 0;
     if (dir_len >= sizeof(bs->cur_dir)) {
         bs->load_failed = true;
@@ -1982,6 +1988,8 @@ static bool bulk_single_load(bulk_single_t *bs, int wt_fd, const char *dir_path,
             }
             if (nlen == 10 && memcmp(ename, ".gitignore", 10) == 0) {
                 bs->has_gitignore = true;
+            } else if (nlen == 4 && memcmp(ename, ".git", 4) == 0) {
+                bs->has_dot_git = true;
             }
 
             fsobj_type_t otype = VNON;
@@ -2566,7 +2574,9 @@ static void walk_untracked_rec(walk_ctx_t *ctx, int dir_fd, const char *rel_pref
             (ctx->bulk_cache != nullptr) ? bulk_cache_find(ctx->bulk_cache, child_rel, clen)
                                          : nullptr;
         if (child_cached != nullptr && !child_cached->load_failed) {
-            walk_untracked_rec(ctx, -1, child_rel, clen, depth + 1);
+            if (!child_cached->has_dot_git) {
+                walk_untracked_rec(ctx, -1, child_rel, clen, depth + 1);
+            }
             continue;
         }
 #endif
@@ -2574,7 +2584,11 @@ static void walk_untracked_rec(walk_ctx_t *ctx, int dir_fd, const char *rel_pref
         const char *open_rel = (dir_fd >= 0) ? dname : child_rel;
         int sub_fd = openat(open_base, open_rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (sub_fd >= 0) {
-            walk_untracked_rec(ctx, sub_fd, child_rel, clen, depth + 1);
+            // Do not descend into embedded git repos (nested worktrees or submodules, #5248)
+            struct stat git_st;
+            if (fstatat(sub_fd, ".git", &git_st, AT_SYMLINK_NOFOLLOW) != 0) {
+                walk_untracked_rec(ctx, sub_fd, child_rel, clen, depth + 1);
+            }
             close(sub_fd);
         }
     }
@@ -3615,13 +3629,19 @@ static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint
         return false;
     }
 
+    int pdfd = dirfd(dp);
+    if (pdfd < 0) {
+        closedir(dp);
+        return false;
+    }
+
     bool found = false;
     struct dirent *de;
     while (!found && (de = readdir(dp)) != nullptr) {
         size_t nlen = strlen(de->d_name);
         if (nlen < 5u || memcmp(de->d_name + nlen - 4u, ".idx", 4u) != 0) continue;
 
-        int ifd = openat(dirfd(dp), de->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int ifd = openat(pdfd, de->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (ifd < 0) continue;
         struct stat ist;
         if (fstat(ifd, &ist) != 0 || !S_ISREG(ist.st_mode) || ist.st_size < 1032) {
@@ -3640,7 +3660,7 @@ static bool read_packed_object(int common_fd, cwt_common_entry_t *ce, const uint
             char pack_name[CWT_MAX_NAME];
             memcpy(pack_name, de->d_name, nlen - 4u);
             memcpy(pack_name + nlen - 4u, ".pack", 6u);
-            int pfd = openat(dirfd(dp), pack_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            int pfd = openat(pdfd, pack_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (pfd >= 0) {
                 struct stat pst;
                 if (fstat(pfd, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 12) {
@@ -4460,6 +4480,7 @@ typedef struct {
     char *out_names;
     uint32_t out_file_count;
     bool out_has_gitignore;
+    bool out_has_dot_git;
     bool out_load_failed;
     bool out_populated;
 #endif
@@ -4574,6 +4595,7 @@ static void *intra_stat_worker_fn(void *arg) {
         if (pool->save_for_untracked && use_bulk) {
             dg->out_load_failed = !bulk_loaded;
             dg->out_has_gitignore = bs.has_gitignore;
+            dg->out_has_dot_git = bs.has_dot_git;
             dg->out_populated = true;
             if (bulk_loaded && bs.file_count > 0) {
                 size_t total_name_bytes = 0;
@@ -4879,7 +4901,12 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                         pos = entry_start + padded_len;
                     }
 
-                    if (!is_safe_rel_path(entry_path, entry_path_len)) {
+                    bool is_sparse_dir = ((mode & 0170000u) == 0040000u);
+                    size_t safe_len = (is_sparse_dir && entry_path_len > 1u &&
+                                       entry_path[entry_path_len - 1u] == '/')
+                                          ? (entry_path_len - 1u)
+                                          : entry_path_len;
+                    if (!is_safe_rel_path(entry_path, safe_len)) {
                         parse_ok = false;
                         break;
                     }
@@ -4906,7 +4933,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                     }
                     stage0_non_ita++;
                     if ((flags & 0x8000u) != 0 || (ext_flags & 0x4000u) != 0) continue;
-                    if ((mode & 0170000u) == 0160000u) continue;
+                    if ((mode & 0170000u) == 0160000u || is_sparse_dir) continue;
 
                     size_t dlen = 0;
                     const char *base_name = entry_path;
@@ -5074,6 +5101,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                                                     par_dirs[di].dir_len, par_dirs[di].out_files,
                                                     par_dirs[di].out_file_count,
                                                     par_dirs[di].out_has_gitignore,
+                                                    par_dirs[di].out_has_dot_git,
                                                     par_dirs[di].out_load_failed);
                             }
                         }
@@ -5207,7 +5235,12 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                 }
             }
 
-            if (!is_safe_rel_path(entry_path, entry_path_len)) {
+            bool is_sparse_dir = ((mode & 0170000u) == 0040000u);
+            size_t safe_len = (is_sparse_dir && entry_path_len > 1u &&
+                               entry_path[entry_path_len - 1u] == '/')
+                                  ? (entry_path_len - 1u)
+                                  : entry_path_len;
+            if (!is_safe_rel_path(entry_path, safe_len)) {
                 parse_ok = false;
                 break;
             }
@@ -5239,8 +5272,9 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
             }
 
             uint32_t obj_type = mode & 0170000u;
-            if (obj_type == 0160000u) {
-                // Gitlink / submodule: directory on disk, don't compare file mtime/size
+            if (obj_type == 0160000u || obj_type == 0040000u) {
+                // Gitlink / submodule (0160000) or sparse-index tree entry (0040000):
+                // directory on disk (or sparse cone), don't compare file mtime/size
                 continue;
             }
 
@@ -5479,7 +5513,8 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                             p2 = es + pl;
                         }
                         uint16_t estage = (eflags >> 12) & 0x3u;
-                        if (estage != 0 || (eext & 0x2000u) != 0 || ep == nullptr) {
+                        if (estage != 0 || (eext & 0x2000u) != 0 || ep == nullptr ||
+                            (emode & 0170000u) == 0040000u) {
                             continue;
                         }
                         if (is_under_matched_cache_tree(&ctm, ep, eplen, &skip_pfx, &skip_len)) {

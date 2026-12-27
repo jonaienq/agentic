@@ -76,6 +76,15 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    // Fail-fast export path validation before running disk scan or import (dundee/gdu#873)
+    if (cfg.mode == CDU_MODE_EXPORT_NCDU && cfg.export_file != nullptr &&
+        strcmp(cfg.export_file, "-") != 0) {
+        if (cdu_ncdu_validate_export_path(cfg.export_file) != 0) {
+            cdu_config_destroy(&cfg);
+            return 1;
+        }
+    }
+
     // 1. Import from ncdu JSON v1 file (-f)
     if (cfg.import_file != nullptr) {
         cdu_forest_t forest;

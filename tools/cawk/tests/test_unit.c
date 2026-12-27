@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -591,6 +592,181 @@ static void test_fuzz_regressions(void) {
     }
 }
 
+static void test_round4_uaf_and_cli_regressions(void) {
+    // 1. Borrowed-field UAF regressions:
+    //    - sub/gsub with repl=$1 when $0 is dirty (vm_rebuild_dollar0 frees fields[0].owned)
+    //    - OFS = $1 when $0 is dirty (vm_before_builtin_store materializes stack & frees field)
+    //    - x = ($0 = $1) and x = ($1 = $1) (OP_STORE_FIELD without POP frees borrowed val)
+    static const char *const uaf_progs[] = {
+        "{ sub(/a*/, \"X\", $1); sub(/b/, $1) }",
+        "{ $1 = \"hello_world_long_owned_field\"; sub(/b/, $1); gsub(/x/, $1, $0) }",
+        "{ $1 = \"hello_world_long_owned_field\"; i = 0; sub(/b/, $1, $i) }",
+        "{ $1 = \"hello_world_long_owned_field\"; OFS = $1; s = $0 }",
+        "{ $1 = \"hello_world_long_owned_field\"; x = ($0 = $1); y = ($1 = $1); z = x y }",
+        "BEGIN { RS=\"[0-9]+\"; FS=\"[,;:]+\" } { a[NR,$1,$2]=$0 } END { delete a }",
+        "BEGIN { SUBSEP=\"@@\"; a[1,2,3]=42; delete a[1,2,3]; SUBSEP=\"\"; a[1,2]=7; delete a }",
+        "BEGIN { OFMT=\"%n%999999s\"; CONVFMT=\"%s\"; x = sprintf(\"%c %a %g %e %x %d\", 65, 1.5, log(-1), exp(1000), -exp(1000), -9223372036854775808) }",
+    };
+
+    char tmp_path[] = "/tmp/cawk_r4_uaf_XXXXXX";
+    int tfd = mkstemp(tmp_path);
+    CHECK(tfd >= 0, "create temp input file for round4 UAF regression");
+    if (tfd >= 0) {
+        const char *sample = "aabbb123,def;ghi456\nhello world\n";
+        ssize_t wr = write(tfd, sample, strlen(sample));
+        CHECK(wr == (ssize_t)strlen(sample), "write sample input");
+        close(tfd);
+
+        for (size_t i = 0; i < sizeof(uaf_progs) / sizeof(uaf_progs[0]); ++i) {
+            cawk_arena_t a;
+            cawk_arena_init(&a, 16384);
+            cawk_ast_prog_t ast = {};
+            char err[256];
+            CHECK(cawk_parse(&a, uaf_progs[i], strlen(uaf_progs[i]), &ast, err, sizeof(err)),
+                  "parse round4 UAF regression AWK program");
+            cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+            CHECK(prog != nullptr, "compile round4 UAF regression AWK program");
+            if (prog != nullptr) {
+                char *ops[1] = {tmp_path};
+                cawk_config_t cfg = {
+                    .operands = ops,
+                    .operand_count = 1,
+                    .safe_mode = true,
+                    .argv0 = "cawk",
+                    .step_limit = 8192,
+                    .quiet_errors = true,
+                };
+                int rc = cawk_vm_run(prog, &cfg);
+                CHECK(rc == 0, "round4 UAF regression program runs cleanly under ASan");
+                cawk_prog_destroy(prog);
+            }
+            cawk_arena_destroy(&a);
+        }
+        unlink(tmp_path);
+    }
+
+    // 2. CLI NULL argv / argv[i] hardening (Clang Static Analyzer)
+    {
+        cawk_config_t cfg = {};
+        CHECK(cawk_cli_parse(2, nullptr, &cfg) == 2, "cawk_cli_parse handles nullptr argv");
+        cawk_config_destroy(&cfg);
+
+        char *null_prog[2] = {(char *)"cawk", nullptr};
+        CHECK(cawk_cli_parse(2, null_prog, &cfg) == 2, "cawk_cli_parse handles nullptr program");
+        cawk_config_destroy(&cfg);
+
+        char *null_op[3] = {(char *)"cawk", (char *)"BEGIN{}", nullptr};
+        CHECK(cawk_cli_parse(3, null_op, &cfg) == 0 && cfg.operand_count == 1 &&
+                  cfg.operands[0] != nullptr && cfg.operands[0][0] == '\0',
+              "cawk_cli_parse handles nullptr operand safely");
+        cawk_config_destroy(&cfg);
+    }
+}
+
+static void test_round5_upstream_regressions(void) {
+    // 1. onetrueawk/awk#270: -v RS='\x00' and -v RS='\0' must preserve 1-byte NUL RS
+    //    (splitting NUL-delimited records instead of falling back to paragraph mode!)
+    {
+        char in_path[] = "/tmp/cawk_r5_nul_XXXXXX";
+        int fd = mkstemp(in_path);
+        CHECK(fd >= 0, "create temp NUL-delimited file");
+        if (fd >= 0) {
+            const char data[] = "rec1\nstill1\0rec2\0rec3\0";
+            ssize_t wr = write(fd, data, sizeof(data) - 1);
+            CHECK(wr == (ssize_t)(sizeof(data) - 1), "write NUL records");
+            close(fd);
+
+            static const char *const rs_args[2] = {"RS=\\x00", "RS=\\0"};
+            for (int k = 0; k < 2; ++k) {
+                char *argv_cli[] = {
+                    (char *)"cawk",
+                    (char *)"-v",
+                    (char *)rs_args[k],
+                    (char *)"END { exit (NR == 3 && length(RS) == 1 ? 0 : 1) }",
+                    in_path,
+                    nullptr,
+                };
+                cawk_config_t cfg = {};
+                CHECK(cawk_cli_parse(5, argv_cli, &cfg) == 0, "parse -v RS=\\x00/\\0");
+                CHECK(cfg.var_count == 1 && cfg.vars[0].value_len == 1 &&
+                          cfg.vars[0].value[0] == '\0',
+                      "cawk_var_assign_t preserves 1-byte NUL value_len");
+
+                cawk_arena_t a;
+                cawk_arena_init(&a, 16384);
+                cawk_ast_prog_t ast = {};
+                char err[256] = {};
+                CHECK(cawk_parse(&a, cfg.prog_src, cfg.prog_len, &ast, err, sizeof(err)),
+                      "parse NUL RS program");
+                cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+                CHECK(prog != nullptr, "compile NUL RS program");
+                if (prog != nullptr) {
+                    int rc = cawk_vm_run(prog, &cfg);
+                    CHECK(rc == 0, "NUL RS splits 3 records with length(RS)==1");
+                    cawk_prog_destroy(prog);
+                }
+                cawk_arena_destroy(&a);
+                cawk_config_destroy(&cfg);
+            }
+            unlink(in_path);
+        }
+    }
+
+    // 2. `delete ARGV` must not crash or misbehave
+    {
+        const char *src = "BEGIN { delete ARGV; ARGC = 1; exit 0 }";
+        cawk_arena_t a;
+        cawk_arena_init(&a, 16384);
+        cawk_ast_prog_t ast = {};
+        char err[256] = {};
+        CHECK(cawk_parse(&a, src, strlen(src), &ast, err, sizeof(err)), "parse delete ARGV");
+        cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+        CHECK(prog != nullptr, "compile delete ARGV");
+        if (prog != nullptr) {
+            char *ops[1] = {(char *)"/nonexistent_never_opened"};
+            cawk_config_t cfg = {
+                .operands = ops,
+                .operand_count = 1,
+                .argv0 = (char *)"cawk",
+                .quiet_errors = true,
+            };
+            int rc = cawk_vm_run(prog, &cfg);
+            CHECK(rc == 0, "delete ARGV succeeds cleanly");
+            cawk_prog_destroy(prog);
+        }
+        cawk_arena_destroy(&a);
+    }
+
+    // 3. `getline < dir` on a directory must return -1 (not hang or return 0)
+    {
+        char dir_tmpl[] = "/tmp/cawk_r5_dir_XXXXXX";
+        CHECK(mkdtemp(dir_tmpl) != nullptr, "mkdtemp for getline < dir test");
+        char prog_buf[512];
+        snprintf(prog_buf, sizeof(prog_buf),
+                 "BEGIN { r = (getline x < \"%s\"); close(\"%s\"); exit (r == -1 ? 0 : 1) }",
+                 dir_tmpl, dir_tmpl);
+        cawk_arena_t a;
+        cawk_arena_init(&a, 16384);
+        cawk_ast_prog_t ast = {};
+        char err[256] = {};
+        CHECK(cawk_parse(&a, prog_buf, strlen(prog_buf), &ast, err, sizeof(err)),
+              "parse getline < dir");
+        cawk_prog_t *prog = cawk_compile(&ast, err, sizeof(err));
+        CHECK(prog != nullptr, "compile getline < dir");
+        if (prog != nullptr) {
+            cawk_config_t cfg = {
+                .argv0 = (char *)"cawk",
+                .quiet_errors = true,
+            };
+            int rc = cawk_vm_run(prog, &cfg);
+            CHECK(rc == 0, "getline < dir returns -1");
+            cawk_prog_destroy(prog);
+        }
+        cawk_arena_destroy(&a);
+        rmdir(dir_tmpl);
+    }
+}
+
 int main(void) {
     test_simd_primitives();
     test_values_and_posix_rules();
@@ -598,6 +774,8 @@ int main(void) {
     test_regex_and_leftmost_longest();
     test_parser_static_hints_and_fast_paths();
     test_fuzz_regressions();
+    test_round4_uaf_and_cli_regressions();
+    test_round5_upstream_regressions();
 
     printf("cawk unit tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

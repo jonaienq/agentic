@@ -1083,6 +1083,92 @@ static void test_guard_page_simd(void) {
     if (m2 != MAP_FAILED) munmap(m2, page_sz * 3u);
 }
 
+static void test_round4_zero_cap_table_growth(void) {
+    // Regression: cuniq_table_insert must grow cleanly even if entry_cap starts at 0
+    cuniq_table_t t;
+    CHECK(cuniq_table_init(&t, 16u, false, true, false));
+    free(t.entries);
+    t.entries = nullptr;
+    t.entry_cap = 0u;
+    t.entry_len = 0u;
+    bool is_new = false;
+    CHECK(cuniq_table_insert(&t, "hello", 5u, 0u, 5u, &is_new));
+    CHECK(is_new && t.entry_len == 1u && t.entry_cap >= 16u);
+    CHECK(cuniq_table_insert(&t, "hello", 5u, 0u, 5u, &is_new));
+    CHECK(!is_new && t.entry_len == 1u && t.entries[0].count == 2u);
+    cuniq_table_destroy(&t);
+}
+
+static void test_round5_upstream_cve_regressions(void) {
+    // 1. CVE-2026-56391: multibyte / truncated UTF-8 lines with -w must never OOB read
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t page_sz = (ps > 0) ? (size_t)ps : 4096u;
+        unsigned char *mem = (unsigned char *)mmap(nullptr, page_sz * 3u, PROT_READ | PROT_WRITE,
+                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        if (mem != MAP_FAILED) {
+            CHECK(mprotect(mem, page_sz, PROT_NONE) == 0);
+            CHECK(mprotect(mem + page_sz * 2u, page_sz, PROT_NONE) == 0);
+            unsigned char *hi = mem + page_sz * 2u;
+
+            // Truncated UTF-8 lead bytes (0xF0, 0xE2, 0xC3) right against PROT_NONE guard page
+            static const char k_mb[] = "\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\xf0";
+            for (size_t len = 1u; len <= sizeof(k_mb) - 1u; ++len) {
+                char *buf = (char *)(hi - len);
+                memcpy(buf, k_mb, len);
+                for (size_t w = 0u; w <= 16u; ++w) {
+                    cuniq_cfg_t cfg = {.has_check_chars = true, .check_chars = w};
+                    const char *kp = nullptr;
+                    size_t kl = 0u;
+                    cuniq_extract_key(&cfg, buf, len, &kp, &kl);
+                    CHECK(kp == buf && kl <= len && kl <= w);
+                }
+            }
+            munmap(mem, page_sz * 3u);
+        }
+
+        // End-to-end -w with multibyte / invalid UTF-8 lines
+        const char mb_in[] = "\xc3\xa9X\n\xc3\xa9Y\n\xf0\x9f\n\xf0\x9f";
+        cuniq_cfg_t cfg = {.has_check_chars = true, .check_chars = 2u, .count = true};
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_mmap(&cfg, mb_in, sizeof(mb_in) - 1u, &out) == 0);
+        CHECK(out.len > 0u);
+        ag_buf_destroy(&out);
+    }
+
+    // 2. CVE-2026-40164: per-process seeded wyhash preserves case-folding invariants and -U/--top
+    {
+        // Verify icase/exact hash agreement across short, medium, and >48-byte keys
+        const char *up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_EXTRA";
+        const char *lo = "abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijklmnopqrstuvwxyz_extra";
+        for (size_t len = 0u; len <= strlen(up); ++len) {
+            CHECK(cuniq_hash_bytes_icase(up, len) == cuniq_hash_bytes(lo, len));
+            CHECK(cuniq_hash_bytes_icase(lo, len) == cuniq_hash_bytes(lo, len));
+        }
+
+        // Verify -U --top with 2048 distinct keys runs cleanly under seeded SwissTable
+        ag_buf_t in;
+        ag_buf_init(&in);
+        for (int i = 0; i < 2048; ++i) {
+            char line[32];
+            int n = snprintf(line, sizeof(line), "key_%04d\n", i);
+            CHECK(ag_buf_append(&in, line, (size_t)n));
+            if (i < 5) {
+                CHECK(ag_buf_append(&in, line, (size_t)n));
+            }
+        }
+        cuniq_cfg_t cfg = {.unsorted = true, .count = true, .has_top = true, .top_n = 5u};
+        ag_buf_t out;
+        ag_buf_init(&out);
+        CHECK(run_mmap(&cfg, in.data, in.len, &out) == 0);
+        CHECK(strstr(out.data, "2 key_0000") != nullptr);
+        ag_buf_destroy(&in);
+        ag_buf_destroy(&out);
+    }
+}
+
 int main(void) {
     (void)signal(SIGPIPE, SIG_IGN);
     test_simd_icase_and_hash();
@@ -1097,6 +1183,8 @@ int main(void) {
     test_fuzz_edge_cases();
     test_chunked_streaming_boundaries();
     test_guard_page_simd();
+    test_round4_zero_cap_table_growth();
+    test_round5_upstream_cve_regressions();
 
     printf("cuniq_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

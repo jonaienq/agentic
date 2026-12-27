@@ -47,10 +47,14 @@
 #define CJQ_VERSION "0.1.2"
 #endif
 
+// Per-process CSPRNG hash seed (initialized once before main() in val.c; 0-overhead relaxed load)
+extern _Atomic uint64_t g_cjq_hash_seed;
+
 // Fast 64-bit word-at-a-time hash (SplitMix64/Murmur3 avalanche, strict-aliasing safe)
 CJQ_INLINE uint64_t cjq_hash_bytes(const char *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
-    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
+    uint64_t seed = atomic_load_explicit(&g_cjq_hash_seed, memory_order_relaxed);
+    uint64_t h = seed ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
     while (len >= 8) {
         uint64_t w;
         memcpy(&w, p, 8);

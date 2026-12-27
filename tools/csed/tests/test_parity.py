@@ -449,6 +449,29 @@ def main():
                 f"rc_ref={rc_ref} rc_ip={rc_ip} len={len(got_ip_ring)} vs {len(exp_ref)} err={err_ip!r} ref_err={err_ref!r}",
             )
 
+        # CVE-2026-5958 class: csed -i must refuse editing a symlink in-place
+        sym_real = os.path.join(td, "sym_real.txt")
+        sym_link = os.path.join(td, "sym_link.txt")
+        with open(sym_real, "wb") as f:
+            f.write(b"alpha\nbeta\n")
+        os.symlink(sym_real, sym_link)
+        rc_sym, out_sym, err_sym = run_cmd([csed_bin, "-i", "s/alpha/OMEGA/", sym_link])
+        with open(sym_real, "rb") as f:
+            got_real = f.read()
+        check(
+            "inplace_refuses_symlink",
+            rc_sym != 0 and os.path.islink(sym_link) and got_real == b"alpha\nbeta\n"
+            and b"symlink" in err_sym.lower(),
+            f"rc={rc_sym} islink={os.path.islink(sym_link)} real={got_real!r} err={err_sym!r}",
+        )
+
+        # GNU sed 4.9 0r file parity
+        hdr_file = os.path.join(td, "hdr0r.txt")
+        with open(hdr_file, "wb") as f:
+            f.write(b"HDR_A\nHDR_B\n")
+        check_sed("gnu49_0r_prepend", [f"0r {hdr_file}"], b"one\ntwo\n", b"HDR_A\nHDR_B\none\ntwo\n")
+        check_sed("gnu49_0r_empty", [f"0r {hdr_file}"], b"", b"")
+
     gsed_note = f" (diff vs {gsed_bin})" if gsed_bin else " (standalone)"
     print(f"csed_parity_tests{gsed_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

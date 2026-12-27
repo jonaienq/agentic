@@ -1280,6 +1280,112 @@ static void test_round3_security_dos_and_guard_pages(void) {
     ag_arena_destroy(&a);
 }
 
+static void test_round4_query_uninit_and_edge_regressions(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 16384);
+
+    // 1. Lexer error inside qp_consume must NOT read uninitialized tok_t.pos or overwrite p->err
+    static const char *const bad_lex_queries[] = {
+        "if .a \"unterminated",
+        "if .a then 1 else 2 \"unterminated",
+        ".a.\"unterminated",
+        "(1 \"unterminated",
+        "[1 \"unterminated",
+        "select(1 \"unterminated",
+        ".[:\"unterminated",
+        ".[0:\"unterminated",
+        ".[0 \"unterminated",
+        "{(.a \"unterminated",
+        "{(1) \"unterminated",
+    };
+    for (size_t i = 0; i < sizeof(bad_lex_queries) / sizeof(bad_lex_queries[0]); ++i) {
+        cyq_err_t err = {};
+        cyq_expr_t *ex = cyq_query_compile(&a, bad_lex_queries[i], strlen(bad_lex_queries[i]), &err);
+        ASSERT_TRUE(ex == nullptr);
+        ASSERT_TRUE(strstr(err.msg, "unterminated") != nullptr);
+    }
+
+    // 2. YAML edge features: extreme block scalar chomping, complex keys, non-map merge keys
+    {
+        const char *yml =
+            "base: &b\n"
+            "  x: 1\n"
+            "m1:\n"
+            "  <<: *b\n"
+            "  y: 2\n"
+            "m2:\n"
+            "  <<: \"not_a_map\"\n"
+            "  z: 3\n"
+            "? [k1, k2]\n"
+            ": v1\n"
+            "blk: |-2\n"
+            "  hello\n"
+            "  world\n\n";
+        cyq_val_list_t docs;
+        cyq_list_init(&docs);
+        cyq_err_t err = {};
+        ASSERT_TRUE(cyq_parse_yaml(&a, yml, strlen(yml), &docs, &err));
+        ASSERT_TRUE(docs.len == 1);
+        cyq_val_t *m1x = eval_one(&a, docs.items[0], ".m1.x");
+        ASSERT_TRUE(m1x != nullptr && m1x->type == CYQ_INT && m1x->u.i == 1);
+        cyq_val_t *blk = eval_one(&a, docs.items[0], ".blk");
+        ASSERT_VAL_STREQ(blk, "hello\nworld");
+        cyq_list_destroy(&docs);
+    }
+
+    ag_arena_destroy(&a);
+}
+
+static void test_round5_upstream_cve_regressions(void) {
+    ag_arena_t a;
+    ag_arena_init(&a, 16384);
+
+    // 1. CVE-2026-40164: per-process CSPRNG hash seed initialized & deterministic within process
+    {
+        uint64_t seed = atomic_load_explicit(&g_cyq_hash_seed, memory_order_relaxed);
+        ASSERT_TRUE(seed != 0);
+        ASSERT_TRUE(cyq_hash32("abc", 3) == cyq_hash32("abc", 3));
+        ASSERT_TRUE(cyq_hash32("abc", 3) != cyq_hash32("abd", 3));
+        ASSERT_TRUE(cyq_hash32("longer_key_over_8_bytes", 23) ==
+                    cyq_hash32("longer_key_over_8_bytes", 23));
+        ASSERT_TRUE(cyq_hash32("longer_key_over_8_bytes", 23) !=
+                    cyq_hash32("longer_key_over_8_bytez", 23));
+    }
+
+    // 2. mikefarah/yq#3001 sibling: UTF-8 codepoint-aware string reverse
+    {
+        static const struct {
+            const char *in;
+            const char *exp;
+        } cases[] = {
+            {"", ""},
+            {"a", "a"},
+            {"abcdef", "fedcba"},
+            {"h\xc3\xa9llo \xf0\x9f\x9a\x80", "\xf0\x9f\x9a\x80 oll\xc3\xa9h"},
+            {"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", "\xe8\xaa\x9e\xe6\x9c\xac\xe6\x97\xa5"},
+            {"\xf0\x9f\x9a\x80\xf0\x9f\x8e\x89\xf0\x9f\x94\xa5",
+             "\xf0\x9f\x94\xa5\xf0\x9f\x8e\x89\xf0\x9f\x9a\x80"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            cyq_val_t *sv = cyq_val_str(&a, cases[i].in, strlen(cases[i].in));
+            cyq_val_t *rev = eval_one(&a, sv, "reverse");
+            ASSERT_VAL_STREQ(rev, cases[i].exp);
+            cyq_val_t *rev2 = eval_one(&a, rev, "reverse");
+            ASSERT_VAL_STREQ(rev2, cases[i].in);
+        }
+
+        // Invalid UTF-8 bytes preserved intact without corruption or OOB reads
+        const char raw_in[] = "\xff\xc3\xa9\x80\xfe";
+        const char raw_exp[] = "\xfe\x80\xc3\xa9\xff";
+        cyq_val_t *sv = cyq_val_str(&a, raw_in, sizeof(raw_in) - 1);
+        cyq_val_t *rev = eval_one(&a, sv, "reverse");
+        ASSERT_TRUE(rev != nullptr && rev->type == CYQ_STR && rev->u.s.len == sizeof(raw_exp) - 1 &&
+                    memcmp(rev->u.s.ptr, raw_exp, rev->u.s.len) == 0);
+    }
+
+    ag_arena_destroy(&a);
+}
+
 int main(void) {
     RUN_TEST(test_json_basic);
     RUN_TEST(test_json_multidoc);
@@ -1297,6 +1403,8 @@ int main(void) {
     RUN_TEST(test_wave2_dom_regressions);
     RUN_TEST(test_wave3_security_fuzz_regressions);
     RUN_TEST(test_round3_security_dos_and_guard_pages);
+    RUN_TEST(test_round4_query_uninit_and_edge_regressions);
+    RUN_TEST(test_round5_upstream_cve_regressions);
 
     printf("\nRan %d tests, %d failed\n", g_tests_run, g_tests_failed);
     return g_tests_failed == 0 ? 0 : 1;

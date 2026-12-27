@@ -4,6 +4,53 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/random.h>
+#elif !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+#include <fcntl.h>
+#endif
+
+_Atomic uint64_t g_cjq_hash_seed = 0x9e3779b97f4a7c15ULL;
+
+__attribute__((constructor)) static void cjq_init_hash_seed(void) {
+    uint64_t seed = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&seed, sizeof(seed));
+#else
+    bool ok = false;
+#if defined(__linux__)
+    if (getrandom(&seed, sizeof(seed), 0) == (ssize_t)sizeof(seed)) {
+        ok = true;
+    }
+#endif
+    if (!ok) {
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, &seed, sizeof(seed)) == (ssize_t)sizeof(seed)) {
+                ok = true;
+            }
+            close(fd);
+        }
+    }
+    if (!ok) {
+        seed = ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&seed ^ (uint64_t)time(nullptr);
+    }
+#endif
+    seed ^= 0x9e3779b97f4a7c15ULL;
+    seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
+    seed ^= seed >> 31;
+    if (seed == 0) {
+        seed = 0x9e3779b97f4a7c15ULL;
+    }
+    atomic_store_explicit(&g_cjq_hash_seed, seed, memory_order_relaxed);
+}
+
+static constexpr uint32_t CJQ_VAL_MAX_DEPTH = 10000;
 
 // ---------------------------------------------------------------------------
 // Growable byte buffer helpers (declared in common.h)
@@ -546,7 +593,11 @@ cjq_val_t cjq_obj_del(cjq_arena_t *a, cjq_val_t obj, const char *key, size_t kle
     return res;
 }
 
-cjq_val_t cjq_val_clone(cjq_arena_t *a, cjq_val_t v) {
+static cjq_val_t cjq_val_clone_rec(cjq_arena_t *a, cjq_val_t v, uint32_t depth, bool *too_deep) {
+    if (CJQ_UNLIKELY(depth > CJQ_VAL_MAX_DEPTH)) {
+        if (too_deep != nullptr) *too_deep = true;
+        return cjq_null();
+    }
     switch (v.kind) {
     case CJQ_NULL:
     case CJQ_FALSE:
@@ -579,7 +630,10 @@ cjq_val_t cjq_val_clone(cjq_arena_t *a, cjq_val_t v) {
             return cjq_null();
         }
         for (uint32_t i = 0; i < src->len; ++i) {
-            dst.u.arr->items[i] = cjq_val_clone(a, src->items[i]);
+            dst.u.arr->items[i] = cjq_val_clone_rec(a, src->items[i], depth + 1u, too_deep);
+            if (CJQ_UNLIKELY(too_deep != nullptr && *too_deep)) {
+                return cjq_null();
+            }
         }
         dst.u.arr->len = src->len;
         return dst;
@@ -596,11 +650,15 @@ cjq_val_t cjq_val_clone(cjq_arena_t *a, cjq_val_t v) {
             if (CJQ_UNLIKELY(kcopy == nullptr)) {
                 return cjq_null();
             }
+            cjq_val_t vc = cjq_val_clone_rec(a, src->pairs[i].val, depth + 1u, too_deep);
+            if (CJQ_UNLIKELY(too_deep != nullptr && *too_deep)) {
+                return cjq_null();
+            }
             no->pairs[i] = (cjq_kv_t){
                 .key = kcopy,
                 .key_len = src->pairs[i].key_len,
                 .key_hash = src->pairs[i].key_hash,
-                .val = cjq_val_clone(a, src->pairs[i].val),
+                .val = vc,
             };
         }
         no->len = src->len;
@@ -617,6 +675,15 @@ cjq_val_t cjq_val_clone(cjq_arena_t *a, cjq_val_t v) {
     }
     }
     return cjq_null();
+}
+
+cjq_val_t cjq_val_clone(cjq_arena_t *a, cjq_val_t v) {
+    return cjq_val_clone_rec(a, v, 0, nullptr);
+}
+
+cjq_val_t cjq_val_clone_checked(cjq_arena_t *a, cjq_val_t v, bool *too_deep) {
+    if (too_deep != nullptr) *too_deep = false;
+    return cjq_val_clone_rec(a, v, 0, too_deep);
 }
 
 // ---------------------------------------------------------------------------
@@ -749,8 +816,6 @@ static void cjq_sort_key_order(uint32_t *order, uint32_t n, const cjq_kv_t *pair
         }
     }
 }
-
-static constexpr uint32_t CJQ_VAL_MAX_DEPTH = 10000;
 
 static bool cjq_val_eq_rec(cjq_val_t a, cjq_val_t b, uint32_t depth, bool *too_deep) {
     if (CJQ_UNLIKELY(depth > CJQ_VAL_MAX_DEPTH)) {
@@ -1114,9 +1179,12 @@ static bool cjq_val_fmt_rec(cjq_buf_t *dst, cjq_val_t v, const cjq_fmt_opts_t *o
                 if (CJQ_LIKELY(ev.kind == CJQ_STR)) {
                     const char *sp = ev.u.str->ptr;
                     uint32_t sl = ev.u.str->len;
-                    const char *hit =
-                        (sl > 0 && sp != nullptr) ? cjq_simd_scan_str_esc(sp, sp + sl) : sp;
-                    if (CJQ_LIKELY(hit == sp + sl)) {
+                    bool plain_str = (sl == 0);
+                    if (!plain_str && sp != nullptr) {
+                        const char *hit = cjq_simd_scan_str_esc(sp, sp + sl);
+                        plain_str = (hit == sp + sl);
+                    }
+                    if (CJQ_LIKELY(plain_str)) {
                         if (CJQ_UNLIKELY(!cjq_buf_ensure_inline(dst, ind_n + (size_t)sl + 4u))) {
                             return false;
                         }

@@ -4992,7 +4992,14 @@ static bool index_stream_cb(cjq_val_t row, void *udata) {
         cjq_buf_init(&kb);
         val_to_text_buf(&kb, keys.u.arr->items[i]);
         char *kc = cjq_arena_strndup(a, kb.data != nullptr ? kb.data : "", kb.len);
-        cjq_obj_set(a, ic->dict, kc, kb.len, row);
+        if (CJQ_UNLIKELY(kc == nullptr)) {
+            cjq_buf_destroy(&kb);
+            return raise_err(ic->st, "out of memory");
+        }
+        if (!cjq_obj_set(a, ic->dict, kc, kb.len, row)) {
+            cjq_buf_destroy(&kb);
+            return raise_err(ic->st, "out of memory");
+        }
         cjq_buf_destroy(&kb);
     }
     return true;
@@ -6140,10 +6147,16 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                                    : (uint32_t)cp;
                 char u8[4];
                 size_t n = utf8_encode_one(ucp, u8);
-                cjq_buf_append(&dst, u8, n);
+                if (CJQ_UNLIKELY(!cjq_buf_append(&dst, u8, n))) {
+                    cjq_buf_destroy(&dst);
+                    return raise_err(st, "out of memory");
+                }
             }
             cjq_val_t sv = cjq_str_copy(a, dst.data != nullptr ? dst.data : "", dst.len);
             cjq_buf_destroy(&dst);
+            if (CJQ_UNLIKELY(sv.kind != CJQ_STR)) {
+                return raise_err(st, "out of memory");
+            }
             return emit(sv, udata);
         }
         // --- Math (0-arg) ---
@@ -6761,6 +6774,8 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
             }
             cjq_val_t fmts = cjq_null();
             if (!eval_collect(st, env, args[0], input, &fmts)) return false;
+            bool input_has_nul = (input.u.str->len > 0 &&
+                                  memchr(input.u.str->ptr, '\0', input.u.str->len) != nullptr);
             char *scopy = (char *)malloc((size_t)input.u.str->len + 1);
             if (scopy == nullptr) return raise_err(st, "out of memory");
             if (input.u.str->len > 0) memcpy(scopy, input.u.str->ptr, input.u.str->len);
@@ -6770,6 +6785,12 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                 if (fv.kind != CJQ_STR) {
                     free(scopy);
                     return raise_err(st, "strptime/1 requires string inputs and arguments");
+                }
+                if (CJQ_UNLIKELY(input_has_nul ||
+                                 (fv.u.str->len > 0 &&
+                                  memchr(fv.u.str->ptr, '\0', fv.u.str->len) != nullptr))) {
+                    free(scopy);
+                    return raise_err(st, "strptime/1 does not support embedded NUL bytes");
                 }
                 char *fcopy = (char *)malloc((size_t)fv.u.str->len + 1);
                 if (fcopy == nullptr) {
@@ -6782,13 +6803,14 @@ CJQ_NOINLINE static bool eval_call(eval_state_t *st, eval_env_t env, const cjq_a
                 memset(&tm_val, 0, sizeof(tm_val));
                 tm_val.tm_mday = 1;
                 const char *endp = strptime(scopy, fcopy, &tm_val);
-                free(fcopy);
                 if (endp == nullptr || (size_t)(endp - scopy) != input.u.str->len) {
+                    raise_err(st, "date \"%.*s\" does not match format \"%.*s\"",
+                              (int)input.u.str->len, scopy, (int)fv.u.str->len, fcopy);
+                    free(fcopy);
                     free(scopy);
-                    return raise_err(st, "date \"%.*s\" does not match format \"%.*s\"",
-                                     (int)input.u.str->len, input.u.str->ptr, (int)fv.u.str->len,
-                                     fv.u.str->ptr);
+                    return false;
                 }
+                free(fcopy);
                 int64_t yr = (int64_t)tm_val.tm_year + 1900LL;
                 int64_t d = cjq_days_from_civil(yr, tm_val.tm_mon + 1, tm_val.tm_mday);
                 int wday = (int)((d + 4LL) % 7LL);

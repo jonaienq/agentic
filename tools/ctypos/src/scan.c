@@ -1240,6 +1240,14 @@ static size_t ct_process_ident_full(ct_scan_ctx_t *sc, uint32_t line_num, size_t
             }
             if (is_upper(prev_c) && is_upper(cur_c) &&
                 w + 1 < id_end && is_lower((unsigned char)buf[w + 1])) {
+                // Do not split a single trailing lowercase 's'/'d' suffix off an all-caps
+                // acronym (e.g. DELETEs, UUIDs, HTTPs, DELETEd) when it ends the word.
+                unsigned char next_c = (unsigned char)buf[w + 1];
+                if ((next_c == 's' || next_c == 'd') &&
+                    (w + 2 == id_end || !is_alpha((unsigned char)buf[w + 2]))) {
+                    w++;
+                    continue;
+                }
                 break;
             }
             w++;

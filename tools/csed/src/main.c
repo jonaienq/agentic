@@ -103,8 +103,12 @@ static bool exec_in_place_file(csed_prog_t *prog, const csed_run_opts_t *opts, c
         return false;
     }
     struct stat st;
-    if (stat(path, &st) != 0) {
+    if (lstat(path, &st) != 0) {
         fprintf(stderr, "csed: %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        fprintf(stderr, "csed: %s: refusing to edit symlink in-place\n", path);
         return false;
     }
     if (S_ISDIR(st.st_mode)) {
@@ -135,6 +139,7 @@ static bool exec_in_place_file(csed_prog_t *prog, const csed_run_opts_t *opts, c
     int code = 0;
     bool ok = csed_exec_files(prog, opts, single, 1, tmp_fd, &code, err_buf, sizeof(err_buf));
     if (ok) {
+        (void)fchown(tmp_fd, st.st_uid, st.st_gid);
         (void)fchmod(tmp_fd, st.st_mode & 0777u);
     }
     int close_rc = close(tmp_fd);
@@ -146,6 +151,16 @@ static bool exec_in_place_file(csed_prog_t *prog, const csed_run_opts_t *opts, c
         } else if (close_rc != 0) {
             fprintf(stderr, "csed: %s: %s\n", path, strerror(errno));
         }
+        return false;
+    }
+
+    // Re-verify target identity right before rename to narrow TOCTOU symlink-swap window
+    struct stat post_st;
+    if (lstat(path, &post_st) != 0 || !S_ISREG(post_st.st_mode) ||
+        post_st.st_dev != st.st_dev || post_st.st_ino != st.st_ino) {
+        fprintf(stderr, "csed: %s: refusing to replace changed or non-regular target\n", path);
+        (void)unlink(tmp_path);
+        free(tmp_path);
         return false;
     }
 

@@ -1,5 +1,6 @@
 #include "csort.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -978,6 +979,119 @@ static void test_guard_page_simd(void) {
     munmap(mem, page_sz * 3u);
 }
 
+static void test_round5_upstream_cve_regressions(void) {
+    char err[128] = {};
+
+    // 1. CVE-2025-5278: huge char offset in -k (1.18446744073709551615) must never underflow/OOB
+    {
+        csort_cfg_t cfg;
+        csort_cfg_init(&cfg);
+        CHECK(csort_parse_keydef("1.18446744073709551615", &cfg.keys[0], err, sizeof(err)));
+        cfg.key_count = 1u;
+        ag_buf_t out;
+        ag_buf_init(&out);
+        const char *in = "zebra\nalpha\nbeta\n";
+        CHECK(run_mem_input(&cfg, in, strlen(in), &out) == 0);
+        CHECK(out.len == strlen("alpha\nbeta\nzebra\n") &&
+              memcmp(out.data, "alpha\nbeta\nzebra\n", out.len) == 0);
+        ag_buf_destroy(&out);
+    }
+
+    // 2. uutils#15468 / #15587: -V combined with -f (fold case) and -d (dictionary order)
+    {
+        csort_cfg_t vf;
+        csort_cfg_init(&vf);
+        vf.global_opts = CSORT_OPT_VERSION | CSORT_OPT_FOLD;
+        ag_buf_t out;
+        ag_buf_init(&out);
+        const char *in = "b2\nA10\na2\nB10\nA1\na1\n";
+        const char *exp = "A1\na1\na2\nA10\nb2\nB10\n";
+        CHECK(run_mem_input(&vf, in, strlen(in), &out) == 0);
+        CHECK(out.len == strlen(exp) && memcmp(out.data, exp, out.len) == 0);
+        ag_buf_destroy(&out);
+
+        // -V -f -u deduplicates A1 and a1
+        vf.unique = true;
+        ag_buf_init(&out);
+        CHECK(run_mem_input(&vf, "A1\na1\n", 6, &out) == 0);
+        CHECK(out.len == 3 && memcmp(out.data, "A1\n", 3) == 0);
+        ag_buf_destroy(&out);
+
+        csort_cfg_t vd;
+        csort_cfg_init(&vd);
+        vd.global_opts = CSORT_OPT_VERSION | CSORT_OPT_DICT;
+        ag_buf_init(&out);
+        const char *din = "a-10\na2\na-2\na10\n";
+        const char *dexp = "a-2\na2\na-10\na10\n";
+        CHECK(run_mem_input(&vd, din, strlen(din), &out) == 0);
+        CHECK(out.len == strlen(dexp) && memcmp(out.data, dexp, out.len) == 0);
+        ag_buf_destroy(&out);
+
+        csort_cfg_t vfd;
+        csort_cfg_init(&vfd);
+        vfd.global_opts = CSORT_OPT_VERSION | CSORT_OPT_FOLD | CSORT_OPT_DICT;
+        ag_buf_init(&out);
+        const char *fdin = "B-2\na-10\nA2\nb10\n";
+        const char *fdexp = "A2\na-10\nB-2\nb10\n";
+        CHECK(run_mem_input(&vfd, fdin, strlen(fdin), &out) == 0);
+        CHECK(out.len == strlen(fdexp) && memcmp(out.data, fdexp, out.len) == 0);
+        ag_buf_destroy(&out);
+    }
+
+    // 3. -m -o missing missing must fail cleanly without creating `missing`
+    {
+        char tmpdir[] = "/tmp/csort_r5_miss_XXXXXX";
+        CHECK(mkdtemp(tmpdir) != nullptr);
+        char missing[512];
+        snprintf(missing, sizeof(missing), "%s/missing.txt", tmpdir);
+
+        csort_cfg_t mcfg;
+        csort_cfg_init(&mcfg);
+        mcfg.merge_only = true;
+        mcfg.output_path = missing;
+        const char *paths[1] = {missing};
+        CHECK(csort_run(&mcfg, paths, 1, -1) == 2);
+        struct stat st;
+        CHECK(lstat(missing, &st) != 0 && errno == ENOENT);
+        rmdir(tmpdir);
+    }
+
+    // 4. -o symlink aliasing input must preserve the symlink (not destroy it via rename)
+    {
+        char tmpdir[] = "/tmp/csort_r5_sym_XXXXXX";
+        CHECK(mkdtemp(tmpdir) != nullptr);
+        char realp[512], linkp[512];
+        snprintf(realp, sizeof(realp), "%s/real.txt", tmpdir);
+        snprintf(linkp, sizeof(linkp), "%s/link.txt", tmpdir);
+
+        int fd = open(realp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            CHECK(ag_write_all_fd(fd, "c\na\nb\n", 6));
+            close(fd);
+        }
+        CHECK(symlink(realp, linkp) == 0);
+
+        csort_cfg_t scfg;
+        csort_cfg_init(&scfg);
+        scfg.output_path = linkp;
+        const char *paths[1] = {linkp};
+        CHECK(csort_run(&scfg, paths, 1, -1) == 0);
+
+        struct stat lst;
+        CHECK(lstat(linkp, &lst) == 0 && S_ISLNK(lst.st_mode));
+        ag_buf_t got;
+        ag_buf_init(&got);
+        CHECK(ag_read_file(realp, &got));
+        CHECK(got.len == 6 && memcmp(got.data, "a\nb\nc\n", 6) == 0);
+        ag_buf_destroy(&got);
+
+        unlink(linkp);
+        unlink(realp);
+        rmdir(tmpdir);
+    }
+}
+
 int main(void) {
     test_parse_keydef_and_size();
     test_simd_count_delim();
@@ -989,6 +1103,7 @@ int main(void) {
     test_fuzz_regressions();
     test_inplace_partition_compound_and_slabs();
     test_guard_page_simd();
+    test_round5_upstream_cve_regressions();
 
     printf("csort_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

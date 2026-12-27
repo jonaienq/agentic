@@ -608,9 +608,11 @@ static void fmt_match_line_one(crg_buf_t *b, const crg_config_t *cfg, const char
 
         if (know_matches) {
             size_t more = 0;
-            for (size_t i = 0; i < span_count; ++i) {
-                if (spans[i].start >= trunc_end) {
-                    more++;
+            if (spans != nullptr) {
+                for (size_t i = 0; i < span_count; ++i) {
+                    if (spans[i].start >= trunc_end) {
+                        more++;
+                    }
                 }
             }
             if (total_span_count > span_count) {
@@ -895,8 +897,9 @@ void crg_output_print_stats(const crg_output_t *out, double elapsed_sec) {
     int n = 0;
 
     if (out->cfg != nullptr && out->cfg->json_output) {
-        uint64_t secs = (uint64_t)elapsed_sec;
-        uint64_t nanos = (uint64_t)((elapsed_sec - (double)secs) * 1e9);
+        double clamped = (elapsed_sec > 1e18) ? 1e18 : elapsed_sec;
+        uint64_t secs = (uint64_t)clamped;
+        uint64_t nanos = (uint64_t)((clamped - (double)secs) * 1e9);
         if (nanos >= 1000000000ULL) {
             nanos = 999999999ULL;
         }

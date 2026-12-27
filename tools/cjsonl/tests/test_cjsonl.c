@@ -859,6 +859,96 @@ static void test_fuzz_regressions(void) {
     }
 }
 
+static void test_round5_upstream_cve_regressions(void) {
+    // 1. CVE-2026-40164: per-process CSPRNG hash seed initialized & deterministic within process
+    {
+        uint64_t seed = atomic_load_explicit(&g_cjsonl_hash_seed, memory_order_relaxed);
+        CHECK(seed != 0);
+        CHECK(cjsonl_hash_key_public("svc_a", 5) == cjsonl_hash_key_public("svc_a", 5));
+        CHECK(cjsonl_hash_key_public("svc_a", 5) != cjsonl_hash_key_public("svc_b", 5));
+        CHECK(cjsonl_hash_key_public("a_very_long_group_key_exceeding_16_bytes", 40) ==
+              cjsonl_hash_key_public("a_very_long_group_key_exceeding_16_bytes", 40));
+        CHECK(cjsonl_hash_key_public("a_very_long_group_key_exceeding_16_bytes", 40) !=
+              cjsonl_hash_key_public("a_very_long_group_key_exceeding_16_bytez", 40));
+    }
+
+    // 2. Lift 128-char cap in cjsonl_parse_double() with heap fallback
+    {
+        char long_num[256];
+        // "3.141592653589793" + 180 trailing zeros -> 197 chars
+        const char *pi_pfx = "3.141592653589793";
+        size_t plen = strlen(pi_pfx);
+        memcpy(long_num, pi_pfx, plen);
+        memset(long_num + plen, '0', 180);
+        long_num[plen + 180] = '\0';
+        double d = 0.0;
+        CHECK(cjsonl_parse_double(long_num, plen + 180, &d));
+        CHECK(fabs(d - 3.141592653589793) < 1e-15);
+
+        // "0." + 150 zeros + "125e151" -> 1.25 (159 chars)
+        long_num[0] = '0';
+        long_num[1] = '.';
+        memset(long_num + 2, '0', 150);
+        memcpy(long_num + 152, "125e151", 8);
+        CHECK(cjsonl_parse_double(long_num, 159, &d));
+        CHECK(fabs(d - 1.25) < 1e-12);
+
+        // Reject invalid hex / trailing garbage >= 128 chars
+        CHECK(!cjsonl_parse_double("0x10", 4, &d));
+        memcpy(long_num, "123", 3);
+        memset(long_num + 3, 'x', 140);
+        CHECK(!cjsonl_parse_double(long_num, 143, &d));
+    }
+
+    // 3. qsv#4410 / xsv#337: --tsv escapes tabs, newlines, CR, NUL, backslash; -r stays raw
+    {
+        char tmp_path[] = "/tmp/cjsonl_tsv_esc_XXXXXX";
+        int fd = mkstemp(tmp_path);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            const char *line =
+                "{\"a\":\"col1\\tcol2\\nline2\\rret\\\\slash\\u0000nul\",\"b\":42,\"c\":{\"k\":\t1}}\n";
+            CHECK(ag_write_all_fd(fd, line, strlen(line)));
+            close(fd);
+            const char *paths[1] = {tmp_path};
+
+            // --tsv must escape \t, \n, \r, \0, \\ so output has strictly 3 tab-separated columns & 1 newline
+            cjsonl_cfg_t cfg;
+            cjsonl_cfg_init(&cfg);
+            cfg.mode = CJSONL_MODE_SLICE;
+            cfg.out_fmt = CJSONL_OUT_TSV;
+            cfg.field_names[0] = "a";
+            cfg.field_slots[0] = cjsonl_plan_add_path(&cfg.plan, "a", false);
+            cfg.field_names[1] = "b";
+            cfg.field_slots[1] = cjsonl_plan_add_path(&cfg.plan, "b", false);
+            cfg.field_names[2] = "c";
+            cfg.field_slots[2] = cjsonl_plan_add_path(&cfg.plan, "c", false);
+            cfg.field_count = 3u;
+
+            ag_buf_t out_tsv;
+            ag_buf_init(&out_tsv);
+            CHECK(run_capture(&cfg, paths, 1, &out_tsv) == 0);
+            const char *exp_tsv = "col1\\tcol2\\nline2\\rret\\\\slash\\0nul\t42\t{\"k\":\\t1}\n";
+            CHECK(out_tsv.len == strlen(exp_tsv) &&
+                  memcmp(out_tsv.data, exp_tsv, out_tsv.len) == 0);
+            ag_buf_destroy(&out_tsv);
+
+            // -r (RAW) keeps literal unescaped characters
+            cfg.out_fmt = CJSONL_OUT_RAW;
+            ag_buf_t out_raw;
+            ag_buf_init(&out_raw);
+            CHECK(run_capture(&cfg, paths, 1, &out_raw) == 0);
+            const char exp_raw[] = "col1\tcol2\nline2\rret\\slash\0nul\t42\t{\"k\":\t1}\n";
+            CHECK(out_raw.len == sizeof(exp_raw) - 1 &&
+                  memcmp(out_raw.data, exp_raw, out_raw.len) == 0);
+            ag_buf_destroy(&out_raw);
+
+            cjsonl_cfg_destroy(&cfg);
+            unlink(tmp_path);
+        }
+    }
+}
+
 int main(void) {
     test_zero_dom_extract();
     test_predicates();
@@ -868,6 +958,7 @@ int main(void) {
     test_cli_modes_and_slicing();
     test_parallel_pread_large_file();
     test_fuzz_regressions();
+    test_round5_upstream_cve_regressions();
 
     printf("cjsonl_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

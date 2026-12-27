@@ -866,6 +866,33 @@ static void test_round3_security_and_guard_pages(void) {
         ct_config_destroy(&cfg);
         munmap(mem, 3u * ps);
     }
+
+    // 4. crate-ci/typos#745: acronym plurals (DELETEs, UUIDs, HTTPs, DELETEd) must NOT split
+    //    into false-positive truncations like DELET + Es
+    {
+        ct_config_t cfg;
+        ASSERT_TRUE(ct_config_init(&cfg));
+        ct_opts_t opts = {.format = CT_FMT_BRIEF, .color = CT_COLOR_NEVER};
+        ct_results_t res;
+        ct_results_init(&res);
+
+        const char *clean =
+            "DELETEs UUIDs HTTPs DELETEd URLs APIs JSONs DELETEs_count myDELETEs\n";
+        ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "acronyms.txt", 12, clean, strlen(clean),
+                                   &res, nullptr));
+        ASSERT_EQ_U64(res.len, 0);
+        ct_results_destroy(&res);
+
+        // Normal acronym + PascalCase typo must still split and catch the typo!
+        ct_results_init(&res);
+        const char *dirty = "HTTPServerRecievedURL DELETEs\n";
+        ASSERT_TRUE(ct_scan_buffer(&cfg, &opts, nullptr, "acronyms2.txt", 13, dirty, strlen(dirty),
+                                   &res, nullptr));
+        ASSERT_EQ_U64(res.len, 1);
+        ASSERT_TRUE(res.items[0].typo_len == 8 && memcmp(res.items[0].typo, "Recieved", 8) == 0);
+        ct_results_destroy(&res);
+        ct_config_destroy(&cfg);
+    }
 }
 
 int main(void) {

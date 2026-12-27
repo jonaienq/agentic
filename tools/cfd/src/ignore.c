@@ -777,11 +777,14 @@ static char *read_file_path(const char *path, size_t *out_len, int *out_err) {
 
 static void warn_unreadable_ignore(const char *dir_display, const char *rel_name, int err) {
     if (dir_display == nullptr || dir_display[0] == '\0') {
-        fprintf(stderr, "cfd: %s: %s\n", rel_name, strerror(err));
+        cfd_stderr_write_safe_path("cfd: ", rel_name, strlen(rel_name), nullptr, nullptr, 0, ": ",
+                                   strerror(err));
     } else if (dir_display[0] == '/' && dir_display[1] == '\0') {
-        fprintf(stderr, "cfd: /%s: %s\n", rel_name, strerror(err));
+        cfd_stderr_write_safe_path("cfd: /", rel_name, strlen(rel_name), nullptr, nullptr, 0, ": ",
+                                   strerror(err));
     } else {
-        fprintf(stderr, "cfd: %s/%s: %s\n", dir_display, rel_name, strerror(err));
+        cfd_stderr_write_safe_path("cfd: ", dir_display, strlen(dir_display), "/", rel_name,
+                                   strlen(rel_name), ": ", strerror(err));
     }
 }
 
@@ -808,7 +811,8 @@ static bool load_ruleset_path(cfd_arena_t *arena, const char *path, cfd_ruleset_
     char *buf = read_file_path(path, &len, &err);
     if (buf == nullptr) {
         if (show_errors && err != 0) {
-            fprintf(stderr, "cfd: %s: %s\n", path, strerror(err));
+            cfd_stderr_write_safe_path("cfd: ", path, strlen(path), nullptr, nullptr, 0, ": ",
+                                       strerror(err));
         }
         return false;
     }

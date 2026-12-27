@@ -54,11 +54,15 @@ static char *cawk_strdup_n(const char *s, size_t len) {
     return dst;
 }
 
-// Interpret AWK/C backslash escape sequences (used for -F and -v values).
-static char *unescape_awk_str(const char *src) {
+// Interpret AWK/C backslash escape sequences (used for -F and -v values),
+// preserving exact byte length (including embedded NULs like \x00 or \0).
+static char *unescape_awk_str(const char *src, size_t *out_len) {
     size_t slen = strlen(src);
     char *out = (char *)malloc(slen + 1);
     if (out == nullptr) {
+        if (out_len != nullptr) {
+            *out_len = 0;
+        }
         return nullptr;
     }
     size_t oi = 0;
@@ -113,6 +117,9 @@ static char *unescape_awk_str(const char *src) {
         }
     }
     out[oi] = '\0';
+    if (out_len != nullptr) {
+        *out_len = oi;
+    }
     return out;
 }
 
@@ -121,7 +128,7 @@ static bool append_prog_bytes(char **buf, size_t *len, size_t *cap, const char *
     if (ckd_add(&need, *len, n) || ckd_add(&need, need, (size_t)1)) {
         return false;
     }
-    if (need > *cap) {
+    if (*buf == nullptr || need > *cap) {
         size_t new_cap = *cap == 0 ? 4096 : *cap;
         while (new_cap < need) {
             if (ckd_mul(&new_cap, new_cap, (size_t)2)) {
@@ -209,7 +216,7 @@ static bool read_prog_file(const char *path, char **prog_buf, size_t *prog_len, 
 }
 
 static bool add_var_kv(cawk_config_t *cfg, const char *name_s, size_t name_len, char *val_owned,
-                       size_t *var_cap) {
+                       size_t val_len, size_t *var_cap) {
     char *name = cawk_strdup_n(name_s, name_len);
     if (name == nullptr) {
         free(val_owned);
@@ -233,6 +240,7 @@ static bool add_var_kv(cawk_config_t *cfg, const char *name_s, size_t name_len, 
 
     cfg->vars[cfg->var_count].name = name;
     cfg->vars[cfg->var_count].value = val_owned;
+    cfg->vars[cfg->var_count].value_len = val_len;
     cfg->var_count++;
     return true;
 }
@@ -248,12 +256,13 @@ static bool add_var_assign(cawk_config_t *cfg, const char *arg, size_t *var_cap)
         fprintf(stderr, "cawk: invalid -v option argument: %s\n", arg);
         return false;
     }
-    char *val = unescape_awk_str(eq + 1);
+    size_t val_len = 0;
+    char *val = unescape_awk_str(eq + 1, &val_len);
     if (val == nullptr) {
         fprintf(stderr, "cawk: out of memory\n");
         return false;
     }
-    return add_var_kv(cfg, arg, name_len, val, var_cap);
+    return add_var_kv(cfg, arg, name_len, val, val_len, var_cap);
 }
 
 void cawk_config_destroy(cawk_config_t *cfg) {
@@ -316,7 +325,7 @@ int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg) {
     bool has_prog_file = false;
     int i = 1;
 
-    while (i < argc) {
+    while (i < argc && argv != nullptr) {
         const char *arg = argv[i];
         if (arg == nullptr || arg[0] != '-' || arg[1] == '\0') {
             break;
@@ -357,13 +366,14 @@ int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg) {
                 }
                 fs_raw = argv[++i];
             }
-            char *fs_val = unescape_awk_str(fs_raw);
+            size_t fs_len = 0;
+            char *fs_val = unescape_awk_str(fs_raw, &fs_len);
             if (fs_val == nullptr) {
                 fprintf(stderr, "cawk: out of memory\n");
                 cawk_config_destroy(cfg);
                 return 2;
             }
-            char *fs_copy = cawk_strdup_n(fs_val, strlen(fs_val));
+            char *fs_copy = cawk_strdup_n(fs_val, fs_len);
             if (fs_copy == nullptr) {
                 free(fs_val);
                 fprintf(stderr, "cawk: out of memory\n");
@@ -374,7 +384,7 @@ int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg) {
             cfg->fs = fs_val;
             cfg->has_fs = true;
             // Record in left-to-right CLI order alongside -v assignments
-            if (!add_var_kv(cfg, "FS", 2, fs_copy, &var_cap)) {
+            if (!add_var_kv(cfg, "FS", 2, fs_copy, fs_len, &var_cap)) {
                 cawk_config_destroy(cfg);
                 return 2;
             }
@@ -461,7 +471,7 @@ int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg) {
     }
 
     if (!has_prog_file) {
-        if (i >= argc) {
+        if (i >= argc || argv == nullptr || argv[i] == nullptr) {
             fprintf(stderr,
                     "usage: cawk [-F fs] [-v var=value] [-f progfile | 'prog'] [file ...]\n");
             cawk_config_destroy(cfg);
@@ -478,7 +488,7 @@ int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg) {
         cfg->prog_len = plen;
     }
 
-    if (i < argc) {
+    if (i < argc && argv != nullptr) {
         size_t count = (size_t)(argc - i);
         cfg->operands = (char **)calloc(count, sizeof(char *));
         if (cfg->operands == nullptr) {
@@ -489,6 +499,9 @@ int cawk_cli_parse(int argc, char **argv, cawk_config_t *cfg) {
         cfg->operand_count = count;
         for (size_t k = 0; k < count; ++k) {
             const char *op = argv[i + (int)k];
+            if (op == nullptr) {
+                op = "";
+            }
             cfg->operands[k] = cawk_strdup_n(op, strlen(op));
             if (cfg->operands[k] == nullptr) {
                 fprintf(stderr, "cawk: out of memory\n");

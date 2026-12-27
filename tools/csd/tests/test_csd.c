@@ -1412,6 +1412,130 @@ static void test_parallel_pread_ring_edge_cases(void) {
     rmdir(tmpdir);
 }
 
+static void test_round4_null_input_regex(void) {
+    csd_engine_t eng;
+    char err[256] = {};
+    EXPECT(csd_engine_compile(&eng, "^", 1, "START", 5, (csd_compile_opts_t){}, err, sizeof(err)),
+           "compile zero-width anchor regex");
+    ag_buf_t out;
+    ag_buf_init(&out);
+    size_t cnt = 0;
+    EXPECT(csd_engine_replace(&eng, nullptr, nullptr, 0, &out, &cnt),
+           "replace on nullptr empty input succeeds cleanly");
+    EXPECT(cnt == 1u && out.len == 5u && memcmp(out.data, "START", 5u) == 0,
+           "zero-width match on nullptr empty input emits replacement");
+    ag_buf_destroy(&out);
+    csd_engine_destroy(&eng);
+}
+
+static void test_round5_upstream_cve_regressions(void) {
+    char err[256] = {};
+
+    // 1. -f w "foo|bar": alternation with word boundaries must match whole words only
+    {
+        csd_engine_t eng;
+        csd_compile_opts_t opts = {};
+        char bad = '\0';
+        EXPECT(csd_parse_flags("w", &opts.flags, &bad), "parse -f w");
+        EXPECT(csd_engine_compile(&eng, "foo|bar", 7, "X", 1, opts, err, sizeof(err)),
+               "compile -f w foo|bar");
+        ag_buf_t out;
+        ag_buf_init(&out);
+        size_t cnt = 0;
+        const char *in = "foo foobar bar barfoo _foo foo_\n";
+        EXPECT(csd_engine_replace(&eng, nullptr, in, strlen(in), &out, &cnt),
+               "replace -f w foo|bar");
+        EXPECT(cnt == 2u, "-f w foo|bar matches exactly 2 whole words");
+        EXPECT(out.len == strlen("X foobar X barfoo _foo foo_\n") &&
+                   memcmp(out.data, "X foobar X barfoo _foo foo_\n", out.len) == 0,
+               "-f w foo|bar output exact");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+    }
+
+    // 2. -f sw (dotall + word boundary)
+    {
+        csd_engine_t eng;
+        csd_compile_opts_t opts = {};
+        char bad = '\0';
+        EXPECT(csd_parse_flags("sw", &opts.flags, &bad), "parse -f sw");
+        EXPECT(csd_engine_compile(&eng, "a.b", 3, "Z", 1, opts, err, sizeof(err)),
+               "compile -f sw a.b");
+        ag_buf_t out;
+        ag_buf_init(&out);
+        size_t cnt = 0;
+        const char *in = "a\nb xa\nby aXb\n";
+        EXPECT(csd_engine_replace(&eng, nullptr, in, strlen(in), &out, &cnt),
+               "replace -f sw a.b");
+        EXPECT(cnt == 2u, "-f sw matches a\\nb and aXb with word boundaries");
+        EXPECT(out.len == strlen("Z xa\nby Z\n") && memcmp(out.data, "Z xa\nby Z\n", out.len) == 0,
+               "-f sw output exact");
+        ag_buf_destroy(&out);
+        csd_engine_destroy(&eng);
+    }
+
+    // 3. chmln/sd#94/#326/#363: refuse overwriting symlinks in-place (both single-file fast & pool)
+    {
+        char tmpdir[] = "/tmp/csd_r5_sym_XXXXXX";
+        EXPECT(mkdtemp(tmpdir) != nullptr, "mkdtemp for symlink refusal test");
+        char realp[512], linkp[512];
+        snprintf(realp, sizeof(realp), "%s/real.txt", tmpdir);
+        snprintf(linkp, sizeof(linkp), "%s/link.txt", tmpdir);
+
+        const char *orig = "hello world\n";
+        FILE *fp = fopen(realp, "wb");
+        EXPECT(fp != nullptr, "create real target file");
+        if (fp != nullptr) {
+            fwrite(orig, 1, strlen(orig), fp);
+            fclose(fp);
+        }
+        EXPECT(symlink(realp, linkp) == 0, "create symlink");
+
+        csd_engine_t eng;
+        EXPECT(csd_engine_compile(&eng, "hello", 5, "bye", 3,
+                                  (csd_compile_opts_t){.fixed_strings = true}, err, sizeof(err)),
+               "compile literal engine");
+
+        ag_buf_t in_buf, out_buf;
+        ag_buf_init(&in_buf);
+        ag_buf_init(&out_buf);
+        size_t cnt = 0;
+        bool skipped = false;
+        err[0] = '\0';
+        EXPECT(!csd_process_file_in_place(&eng, nullptr, linkp, true, &in_buf, &out_buf, &cnt,
+                                          &skipped, err, sizeof(err)),
+               "csd_process_file_in_place refuses symlink");
+        EXPECT(strstr(err, "symlink") != nullptr, "in-place symlink error mentions symlink");
+
+        err[0] = '\0';
+        EXPECT(!csd_process_file_fast(&eng, linkp, CSD_FAST_IN_PLACE, true, -1, 1, &cnt, &skipped,
+                                      err, sizeof(err)),
+               "csd_process_file_fast(IN_PLACE) refuses symlink");
+        EXPECT(strstr(err, "symlink") != nullptr, "fast in-place symlink error mentions symlink");
+
+        err[0] = '\0';
+        EXPECT(!csd_atomic_write_file(linkp, "evil", 4, 0644, err, sizeof(err)),
+               "csd_atomic_write_file refuses symlink");
+
+        // Verify symlink is still a symlink and target is completely untouched
+        struct stat lst;
+        EXPECT(lstat(linkp, &lst) == 0 && S_ISLNK(lst.st_mode), "symlink preserved");
+        ag_buf_t readback;
+        ag_buf_init(&readback);
+        EXPECT(ag_read_file(realp, &readback), "read real target");
+        EXPECT(readback.len == strlen(orig) && memcmp(readback.data, orig, strlen(orig)) == 0,
+               "real target untouched");
+
+        ag_buf_destroy(&readback);
+        ag_buf_destroy(&in_buf);
+        ag_buf_destroy(&out_buf);
+        csd_engine_destroy(&eng);
+        unlink(linkp);
+        unlink(realp);
+        rmdir(tmpdir);
+    }
+}
+
 int main(void) {
     test_simd_literal_and_autodetect();
     test_regex_captures_and_escapes();
@@ -1426,6 +1550,8 @@ int main(void) {
     test_fuzz_regressions();
     test_large_file_streaming_and_edge_cases();
     test_parallel_pread_ring_edge_cases();
+    test_round4_null_input_regex();
+    test_round5_upstream_cve_regressions();
 
     printf("csd_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

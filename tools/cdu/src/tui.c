@@ -624,63 +624,7 @@ static int open_parent_dir_nofollow(const cdu_config_t *cfg, const cdu_forest_t 
 }
 
 static void forest_remove_node_in_memory(cdu_forest_t *f, uint32_t target) {
-    cdu_node_t *tn = &f->nodes[target];
-    uint32_t parent = tn->parent;
-    if (parent != CDU_NO_NODE) {
-        // Unlink from parent's sibling list
-        uint32_t *link_ptr = &f->nodes[parent].first_child;
-        while (*link_ptr != CDU_NO_NODE) {
-            if (*link_ptr == target) {
-                *link_ptr = tn->next_sibling;
-                break;
-            }
-            link_ptr = &f->nodes[*link_ptr].next_sibling;
-        }
-    }
-    tn->next_sibling = CDU_NO_NODE;
-
-    uint64_t rm_disk = tui_node_size(tn, false);
-    uint64_t rm_app = tui_node_size(tn, true);
-    uint64_t rm_files = (tn->kind == CDU_NODE_DIR) ? tn->sub_files : 1ULL;
-    uint64_t rm_dirs = (tn->kind == CDU_NODE_DIR) ? (tn->sub_dirs + 1ULL) : 0ULL;
-
-    // Subtract totals up the ancestor chain
-    for (uint32_t p = parent; p != CDU_NO_NODE; p = f->nodes[p].parent) {
-        cdu_node_t *pn = &f->nodes[p];
-        pn->sub_disk_bytes = (pn->sub_disk_bytes >= rm_disk) ? (pn->sub_disk_bytes - rm_disk) : 0;
-        pn->sub_apparent_bytes =
-            (pn->sub_apparent_bytes >= rm_app) ? (pn->sub_apparent_bytes - rm_app) : 0;
-        pn->sub_files = (pn->sub_files >= rm_files) ? (pn->sub_files - rm_files) : 0;
-        pn->sub_dirs = (pn->sub_dirs >= rm_dirs) ? (pn->sub_dirs - rm_dirs) : 0;
-    }
-
-    // Mark deleted subtree as excluded iteratively
-    size_t cap = 64;
-    uint32_t *stack = malloc(cap * sizeof(uint32_t));
-    if (stack == nullptr) {
-        tn->flags |= CDU_NF_EXCLUDED;
-        return;
-    }
-    size_t sp = 0;
-    stack[sp++] = target;
-    while (sp > 0) {
-        uint32_t cur = stack[--sp];
-        cdu_node_t *cn = &f->nodes[cur];
-        cn->flags |= CDU_NF_EXCLUDED;
-        for (uint32_t c = cn->first_child; c != CDU_NO_NODE; c = f->nodes[c].next_sibling) {
-            if (sp == cap) {
-                size_t nc = cap * 2;
-                uint32_t *ns = realloc(stack, nc * sizeof(uint32_t));
-                if (ns == nullptr) {
-                    break;
-                }
-                stack = ns;
-                cap = nc;
-            }
-            stack[sp++] = c;
-        }
-    }
-    free(stack);
+    cdu_forest_remove_node(f, target);
 }
 
 static int tui_delete_entry(const cdu_config_t *cfg, cdu_forest_t *f, uint32_t target,

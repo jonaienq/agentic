@@ -1455,10 +1455,50 @@ int csort_cmp_key_n(const csort_plan_t *plan, size_t key_idx, const char *a, siz
     return cmp_single_slice(ap, al, bp, bl, k->opts);
 }
 
+static int cmp_version_opts(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts) {
+    if (AG_LIKELY((opts & (CSORT_OPT_FOLD | CSORT_OPT_DICT)) == 0u)) {
+        return csort_cmp_version(a, alen, b, blen);
+    }
+
+    bool fold = (opts & CSORT_OPT_FOLD) != 0u;
+    bool dict = (opts & CSORT_OPT_DICT) != 0u;
+
+    char sa[256];
+    char sb[256];
+    char *pa = (alen <= sizeof(sa)) ? sa : (char *)malloc(alen);
+    char *pb = (blen <= sizeof(sb)) ? sb : (char *)malloc(blen);
+    if (AG_UNLIKELY((alen > 0u && pa == nullptr) || (blen > 0u && pb == nullptr))) {
+        if (pa != sa) free(pa);
+        if (pb != sb) free(pb);
+        return csort_cmp_version(a, alen, b, blen);
+    }
+
+    size_t na = 0;
+    for (size_t i = 0; i < alen; ++i) {
+        unsigned char c = (unsigned char)a[i];
+        if (dict && !is_blank_byte(c) && !is_alnum_byte(c)) continue;
+        if (fold) c = fold_upper(c);
+        pa[na++] = (char)c;
+    }
+
+    size_t nb = 0;
+    for (size_t i = 0; i < blen; ++i) {
+        unsigned char c = (unsigned char)b[i];
+        if (dict && !is_blank_byte(c) && !is_alnum_byte(c)) continue;
+        if (fold) c = fold_upper(c);
+        pb[nb++] = (char)c;
+    }
+
+    int cmp = csort_cmp_version(pa, na, pb, nb);
+    if (pa != sa) free(pa);
+    if (pb != sb) free(pb);
+    return cmp;
+}
+
 static int cmp_single_slice(const char *a, size_t alen, const char *b, size_t blen, uint32_t opts) {
     int cmp = 0;
     if ((opts & CSORT_OPT_VERSION) != 0) {
-        cmp = csort_cmp_version(a, alen, b, blen);
+        cmp = cmp_version_opts(a, alen, b, blen, opts);
     } else if ((opts & CSORT_OPT_GNUMERIC) != 0) {
         cmp = csort_cmp_gnumeric(a, alen, b, blen);
     } else if ((opts & CSORT_OPT_HNUMERIC) != 0) {

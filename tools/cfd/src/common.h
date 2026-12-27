@@ -218,3 +218,12 @@ static inline void cfd_arena_destroy(cfd_arena_t *a) {
     dst[len] = '\0';
     return dst;
 }
+
+// Escape ASCII control chars (< 0x20, 0x7F) and UTF-8 C1 controls (0xC2 0x80..0x9F) in `src`
+// so filesystem paths printed to stderr cannot inject terminal ANSI escape sequences (fd#2119).
+size_t cfd_escape_safe_path(const char *src, size_t src_len, char *dst, size_t dst_cap);
+
+// Atomically write `prefix + safe(p1) + mid + safe(p2) + suffix (+ err_str + "\n")` to stderr.
+CFD_COLD void cfd_stderr_write_safe_path(const char *prefix, const char *p1, size_t p1_len,
+                                         const char *mid, const char *p2, size_t p2_len,
+                                         const char *suffix, const char *err_str);

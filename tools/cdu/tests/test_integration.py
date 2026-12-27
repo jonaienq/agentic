@@ -532,6 +532,33 @@ def suite_tui_pty(binary, tmp):
             proc.wait()
 
 
+def suite_round5_upstream(binary, tmp):
+    root = Path(tmp) / "round5_export"
+    root.mkdir()
+    (root / "file.txt").write_bytes(b"hello world\n")
+
+    # dundee/gdu#873: -o <existing_dir> must fail fast with EISDIR before scanning
+    out_dir = Path(tmp) / "export_is_dir"
+    out_dir.mkdir()
+    rc, out, err = run_cmd(binary, ["-o", str(out_dir), str(root)])
+    assert rc != 0, f"expected non-zero exit when -o points to directory, got {rc}"
+    assert b"cannot open" in err and (b"directory" in err.lower() or b"is a dir" in err.lower()), (
+        f"unexpected stderr for -o <dir>: {err!r}"
+    )
+
+    # -o <nonexistent_parent>/out.json must fail fast
+    bad_out = Path(tmp) / "no_such_parent_dir" / "out.json"
+    rc2, _, err2 = run_cmd(binary, ["-o", str(bad_out), str(root)])
+    assert rc2 != 0 and b"cannot open" in err2, f"expected fail-fast error, got rc={rc2} err={err2!r}"
+
+    # Valid -o file still succeeds and creates valid ncdu JSON
+    good_out = Path(tmp) / "valid_export.json"
+    rc3, _, err3 = run_cmd(binary, ["-o", str(good_out), str(root)])
+    assert rc3 == 0, f"valid export failed: rc={rc3} err={err3!r}"
+    data = json.loads(good_out.read_text())
+    assert data[0] == 1 and data[1] == 0
+
+
 def suite_differential_vs_bdu_and_du(binary, tmp):
     root = Path(tmp) / "diff_parity"
     root.mkdir()
@@ -601,6 +628,7 @@ def main():
         ("reports_and_json", suite_reports_and_json),
         ("ncdu_roundtrip_and_interop", suite_ncdu_roundtrip_and_interop),
         ("tui_pty", suite_tui_pty),
+        ("round5_upstream", suite_round5_upstream),
         ("differential_vs_bdu_and_du", suite_differential_vs_bdu_and_du),
     ]
     failures = []

@@ -246,6 +246,8 @@ bool cjsonl_filter_flat_proj_line_in_buf(const cjsonl_cfg_t *cfg, const char *li
                                          const char **nl_out);
 
 // --- stats.c ---
+extern _Atomic uint64_t g_cjsonl_hash_seed;
+uint64_t cjsonl_hash_key_public(const char *data, size_t len);
 void cjsonl_dvec_init(cjsonl_dvec_t *v);
 void cjsonl_dvec_destroy(cjsonl_dvec_t *v);
 bool cjsonl_dvec_reserve(cjsonl_dvec_t *v, size_t extra);

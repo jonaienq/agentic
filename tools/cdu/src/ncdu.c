@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -88,8 +89,11 @@ static void ncdu_append_raw_str(cdu_buf_t *b, const char *s, size_t len) {
 static void ncdu_append_entry_obj(cdu_buf_t *b, const cdu_forest_t *f, uint32_t idx,
                                   const char *name_override, size_t name_override_len) {
     const cdu_node_t *n = &f->nodes[idx];
-    const char *nptr = name_override != nullptr ? name_override : (f->names + n->name_off);
-    size_t nlen = name_override != nullptr ? name_override_len : (size_t)n->name_len;
+    const char *nptr = name_override != nullptr
+                           ? name_override
+                           : (f->names != nullptr ? (f->names + n->name_off) : "");
+    size_t nlen = name_override != nullptr ? name_override_len
+                                           : (f->names != nullptr ? (size_t)n->name_len : 0u);
 
     (void)cdu_buf_append_str(b, "{\"name\":");
     ncdu_append_raw_str(b, nptr, nlen);
@@ -223,6 +227,91 @@ static void split_single_file_root(const char *raw, size_t len, size_t *parent_l
     }
     *leaf_start = start;
     *leaf_len = (end > start) ? (end - start) : len;
+}
+
+int cdu_ncdu_validate_export_path(const char *path) {
+    if (path == nullptr) {
+        return 1;
+    }
+    if (strcmp(path, "-") == 0) {
+        return 0;
+    }
+    size_t len = strlen(path);
+    if (len == 0) {
+        fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(ENOENT));
+        return 1;
+    }
+    if (path[len - 1] == '/') {
+        fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(EISDIR));
+        return 1;
+    }
+
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(EISDIR));
+            return 1;
+        }
+        if (S_ISREG(st.st_mode)) {
+            int fd = open(path, O_WRONLY | O_CLOEXEC);
+            if (fd < 0) {
+                fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(errno));
+                return 1;
+            }
+            (void)close(fd);
+            return 0;
+        }
+        if (access(path, W_OK) != 0) {
+            fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(errno));
+            return 1;
+        }
+        return 0;
+    }
+
+    if (errno != ENOENT) {
+        fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(errno));
+        return 1;
+    }
+
+    // Destination does not exist yet: verify its parent directory exists and is writable.
+    const char *slash = strrchr(path, '/');
+    char parent_stack[4096];
+    char *parent_heap = nullptr;
+    const char *parent = ".";
+    if (slash != nullptr) {
+        size_t plen = (slash == path) ? 1u : (size_t)(slash - path);
+        if (plen < sizeof(parent_stack)) {
+            memcpy(parent_stack, path, plen);
+            parent_stack[plen] = '\0';
+            parent = parent_stack;
+        } else {
+            parent_heap = malloc(plen + 1u);
+            if (parent_heap == nullptr) {
+                fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(ENOMEM));
+                return 1;
+            }
+            memcpy(parent_heap, path, plen);
+            parent_heap[plen] = '\0';
+            parent = parent_heap;
+        }
+    }
+
+    int err = 0;
+    struct stat pst;
+    if (stat(parent, &pst) != 0) {
+        err = errno;
+    } else if (!S_ISDIR(pst.st_mode)) {
+        err = ENOTDIR;
+    } else if (access(parent, W_OK | X_OK) != 0) {
+        err = errno;
+    }
+    free(parent_heap);
+
+    if (err != 0) {
+        fprintf(stderr, "cdu: cannot open '%s' for export: %s\n", path, strerror(err));
+        return 1;
+    }
+    return 0;
 }
 
 int cdu_ncdu_export(const cdu_config_t *cfg, const cdu_forest_t *f, const char *path) {

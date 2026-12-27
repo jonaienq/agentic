@@ -1979,9 +1979,11 @@ static bool collect_tree_snapshot(const crg_config_t *cfg, int root_fd, const ch
 
     snap_job_t *rjob = init_ok ? snap_job_alloc("", 0, root_frame, nullptr, 0, false, 0, root_is_apfs)
                                : nullptr;
-    if (!init_ok || rjob == nullptr) {
+    if (!init_ok || rjob == nullptr || !crg_deque_push(&workers[0].deque, rjob)) {
         if (rjob == nullptr && root_frame != nullptr) {
             crg_ignore_frame_release(root_frame);
+        } else if (rjob != nullptr && rjob->frame != nullptr) {
+            crg_ignore_frame_release(rjob->frame);
         }
         free(rjob);
         for (uint32_t i = 0; i < nw; ++i) {
@@ -1995,7 +1997,6 @@ static bool collect_tree_snapshot(const crg_config_t *cfg, int root_fd, const ch
     }
 
     atomic_store_explicit(&wctx.active_jobs, 1, memory_order_relaxed);
-    (void)crg_deque_push(&workers[0].deque, rjob);
 
     pthread_t tids[CRG_IDX_MAX_WORKERS];
     uint32_t spawned = 0;

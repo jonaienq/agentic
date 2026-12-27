@@ -384,9 +384,14 @@ static bool tpl_has_placeholder(const char *tpl) {
 // Split a joined path string into (dir, dir_len, base, base_len)
 static void split_path(const char *path, size_t plen, const char **dir_out, size_t *dlen_out,
                        const char **base_out, size_t *blen_out) {
+    // Strip trailing '/' characters (preserving "/" itself)
+    size_t eff = plen;
+    while (eff > 1 && path[eff - 1] == '/') {
+        eff--;
+    }
     // Find last '/'
     size_t slash = SIZE_MAX;
-    for (size_t i = plen; i > 0; --i) {
+    for (size_t i = eff; i > 0; --i) {
         if (path[i - 1] == '/') {
             slash = i - 1;
             break;
@@ -396,17 +401,17 @@ static void split_path(const char *path, size_t plen, const char **dir_out, size
         *dir_out = ".";
         *dlen_out = 1;
         *base_out = path;
-        *blen_out = plen;
+        *blen_out = eff;
     } else if (slash == 0) {
         *dir_out = "/";
         *dlen_out = 1;
         *base_out = path + 1;
-        *blen_out = plen - 1;
+        *blen_out = eff - 1;
     } else {
         *dir_out = path;
         *dlen_out = slash;
         *base_out = path + slash + 1;
-        *blen_out = plen - slash - 1;
+        *blen_out = eff - slash - 1;
     }
 }
 
@@ -419,7 +424,7 @@ static void expand_template(sb_t *sb, const cfd_output_t *out, const char *tpl, 
     size_t blen = 0;
     split_path(path, plen, &dir, &dlen, &base, &blen);
     size_t bstem = stem_len(base, blen);
-    size_t pstem = plen - (blen - bstem);
+    size_t pstem = (size_t)(base - path) + bstem;
 
     for (const char *p = tpl; *p != '\0'; ++p) {
         if (p[0] == '{') {
@@ -676,7 +681,8 @@ static bool spawn_and_wait(cfd_output_t *out, char *const *argv) {
     pid_t pid = 0;
     int rc = posix_spawnp(&pid, argv[0], nullptr, nullptr, argv, environ);
     if (rc != 0) {
-        fprintf(stderr, "cfd: Command not found: \"%s\": %s\n", argv[0], strerror(rc));
+        cfd_stderr_write_safe_path("cfd: Command not found: \"", argv[0], strlen(argv[0]), nullptr,
+                                   nullptr, 0, "\": ", strerror(rc));
         atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
         return false;
     }
@@ -747,7 +753,8 @@ static bool spawn_and_capture(cfd_output_t *out, char *const *argv, sb_t *out_sb
     if (rc != 0) {
         close(out_pipe[0]);
         close(err_pipe[0]);
-        fprintf(stderr, "cfd: Command not found: \"%s\": %s\n", argv[0], strerror(rc));
+        cfd_stderr_write_safe_path("cfd: Command not found: \"", argv[0], strlen(argv[0]), nullptr,
+                                   nullptr, 0, "\": ", strerror(rc));
         atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
         return false;
     }
@@ -1167,7 +1174,8 @@ static void emit_list_details(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, co
     }
     if (rc != 0) {
         if (out->cfg->show_errors) {
-            fprintf(stderr, "cfd: stat '%s': %s\n", full_path, strerror(errno));
+            cfd_stderr_write_safe_path("cfd: stat '", full_path, full_len, nullptr, nullptr, 0,
+                                       "': ", strerror(errno));
         }
         return;
     }
@@ -1217,6 +1225,8 @@ static void emit_list_details(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, co
                         (unsigned long)st.st_nlink, user_buf, grp_buf, size_buf, time_buf);
     if (hlen < 0) {
         hlen = 0;
+    } else if ((size_t)hlen >= sizeof(header)) {
+        hlen = (int)(sizeof(header) - 1);
     }
 
     char line_stack[4096];
@@ -1319,4 +1329,137 @@ void cfd_output_emit_slow(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, const 
     emit_bytes_buffered(out, ob, line.data, line.len);
     sb_destroy(&line);
     sb_destroy(&path_sb);
+}
+
+size_t cfd_escape_safe_path(const char *src, size_t src_len, char *dst, size_t dst_cap) {
+    static constexpr char HEX[17] = "0123456789abcdef";
+    size_t out = 0;
+
+    if (src == nullptr) {
+        if (dst != nullptr && dst_cap > 0) {
+            dst[0] = '\0';
+        }
+        return 0;
+    }
+
+    size_t limit = (dst != nullptr && dst_cap > 0) ? (dst_cap - 1) : 0;
+
+    for (size_t i = 0; i < src_len; ++i) {
+        unsigned char c = (unsigned char)src[i];
+
+        // Escape UTF-8 encoded C1 controls (U+0080..U+009F = 0xC2 0x80..0x9F, incl. CSI U+009B)
+        if (c == 0xC2u && i + 1 < src_len) {
+            unsigned char c2 = (unsigned char)src[i + 1];
+            if (c2 >= 0x80u && c2 <= 0x9Fu) {
+                char seq[8] = {'\\', 'x', HEX[c >> 4],  HEX[c & 0x0Fu],
+                               '\\', 'x', HEX[c2 >> 4], HEX[c2 & 0x0Fu]};
+                for (size_t k = 0; k < 8; ++k) {
+                    if (out < limit) {
+                        dst[out] = seq[k];
+                    }
+                    out++;
+                }
+                i++;
+                continue;
+            }
+        }
+
+        if (c < 0x20u || c == 0x7Fu) {
+            const char *rep = nullptr;
+            size_t rlen = 0;
+            char hex_buf[4];
+            if (c == '\n') {
+                rep = "\\n";
+                rlen = 2;
+            } else if (c == '\r') {
+                rep = "\\r";
+                rlen = 2;
+            } else if (c == '\t') {
+                rep = "\\t";
+                rlen = 2;
+            } else {
+                hex_buf[0] = '\\';
+                hex_buf[1] = 'x';
+                hex_buf[2] = HEX[c >> 4];
+                hex_buf[3] = HEX[c & 0x0Fu];
+                rep = hex_buf;
+                rlen = 4;
+            }
+            for (size_t k = 0; k < rlen; ++k) {
+                if (out < limit) {
+                    dst[out] = rep[k];
+                }
+                out++;
+            }
+        } else {
+            if (out < limit) {
+                dst[out] = (char)c;
+            }
+            out++;
+        }
+    }
+
+    if (dst != nullptr && dst_cap > 0) {
+        dst[out < limit ? out : limit] = '\0';
+    }
+    return out;
+}
+
+static void sb_append_escaped_path(sb_t *sb, const char *s, size_t len) {
+    if (s == nullptr || len == 0) {
+        return;
+    }
+    // Fast scan: if no control chars and no 0xC2 C1 prefix, copy verbatim in one memcpy.
+    bool clean = true;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == 0x7Fu ||
+            (c == 0xC2u && i + 1 < len && (unsigned char)s[i + 1] >= 0x80u &&
+             (unsigned char)s[i + 1] <= 0x9Fu)) {
+            clean = false;
+            break;
+        }
+    }
+    if (clean) {
+        sb_append(sb, s, len);
+        return;
+    }
+    size_t need = cfd_escape_safe_path(s, len, nullptr, 0);
+    if (sb_reserve(sb, need + 1)) {
+        (void)cfd_escape_safe_path(s, len, sb->data + sb->len, need + 1);
+        sb->len += need;
+    }
+}
+
+CFD_COLD void cfd_stderr_write_safe_path(const char *prefix, const char *p1, size_t p1_len,
+                                         const char *mid, const char *p2, size_t p2_len,
+                                         const char *suffix, const char *err_str) {
+    char stack_buf[4096];
+    sb_t sb;
+    sb_init(&sb, stack_buf, sizeof(stack_buf));
+
+    if (prefix != nullptr) {
+        sb_append(&sb, prefix, strlen(prefix));
+    }
+    if (p1 != nullptr && p1_len > 0) {
+        sb_append_escaped_path(&sb, p1, p1_len);
+    }
+    if (mid != nullptr) {
+        sb_append(&sb, mid, strlen(mid));
+    }
+    if (p2 != nullptr && p2_len > 0) {
+        sb_append_escaped_path(&sb, p2, p2_len);
+    }
+    if (suffix != nullptr) {
+        sb_append(&sb, suffix, strlen(suffix));
+    }
+    if (err_str != nullptr) {
+        sb_append(&sb, err_str, strlen(err_str));
+        sb_push(&sb, '\n');
+    }
+
+    if (sb.len > 0) {
+        (void)fwrite(sb.data, 1, sb.len, stderr);
+    }
+    sb_destroy(&sb);
 }

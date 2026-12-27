@@ -1689,7 +1689,12 @@ CDU_COLD static bool worker_grow_local_nodes(cdu_worker_t *w, uint32_t nlen) {
         w->local_nodes = nn;
         w->local_nodes_cap = ncap;
     }
-    return ensure_buf(&w->local_names, &w->local_names_cap, w->local_names_len + (size_t)nlen + 1u);
+    size_t need = 0;
+    if (ckd_add(&need, w->local_names_len, (size_t)nlen) || ckd_add(&need, need, (size_t)1) ||
+        need > (size_t)UINT32_MAX) {
+        return false;
+    }
+    return ensure_buf(&w->local_names, &w->local_names_cap, need);
 }
 
 CDU_INLINE void worker_record_node(cdu_worker_t *w, uint32_t parent_dir_id, uint32_t self_dir_id,
@@ -1698,7 +1703,8 @@ CDU_INLINE void worker_record_node(cdu_worker_t *w, uint32_t parent_dir_id, uint
                                    uint64_t ino, int64_t mtime, cdu_node_kind_t kind, uint8_t flags,
                                    uint16_t err_no) {
     if (CDU_UNLIKELY(w->local_nodes_len == w->local_nodes_cap ||
-                     w->local_names_len + (size_t)nlen + 1u > w->local_names_cap)) {
+                     w->local_names_len + (size_t)nlen + 1u > w->local_names_cap ||
+                     w->local_names_len + (size_t)nlen + 1u > (size_t)UINT32_MAX)) {
         if (!worker_grow_local_nodes(w, nlen)) {
             return;
         }
@@ -1885,7 +1891,12 @@ CDU_COLD static bool worker_grow_sum_dirs(cdu_worker_t *w, uint32_t nlen) {
         w->sum_dirs = ns;
         w->sum_dirs_cap = ncap;
     }
-    return ensure_buf(&w->local_names, &w->local_names_cap, w->local_names_len + (size_t)nlen + 1u);
+    size_t need = 0;
+    if (ckd_add(&need, w->local_names_len, (size_t)nlen) || ckd_add(&need, need, (size_t)1) ||
+        need > (size_t)UINT32_MAX) {
+        return false;
+    }
+    return ensure_buf(&w->local_names, &w->local_names_cap, need);
 }
 
 static void worker_record_sum_dir(cdu_worker_t *w, uint32_t dir_id, uint32_t parent_dir_id,
@@ -1896,7 +1907,8 @@ static void worker_record_sum_dir(cdu_worker_t *w, uint32_t dir_id, uint32_t par
         nlen = UINT16_MAX;
     }
     if (CDU_UNLIKELY(w->sum_dirs_len == w->sum_dirs_cap ||
-                     w->local_names_len + (size_t)nlen + 1u > w->local_names_cap)) {
+                     w->local_names_len + (size_t)nlen + 1u > w->local_names_cap ||
+                     w->local_names_len + (size_t)nlen + 1u > (size_t)UINT32_MAX)) {
         if (!worker_grow_sum_dirs(w, nlen)) {
             return;
         }
@@ -4799,7 +4811,18 @@ static int merge_workers_into_forest(cdu_scan_ctx_t *ctx, const cdu_forest_root_
 
     size_t need_nodes = (size_t)out->node_count + kept_roots + total_local_nodes + total_sum_dirs +
                         win_files_cnt + win_syms_cnt;
-    size_t need_names = out->names_len + root_name_bytes + total_local_names + top_name_bytes;
+    size_t need_names = 0;
+    if (need_nodes >= (size_t)(UINT32_MAX - 1u) ||
+        ckd_add(&need_names, out->names_len, root_name_bytes) ||
+        ckd_add(&need_names, need_names, total_local_names) ||
+        ckd_add(&need_names, need_names, top_name_bytes) || need_names > (size_t)UINT32_MAX) {
+        free(win_files);
+        free(win_syms);
+        free(dir_to_node);
+        free(dir_excl);
+        free(dir_err);
+        return -1;
+    }
 
     if (need_nodes > out->node_cap) {
         size_t ncap = out->node_cap ? (size_t)out->node_cap * 2u : 256u;

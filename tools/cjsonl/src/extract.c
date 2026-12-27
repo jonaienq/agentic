@@ -303,15 +303,26 @@ bool cjsonl_parse_double(const char *s, size_t len, double *out) {
         return true;
     }
 
-    // Fallback to strtod for exponents or >15 digits
+    // Fallback to strtod for exponents or >15 digits (heap fallback lifts 128-char cap)
     if (int_digits == 0 && frac_digits == 0) return false;
-    char tmp[128];
-    if (len >= sizeof(tmp)) return false;
+    if (p < end && *p != 'e' && *p != 'E') return false;
+    char stack_tmp[128];
+    char *tmp = stack_tmp;
+    if (AG_UNLIKELY(len >= sizeof(stack_tmp))) {
+        size_t alloc_len = 0;
+        if (ckd_add(&alloc_len, len, 1u)) return false;
+        tmp = (char *)malloc(alloc_len);
+        if (tmp == nullptr) return false;
+    }
     memcpy(tmp, s, len);
     tmp[len] = '\0';
     char *ep = nullptr;
     double v = strtod(tmp, &ep);
-    if (ep != tmp + len || !isfinite(v)) return false;
+    bool ok = (ep == tmp + len) && isfinite(v);
+    if (AG_UNLIKELY(tmp != stack_tmp)) {
+        free(tmp);
+    }
+    if (!ok) return false;
     *out = v;
     return true;
 }

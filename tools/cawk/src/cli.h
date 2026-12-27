@@ -5,6 +5,7 @@
 typedef struct {
     char *name;
     char *value;
+    size_t value_len;
 } cawk_var_assign_t;
 
 typedef struct {

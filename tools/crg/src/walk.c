@@ -1241,6 +1241,7 @@ static void handle_entry_ex(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
     bool is_file = false;
     bool has_dev_ino = false;
     bool have_stat = false;
+    bool lnk_ignore_checked = false;
     struct stat entry_st;
     dev_t dev = 0;
     ino_t ino = 0;
@@ -1251,6 +1252,27 @@ static void handle_entry_ex(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
         is_dir = true;
     } else if (d_type == DT_LNK) {
         if (!cfg->follow_symlinks) {
+            return;
+        }
+        // Check ignore / -g rules BEFORE stat'ing the symlink target (BurntSushi/ripgrep#2552):
+        // prevents spurious ENOENT diagnostics on ignored broken symlinks under -L.
+        if (!ctx->skip_ignore_checks && ictx != nullptr) {
+            const char *rel_path = name;
+            size_t rel_len = nlen;
+            if (dir_path_len > rel_offset && crg_ignore_needs_rel_path(ictx, frame)) {
+                const char *fp = nullptr;
+                size_t fplen = 0;
+                build_full_path(w, dir_path, dir_path_len, name, nlen, &fp, &fplen);
+                rel_path = fp + rel_offset;
+                rel_len = fplen - rel_offset;
+            }
+            crg_ign_decision_t dec =
+                crg_ignore_eval(ictx, frame, rel_path, rel_len, name, nlen, false);
+            if (dec == CRG_IGN_IGNORED || (is_hidden && dec != CRG_IGN_WHITELISTED)) {
+                return;
+            }
+            lnk_ignore_checked = true;
+        } else if (is_hidden) {
             return;
         }
         if (fstatat(dirfd, name, &entry_st, 0) != 0) {
@@ -1344,14 +1366,16 @@ static void handle_entry_ex(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
     const char *rel_path = (full_len >= rel_offset) ? (full_path + rel_offset) : name;
     size_t rel_len = (full_len >= rel_offset) ? (full_len - rel_offset) : nlen;
 
-    if (!ctx->skip_ignore_checks && ictx != nullptr) {
-        crg_ign_decision_t dec =
-            crg_ignore_eval(ictx, frame, rel_path, rel_len, name, nlen, false);
-        if (dec == CRG_IGN_IGNORED || (is_hidden && dec != CRG_IGN_WHITELISTED)) {
+    if (!lnk_ignore_checked) {
+        if (!ctx->skip_ignore_checks && ictx != nullptr) {
+            crg_ign_decision_t dec =
+                crg_ignore_eval(ictx, frame, rel_path, rel_len, name, nlen, false);
+            if (dec == CRG_IGN_IGNORED || (is_hidden && dec != CRG_IGN_WHITELISTED)) {
+                return;
+            }
+        } else if (is_hidden) {
             return;
         }
-    } else if (is_hidden) {
-        return;
     }
 
     if (!ctx->skip_file_allowed && ictx != nullptr) {

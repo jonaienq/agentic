@@ -1916,7 +1916,7 @@ static int report_json(const cdu_config_t *cfg, const cdu_forest_t *f) {
         sort_ext_table(&tab);
         (void)cdu_buf_append_str(&w.buf, ",\"by_ext\":[");
         size_t emitted = 0;
-        for (size_t i = 0; i < tab.count; ++i) {
+        for (size_t i = 0; i < tab.count && emitted < limit; ++i) {
             const ext_entry_t *e = &tab.entries[i];
             if (!size_passes(cfg, e->bytes)) {
                 continue;
@@ -1933,9 +1933,6 @@ static int report_json(const cdu_config_t *cfg, const cdu_forest_t *f) {
             (void)cdu_buf_append_ch(&w.buf, '}');
             writer_maybe_flush(&w);
             emitted++;
-            if (emitted >= limit) {
-                break;
-            }
         }
         (void)cdu_buf_append_ch(&w.buf, ']');
         ext_table_destroy(&tab);

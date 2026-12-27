@@ -557,6 +557,14 @@ static cjq_ast_t *ast_new(parser_t *p, cjq_ast_kind_t kind) {
     return n;
 }
 
+static char *parse_strndup(parser_t *p, const char *s, size_t n) {
+    char *copy = cjq_arena_strndup(p->arena, s, n);
+    if (copy == nullptr) {
+        parse_err(p, "out of memory");
+    }
+    return copy;
+}
+
 static cjq_ast_t *make_identity(parser_t *p) {
     return ast_new(p, CJQ_AST_IDENTITY);
 }
@@ -567,6 +575,10 @@ static cjq_ast_t *make_str_lit(parser_t *p, const char *s, size_t n) {
         return nullptr;
     }
     lit->u.lit = cjq_str_copy(p->arena, s, n);
+    if (lit->u.lit.kind != CJQ_STR) {
+        parse_err(p, "out of memory");
+        return nullptr;
+    }
     return lit;
 }
 
@@ -1086,7 +1098,11 @@ static cjq_pat_t *parse_pattern(parser_t *p) {
 
     if (p->tok.kind == TOK_VAR) {
         pat->kind = CJQ_PAT_VAR;
-        pat->u.var.name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+        pat->u.var.name = parse_strndup(p, p->tok.text, p->tok.text_len);
+        if (pat->u.var.name == nullptr) {
+            p->depth--;
+            return nullptr;
+        }
         pat->u.var.len = p->tok.text_len;
         next_tok(p);
         p->depth--;
@@ -1171,7 +1187,12 @@ static cjq_pat_t *parse_pattern(parser_t *p) {
             for (;;) {
                 cjq_pat_obj_entry_t ent = {0};
                 if (p->tok.kind == TOK_VAR) {
-                    ent.key = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+                    ent.key = parse_strndup(p, p->tok.text, p->tok.text_len);
+                    if (ent.key == nullptr) {
+                        free(entries);
+                        p->depth--;
+                        return nullptr;
+                    }
                     ent.key_len = p->tok.text_len;
                     ent.bind_var = ent.key;
                     ent.bind_var_len = ent.key_len;
@@ -1209,7 +1230,12 @@ static cjq_pat_t *parse_pattern(parser_t *p) {
                     }
                     ent.val_pat = parse_pattern(p);
                 } else if (p->tok.kind == TOK_IDENT || is_keyword_tok(p->tok.kind)) {
-                    ent.key = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+                    ent.key = parse_strndup(p, p->tok.text, p->tok.text_len);
+                    if (ent.key == nullptr) {
+                        free(entries);
+                        p->depth--;
+                        return nullptr;
+                    }
                     ent.key_len = p->tok.text_len;
                     next_tok(p);
                     if (!expect(p, TOK_COLON, "':'")) {
@@ -1285,7 +1311,10 @@ static cjq_ast_t *parse_def(parser_t *p, bool allow_comma) {
         parse_err(p, "expected function name after 'def'");
         return nullptr;
     }
-    const char *name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+    const char *name = parse_strndup(p, p->tok.text, p->tok.text_len);
+    if (name == nullptr) {
+        return nullptr;
+    }
     uint32_t name_len = p->tok.text_len;
     next_tok(p);
 
@@ -1302,12 +1331,20 @@ static cjq_ast_t *parse_def(parser_t *p, bool allow_comma) {
         for (;;) {
             cjq_param_t prm = {0};
             if (p->tok.kind == TOK_VAR) {
-                prm.name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+                prm.name = parse_strndup(p, p->tok.text, p->tok.text_len);
+                if (prm.name == nullptr) {
+                    free(params);
+                    return nullptr;
+                }
                 prm.len = p->tok.text_len;
                 prm.is_var = true;
                 next_tok(p);
             } else if (p->tok.kind == TOK_IDENT) {
-                prm.name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+                prm.name = parse_strndup(p, p->tok.text, p->tok.text_len);
+                if (prm.name == nullptr) {
+                    free(params);
+                    return nullptr;
+                }
                 prm.len = p->tok.text_len;
                 prm.is_var = false;
                 next_tok(p);
@@ -1413,7 +1450,11 @@ static cjq_ast_t *parse_pipe(parser_t *p, bool allow_comma) {
             p->depth--;
             return nullptr;
         }
-        const char *lname = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+        const char *lname = parse_strndup(p, p->tok.text, p->tok.text_len);
+        if (lname == nullptr) {
+            p->depth--;
+            return nullptr;
+        }
         uint32_t llen = p->tok.text_len;
         next_tok(p);
         if (!expect(p, TOK_PIPE, "'|'")) {
@@ -1901,7 +1942,10 @@ static cjq_ast_t *parse_postfix(parser_t *p) {
                 return nullptr;
             }
             f->u.field.base = expr;
-            f->u.field.name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+            f->u.field.name = parse_strndup(p, p->tok.text, p->tok.text_len);
+            if (f->u.field.name == nullptr) {
+                return nullptr;
+            }
             f->u.field.len = p->tok.text_len;
             next_tok(p);
             expr = f;
@@ -2099,7 +2143,11 @@ static cjq_ast_t *parse_object(parser_t *p) {
             }
             ent.val = parse_pipe(p, false);
         } else if (p->tok.kind == TOK_VAR) {
-            const char *vname = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+            const char *vname = parse_strndup(p, p->tok.text, p->tok.text_len);
+            if (vname == nullptr) {
+                free(entries);
+                return nullptr;
+            }
             uint32_t vlen = p->tok.text_len;
             next_tok(p);
             if (p->tok.kind == TOK_COLON) {
@@ -2228,7 +2276,10 @@ static cjq_ast_t *parse_primary(parser_t *p) {
         cjq_ast_t *f = ast_new(p, CJQ_AST_FIELD);
         if (id != nullptr && f != nullptr) {
             f->u.field.base = id;
-            f->u.field.name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+            f->u.field.name = parse_strndup(p, p->tok.text, p->tok.text_len);
+            if (f->u.field.name == nullptr) {
+                break;
+            }
             f->u.field.len = p->tok.text_len;
             next_tok(p);
             res = f;
@@ -2290,7 +2341,10 @@ static cjq_ast_t *parse_primary(parser_t *p) {
         res = parse_string(p);
         break;
     case TOK_FORMAT: {
-        const char *fname = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+        const char *fname = parse_strndup(p, p->tok.text, p->tok.text_len);
+        if (fname == nullptr) {
+            break;
+        }
         uint32_t flen = p->tok.text_len;
         next_tok(p);
         cjq_ast_t *str = nullptr;
@@ -2311,7 +2365,11 @@ static cjq_ast_t *parse_primary(parser_t *p) {
     case TOK_VAR:
         res = ast_new(p, CJQ_AST_VAR);
         if (res != nullptr) {
-            res->u.var.name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+            res->u.var.name = parse_strndup(p, p->tok.text, p->tok.text_len);
+            if (res->u.var.name == nullptr) {
+                res = nullptr;
+                break;
+            }
             res->u.var.len = p->tok.text_len;
         }
         next_tok(p);
@@ -2418,14 +2476,21 @@ static cjq_ast_t *parse_primary(parser_t *p) {
         }
         res = ast_new(p, CJQ_AST_BREAK);
         if (res != nullptr) {
-            res->u.var.name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+            res->u.var.name = parse_strndup(p, p->tok.text, p->tok.text_len);
+            if (res->u.var.name == nullptr) {
+                res = nullptr;
+                break;
+            }
             res->u.var.len = p->tok.text_len;
         }
         next_tok(p);
         break;
     }
     case TOK_IDENT: {
-        const char *name = cjq_arena_strndup(p->arena, p->tok.text, p->tok.text_len);
+        const char *name = parse_strndup(p, p->tok.text, p->tok.text_len);
+        if (name == nullptr) {
+            break;
+        }
         uint32_t name_len = p->tok.text_len;
         next_tok(p);
 

@@ -3,6 +3,10 @@
 #include "cli.h"
 #include "model.h"
 
+// Validate an ncdu export destination path before running a full disk scan (gdu#873).
+// Rejects existing directories (EISDIR) and unwritable paths immediately. Returns 0 on success.
+int cdu_ncdu_validate_export_path(const char *path);
+
 // Export forest in ncdu JSON v1 format (`path == "-"` writes to stdout).
 // Preserves raw filesystem bytes (only escaping JSON syntax & control chars),
 // round-tripping losslessly through `ncdu -f` and `bdu -f`.

@@ -1203,12 +1203,25 @@ bool cflock_probe_status(const char *path, bool *out_locked, cflock_meta_t *out_
     *out_locked = false;
     *out_meta = (cflock_meta_t){0};
 
-    int fd = open(path, O_RDONLY | O_NOCTTY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT) {
             // Non-existent file cannot be locked; stay non-destructive.
             return true;
         }
+        return false;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return false;
+    }
+    if (S_ISFIFO(st.st_mode)) {
+        close(fd);
+        errno = EINVAL;
         return false;
     }
 

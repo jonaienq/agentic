@@ -118,8 +118,9 @@ int main(int argc, char **argv) {
     // before running either --tracked or normal filesystem traversal.
     if (cfg.base_dir != nullptr) {
         if (chdir(cfg.base_dir) != 0) {
-            fprintf(stderr, "cfd: cannot change directory to '%s': %s\n", cfg.base_dir,
-                    strerror(errno));
+            cfd_stderr_write_safe_path("cfd: cannot change directory to '", cfg.base_dir,
+                                       strlen(cfg.base_dir), nullptr, nullptr, 0, "': ",
+                                       strerror(errno));
             cfd_matcher_destroy(&matcher);
             cfd_config_destroy(&cfg);
             return 1;

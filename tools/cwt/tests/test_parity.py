@@ -361,10 +361,79 @@ class CwtParity:
         os.chmod(p, p.stat().st_mode | stat.S_IXUSR)
         self.assert_status_parity("chmod_dirty", xrepo)
 
+    def test_round5_nested_git_bare_and_sparse_index(self, root):
+        # 1. Nested .git repo inside a worktree (#5248): must NOT recurse into nested repo files!
+        nrepo = Path(root) / "nested_parent"
+        nrepo.mkdir()
+        git(nrepo, "init", "-b", "main")
+        (nrepo / "root.txt").write_text("parent\n")
+        git(nrepo, "add", "root.txt")
+        git(nrepo, "commit", "--no-gpg-sign", "-m", "init")
+
+        nested = nrepo / "embedded_sub"
+        nested.mkdir()
+        git(nested, "init", "-b", "main")
+        for k in range(5):
+            (nested / f"inner_{k}.txt").write_text(f"inner {k}\n")
+
+        items = self.run_cwt_json("-u", str(nrepo))
+        rp = os.path.realpath(nrepo)
+        it = [x for x in items if os.path.realpath(x["path"]) == rp][0]
+        self.check(it["untracked_count"] == 0,
+                   f"nested .git must not be recursed for untracked files: {it}")
+
+        # 2. Bare repository discovery (`cwt -w <bare.git>` and container scan)
+        bare_parent = Path(root) / "bare_container"
+        bare_parent.mkdir()
+        bare = bare_parent / "demo.git"
+        git(bare_parent, "init", "--bare", "-b", "main", str(bare))
+        wt_seed = Path(root) / "bare_seed"
+        git(bare_parent, "clone", str(bare), str(wt_seed))
+        (wt_seed / "hello.txt").write_text("from bare\n")
+        git(wt_seed, "add", "hello.txt")
+        git(wt_seed, "commit", "--no-gpg-sign", "-m", "initial")
+        git(wt_seed, "push", "origin", "main")
+
+        bare_wt1 = Path(root) / "bare_wt1"
+        bare_wt2 = Path(root) / "bare_wt2"
+        git(bare, "worktree", "add", str(bare_wt1), "main")
+        git(bare, "worktree", "add", "-b", "feat/bare", str(bare_wt2))
+
+        bare_items = self.run_cwt_json("-w", str(bare))
+        bare_paths = {os.path.realpath(x["path"]) for x in bare_items}
+        expected_bare = {os.path.realpath(bare_wt1), os.path.realpath(bare_wt2)}
+        self.check(bare_paths == expected_bare,
+                   f"cwt -w <bare.git> mismatch: got={bare_paths} expected={expected_bare}")
+
+        cont_items = self.run_cwt_json(str(bare_parent))
+        cont_paths = {os.path.realpath(x["path"]) for x in cont_items}
+        self.check(cont_paths == expected_bare,
+                   f"cwt <bare_container> mismatch: got={cont_paths} expected={expected_bare}")
+
+        # 3. Real Git sparse-index (`040000` tree entries) parity
+        srepo = Path(root) / "sparse_repo"
+        srepo.mkdir()
+        git(srepo, "init", "-b", "main")
+        (srepo / "top.txt").write_text("top\n")
+        (srepo / "keep").mkdir()
+        (srepo / "keep" / "k.txt").write_text("keep\n")
+        (srepo / "skip_dir").mkdir()
+        (srepo / "skip_dir" / "s1.txt").write_text("skip1\n")
+        (srepo / "skip_dir" / "s2.txt").write_text("skip2\n")
+        git(srepo, "add", "-A")
+        git(srepo, "commit", "--no-gpg-sign", "-m", "sparse init")
+        rc_sp, _, _ = git(srepo, "sparse-checkout", "init", "--cone", "--sparse-index", check=False)
+        if rc_sp == 0:
+            git(srepo, "sparse-checkout", "set", "keep")
+            self.assert_status_parity("sparse_index_clean", srepo)
+            (srepo / "keep" / "k.txt").write_text("modified keep\n")
+            self.assert_status_parity("sparse_index_modified", srepo)
+
     def run_all(self):
         with tempfile.TemporaryDirectory(prefix="cwt_parity_") as root:
             self.test_worktrees_packed_refs_and_index_versions(root)
             self.test_merge_rebase_and_unborn_states(root)
+            self.test_round5_nested_git_bare_and_sparse_index(root)
         print(f"cwt_parity_tests: {self.passed} passed, {self.failed} failed")
         return 0 if self.failed == 0 else 1
 

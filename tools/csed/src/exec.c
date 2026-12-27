@@ -491,6 +491,29 @@ static bool pending_push(pending_queue_t *q, bool is_file, const char *data, siz
     return true;
 }
 
+static bool write_read_file_contents(const char *path, csed_writer_t *w) {
+    // POSIX: 'r file' silently ignores unreadable / missing files
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return true;
+    }
+    char buf[16384];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (!csed_writer_write(w, buf, (size_t)n)) {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    return true;
+}
+
 static bool pending_flush(pending_queue_t *q, csed_writer_t *w, char delim) {
     for (size_t i = 0; i < q->count; ++i) {
         pending_item_t *it = &q->items[i];
@@ -504,24 +527,9 @@ static bool pending_flush(pending_queue_t *q, csed_writer_t *w, char delim) {
                 return false;
             }
         } else {
-            // POSIX: 'r file' silently ignores unreadable / missing files
-            int fd = open(it->data, O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
-                char buf[16384];
-                for (;;) {
-                    ssize_t n = read(fd, buf, sizeof(buf));
-                    if (n < 0) {
-                        if (errno == EINTR) continue;
-                        break;
-                    }
-                    if (n == 0) break;
-                    if (!csed_writer_write(w, buf, (size_t)n)) {
-                        close(fd);
-                        q->count = 0;
-                        return false;
-                    }
-                }
-                close(fd);
+            if (!write_read_file_contents(it->data, w)) {
+                q->count = 0;
+                return false;
             }
         }
     }
@@ -553,6 +561,7 @@ typedef struct {
     bool has_delim;
     bool is_last;
     bool subst_made;
+    bool restarted_cycle;
     csed_regex_t *last_re;
 
     int exit_code;
@@ -648,6 +657,11 @@ static bool cmd_matches(csed_vm_t *vm, size_t idx, bool *range_ended_here) {
 
     bool matched = false;
     if (cmd->addr_count == 1) {
+        if (cmd->kind == CSED_CMD_READ_FILE && cmd->addr1.kind == CSED_ADDR_LINE &&
+            cmd->addr1.line == 0 && !cmd->negated) {
+            // GNU sed 4.9 extension: `0r file` prepends file contents before line 1
+            return vm->line_num == 1 && !vm->restarted_cycle;
+        }
         matched = addr_matches_single(vm, &cmd->addr1);
         if (vm->runtime_err) {
             return false;
@@ -1084,6 +1098,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
     while (reader_read_line(reader, &vm.pat, &vm.has_delim, &vm.is_last, need_lookahead)) {
         vm.line_num++;
         vm.subst_made = false;
+        vm.restarted_cycle = false;
         vm.loop_iters = 0;
         vm.loop_work = 0;
         size_t loop_bytes = 0;
@@ -1158,6 +1173,7 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                     vm_err(&vm, "branch loop limit exceeded");
                     goto cleanup;
                 }
+                vm.restarted_cycle = true;
                 goto restart_cycle;
             }
 
@@ -1369,7 +1385,16 @@ static bool run_vm(csed_prog_t *prog, const csed_run_opts_t *opts, csed_reader_t
                 break;
 
             case CSED_CMD_READ_FILE:
-                if (!pending_push(&vm.pending, true, cmd->u.text.data, cmd->u.text.len)) {
+                if (cmd->addr_count == 1 && cmd->addr1.kind == CSED_ADDR_LINE &&
+                    cmd->addr1.line == 0 && !cmd->negated) {
+                    // GNU sed 4.9 `0r file`: emit file contents immediately before line 1
+                    if (!write_read_file_contents(cmd->u.text.data, writer)) {
+                        goto cleanup;
+                    }
+                    if (opts->unbuffered && !csed_writer_flush(writer)) {
+                        goto cleanup;
+                    }
+                } else if (!pending_push(&vm.pending, true, cmd->u.text.data, cmd->u.text.len)) {
                     vm_err(&vm, "out of memory");
                     goto cleanup;
                 }

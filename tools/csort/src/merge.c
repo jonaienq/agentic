@@ -122,7 +122,12 @@ typedef struct {
     char *tmp_path;
     const char *final_path;
     mode_t orig_mode;
+    uid_t orig_uid;
+    gid_t orig_gid;
+    dev_t orig_dev;
+    ino_t orig_ino;
     bool has_orig_mode;
+    bool has_orig_id;
 } out_target_t;
 
 static bool path_aliases_any_input(const char *out_path, const char *const *paths,
@@ -175,30 +180,42 @@ static bool out_target_open(out_target_t *t, const csort_cfg_t *cfg, const char 
         return true;
     }
 
-    // Output aliases an input file: write to a temporary file first
-    const char *slash = strrchr(cfg->output_path, '/');
-    size_t dlen = (slash != nullptr) ? (size_t)(slash - cfg->output_path) : 0u;
-    size_t tlen = 0;
-    bool tlen_ok = !ckd_add(&tlen, (dlen > 0u ? dlen + 1u : 0u), sizeof(".csort_tmp_XXXXXX"));
-    char *tmpl = tlen_ok ? (char *)malloc(tlen) : nullptr;
-    if (tmpl != nullptr) {
-        if (dlen > 0u) {
-            memcpy(tmpl, cfg->output_path, dlen);
-            tmpl[dlen] = '/';
-            memcpy(tmpl + dlen + 1u, ".csort_tmp_XXXXXX", sizeof(".csort_tmp_XXXXXX"));
-        } else {
-            memcpy(tmpl, ".csort_tmp_XXXXXX", sizeof(".csort_tmp_XXXXXX"));
+    // Output aliases an input file: write to a temporary file first.
+    // If output_path is a symlink (or hard-linked / non-regular), do NOT destroy it via rename();
+    // stage in tmp_dir and copy back after inputs are closed/unmapped (matching GNU sort).
+    struct stat lst;
+    bool allow_rename = (lstat(cfg->output_path, &lst) == 0 && S_ISREG(lst.st_mode) &&
+                         lst.st_nlink <= 1);
+    if (allow_rename) {
+        const char *slash = strrchr(cfg->output_path, '/');
+        size_t dlen = (slash != nullptr) ? (size_t)(slash - cfg->output_path) : 0u;
+        size_t tlen = 0;
+        bool tlen_ok = !ckd_add(&tlen, (dlen > 0u ? dlen + 1u : 0u), sizeof(".csort_tmp_XXXXXX"));
+        char *tmpl = tlen_ok ? (char *)malloc(tlen) : nullptr;
+        if (tmpl != nullptr) {
+            if (dlen > 0u) {
+                memcpy(tmpl, cfg->output_path, dlen);
+                tmpl[dlen] = '/';
+                memcpy(tmpl + dlen + 1u, ".csort_tmp_XXXXXX", sizeof(".csort_tmp_XXXXXX"));
+            } else {
+                memcpy(tmpl, ".csort_tmp_XXXXXX", sizeof(".csort_tmp_XXXXXX"));
+            }
+            int fd = mkstemp(tmpl);
+            if (fd >= 0) {
+                (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+                t->fd = fd;
+                t->owns_fd = true;
+                t->use_rename = true;
+                t->tmp_path = tmpl;
+                t->orig_uid = lst.st_uid;
+                t->orig_gid = lst.st_gid;
+                t->orig_dev = lst.st_dev;
+                t->orig_ino = lst.st_ino;
+                t->has_orig_id = true;
+                return true;
+            }
+            free(tmpl);
         }
-        int fd = mkstemp(tmpl);
-        if (fd >= 0) {
-            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-            t->fd = fd;
-            t->owns_fd = true;
-            t->use_rename = true;
-            t->tmp_path = tmpl;
-            return true;
-        }
-        free(tmpl);
     }
 
     // Fallback when target directory is not writable: stage in tmp_dir and copy back after unmap
@@ -215,6 +232,9 @@ static bool out_target_open(out_target_t *t, const csort_cfg_t *cfg, const char 
 
 static bool out_target_commit(out_target_t *t) {
     if (t->use_rename) {
+        if (t->has_orig_id) {
+            (void)fchown(t->fd, t->orig_uid, t->orig_gid);
+        }
         if (t->has_orig_mode) {
             (void)fchmod(t->fd, t->orig_mode);
         }
@@ -223,6 +243,16 @@ static bool out_target_commit(out_target_t *t) {
         t->owns_fd = false;
         if (rc != 0) {
             fprintf(stderr, "csort: write error on '%s': %s\n", t->final_path, strerror(errno));
+            (void)unlink(t->tmp_path);
+            free(t->tmp_path);
+            t->tmp_path = nullptr;
+            return false;
+        }
+        struct stat post_st;
+        if (t->has_orig_id &&
+            (lstat(t->final_path, &post_st) != 0 || !S_ISREG(post_st.st_mode) ||
+             post_st.st_dev != t->orig_dev || post_st.st_ino != t->orig_ino)) {
+            fprintf(stderr, "csort: refusing to replace changed target '%s'\n", t->final_path);
             (void)unlink(t->tmp_path);
             free(t->tmp_path);
             t->tmp_path = nullptr;
