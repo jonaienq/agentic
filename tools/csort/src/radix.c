@@ -7,6 +7,8 @@
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 #if defined(__aarch64__)
@@ -253,6 +255,11 @@ void *csort_pool_scratch(csort_pool_t *pool, size_t min_bytes) {
     if (posix_memalign(&nb, AG_PAGE_SIZE, ncap) != 0 || nb == nullptr) {
         return nullptr;
     }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (ncap >= 2u * 1024u * 1024u) {
+        (void)madvise(nb, ncap, MADV_HUGEPAGE);
+    }
+#endif
     free(pool->scratch);
     pool->scratch = nb;
     pool->scratch_cap = ncap;

@@ -1605,6 +1605,11 @@ static int run_inmem_sort(const csort_plan_t *plan, const char *const *paths, si
                 close(fd);
                 if (p != MAP_FAILED) {
                     (void)madvise(p, fsz, MADV_SEQUENTIAL);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                    if (fsz >= 2u * 1024u * 1024u) {
+                        (void)madvise(p, fsz, MADV_HUGEPAGE);
+                    }
+#endif
                     mapped = p;
                     mapped_len = fsz;
                     data = (const char *)p;

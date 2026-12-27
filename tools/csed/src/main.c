@@ -209,6 +209,7 @@ static bool exec_in_place_file(csed_prog_t *prog, const csed_run_opts_t *opts, c
 
 int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_IGN);
+    ag_linux_widen_stdout_pipe();
 
     csed_run_opts_t opts = {};
     ag_buf_t script;

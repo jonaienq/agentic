@@ -5,6 +5,7 @@
 #include "pattern.h"
 #include "walk.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -48,6 +49,9 @@ static double monotonic_sec(void) {
 
 int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__) && defined(F_SETPIPE_SZ)
+    (void)fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 1024 * 1024);
+#endif
     raise_nofile_limit();
 
     crg_config_t cfg;

@@ -1663,6 +1663,9 @@ static int run_inplace_file(const char *path, const cjq_ast_t *ast, const cjq_co
 
 int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__) && defined(F_SETPIPE_SZ)
+    (void)fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 1024 * 1024);
+#endif
 
     cjq_config_t cfg = {};
     int cli_rc = cjq_cli_parse(argc, argv, &cfg);

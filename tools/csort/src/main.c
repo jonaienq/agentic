@@ -107,6 +107,7 @@ static bool add_key_spec(csort_cfg_t *cfg, const char *spec) {
 }
 
 int main(int argc, char **argv) {
+    ag_linux_widen_stdout_pipe();
     csort_cfg_t cfg;
     csort_cfg_init(&cfg);
 

@@ -6,6 +6,7 @@
 #include "walk.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -42,6 +43,9 @@ static void raise_nofile_limit(void) {
 int main(int argc, char **argv) {
     // Ignore SIGPIPE so piped consumers (e.g. `| head -n 5`) trigger clean EPIPE shutdown
     (void)signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__) && defined(F_SETPIPE_SZ)
+    (void)fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 1024 * 1024);
+#endif
     raise_nofile_limit();
 
     cfd_config_t cfg;

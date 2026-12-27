@@ -648,6 +648,7 @@ static void destroy_engines(csd_engine_t *engines, size_t count) {
 }
 
 int main(int argc, char **argv) {
+    ag_linux_widen_stdout_pipe();
     csd_cli_opts_t opts = {
         .color_mode = CSD_COLOR_AUTO,
     };

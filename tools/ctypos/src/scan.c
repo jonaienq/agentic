@@ -2167,7 +2167,7 @@ typedef struct {
 #if defined(__linux__) && CT_USE_IO_URING
 constexpr uint32_t CT_URING_BATCH = 16;
 constexpr uint32_t CT_URING_ENTRIES = 64; // >= 3 * CT_URING_BATCH (power of 2)
-constexpr size_t CT_URING_BUF_SIZE = 65536U; // 64 KiB per slot (1 MiB total per worker)
+constexpr size_t CT_URING_BUF_SIZE = 16384U; // 16 KiB per slot (256 KiB total per worker: L2-hot)
 
 typedef enum : uint8_t {
     CT_URING_UNINIT = 0,
@@ -2199,6 +2199,7 @@ typedef struct {
 
     char *buf_slab;
     size_t buf_slab_sz;
+    uint32_t files_seen;
     ag_buf_t path_scratch;
 } ct_uring_t;
 #endif
@@ -2646,27 +2647,15 @@ static void ct_uring_scan_chunk(ct_worker_t *w, int dirfd, const char *dir_path,
     if (count == 0) {
         return;
     }
-    if (count == 1 || u->state == CT_URING_FAILED ||
-        atomic_load_explicit(&w->pool->uring_disabled, memory_order_relaxed) != 0) {
-        for (size_t i = 0; i < count; ++i) {
-            const char *name = names_base + entries[i].name_off;
-            size_t cp_len = format_child_path(child_path, sizeof(child_path), dir_path,
-                                              dir_path_len, root_is_dot, trailing_slash, name,
-                                              entries[i].name_len);
-            if (cp_len == 0) continue;
-            int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
-                scan_single_fd(w, fd, entries[i].file_size, child_path, cp_len);
-                close(fd);
-            }
-        }
-        return;
-    }
-
+    u->files_seen += (uint32_t)count;
     if (AG_UNLIKELY(u->state == CT_URING_UNINIT)) {
-        (void)ct_uring_try_init(w->pool, u);
+        if (u->files_seen >= 1024u && count >= CT_URING_BATCH &&
+            atomic_load_explicit(&w->pool->uring_disabled, memory_order_relaxed) == 0) {
+            (void)ct_uring_try_init(w->pool, u);
+        }
     }
-    if (AG_UNLIKELY(u->state != CT_URING_READY)) {
+    if (count < 4u || u->state != CT_URING_READY ||
+        atomic_load_explicit(&w->pool->uring_disabled, memory_order_relaxed) != 0) {
         for (size_t i = 0; i < count; ++i) {
             const char *name = names_base + entries[i].name_off;
             size_t cp_len = format_child_path(child_path, sizeof(child_path), dir_path,

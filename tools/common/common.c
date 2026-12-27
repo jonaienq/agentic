@@ -1065,3 +1065,9 @@ size_t ag_simd_count_nl(const char *buf, size_t len) {
 }
 
 #endif
+
+void ag_linux_widen_stdout_pipe(void) {
+#if defined(__linux__) && defined(F_SETPIPE_SZ)
+    (void)fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 1024 * 1024);
+#endif
+}

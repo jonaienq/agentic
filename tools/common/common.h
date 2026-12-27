@@ -117,3 +117,6 @@ bool ag_glob_match(const char *pat, size_t plen, const char *str, size_t slen);
 const char *ag_simd_memchr(const char *buf, uint8_t needle, size_t len);
 const char *ag_simd_find_lit(const char *hay, size_t hlen, const char *needle, size_t nlen);
 size_t ag_simd_count_nl(const char *buf, size_t len);
+
+// Linux: widen stdout pipe buffer to 1 MiB to cut backpressure blocking on heavy output
+void ag_linux_widen_stdout_pipe(void);

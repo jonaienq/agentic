@@ -241,7 +241,7 @@ typedef struct {
 #if defined(__linux__) && CRG_USE_IO_URING
 constexpr uint32_t CRG_URING_BATCH = 16;
 constexpr uint32_t CRG_URING_ENTRIES = 64; // >= 3 * CRG_URING_BATCH (power of 2)
-constexpr size_t CRG_URING_BUF_SIZE = 65536;
+constexpr size_t CRG_URING_BUF_SIZE = 32768; // 32 KiB per slot (512 KiB slab per worker)
 
 typedef enum : uint8_t {
     CRG_URING_UNINIT = 0,

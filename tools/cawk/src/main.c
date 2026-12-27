@@ -3,6 +3,7 @@
 #include "common.h"
 #include "vm.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,9 @@
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+#if defined(__linux__) && defined(F_SETPIPE_SZ)
+    (void)fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 1024 * 1024);
+#endif
 
     cawk_config_t cfg = {0};
     int cli_rc = cawk_cli_parse(argc, argv, &cfg);

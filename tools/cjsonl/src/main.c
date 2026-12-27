@@ -144,6 +144,7 @@ static bool match_opt_val(int argc, char **argv, int *idx, const char *long_name
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    ag_linux_widen_stdout_pipe();
 
     cjsonl_cfg_t cfg;
     cjsonl_cfg_init(&cfg);

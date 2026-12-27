@@ -120,6 +120,7 @@ static bool match_long_val(int argc, char **argv, int *idx, const char *name,
 
 int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_IGN);
+    ag_linux_widen_stdout_pipe();
 
     cuniq_cfg_t cfg;
     cuniq_cfg_init(&cfg);

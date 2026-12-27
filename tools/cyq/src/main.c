@@ -62,6 +62,11 @@ static bool cyq_input_load(const char *fpath, bool is_stdin, bool nofollow, cyq_
             if (p != MAP_FAILED) {
                 close(fd);
                 (void)madvise(p, (size_t)st.st_size, MADV_SEQUENTIAL);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                if ((size_t)st.st_size >= 2u * 1024u * 1024u) {
+                    (void)madvise(p, (size_t)st.st_size, MADV_HUGEPAGE);
+                }
+#endif
                 in->data = (const char *)p;
                 in->len = (size_t)st.st_size;
                 in->is_mmap = true;
