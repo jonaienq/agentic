@@ -1,6 +1,6 @@
 # agentic tools
 
-A unified, zero-runtime-dependency **C23** CLI toolkit built to be the fastest and lowest-memory implementation of every tool in its class — **15 native binaries** in **2.61 MiB combined** (2-stage PGO + LTO stripped on macOS arm64, zero non-system dylibs; static `musl` GCC PGO with runtime `x86_64` SSE2/AVX2/AVX-512BW dispatch across 11 SIMD tools on Linux), fuzz-hardened with **60M+ `libFuzzer` + ASan + UBSan executions** and verified by **31 CTest unit, integration & upstream conformance parity suites**.
+A unified, zero-runtime-dependency **C23** CLI toolkit built to be the fastest and lowest-memory implementation of every tool in its class — **15 native binaries** in **2.61 MiB combined** (2-stage PGO + LTO stripped on macOS arm64, zero non-system dylibs; static `musl` GCC PGO with runtime `x86_64` SSE2/AVX2/AVX-512BW dispatch across 11 SIMD tools on Linux), fuzz-hardened with **70M+ `libFuzzer` + ASan + UBSan executions** and verified by **31 CTest unit, integration & upstream conformance parity suites**.
 
 | Tool | Drop-in / Purpose | Stripped Size (macOS arm64 PGO) | Headline Benchmark (Apple M5 Pro, Clang 2-stage PGO + `-flto=full`) |
 |---|---|---:|---|
@@ -127,7 +127,7 @@ Every streaming tool in `agentic` processes arbitrarily large regular files in b
 
 ## Security Hardening & Upstream Conformance (31 CTest Suites)
 
-All 15 tools underwent **60M+ executions** of coverage-guided `libFuzzer` + ASan (`detect_stack_use_after_return=1:strict_string_checks=1`) + UBSan (`-fno-sanitize-recover=all`) + TSan hardening campaigns (covering exact-sized redzone SIMD buffers, binary index/git parsers, parallel `pread()` rings, and differential oracles) with permanent regression tests added across every unit test suite, and are continuously verified across macOS (`release`, `portable-release`, `asan`) and Linux (`ubuntu-latest` GCC 15 + Clang `release`/`asan`/`tsan` + Alpine static `musl`):
+All 15 tools underwent **70M+ executions** of coverage-guided `libFuzzer` + ASan (`detect_stack_use_after_return=1:strict_string_checks=1`) + UBSan (`-fno-sanitize-recover=all` + implicit integer truncation) + TSan + hardware `PROT_NONE` guard-page SIMD + hostile CLI/env/filesystem trap hardening campaigns with permanent regression tests added across every unit test suite, and are continuously verified across macOS (`release`, `portable-release`, `asan`) and Linux (`ubuntu-latest` GCC 15 + Clang `release`/`asan`/`tsan` + Alpine static `musl`):
 
 - **`cfd`**: `fd` & `find` parity tests + 54,780+ C unit checks
 - **`crg`**: `ripgrep` flag/regex/ignore/streaming/`--cache`/`io_uring` parity tests (107 integration + 497 C unit checks)
