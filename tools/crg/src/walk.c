@@ -3223,7 +3223,9 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
     atomic_init(&ctx.use_openat2, (cfg->one_file_system && !cfg->follow_symlinks) ? 1 : 0);
 #if CRG_USE_IO_URING
     const char *no_uring = getenv("CRG_NO_IO_URING");
-    atomic_init(&ctx.uring_disabled, (no_uring != nullptr && no_uring[0] == '1') ? 1 : 0);
+    bool uring_off =
+        (no_uring != nullptr && no_uring[0] == '1') || cfg->search_zip || cfg->has_max_bytes;
+    atomic_init(&ctx.uring_disabled, uring_off ? 1 : 0);
 #endif
 #endif
 

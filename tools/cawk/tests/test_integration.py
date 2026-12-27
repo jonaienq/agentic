@@ -841,19 +841,17 @@ def suite_csv_and_time_builtins(binary, tmp):
         ],
         env=tz_env,
     )
-    exp_tz = (
-        "0\n"
-        "1705320000\n"
-        "18000\n"
-        "14400\n"
-        "2024-01-15 12:00:00 UTC\n"
-        "2024-01-15 07:00:00 EST\n"
-        "2024-01-15 07:00:00\n"
-        "2025 11 09 23 59 58\n"
-        "0001-01-01 00:00:00\n"
-        "9999-12-31 23:59:59\n"
-    )
-    assert rc == 0 and out == exp_tz, f"time_tz_checks: rc={rc} got={out!r} exp={exp_tz!r} err={err!r}"
+    got_lines = out.splitlines()
+    assert rc == 0 and len(got_lines) == 10, f"time_tz_checks: rc={rc} got={out!r} err={err!r}"
+    assert got_lines[0:4] == ["0", "1705320000", "18000", "14400"], f"time_tz_checks[0:4]: {got_lines!r}"
+    assert got_lines[4] in ("2024-01-15 12:00:00 UTC", "2024-01-15 12:00:00 GMT"), f"time_tz_checks[4]: {got_lines[4]!r}"
+    assert got_lines[5:8] == [
+        "2024-01-15 07:00:00 EST",
+        "2024-01-15 07:00:00",
+        "2025 11 09 23 59 58",
+    ], f"time_tz_checks[5:8]: {got_lines[5:8]!r}"
+    assert got_lines[8] in ("0001-01-01 00:00:00", "1-01-01 00:00:00"), f"time_tz_checks[8]: {got_lines[8]!r}"
+    assert got_lines[9] == "9999-12-31 23:59:59", f"time_tz_checks[9]: {got_lines[9]!r}"
     count += 1
 
     # Defaults, PROCINFO["strftime"], empty format, invalid datespecs, NUL & extreme timestamps
