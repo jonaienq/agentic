@@ -742,6 +742,31 @@ void crg_fmt_match_line(crg_buf_t *b, const crg_config_t *cfg, const char *path,
         }
     }
 
+    // Ultra-fast single-reserve path for plain non-colored output (e.g. piped `crg pat .`)
+    if (CRG_LIKELY(!cfg->use_color && !cfg->heading && !cfg->show_line_number &&
+                   !cfg->show_column && !cfg->show_byte_offset && !cfg->print0 && !cfg->trim &&
+                   !cfg->excerpt && cfg->max_columns == 0 && !cfg->vimgrep && !cfg->null_data &&
+                   !cfg->crlf && cfg->field_match_separator == nullptr &&
+                   cfg->path_separator == 0)) {
+        bool has_path = (cfg->show_filename && path != nullptr && path_len > 0);
+        size_t need = (has_path ? (path_len + 1u) : 0u) + line_len + 1u;
+        if (CRG_LIKELY(crg_buf_reserve(b, need))) {
+            char *dst = b->data + b->len;
+            if (has_path) {
+                memcpy(dst, path, path_len);
+                dst[path_len] = ':';
+                dst += path_len + 1u;
+            }
+            if (line_len > 0) {
+                memcpy(dst, line, line_len);
+                dst += line_len;
+            }
+            *dst = '\n';
+            b->len += need;
+        }
+        return;
+    }
+
     if (cfg->vimgrep && spans != nullptr && span_count > 1) {
         for (size_t i = 0; i < span_count; ++i) {
             uint64_t col = (uint64_t)spans[i].start + 1;

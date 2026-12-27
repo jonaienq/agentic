@@ -5,7 +5,7 @@
 #include "output.h"
 #include "pattern.h"
 
-constexpr size_t CRG_BATCH_OUT_THRESHOLD = 16 * 1024; // 16 KiB per-worker tiny-output batch
+constexpr size_t CRG_BATCH_OUT_THRESHOLD = 64 * 1024; // 64 KiB per-worker output batch (matches OS pipe buffer)
 
 // Per-worker reusable search state (zero per-file malloc in the common <64 KiB file case)
 typedef struct {

@@ -300,9 +300,9 @@ bool crg_teddy_init(crg_teddy_t *t, const char *const *pats, const size_t *lens,
         }
     }
 
-    // 3-byte fingerprint when min_len >= 3 and count >= 4 (cuts false positives ~10-50x);
-    // 2-byte fingerprint when min_len >= 2; 1-byte otherwise.
-    if (min_len >= 3 && count >= 4) {
+    // 3-byte fingerprint whenever min_len >= 3 (eliminates high-frequency 2-byte false positives
+    // like "st"/"en" in 2-3 pattern alternations such as `fn |struct |enum `); 2-byte when >= 2.
+    if (min_len >= 3) {
         t->fp_len = 3u;
     } else if (min_len >= 2) {
         t->fp_len = 2u;
@@ -3719,12 +3719,100 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
             return teddy_scan_tail(t, haystack, len, i, limit, out_start, out_end);
         }
 
-        // 8-bucket Slim Teddy on NEON (single-table path, 1-, 2-, or 3-byte fingerprint)
+        // 8-bucket Slim Teddy on NEON (single-table path, 64B 4x-unrolled with vextq_u8)
         if (t->fp_len == 3u) {
             uint8x16_t lo1 = vld1q_u8(t->lo_masks[1]);
             uint8x16_t hi1 = vld1q_u8(t->hi_masks[1]);
             uint8x16_t lo2 = vld1q_u8(t->lo_masks[2]);
             uint8x16_t hi2 = vld1q_u8(t->hi_masks[2]);
+
+            // 64B unrolled loop: 6 loads instead of 12, ONE vmaxvq_u8 per 64 bytes.
+            // Guard-page safe: limit = len - min_len + 1 <= len - 2, so i + 64 <= limit implies
+            // i + 50 + 16 = i + 66 <= len (last read byte is p[i + 65] <= p[len - 1]).
+            for (; i + 64 <= limit; i += 64) {
+                uint8x16_t v0 = vld1q_u8(p + i);
+                uint8x16_t v1 = vld1q_u8(p + i + 16);
+                uint8x16_t v2 = vld1q_u8(p + i + 32);
+                uint8x16_t v3 = vld1q_u8(p + i + 48);
+
+                uint8x16_t v0_1 = vextq_u8(v0, v1, 1);
+                uint8x16_t v0_2 = vextq_u8(v0, v1, 2);
+                uint8x16_t c0 = vandq_u8(
+                    vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v0, nib)),
+                                      vqtbl1q_u8(hi0_a, vshrq_n_u8(v0, 4))),
+                             vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v0_1, nib)),
+                                      vqtbl1q_u8(hi1, vshrq_n_u8(v0_1, 4)))),
+                    vandq_u8(vqtbl1q_u8(lo2, vandq_u8(v0_2, nib)),
+                             vqtbl1q_u8(hi2, vshrq_n_u8(v0_2, 4))));
+
+                uint8x16_t v1_1 = vextq_u8(v1, v2, 1);
+                uint8x16_t v1_2 = vextq_u8(v1, v2, 2);
+                uint8x16_t c1 = vandq_u8(
+                    vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v1, nib)),
+                                      vqtbl1q_u8(hi0_a, vshrq_n_u8(v1, 4))),
+                             vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v1_1, nib)),
+                                      vqtbl1q_u8(hi1, vshrq_n_u8(v1_1, 4)))),
+                    vandq_u8(vqtbl1q_u8(lo2, vandq_u8(v1_2, nib)),
+                             vqtbl1q_u8(hi2, vshrq_n_u8(v1_2, 4))));
+
+                uint8x16_t v2_1 = vextq_u8(v2, v3, 1);
+                uint8x16_t v2_2 = vextq_u8(v2, v3, 2);
+                uint8x16_t c2 = vandq_u8(
+                    vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v2, nib)),
+                                      vqtbl1q_u8(hi0_a, vshrq_n_u8(v2, 4))),
+                             vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v2_1, nib)),
+                                      vqtbl1q_u8(hi1, vshrq_n_u8(v2_1, 4)))),
+                    vandq_u8(vqtbl1q_u8(lo2, vandq_u8(v2_2, nib)),
+                             vqtbl1q_u8(hi2, vshrq_n_u8(v2_2, 4))));
+
+                uint8x16_t v3_1 = vld1q_u8(p + i + 49);
+                uint8x16_t v3_2 = vld1q_u8(p + i + 50);
+                uint8x16_t c3 = vandq_u8(
+                    vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v3, nib)),
+                                      vqtbl1q_u8(hi0_a, vshrq_n_u8(v3, 4))),
+                             vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v3_1, nib)),
+                                      vqtbl1q_u8(hi1, vshrq_n_u8(v3_1, 4)))),
+                    vandq_u8(vqtbl1q_u8(lo2, vandq_u8(v3_2, nib)),
+                             vqtbl1q_u8(hi2, vshrq_n_u8(v3_2, 4))));
+
+                uint8x16_t any = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+                if (CRG_UNLIKELY(vmaxvq_u8(any) != 0)) {
+                    uint8x16_t cands[4] = {c0, c1, c2, c3};
+                    for (size_t chunk = 0; chunk < 4; ++chunk) {
+                        uint8x16_t cand = cands[chunk];
+                        if (vmaxvq_u8(cand) != 0) {
+                            alignas(16) uint8_t lane_masks[16];
+                            vst1q_u8(lane_masks, cand);
+                            uint8x16_t nz_vec = vmvnq_u8(vceqq_u8(cand, zero));
+#if CRG_NEON_FAST_SHRN_MASK
+                            uint64_t nz = neon_mask64(nz_vec) & 0x1111111111111111ULL;
+                            while (nz != 0) {
+                                size_t lane = neon_mask64_first(nz);
+                                nz &= nz - 1;
+                                if (teddy_verify_at_scalar_eq(t, haystack, len,
+                                                              i + chunk * 16 + lane,
+                                                              (uint16_t)lane_masks[lane], out_start,
+                                                              out_end)) {
+                                    return true;
+                                }
+                            }
+#else
+                            uint16_t nz = neon_movemask_u8(nz_vec);
+                            while (nz != 0) {
+                                size_t lane = (size_t)__builtin_ctz((unsigned)nz);
+                                nz &= (uint16_t)(nz - 1);
+                                if (teddy_verify_at_scalar_eq(t, haystack, len,
+                                                              i + chunk * 16 + lane,
+                                                              (uint16_t)lane_masks[lane], out_start,
+                                                              out_end)) {
+                                    return true;
+                                }
+                            }
+#endif
+                        }
+                    }
+                }
+            }
 
             for (; i + 16 <= limit; i += 16) {
                 uint8x16_t v0 = vld1q_u8(p + i);
@@ -3769,6 +3857,75 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
         } else if (t->fp_len == 2u) {
             uint8x16_t lo1 = vld1q_u8(t->lo_masks[1]);
             uint8x16_t hi1 = vld1q_u8(t->hi_masks[1]);
+
+            for (; i + 64 <= limit; i += 64) {
+                uint8x16_t v0 = vld1q_u8(p + i);
+                uint8x16_t v1 = vld1q_u8(p + i + 16);
+                uint8x16_t v2 = vld1q_u8(p + i + 32);
+                uint8x16_t v3 = vld1q_u8(p + i + 48);
+
+                uint8x16_t v0_1 = vextq_u8(v0, v1, 1);
+                uint8x16_t c0 = vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v0, nib)),
+                                                  vqtbl1q_u8(hi0_a, vshrq_n_u8(v0, 4))),
+                                         vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v0_1, nib)),
+                                                  vqtbl1q_u8(hi1, vshrq_n_u8(v0_1, 4))));
+
+                uint8x16_t v1_1 = vextq_u8(v1, v2, 1);
+                uint8x16_t c1 = vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v1, nib)),
+                                                  vqtbl1q_u8(hi0_a, vshrq_n_u8(v1, 4))),
+                                         vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v1_1, nib)),
+                                                  vqtbl1q_u8(hi1, vshrq_n_u8(v1_1, 4))));
+
+                uint8x16_t v2_1 = vextq_u8(v2, v3, 1);
+                uint8x16_t c2 = vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v2, nib)),
+                                                  vqtbl1q_u8(hi0_a, vshrq_n_u8(v2, 4))),
+                                         vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v2_1, nib)),
+                                                  vqtbl1q_u8(hi1, vshrq_n_u8(v2_1, 4))));
+
+                uint8x16_t v3_1 = vld1q_u8(p + i + 49);
+                uint8x16_t c3 = vandq_u8(vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v3, nib)),
+                                                  vqtbl1q_u8(hi0_a, vshrq_n_u8(v3, 4))),
+                                         vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v3_1, nib)),
+                                                  vqtbl1q_u8(hi1, vshrq_n_u8(v3_1, 4))));
+
+                uint8x16_t any = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+                if (CRG_UNLIKELY(vmaxvq_u8(any) != 0)) {
+                    uint8x16_t cands[4] = {c0, c1, c2, c3};
+                    for (size_t chunk = 0; chunk < 4; ++chunk) {
+                        uint8x16_t cand = cands[chunk];
+                        if (vmaxvq_u8(cand) != 0) {
+                            alignas(16) uint8_t lane_masks[16];
+                            vst1q_u8(lane_masks, cand);
+                            uint8x16_t nz_vec = vmvnq_u8(vceqq_u8(cand, zero));
+#if CRG_NEON_FAST_SHRN_MASK
+                            uint64_t nz = neon_mask64(nz_vec) & 0x1111111111111111ULL;
+                            while (nz != 0) {
+                                size_t lane = neon_mask64_first(nz);
+                                nz &= nz - 1;
+                                if (teddy_verify_at_scalar_eq(t, haystack, len,
+                                                              i + chunk * 16 + lane,
+                                                              (uint16_t)lane_masks[lane], out_start,
+                                                              out_end)) {
+                                    return true;
+                                }
+                            }
+#else
+                            uint16_t nz = neon_movemask_u8(nz_vec);
+                            while (nz != 0) {
+                                size_t lane = (size_t)__builtin_ctz((unsigned)nz);
+                                nz &= (uint16_t)(nz - 1);
+                                if (teddy_verify_at_scalar_eq(t, haystack, len,
+                                                              i + chunk * 16 + lane,
+                                                              (uint16_t)lane_masks[lane], out_start,
+                                                              out_end)) {
+                                    return true;
+                                }
+                            }
+#endif
+                        }
+                    }
+                }
+            }
 
             for (; i + 16 <= limit; i += 16) {
                 uint8x16_t v0 = vld1q_u8(p + i);

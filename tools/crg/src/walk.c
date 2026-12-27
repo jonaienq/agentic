@@ -3015,13 +3015,29 @@ static void choose_thread_counts(crg_walk_ctx_t *ctx, uint32_t *base_out, uint32
     if (ncpu < 1) {
         ncpu = 1;
     }
-    uint32_t base = (ncpu > 12) ? 12u : (uint32_t)ncpu;
-    uint32_t max_t = (ncpu > 18) ? 18u : (uint32_t)ncpu;
-    if (max_t < base) {
-        max_t = base;
+    bool vfs_bound = !cfg->search_zip &&
+                     (ctx->pat == nullptr || crg_pattern_kind(ctx->pat) <= CRG_PAT_REGEX_PREFILTER);
+    int32_t pcores = 0;
+    size_t psz = sizeof(pcores);
+    if (vfs_bound &&
+        sysctlbyname("hw.perflevel0.logicalcpu", &pcores, &psz, nullptr, 0) == 0 && pcores >= 2) {
+        // Keep VFS-heavy literal/Teddy/prefilter/path walks inside the single P-core L2 cluster
+        // to eliminate cross-cluster XNU APFS/VFS & pipe mutex lock bouncing.
+        uint32_t t = (uint32_t)pcores;
+        if (t > 12u) {
+            t = 12u;
+        }
+        *base_out = t;
+        *max_out = t;
+    } else {
+        uint32_t base = (ncpu > 12) ? 12u : (uint32_t)ncpu;
+        uint32_t max_t = (ncpu > 16) ? 16u : (uint32_t)ncpu;
+        if (max_t < base) {
+            max_t = base;
+        }
+        *base_out = base;
+        *max_out = max_t;
     }
-    *base_out = base;
-    *max_out = max_t;
 #else
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) {
@@ -3209,8 +3225,8 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
                                !cfg->list_files && !cfg->stats && !cfg->json_output &&
                                !cfg->search_zip;
     ctx.use_batch_out = !do_sort && !cfg->heading && !cfg->json_output &&
-                        (cfg->list_files || cfg->files_with_matches || cfg->files_without_match ||
-                         cfg->count_only || cfg->count_matches);
+                        (!cfg->stdout_is_tty || cfg->list_files || cfg->files_with_matches ||
+                         cfg->files_without_match || cfg->count_only || cfg->count_matches);
 
     ctx.need_prescan = !cfg->no_ignore && !(cfg->no_ignore_dot && cfg->no_ignore_vcs);
     ctx.skip_ignore_checks =

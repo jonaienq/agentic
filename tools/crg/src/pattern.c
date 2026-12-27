@@ -3775,6 +3775,14 @@ crg_pat_kind_t crg_pattern_kind(const crg_pattern_t *p) {
     return p->kind;
 }
 
+const crg_lit_finder_t *crg_pattern_direct_lit(const crg_pattern_t *p) {
+    if (p != nullptr && p->kind == CRG_PAT_LITERAL && !p->word_regexp && !p->line_regexp &&
+        !p->multiline && !p->opt_null_data && p->lit_finder.len > 0) {
+        return &p->lit_finder;
+    }
+    return nullptr;
+}
+
 size_t crg_pattern_min_len(const crg_pattern_t *p) {
     if (p == nullptr || p->never_matches) {
         return 0;

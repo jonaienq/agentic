@@ -711,7 +711,21 @@ static void finalize_search_result(const crg_config_t *cfg, const crg_pattern_t 
                 append_binary_notice_line(&sw->out_buf, cfg, display_path, display_len,
                                           later_nul_off, binary_quit, heading_emitted);
             }
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, emit_heading);
+            if (sw->use_batch_out && !emit_heading && !cfg->json_output && !is_streaming_chunk) {
+                if (sw->out_buf.len >= CRG_BATCH_OUT_THRESHOLD) {
+                    if (sw->batch_out.len > 0) {
+                        crg_output_flush_buf(out, &sw->batch_out, false);
+                    }
+                    crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                } else {
+                    (void)crg_buf_append(&sw->batch_out, sw->out_buf.data, sw->out_buf.len);
+                    if (sw->batch_out.len >= CRG_BATCH_OUT_THRESHOLD) {
+                        crg_output_flush_buf(out, &sw->batch_out, false);
+                    }
+                }
+            } else {
+                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, emit_heading);
+            }
         }
         return;
     }
@@ -1446,6 +1460,8 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
     bool has_later_nul = false;
     size_t later_nul_off = 0;
     size_t search_len = len;
+    bool has_probe_sp = false;
+    crg_match_span_t probe_sp = {0, 0};
 
     if (check_binary && cfg->binary_mode != CRG_BINARY_TEXT && !cfg->null_data) {
         // Fast 8 KiB prefix NUL check (rejects 99.9% of binaries in ~150 ns).
@@ -1463,11 +1479,11 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
         // redundant full-file memory-bandwidth pass while preserving 100% binary semantics on hits!
         if (len > CRG_BINARY_CHECK_LEN && !cfg->invert_match && !cfg->passthru &&
             !cfg->files_without_match && !cfg->include_zero && !track_stats) {
-            crg_match_span_t probe_sp;
             if (!crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, len, 0, cfg->crlf, false,
                                           &probe_sp)) {
                 return;
             }
+            has_probe_sp = true;
             // Match exists: now check [8 KiB .. 64 KiB) for chunk-0 NUL
             size_t check0 = (len < CRG_BINARY_CHUNK_SIZE) ? len : CRG_BINARY_CHUNK_SIZE;
             if (check0 > CRG_BINARY_CHECK_LEN) {
@@ -1511,6 +1527,9 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
                     has_later_nul = true;
                     later_nul_off = (size_t)(nul_rest - buf);
                     search_len = compute_binary_safe_prefix(buf, later_nul_off);
+                    if (probe_sp.end > search_len) {
+                        has_probe_sp = false;
+                    }
                     if (binary_quit && (cfg->count_only || effective_count_matches)) {
                         return;
                     }
@@ -1620,16 +1639,47 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
                          !cfg->stop_on_nonmatch)) {
             uint64_t count = 0;
             size_t pos = 0;
-            crg_match_span_t sp;
-            while (pos < search_len &&
-                   crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, search_len, pos, cfg->crlf,
-                                            false, &sp)) {
-                count++;
-                const char *nl = crg_simd_memchr(buf + sp.end, '\n', search_len - sp.end);
-                if (nl == nullptr) {
-                    break;
+            const crg_lit_finder_t *dlit = crg_pattern_direct_lit(pat);
+            if (CRG_LIKELY(dlit != nullptr)) {
+                const size_t nlen = dlit->len;
+                bool use_probe = has_probe_sp;
+                while (pos < search_len) {
+                    size_t m_end;
+                    if (use_probe) {
+                        m_end = probe_sp.end;
+                        use_probe = false;
+                    } else {
+                        const char *hit = crg_simd_find_lit(dlit, buf + pos, search_len - pos);
+                        if (hit == nullptr) {
+                            break;
+                        }
+                        m_end = (size_t)(hit - buf) + nlen;
+                    }
+                    count++;
+                    const char *nl = crg_simd_memchr(buf + m_end, '\n', search_len - m_end);
+                    if (nl == nullptr) {
+                        break;
+                    }
+                    pos = (size_t)(nl - buf) + 1;
                 }
-                pos = (size_t)(nl - buf) + 1;
+            } else {
+                crg_match_span_t sp;
+                bool use_probe = has_probe_sp;
+                while (pos < search_len) {
+                    if (use_probe) {
+                        sp = probe_sp;
+                        use_probe = false;
+                    } else if (!crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, search_len, pos,
+                                                         cfg->crlf, false, &sp)) {
+                        break;
+                    }
+                    count++;
+                    const char *nl = crg_simd_memchr(buf + sp.end, '\n', search_len - sp.end);
+                    if (nl == nullptr) {
+                        break;
+                    }
+                    pos = (size_t)(nl - buf) + 1;
+                }
             }
             if (count > 0) {
                 atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
@@ -1681,9 +1731,23 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
     size_t bytes_searched = search_len;
     crg_match_span_t sp;
 
-    while (pos < search_len &&
-           crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, search_len, pos, cfg->crlf, false,
-                                    &sp)) {
+    const crg_lit_finder_t *dlit = crg_pattern_direct_lit(pat);
+    bool use_probe = has_probe_sp;
+    while (pos < search_len) {
+        if (use_probe) {
+            sp = probe_sp;
+            use_probe = false;
+        } else if (dlit != nullptr) {
+            const char *hit = crg_simd_find_lit(dlit, buf + pos, search_len - pos);
+            if (hit == nullptr) {
+                break;
+            }
+            sp.start = (size_t)(hit - buf);
+            sp.end = sp.start + dlit->len;
+        } else if (!crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, search_len, pos, cfg->crlf,
+                                             false, &sp)) {
+            break;
+        }
         if (CRG_UNLIKELY(atomic_load_explicit(stop_flag, memory_order_relaxed) != 0)) {
             return;
         }
@@ -3962,6 +4026,42 @@ void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat,
             if (CRG_UNLIKELY(crg_simd_memchr(sw->read_buf, 0, CRG_BINARY_CHECK_LEN) != nullptr)) {
                 close(fd);
                 return;
+            }
+        }
+
+        // Early -l / -q short-circuit on the first 64 KiB chunk (zero fstat & zero remaining reads!)
+        if (CRG_UNLIKELY((cfg->files_with_matches || cfg->quiet) && !cfg->invert_match &&
+                         !cfg->files_without_match && !cfg->stats && !cfg->json_output &&
+                         !cfg->multiline && !crg_pattern_is_multiline(pat) &&
+                         crg_pattern_and_count(pat) == 0 && cfg->max_filesize == 0 &&
+                         !cfg->has_max_bytes && !cfg->null_data &&
+                         !(cfg->has_max_count && cfg->max_count == 0) &&
+                         !crg_pattern_may_match_nul(pat))) {
+            const char *chunk_buf = sw->read_buf;
+            size_t chunk_len = already_read;
+            if (chunk_len >= 3 && (unsigned char)chunk_buf[0] == 0xEFu &&
+                (unsigned char)chunk_buf[1] == 0xBBu && (unsigned char)chunk_buf[2] == 0xBFu) {
+                chunk_buf += 3;
+                chunk_len -= 3;
+            }
+            bool chunk_binary = (cfg->binary_mode != CRG_BINARY_TEXT) &&
+                                (crg_simd_memchr(chunk_buf, 0, chunk_len) != nullptr);
+            if (!chunk_binary) {
+                const char *last_nl = crg_simd_memrchr(chunk_buf, '\n', chunk_len);
+                size_t complete_len = (last_nl != nullptr) ? (size_t)(last_nl - chunk_buf) + 1u : 0;
+                crg_match_span_t early_sp;
+                if (complete_len > 0 &&
+                    crg_pattern_find_next_ex(pat, sw->pat_scratch, chunk_buf, complete_len, 0,
+                                             cfg->crlf, false, &early_sp)) {
+                    close(fd);
+                    atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+                    if (cfg->quiet) {
+                        atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
+                    } else {
+                        emit_path_line_batched(sw, cfg, out, display_path, display_len);
+                    }
+                    return;
+                }
             }
         }
     }
