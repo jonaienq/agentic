@@ -1,12 +1,13 @@
 # agentic
 
-Fast C23 CLI tools, agent roles, workflows, and working rules for coding agents.
+Fast C23 CLI tools, agent roles, workflows, Pi extensions, and working rules for coding agents.
 
 | Part | What it is |
 |---|---|
 | [`tools/`](tools/README.md) | 15 zero-dependency C23 CLI tools (**2.82 MiB** combined). |
 | [`roles/`](roles/README.md) | Agent roles for Pi and Claude Code (UI designer and UI critic). |
 | [`workflows/`](workflows/README.md) | Pi workflows, including `/design-ui` with enforced visual review. |
+| [`extensions/`](extensions/README.md) | Pi extensions, including `/fork-tab` to copy a session into a new Herdr tab. |
 | [`AGENTS.md`](AGENTS.md) | Generic working rules for coding agents. |
 
 ## Install

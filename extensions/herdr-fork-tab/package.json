@@ -1,0 +1,11 @@
+{
+  "name": "herdr-fork-tab",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0"
+  }
+}
