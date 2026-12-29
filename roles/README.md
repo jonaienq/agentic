@@ -6,8 +6,9 @@ Agent roles for [Pi](https://github.com/earendil-works/pi) and Claude Code. Each
 |---|---|
 | [`ui-designer`](ui-designer/ROLE.md) | Designs and builds any interface: web, mobile or desktop. Works in a loop of screenshot, self-critique and fix. Comes with a [skill](ui-designer/skill/SKILL.md) that holds the process and the platform guides. |
 | [`ui-critic`](ui-critic/ROLE.md) | Read-only. Judges the screenshots from a fresh context and returns the single worst problem, or "nothing material". |
+| [`code-critic`](code-critic/ROLE.md) | Read-only adversarial systems & correctness critic. Traces real source paths from a fresh context for data loss, false success, OOM bypasses, replication/multi-core divergence, and smoke-test gaps before handover. |
 
-Use them together: the designer does not finish until the critic finds nothing material.
+Use `ui-designer` with `ui-critic` for UI work, and run `code-critic` proactively before handing over any non-trivial backend, storage, security, or distributed-systems change.
 
 ## Install
 

@@ -18,11 +18,16 @@ Working rules for coding agents, in any project. Read them before your first edi
 - **Fix the class, not the instance.** Search for the same fault elsewhere, fix the call sites that share it, and report how many you found. If that widens the scope a lot, ask first.
 - **Give each rule one owner.** Two pieces of code that must agree share one implementation, or a test that compares them.
 - **Validate input once, where it enters:** type, then value, against an allowlist, failing closed. Pass typed values inward.
-- **Make failures visible.** A guard that rejects something returns a reason the caller can act on. Never swallow an error.
-- **Bound the work.** Limit time, memory, rows, retries and concurrency. Batch I/O instead of looping over single calls.
+- **Keep encode/decode and aliases truthful.** Every value a write path can produce must round-trip through every persistence, export, and transfer path (`WAL`, snapshots, backups, wire formats) without dropping types or metadata. Never map a config/policy alias to a looser behavior than its name promises, and never register a command or flag whose handler is missing.
+- **Make failures visible and never report false success.** A guard that rejects something returns a reason the caller can act on. Never swallow an error, never boot empty after a failed restore and overwrite a good backup/manifest, and never return `OK`/`Completed` when only a subset of shards or replicas succeeded.
+- **Fence on protocol state, not transport liveness.** An open TCP socket or listening port does not prove data or leadership; fence recovery and failover on committed state, epochs, and explicit `404` vs `5xx`/timeout errors.
+- **Bound the work at real post-expansion cost.** Limit time, memory, rows, retries and concurrency. Resource admission checks must estimate the real allocated/expanded size (wildcards, reserves, decompression), not a constant stub, and every per-client/per-key registration must be cleaned up on disconnect or eviction. Batch I/O instead of looping over single calls.
+- **Trace every state change across core, replica, and restart boundaries.** In multi-core or replicated systems, never mutate local state (eviction, expiry, bulk import, ACL/config/admin state) without replicating, broadcasting/merging across cores, preserving real client identity across async hops, and persisting across compaction and restarts.
 
 ## Testing
 
+- **Never mistake a smoke test for verification.** A 1-node happy-path check does not prove a feature works. Test every non-trivial feature across all supported topologies (single-node, multi-core, multi-node cluster with failover and rebalance), across every persistence/serialization path (WAL, snapshot/checkpoint, export/import, backup/restore), and assert real state convergence and shard placement — not just `OK` replies.
+- **Test failure, exhaustion, and boundary paths.** Explicitly exercise memory/buffer exhaustion (`maxmemory`, wildcard/reserve bombs, eviction under every policy), timeouts/5xx/truncation/corrupt files, restart/compaction ordering (e.g. TTL updates after snapshot), layout/config mismatches, and disconnect leak loops.
 - **Ask which plausible regression the suite would miss,** then write the smallest test that catches it. Extend an existing invariant before you add an example. Never add a test only for coverage.
 - **Test observable behavior** through real paths, not implementation details. Use a table for a small, finite domain and reproducible generated inputs for a broad one.
 - **Prove the test works.** Introduce the fault, watch the right assertion fail, then restore the code. Keep a minimal reproducer for every bug you fix.
@@ -61,9 +66,9 @@ Working rules for coding agents, in any project. Read them before your first edi
 
 ## Review
 
-- Get an independent review of any non-trivial code change. The author does not approve their own work.
-- A blocking finding names a trigger that can happen in realistic use. Style and wording do not block.
-- Fix findings in one batch, push, then re-read the result. Resolve a thread only when its fix is on the remote.
+- **Run an independent adversarial review before handing over** any non-trivial feature, storage/durability change, security change, or multi-core/distributed change. The author does not approve their own work: invoke the read-only `code-critic` role (on a fresh context, ideally a distinct strong model) proactively — do not wait for the user to ask.
+- A blocking finding names a trigger that can happen in realistic use: data loss, false success, silent divergence, OOM bypass, leak, broken multi-core/cluster routing, or untested failure paths. Style and wording do not block.
+- Fix findings in one batch with reproducing tests, push, then re-read the result. Resolve a thread only when its fix is on the remote.
 - If you think a finding is wrong, leave the thread open and take your reasons to the owner. Never dismiss it yourself.
 
 ## Security and ownership
