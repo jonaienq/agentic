@@ -83,6 +83,11 @@ typedef struct {
     cfd_sort_item_t *sort_items;
     size_t sort_count;
     size_t sort_cap;
+
+    // Deferred directories for bottom-up rmdir under --delete (protected by write_lock)
+    char **delete_dirs;
+    size_t delete_dirs_count;
+    size_t delete_dirs_cap;
 } cfd_output_t;
 
 [[nodiscard]] bool cfd_output_init(cfd_output_t *out, const cfd_config_t *cfg,

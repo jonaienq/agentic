@@ -2699,6 +2699,37 @@ def suite_wishlist_features(h: Harness) -> None:
                 assert_error(h.run(["-z", "zstd", bad_zst]), 2, "truncated .zst returns exit 2")
 
         h.test(cat, "search_zip_gz_and_zst", t_search_zip)
+
+        def t_v050_cli_hints():
+            sample = os.path.join(root, "cli_hints.txt")
+            with open(sample, "w", encoding="utf-8") as fp:
+                fp.write("--- FAIL: TestFoo\nalpha beta\n")
+
+            # Standalone -h still prints help and exits 0
+            r_help = h.run(["-h"])
+            assert_rc(r_help, 0, "standalone -h exits 0")
+            if b"USAGE" not in r_help.stdout.upper():
+                raise AssertionError(f"expected help text on -h: {r_help.stdout!r}")
+
+            # -h combined with search args catches grep -h (--no-filename) trap
+            r_trap = h.run(["-h", "-o", "alpha", sample])
+            assert_error(r_trap, 2, "-h with search args errors instead of printing help")
+            if b"-I" not in r_trap.stderr or b"--no-filename" not in r_trap.stderr:
+                raise AssertionError(f"expected -I/--no-filename hint: {r_trap.stderr!r}")
+
+            # Pattern starting with '-' suggests -e / --
+            r_dash = h.run(["--- FAIL:", sample])
+            assert_error(r_dash, 2, "leading-dash pattern errors")
+            if b"-e PATTERN" not in r_dash.stderr:
+                raise AssertionError(f"expected -e/-- hint: {r_dash.stderr!r}")
+
+            # -e / -- works for leading-dash pattern, and -E works for regex
+            r_ok = h.run(["-e", "--- FAIL:", sample])
+            assert_rc(r_ok, 0, "-e leading-dash pattern")
+            r_re = h.run(["-E", "alpha|gamma", sample])
+            assert_rc(r_re, 0, "-E regex compatibility")
+
+        h.test(cat, "v050_cli_hints", t_v050_cli_hints)
     finally:
         shutil.rmtree(root, ignore_errors=True)
         shutil.rmtree(cdir, ignore_errors=True)

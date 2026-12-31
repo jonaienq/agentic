@@ -457,7 +457,10 @@ constexpr size_t CWT_COMMIT_TREE_SLOTS = 256u;
 typedef struct {
     uint8_t commit_oid[20];
     uint8_t tree_oid[20];
+    int64_t commit_ts;
+    char commit_subject[128];
     bool used;
+    bool has_meta;
 } cwt_commit_tree_slot_t;
 
 typedef struct {
@@ -3775,6 +3778,140 @@ done:
     return ok_res;
 }
 
+static void parse_commit_meta_buf(const uint8_t *buf, size_t len, int64_t *ts_out,
+                                  char *subj_out, size_t subj_cap) {
+    int64_t commit_ts = 0;
+    int64_t author_ts = 0;
+    const char *p = (const char *)buf;
+    const char *end = p + len;
+    const char *body = nullptr;
+
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl != nullptr ? nl : end;
+        size_t llen = (size_t)(le - p);
+        if (llen == 0) {
+            body = (nl != nullptr) ? (nl + 1) : end;
+            break;
+        }
+        bool is_committer = (llen > 10u && memcmp(p, "committer ", 10u) == 0);
+        bool is_author = (!is_committer && llen > 7u && memcmp(p, "author ", 7u) == 0);
+        if (is_committer || is_author) {
+            const char *q = le;
+            while (q > p && q[-1] == ' ') q--;
+            while (q > p && q[-1] != ' ') q--; // tz
+            while (q > p && q[-1] == ' ') q--;
+            const char *ts_end = q;
+            while (q > p && q[-1] >= '0' && q[-1] <= '9') q--;
+            if (q < ts_end && (q == p || q[-1] == ' ')) {
+                int64_t v = 0;
+                for (const char *d = q; d < ts_end; ++d) {
+                    if (v > (INT64_MAX - 9) / 10) break;
+                    v = v * 10 + (*d - '0');
+                }
+                if (is_committer) commit_ts = v;
+                else author_ts = v;
+            }
+        }
+        if (nl == nullptr) break;
+        p = nl + 1;
+    }
+
+    if (ts_out != nullptr) {
+        *ts_out = (commit_ts > 0) ? commit_ts : author_ts;
+    }
+    if (subj_out != nullptr && subj_cap > 0) {
+        subj_out[0] = '\0';
+        if (body != nullptr && body < end) {
+            while (body < end && (*body == '\n' || *body == '\r')) body++;
+            const char *nl = (const char *)memchr(body, '\n', (size_t)(end - body));
+            const char *le = nl != nullptr ? nl : end;
+            while (le > body && (le[-1] == '\r' || le[-1] == ' ' || le[-1] == '\t')) le--;
+            size_t slen = (size_t)(le - body);
+            if (slen >= subj_cap) slen = subj_cap - 1u;
+            // Replace control chars with space for clean single-line table/JSON display
+            for (size_t i = 0; i < slen; ++i) {
+                unsigned char ch = (unsigned char)body[i];
+                subj_out[i] = (ch < 0x20u || ch == 0x7fu) ? ' ' : (char)ch;
+            }
+            subj_out[slen] = '\0';
+        }
+    }
+}
+
+static bool read_head_commit_meta(int common_fd, cwt_common_entry_t *ce, const char *head_sha_hex,
+                                  int64_t *ts_out, char *subj_out, size_t subj_cap) {
+    if (ts_out != nullptr) *ts_out = 0;
+    if (subj_out != nullptr && subj_cap > 0) subj_out[0] = '\0';
+
+    uint8_t commit_oid[20];
+    if (!hex_to_oid20(head_sha_hex, commit_oid)) return false;
+
+    size_t slot_start = 0;
+    if (ce != nullptr) {
+        uint64_t h = ag_hash_bytes((const char *)commit_oid, 20u);
+        slot_start = (size_t)h & (CWT_COMMIT_TREE_SLOTS - 1u);
+        pthread_mutex_lock(&ce->tree_mu);
+        for (size_t probe = 0; probe < 16u; ++probe) {
+            const cwt_commit_tree_slot_t *s =
+                &ce->commit_trees[(slot_start + probe) & (CWT_COMMIT_TREE_SLOTS - 1u)];
+            if (!s->used) break;
+            if (memcmp(s->commit_oid, commit_oid, 20u) == 0 && s->has_meta) {
+                if (ts_out != nullptr) *ts_out = s->commit_ts;
+                if (subj_out != nullptr && subj_cap > 0) {
+                    snprintf(subj_out, subj_cap, "%s", s->commit_subject);
+                }
+                pthread_mutex_unlock(&ce->tree_mu);
+                return true;
+            }
+        }
+        pthread_mutex_unlock(&ce->tree_mu);
+    }
+
+    uint8_t *buf = nullptr;
+    size_t len = 0;
+    int obj_type = 0;
+    if (!read_git_object(common_fd, ce, commit_oid, &buf, &len, &obj_type, 2048u, 0)) {
+        return false;
+    }
+    if (obj_type != 1) {
+        free(buf);
+        return false;
+    }
+
+    uint8_t tree_oid[20];
+    bool has_tree = (len >= 45u && memcmp(buf, "tree ", 5u) == 0 &&
+                     hex_to_oid20((const char *)(buf + 5), tree_oid));
+    int64_t ts = 0;
+    char subj[128];
+    parse_commit_meta_buf(buf, len, &ts, subj, sizeof(subj));
+    free(buf);
+
+    if (ts_out != nullptr) *ts_out = ts;
+    if (subj_out != nullptr && subj_cap > 0) {
+        snprintf(subj_out, subj_cap, "%s", subj);
+    }
+
+    if (ce != nullptr && has_tree) {
+        pthread_mutex_lock(&ce->tree_mu);
+        for (size_t probe = 0; probe < 16u; ++probe) {
+            cwt_commit_tree_slot_t *s =
+                &ce->commit_trees[(slot_start + probe) & (CWT_COMMIT_TREE_SLOTS - 1u)];
+            if (!s->used || memcmp(s->commit_oid, commit_oid, 20u) == 0) {
+                memcpy(s->commit_oid, commit_oid, 20u);
+                memcpy(s->tree_oid, tree_oid, 20u);
+                s->commit_ts = ts;
+                snprintf(s->commit_subject, sizeof(s->commit_subject), "%s", subj);
+                s->used = true;
+                s->has_meta = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&ce->tree_mu);
+    }
+    return true;
+}
+
 static bool read_head_tree_oid(int common_fd, cwt_common_entry_t *ce, const char *head_sha_hex,
                                uint8_t tree_oid_out[20]) {
     uint8_t commit_oid[20];
@@ -6349,6 +6486,12 @@ bool cwt_git_inspect_ext(const char *wt_path, const cwt_config_t *cfg, cwt_entry
                 out->upstream = CWT_UPSTREAM_NONE;
             }
         }
+    }
+
+    // Optional HEAD commit timestamp & subject (zero git subprocess, shared per-commit cache)
+    if ((cfg->include_commit_info || cfg->pulse_mode) && strlen(out->sha) == 40u) {
+        (void)read_head_commit_meta(common_fd, ce, out->sha, &out->commit_mtime,
+                                    out->commit_subject, sizeof(out->commit_subject));
     }
 
     // Native Git index v2/v3/v4 scan for staged/modified/deleted (skip when prunable/missing)

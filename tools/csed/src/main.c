@@ -374,7 +374,16 @@ int main(int argc, char **argv) {
             case 'i':
                 opts.in_place = true;
                 opts.separate = true;
-                opts.in_place_suffix = (arg[k + 1] != '\0') ? (arg + k + 1) : "";
+                if (arg[k + 1] != '\0') {
+                    opts.in_place_suffix = arg + k + 1;
+                } else if (i + 1 < argc && argv[i + 1][0] == '\0' &&
+                           (has_explicit_script || i + 2 < argc)) {
+                    // BSD sed compatibility: accept `-i ''` with a separate empty suffix argument
+                    opts.in_place_suffix = "";
+                    i++;
+                } else {
+                    opts.in_place_suffix = "";
+                }
                 k = strlen(arg) - 1;
                 break;
             case 'e': {
@@ -423,7 +432,14 @@ int main(int argc, char **argv) {
                 break;
             }
             default:
-                fprintf(stderr, "csed: unknown option '-%c'\n", opt);
+                if (opt >= '0' && opt <= '9') {
+                    fprintf(stderr,
+                            "csed: unknown option '-%c' (did you omit a space before a line range "
+                            "like '-n 1,50p'? Use '--' before filenames starting with '-')\n",
+                            opt);
+                } else {
+                    fprintf(stderr, "csed: unknown option '-%c'\n", opt);
+                }
                 free(pos_args);
                 ag_buf_destroy(&script);
                 return 2;

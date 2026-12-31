@@ -114,6 +114,7 @@ typedef enum : uint8_t {
     CJSONL_MODE_COUNT,
     CJSONL_MODE_STATS,
     CJSONL_MODE_SCHEMA,
+    CJSONL_MODE_LAST_TS,
 } cjsonl_mode_t;
 
 // Configuration compiled from CLI options
@@ -235,6 +236,8 @@ void cjsonl_extract_line(const cjsonl_plan_t *plan, const char *line, size_t len
 bool cjsonl_parse_double(const char *s, size_t len, double *out);
 bool cjsonl_parse_ts_ns(const char *s, size_t len, int64_t *out_ns);
 bool cjsonl_extract_ts_ns(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row, int64_t *out_ns);
+bool cjsonl_extract_ts_raw_and_ns(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row,
+                                  const char **raw_out, size_t *raw_len_out, int64_t *out_ns);
 size_t cjsonl_unescape_json_str(const char *src, size_t len, char *dst, size_t dst_cap);
 
 bool cjsonl_parse_pred(cjsonl_cfg_t *cfg, const char *expr, char *err_buf, size_t err_cap);

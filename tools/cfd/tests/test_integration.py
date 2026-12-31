@@ -2342,6 +2342,74 @@ def suite_wishlist_features(h: Harness) -> None:
 
     h.test(cat, "jj_vcs_ignore", t_jj_vcs_ignore)
 
+    def t_v050_delete_older_and_hints():
+        root = mk_temp_dir("cfd_v050_")
+        try:
+            write_file(root, "old/a.tmp", "old1")
+            write_file(root, "old/nested/b.tmp", "old2")
+            write_file(root, "old/keep.txt", "keep")
+            write_file(root, "fresh.tmp", "fresh")
+            mkdir_p(root, "empty_a/empty_b")
+
+            # Backdate old files by 48 hours
+            old_ts = time.time() - 48 * 3600
+            for rel in ("old/a.tmp", "old/nested/b.tmp"):
+                p = os.path.join(root, rel)
+                os.utime(p, (old_ts, old_ts))
+
+            # --older-than & --newer-than aliases
+            assert_lines(
+                h.run(["-C", root, "-t", "f", "-g", "*.tmp", "--older-than", "24h"]),
+                ["old/a.tmp", "old/nested/b.tmp"],
+            )
+            assert_lines(
+                h.run(["-C", root, "-t", "f", "-g", "*.tmp", "--newer-than", "1h"]),
+                ["fresh.tmp"],
+            )
+
+            # --delete --dry-run lists matches without deleting
+            r_dry = h.run(["-C", root, "-t", "f", "-g", "*.tmp", "--older-than", "24h", "--delete", "--dry-run"])
+            assert_lines(r_dry, ["old/a.tmp", "old/nested/b.tmp"])
+            assert os.path.exists(os.path.join(root, "old/a.tmp"))
+            assert os.path.exists(os.path.join(root, "old/nested/b.tmp"))
+
+            # --delete removes only matched old files
+            r_del = h.run(["-C", root, "-t", "f", "-g", "*.tmp", "--older-than", "24h", "--delete"])
+            if r_del.rc != 0 or r_del.stdout.strip() != b"":
+                raise AssertionError(f"--delete failed: rc={r_del.rc} out={r_del.stdout!r} err={r_del.stderr!r}")
+            assert not os.path.exists(os.path.join(root, "old/a.tmp"))
+            assert not os.path.exists(os.path.join(root, "old/nested/b.tmp"))
+            assert os.path.exists(os.path.join(root, "old/keep.txt"))
+            assert os.path.exists(os.path.join(root, "fresh.tmp"))
+
+            # Bottom-up directory deletion on nested empty dirs
+            r_dd = h.run(["-C", root, "-t", "d", "-g", "empty_*", "--delete"])
+            if r_dd.rc != 0:
+                raise AssertionError(f"--delete dirs failed: rc={r_dd.rc} err={r_dd.stderr!r}")
+            assert not os.path.exists(os.path.join(root, "empty_a/empty_b"))
+            assert not os.path.exists(os.path.join(root, "empty_a"))
+
+            # --dry-run without --delete rejected
+            r_bad_dry = h.run(["-C", root, "--dry-run"])
+            assert r_bad_dry.rc == 2
+
+            # find-flag muscle-memory hints & glob hint
+            for bad_args, want_hint in [
+                (["-type", "f"], b"-t f"),
+                (["-name", "*.md"], b"-g PATTERN"),
+                (["-maxdepth", "2"], b"-d N"),
+                (["-mmin", "+1440"], b"--older-than"),
+                (["-delete"], b"--delete"),
+                (["*.md"], b"cfd -g *.md"),
+            ]:
+                r = h.run(bad_args)
+                if r.rc == 0 or want_hint not in r.stderr:
+                    raise AssertionError(f"hint check failed for {bad_args}: rc={r.rc} err={r.stderr!r}")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.test(cat, "v050_delete_older_and_hints", t_v050_delete_older_and_hints)
+
 
 # ---------------------------------------------------------------------------
 # Entry point

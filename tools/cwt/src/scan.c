@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -1276,6 +1277,7 @@ void cwt_sort_entries(cwt_list_t *list, const cwt_config_t *cfg) {
 
 // --- JSON formatting (compact RFC 8259) ---
 bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *out) {
+    int64_t now_sec = (int64_t)time(nullptr);
     if (!ag_buf_append_ch(out, '[')) {
         return false;
     }
@@ -1333,7 +1335,10 @@ bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *
             !ag_buf_append_str(out, ",\"deleted_count\":") ||
             !ag_buf_append_u64(out, e->deleted_count) ||
             !ag_buf_append_str(out, ",\"untracked_count\":") ||
-            !ag_buf_append_u64(out, e->untracked_count)) {
+            !ag_buf_append_u64(out, e->untracked_count) ||
+            !ag_buf_append_str(out, ",\"dirty_count\":") ||
+            !ag_buf_append_u64(out, e->staged_count + e->modified_count + e->deleted_count +
+                                        e->untracked_count)) {
             return false;
         }
         if (cfg->check_ahead_behind) {
@@ -1349,6 +1354,22 @@ bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *
                     !ag_buf_append_u64(out, e->behind_count)) {
                     return false;
                 }
+            }
+        }
+        if (cfg->include_commit_info || cfg->pulse_mode) {
+            int64_t commit_age = (e->commit_mtime > 0 && now_sec >= e->commit_mtime)
+                                     ? (now_sec - e->commit_mtime)
+                                     : -1;
+            int64_t edit_age = (e->mtime > 0 && now_sec >= e->mtime) ? (now_sec - e->mtime) : -1;
+            if (!ag_buf_append_str(out, ",\"commit_mtime\":") ||
+                !ag_buf_append_i64(out, e->commit_mtime) ||
+                !ag_buf_append_str(out, ",\"commit_age_s\":") ||
+                !ag_buf_append_i64(out, commit_age) ||
+                !ag_buf_append_str(out, ",\"edit_age_s\":") ||
+                !ag_buf_append_i64(out, edit_age) ||
+                !ag_buf_append_str(out, ",\"commit_subject\":") ||
+                !ag_buf_append_json_str(out, e->commit_subject, strlen(e->commit_subject))) {
+                return false;
             }
         }
         if (!ag_buf_append_str(out, ",\"mtime\":") || !ag_buf_append_i64(out, e->mtime) ||
@@ -1525,13 +1546,15 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
                       ag_buf_t *out) {
     bool show_size = cfg->calc_target_size || cfg->calc_full_size;
     bool show_upstream = cfg->check_ahead_behind;
+    bool show_commit = cfg->include_commit_info || cfg->pulse_mode;
 
     size_t w_name = 4;     // "NAME"
     size_t w_branch = 6;   // "BRANCH"
     size_t w_sha = 8;      // "SHA" (8-char short sha)
     size_t w_state = 5;    // "STATE"
     size_t w_dirty = 5;    // "DIRTY"
-    size_t w_age = 3;      // "AGE"
+    size_t w_age = show_commit ? 4 : 3; // "EDIT" / "AGE"
+    size_t w_commit = 6;   // "COMMIT"
     size_t w_upstream = 8; // "UPSTREAM"
     size_t w_size = 4;     // "SIZE"
 
@@ -1564,6 +1587,13 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
         if (alen > w_age) {
             w_age = alen;
         }
+        if (show_commit) {
+            fmt_age_col(e->commit_mtime, now_sec, tmp, sizeof(tmp));
+            size_t clen = utf8_display_width(tmp);
+            if (clen > w_commit) {
+                w_commit = clen;
+            }
+        }
         if (show_upstream) {
             fmt_upstream_col(e, tmp, sizeof(tmp));
             size_t ulen = utf8_display_width(tmp);
@@ -1587,8 +1617,13 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
         !append_padded(out, "SHA", w_sha, false) || !ag_buf_append(out, "  ", 2) ||
         !append_padded(out, "STATE", w_state, false) || !ag_buf_append(out, "  ", 2) ||
         !append_padded(out, "DIRTY", w_dirty, false) || !ag_buf_append(out, "  ", 2) ||
-        !append_padded(out, "AGE", w_age, true)) {
+        !append_padded(out, show_commit ? "EDIT" : "AGE", w_age, true)) {
         return false;
+    }
+    if (show_commit) {
+        if (!ag_buf_append(out, "  ", 2) || !append_padded(out, "COMMIT", w_commit, true)) {
+            return false;
+        }
     }
     if (show_upstream) {
         if (!ag_buf_append(out, "  ", 2) || !append_padded(out, "UPSTREAM", w_upstream, false)) {
@@ -1597,6 +1632,11 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
     }
     if (show_size) {
         if (!ag_buf_append(out, "  ", 2) || !append_padded(out, "SIZE", w_size, true)) {
+            return false;
+        }
+    }
+    if (show_commit) {
+        if (!ag_buf_append(out, "  SUBJECT", 9)) {
             return false;
         }
     }
@@ -1637,6 +1677,13 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
             !ag_buf_append(out, "  ", 2) || !append_padded(out, age_buf, w_age, true)) {
             return false;
         }
+        if (show_commit) {
+            char commit_buf[32];
+            fmt_age_col(e->commit_mtime, now_sec, commit_buf, sizeof(commit_buf));
+            if (!ag_buf_append(out, "  ", 2) || !append_padded(out, commit_buf, w_commit, true)) {
+                return false;
+            }
+        }
         if (show_upstream) {
             char up_buf[64];
             fmt_upstream_col(e, up_buf, sizeof(up_buf));
@@ -1651,6 +1698,22 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
             fmt_size_col(bytes, size_buf, sizeof(size_buf));
             if (!ag_buf_append(out, "  ", 2) || !append_padded(out, size_buf, w_size, true)) {
                 return false;
+            }
+        }
+        if (show_commit) {
+            const char *subj = e->commit_subject[0] != '\0' ? e->commit_subject : "-";
+            size_t slen = strlen(subj);
+            if (!ag_buf_append(out, "  ", 2)) {
+                return false;
+            }
+            if (slen > 48u) {
+                if (!ag_buf_append(out, subj, 45u) || !ag_buf_append(out, "...", 3u)) {
+                    return false;
+                }
+            } else {
+                if (!ag_buf_append(out, subj, slen)) {
+                    return false;
+                }
             }
         }
         if (!ag_buf_append_ch(out, '\n')) {

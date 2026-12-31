@@ -547,12 +547,50 @@ class CwtParity:
         self.check(jj_items["ws_colocated"]["vcs"] == "git" and jj_items["ws_colocated"]["has_jj"] is True,
                    f"jj colocated: {jj_items['ws_colocated']}")
 
+    def test_v050_pulse_and_commit_info(self, root: str):
+        base = Path(root) / "pulse_box"
+        base.mkdir()
+        main_wt = base / "repo"
+        wt1 = base / "repo-wt1"
+        main_wt.mkdir()
+        git(main_wt, "init", "-b", "main")
+        (main_wt / ".gitignore").write_text("target/\n", encoding="utf-8")
+        (main_wt / "src.txt").write_text("hello\n", encoding="utf-8")
+        git(main_wt, "add", ".gitignore", "src.txt")
+        git(main_wt, "commit", "-m", "feat: initial pulse commit\n\nbody text")
+        git(main_wt, "worktree", "add", "-b", "feat/pulse", str(wt1))
+        (wt1 / "untracked.tmp").write_text("x\n", encoding="utf-8")
+        (wt1 / "target").mkdir()
+        (wt1 / "target" / "blob.bin").write_bytes(b"0" * 8192)
+
+        # cwt --pulse --json & cwt status --pulse --json
+        for extra in ([], ["status"]):
+            items = self.run_cwt_json(*extra, "--pulse", str(main_wt))
+            by_name = {x["name"]: x for x in items}
+            self.check(set(by_name.keys()) == {"repo", "repo-wt1"},
+                       f"pulse discovery ({extra}): {set(by_name.keys())}")
+            w = by_name["repo-wt1"]
+            self.check(w["dirty"] is True and w["dirty_count"] == 1 and w["untracked_count"] == 1,
+                       f"pulse dirty_count: {w}")
+            self.check(w["commit_mtime"] > 1700000000 and w["commit_age_s"] >= 0 and w["edit_age_s"] >= 0,
+                       f"pulse commit/edit ages: {w}")
+            self.check(w["commit_subject"] == "feat: initial pulse commit",
+                       f"pulse commit_subject: {w.get('commit_subject')!r}")
+            self.check(w["target_bytes"] >= 8192, f"pulse target_bytes: {w}")
+
+        # Table mode with --pulse shows EDIT, COMMIT, SUBJECT columns
+        p = subprocess.run([self.cwt, "status", "--pulse", str(main_wt)], capture_output=True, text=True)
+        self.check(p.returncode == 0 and "COMMIT" in p.stdout and "SUBJECT" in p.stdout and
+                   "feat: initial pulse commit" in p.stdout,
+                   f"pulse table: rc={p.returncode} out={p.stdout!r} err={p.stderr!r}")
+
     def run_all(self):
         with tempfile.TemporaryDirectory(prefix="cwt_parity_") as root:
             self.test_worktrees_packed_refs_and_index_versions(root)
             self.test_merge_rebase_and_unborn_states(root)
             self.test_round5_nested_git_bare_and_sparse_index(root)
             self.test_wishlist_features(root)
+            self.test_v050_pulse_and_commit_info(root)
         print(f"cwt_parity_tests: {self.passed} passed, {self.failed} failed")
         return 0 if self.failed == 0 else 1
 

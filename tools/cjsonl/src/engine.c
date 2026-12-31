@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -2043,6 +2044,559 @@ static bool parallel_fd_slice(int fd, off_t fsize, const cjsonl_cfg_t *cfg, cons
 }
 
 // ---------------------------------------------------------------------------
+// Reverse EOF Seek Fast Paths (--tail N and --last-ts on regular files)
+// ---------------------------------------------------------------------------
+
+static bool pread_full(int fd, char *buf, size_t len, off_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, off + (off_t)done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    return done == len;
+}
+
+static const char *find_last_nl(const char *buf, size_t len) {
+    while (len > 0) {
+        if (buf[len - 1u] == '\n') return buf + (len - 1u);
+        len--;
+    }
+    return nullptr;
+}
+
+typedef bool (*rev_line_cb_t)(const char *line, size_t len, void *ctx, bool *stop_out);
+
+// Scans a regular uncompressed file backwards from EOF in growing chunks (64 KiB -> 1 MiB).
+// Calls `cb(line, len, ctx, &stop)` for each line in reverse order; stops immediately when `stop`
+// becomes true. Handles arbitrarily long lines cleanly in O(bytes read) time.
+static bool reverse_scan_fd_lines(int fd, off_t file_size, rev_line_cb_t cb, void *ctx) {
+    if (file_size <= 0) return true;
+
+    size_t chunk_sz = 65536u;
+    constexpr size_t k_max_chunk = 1048576u;
+
+    char *carry = nullptr;
+    size_t carry_len = 0;
+    size_t carry_cap = 0;
+
+    char *win = nullptr;
+    size_t win_cap = 0;
+
+    off_t pos = file_size;
+    bool ok = true;
+    bool stop = false;
+
+    while (pos > 0 && !stop) {
+        size_t rlen = ((uint64_t)pos < (uint64_t)chunk_sz) ? (size_t)pos : chunk_sz;
+        off_t roff = pos - (off_t)rlen;
+
+        size_t need_win = 0;
+        if (ckd_add(&need_win, rlen, carry_len)) {
+            ok = false;
+            break;
+        }
+        if (need_win > win_cap) {
+            size_t ncap = win_cap == 0 ? 131072u : win_cap;
+            while (ncap < need_win) {
+                if (ncap > (SIZE_MAX >> 1)) {
+                    ok = false;
+                    break;
+                }
+                ncap <<= 1;
+            }
+            if (!ok) break;
+            char *nw = (char *)realloc(win, ncap);
+            if (nw == nullptr) {
+                ok = false;
+                break;
+            }
+            win = nw;
+            win_cap = ncap;
+        }
+
+        if (!pread_full(fd, win, rlen, roff)) {
+            ok = false;
+            break;
+        }
+        if (carry_len > 0) {
+            memcpy(win + rlen, carry, carry_len);
+        }
+
+        size_t total_len = rlen + carry_len;
+        // Carry is guaranteed to contain no '\n', so search for '\n' only in [0, rlen).
+        const char *nl = find_last_nl(win, rlen);
+        if (nl == nullptr) {
+            if (roff == 0) {
+                // Entire window is the very first line of the file
+                if (!cb(win, total_len, ctx, &stop)) {
+                    ok = false;
+                    break;
+                }
+                carry_len = 0;
+            } else {
+                // Prepend chunk onto carry without re-scanning carry
+                if (total_len > carry_cap) {
+                    size_t ncap = carry_cap == 0 ? 131072u : carry_cap;
+                    while (ncap < total_len) {
+                        if (ncap > (SIZE_MAX >> 1)) {
+                            ok = false;
+                            break;
+                        }
+                        ncap <<= 1;
+                    }
+                    if (!ok) break;
+                    char *nc = (char *)realloc(carry, ncap);
+                    if (nc == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    carry = nc;
+                    carry_cap = ncap;
+                }
+                memcpy(carry, win, total_len);
+                carry_len = total_len;
+            }
+        } else {
+            size_t line_end = total_len;
+            size_t search_end = rlen;
+            while (nl != nullptr) {
+                size_t nl_off = (size_t)(nl - win);
+                size_t ls = nl_off + 1u;
+                size_t llen = line_end - ls;
+                if (llen > 0) {
+                    if (!cb(win + ls, llen, ctx, &stop)) {
+                        ok = false;
+                        break;
+                    }
+                    if (stop) break;
+                }
+                line_end = nl_off;
+                search_end = nl_off;
+                nl = find_last_nl(win, search_end);
+            }
+            if (!ok || stop) break;
+
+            if (roff == 0) {
+                if (line_end > 0) {
+                    if (!cb(win, line_end, ctx, &stop)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                carry_len = 0;
+            } else {
+                // Remainder [0, line_end) is the suffix of the line continuing before roff
+                if (line_end > carry_cap) {
+                    size_t ncap = carry_cap == 0 ? 65536u : carry_cap;
+                    while (ncap < line_end) {
+                        if (ncap > (SIZE_MAX >> 1)) {
+                            ok = false;
+                            break;
+                        }
+                        ncap <<= 1;
+                    }
+                    if (!ok) break;
+                    char *nc = (char *)realloc(carry, ncap);
+                    if (nc == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    carry = nc;
+                    carry_cap = ncap;
+                }
+                if (line_end > 0) {
+                    memcpy(carry, win, line_end);
+                }
+                carry_len = line_end;
+            }
+        }
+
+        pos = roff;
+        if (chunk_sz < k_max_chunk) {
+            chunk_sz <<= 1;
+            if (chunk_sz > k_max_chunk) chunk_sz = k_max_chunk;
+        }
+    }
+
+    free(win);
+    free(carry);
+    return ok;
+}
+
+typedef struct {
+    const cjsonl_cfg_t *cfg;
+    const proj_cache_t *pc;
+    ag_buf_t scratch;
+    char **lines;
+    size_t *lens;
+    size_t count;
+    size_t cap;
+    uint64_t need;
+} rev_tail_ctx_t;
+
+static bool rev_tail_cb(const char *line, size_t len, void *vctx, bool *stop_out) {
+    rev_tail_ctx_t *ctx = (rev_tail_ctx_t *)vctx;
+    ctx->scratch.len = 0;
+    uint64_t matched = 0;
+    if (!process_line_slice_to_buf(ctx->cfg, ctx->pc, nullptr, line, len, &ctx->scratch,
+                                   &matched)) {
+        return false;
+    }
+    if (matched == 0 || ctx->scratch.len == 0) {
+        return true;
+    }
+    if (ctx->count == ctx->cap) {
+        size_t ncap = ctx->cap == 0 ? (ctx->need < 256u ? (size_t)ctx->need : 256u) : ctx->cap * 2u;
+        if (ncap < 16u) ncap = 16u;
+        char **nl = (char **)realloc(ctx->lines, ncap * sizeof(char *));
+        if (nl == nullptr) return false;
+        ctx->lines = nl;
+        size_t *ns = (size_t *)realloc(ctx->lens, ncap * sizeof(size_t));
+        if (ns == nullptr) return false;
+        ctx->lens = ns;
+        ctx->cap = ncap;
+    }
+    char *copy = (char *)malloc(ctx->scratch.len);
+    if (copy == nullptr) return false;
+    memcpy(copy, ctx->scratch.data, ctx->scratch.len);
+    ctx->lines[ctx->count] = copy;
+    ctx->lens[ctx->count] = ctx->scratch.len;
+    ctx->count++;
+    if (ctx->count >= ctx->need) {
+        *stop_out = true;
+    }
+    return true;
+}
+
+static bool can_reverse_tail_all(const char *const *paths, size_t path_count, int *fds_out,
+                                 off_t *sizes_out) {
+    for (size_t i = 0; i < path_count; ++i) {
+        fds_out[i] = -1;
+        sizes_out[i] = 0;
+    }
+    for (size_t i = 0; i < path_count; ++i) {
+        if (strcmp(paths[i], "-") == 0) goto no_fast;
+        int fd = open(paths[i], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) goto no_fast;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            goto no_fast;
+        }
+        cjsonl_comp_t comp = cjsonl_detect_magic_fd(fd);
+        if (comp != CJSONL_COMP_NONE) {
+            close(fd);
+            goto no_fast;
+        }
+        fds_out[i] = fd;
+        sizes_out[i] = st.st_size;
+    }
+    return true;
+
+no_fast:
+    for (size_t i = 0; i < path_count; ++i) {
+        if (fds_out[i] >= 0) {
+            close(fds_out[i]);
+            fds_out[i] = -1;
+        }
+    }
+    return false;
+}
+
+static int run_reverse_tail(const cjsonl_cfg_t *cfg, const proj_cache_t *pc,
+                            const char *const *paths, size_t path_count, int out_fd,
+                            bool *handled_out) {
+    *handled_out = false;
+    if (!cfg->has_tail || cfg->has_head || cfg->distinct_mode) {
+        return 0;
+    }
+    if (cfg->tail_n == 0) {
+        *handled_out = true;
+        if (cfg->out_fmt == CJSONL_OUT_CSV && cfg->field_count > 0) {
+            ag_buf_t hdr;
+            ag_buf_init(&hdr);
+            bool hok = cjsonl_format_csv_header(cfg, &hdr) &&
+                       ag_write_all_fd(out_fd, hdr.data, hdr.len);
+            ag_buf_destroy(&hdr);
+            if (!hok && errno != EPIPE) return 1;
+        }
+        return 0;
+    }
+
+    int *fds = (int *)malloc(path_count * sizeof(int));
+    off_t *sizes = (off_t *)malloc(path_count * sizeof(off_t));
+    if (fds == nullptr || sizes == nullptr) {
+        free(fds);
+        free(sizes);
+        return 0;
+    }
+    if (!can_reverse_tail_all(paths, path_count, fds, sizes)) {
+        free(fds);
+        free(sizes);
+        return 0;
+    }
+    *handled_out = true;
+
+    rev_tail_ctx_t ctx = {
+        .cfg = cfg,
+        .pc = pc,
+        .lines = nullptr,
+        .lens = nullptr,
+        .count = 0,
+        .cap = 0,
+        .need = cfg->tail_n,
+    };
+    ag_buf_init(&ctx.scratch);
+
+    int rc = 0;
+    for (size_t idx = path_count; idx > 0 && ctx.count < cfg->tail_n; --idx) {
+        size_t i = idx - 1u;
+        if (!reverse_scan_fd_lines(fds[i], sizes[i], rev_tail_cb, &ctx)) {
+            fprintf(stderr, "cjsonl: error reading %s: %s\n", paths[i], strerror(errno));
+            rc = 1;
+            break;
+        }
+    }
+
+    for (size_t i = 0; i < path_count; ++i) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+    free(fds);
+    free(sizes);
+
+    if (rc == 0) {
+        ag_buf_t out;
+        ag_buf_init(&out);
+        bool ok = true;
+        if (cfg->out_fmt == CJSONL_OUT_CSV && cfg->field_count > 0) {
+            ok = cjsonl_format_csv_header(cfg, &out);
+        }
+        for (size_t idx = ctx.count; idx > 0 && ok; --idx) {
+            ok = ag_buf_append(&out, ctx.lines[idx - 1u], ctx.lens[idx - 1u]);
+        }
+        if (ok && out.len > 0 && !ag_write_all_fd(out_fd, out.data, out.len)) {
+            if (errno != EPIPE) rc = 1;
+        } else if (!ok) {
+            rc = 1;
+        }
+        ag_buf_destroy(&out);
+    }
+
+    for (size_t i = 0; i < ctx.count; ++i) {
+        free(ctx.lines[i]);
+    }
+    free(ctx.lines);
+    free(ctx.lens);
+    ag_buf_destroy(&ctx.scratch);
+    return rc;
+}
+
+typedef struct {
+    const cjsonl_cfg_t *cfg;
+    bool found;
+    int64_t ts_ns;
+    char raw_ts[128];
+    size_t raw_len;
+} last_ts_ctx_t;
+
+static bool last_ts_check_line(const char *line, size_t len, last_ts_ctx_t *ctx) {
+    if (!trim_and_check_line(line, &len)) return false;
+    if (ctx->cfg->has_prefilter && !cjsonl_line_prefilter(ctx->cfg, line, len)) {
+        return false;
+    }
+    cjsonl_row_t row;
+    if (!cjsonl_extract_and_filter(ctx->cfg, line, len, &row)) {
+        return false;
+    }
+    const char *raw = nullptr;
+    size_t rlen = 0;
+    int64_t ts_ns = 0;
+    if (!cjsonl_extract_ts_raw_and_ns(ctx->cfg, &row, &raw, &rlen, &ts_ns)) {
+        return false;
+    }
+    if (rlen >= sizeof(ctx->raw_ts)) rlen = sizeof(ctx->raw_ts) - 1u;
+    memcpy(ctx->raw_ts, raw, rlen);
+    ctx->raw_ts[rlen] = '\0';
+    ctx->raw_len = rlen;
+    ctx->ts_ns = ts_ns;
+    ctx->found = true;
+    return true;
+}
+
+static bool rev_last_ts_cb(const char *line, size_t len, void *vctx, bool *stop_out) {
+    last_ts_ctx_t *ctx = (last_ts_ctx_t *)vctx;
+    if (last_ts_check_line(line, len, ctx)) {
+        *stop_out = true;
+    }
+    return true;
+}
+
+static bool stream_last_ts_reader(cjsonl_reader_t *reader, last_ts_ctx_t *ctx, char *err_buf,
+                                  size_t err_cap) {
+    size_t buf_cap = 131072u;
+    char *buf = (char *)malloc(buf_cap);
+    if (buf == nullptr) return false;
+    size_t len = 0;
+    bool ok = true;
+
+    for (;;) {
+        if (buf_cap - len < 32768u) {
+            if (buf_cap > (SIZE_MAX >> 1)) {
+                ok = false;
+                break;
+            }
+            size_t ncap = buf_cap << 1;
+            char *nb = (char *)realloc(buf, ncap);
+            if (nb == nullptr) {
+                ok = false;
+                break;
+            }
+            buf = nb;
+            buf_cap = ncap;
+        }
+        ssize_t n = cjsonl_reader_read(reader, buf + len, buf_cap - len, err_buf, err_cap);
+        if (n < 0) {
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            if (len > 0) (void)last_ts_check_line(buf, len, ctx);
+            break;
+        }
+        len += (size_t)n;
+        const char *p = buf;
+        const char *end = buf + len;
+        while (p < end) {
+            const char *nl = cjsonl_find_byte(p, (size_t)(end - p), '\n');
+            if (nl == nullptr) break;
+            (void)last_ts_check_line(p, (size_t)(nl - p), ctx);
+            p = nl + 1;
+        }
+        size_t rem = (size_t)(end - p);
+        if (rem > 0 && p != buf) memmove(buf, p, rem);
+        len = rem;
+    }
+    free(buf);
+    return ok;
+}
+
+static int run_last_ts(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_count,
+                       int out_fd) {
+    ag_buf_t out;
+    ag_buf_init(&out);
+    int64_t now_s = (int64_t)time(nullptr);
+    int rc = 0;
+    bool any_found = false;
+
+    for (size_t i = 0; i < path_count; ++i) {
+        const char *path = paths[i];
+        int fd = STDIN_FILENO;
+        bool close_fd = false;
+        if (strcmp(path, "-") != 0) {
+            fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                fprintf(stderr, "cjsonl: %s: %s\n", path, strerror(errno));
+                rc = 1;
+                continue;
+            }
+            close_fd = true;
+        }
+
+        last_ts_ctx_t lctx = {.cfg = cfg, .found = false, .ts_ns = 0, .raw_len = 0};
+        lctx.raw_ts[0] = '\0';
+
+        struct stat st;
+        bool is_reg = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+        char rerr[256];
+        rerr[0] = '\0';
+        bool ok = false;
+
+        if (is_reg && cjsonl_detect_magic_fd(fd) == CJSONL_COMP_NONE) {
+            ok = reverse_scan_fd_lines(fd, st.st_size, rev_last_ts_cb, &lctx);
+        } else {
+            cjsonl_reader_t *reader = cjsonl_reader_create(fd, rerr, sizeof(rerr));
+            if (reader != nullptr) {
+                ok = stream_last_ts_reader(reader, &lctx, rerr, sizeof(rerr));
+                cjsonl_reader_destroy(reader);
+            }
+        }
+        if (close_fd) close(fd);
+
+        if (!ok) {
+            fprintf(stderr, "cjsonl: error reading %s: %s\n", path,
+                    rerr[0] != '\0' ? rerr : strerror(errno));
+            rc = 1;
+            continue;
+        }
+
+        if (lctx.found) any_found = true;
+
+        if (cfg->json_output) {
+            if (!ag_buf_append_ch(&out, '{')) {
+                rc = 1;
+                break;
+            }
+            if (path_count > 1u) {
+                if (!ag_buf_append_str(&out, "\"file\":") ||
+                    !ag_buf_append_json_str(&out, path, strlen(path)) ||
+                    !ag_buf_append_ch(&out, ',')) {
+                    rc = 1;
+                    break;
+                }
+            }
+            if (lctx.found) {
+                int64_t epoch_ms = lctx.ts_ns / 1000000LL;
+                int64_t epoch_s = lctx.ts_ns / 1000000000LL;
+                int64_t age_s = (now_s >= epoch_s) ? (now_s - epoch_s) : 0;
+                if (!ag_buf_append_str(&out, "\"ts\":") ||
+                    !ag_buf_append_json_str(&out, lctx.raw_ts, lctx.raw_len) ||
+                    !ag_buf_append_str(&out, ",\"epoch_ms\":") ||
+                    !ag_buf_append_i64(&out, epoch_ms) ||
+                    !ag_buf_append_str(&out, ",\"epoch_ns\":") ||
+                    !ag_buf_append_i64(&out, lctx.ts_ns) ||
+                    !ag_buf_append_str(&out, ",\"age_s\":") ||
+                    !ag_buf_append_i64(&out, age_s) || !ag_buf_append_str(&out, "}\n")) {
+                    rc = 1;
+                    break;
+                }
+            } else {
+                if (!ag_buf_append_str(&out, "\"ts\":null}\n")) {
+                    rc = 1;
+                    break;
+                }
+            }
+        } else {
+            if (path_count > 1u) {
+                if (!ag_buf_append_str(&out, path) || !ag_buf_append_ch(&out, '\t') ||
+                    !ag_buf_append_str(&out, lctx.found ? lctx.raw_ts : "-") ||
+                    !ag_buf_append_ch(&out, '\n')) {
+                    rc = 1;
+                    break;
+                }
+            } else if (lctx.found) {
+                if (!ag_buf_append(&out, lctx.raw_ts, lctx.raw_len) ||
+                    !ag_buf_append_ch(&out, '\n')) {
+                    rc = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (out.len > 0 && !ag_write_all_fd(out_fd, out.data, out.len)) {
+        if (errno != EPIPE) rc = 1;
+    }
+    ag_buf_destroy(&out);
+    if (rc == 0 && !any_found) return 1;
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
 // Top-Level Runner
 // ---------------------------------------------------------------------------
 
@@ -2055,9 +2609,22 @@ int cjsonl_run(const cjsonl_cfg_t *cfg, const char *const *paths, size_t path_co
         path_count = 1u;
     }
 
+    if (cfg->mode == CJSONL_MODE_LAST_TS) {
+        return run_last_ts(cfg, paths, path_count, out_fd);
+    }
+
     if (cfg->mode == CJSONL_MODE_SLICE) {
         proj_cache_t pc;
         proj_cache_init(&pc, cfg);
+
+        // Reverse EOF seek fast path for --tail N on uncompressed regular file(s)
+        bool tail_handled = false;
+        int tail_rc = run_reverse_tail(cfg, &pc, paths, path_count, out_fd, &tail_handled);
+        if (tail_handled) {
+            proj_cache_destroy(&pc);
+            return tail_rc;
+        }
+
         slice_sink_t sink;
         if (!slice_sink_init(&sink, cfg, out_fd)) {
             proj_cache_destroy(&pc);

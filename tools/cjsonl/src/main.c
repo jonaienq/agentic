@@ -30,7 +30,8 @@ static void print_usage(FILE *fp) {
         "  -r, --raw              Emit projected fields as raw unquoted values\n"
         "      --distinct [FIELD] Order-preserving streaming dedup (or dedup by FIELD)\n"
         "      --head N           Emit only first N matching records\n"
-        "      --tail N           Emit only last N matching records (O(N) ring buffer)\n"
+        "      --tail N           Emit only last N matching records (reverse EOF seek on files)\n"
+        "      --last-ts          Print last matching record's timestamp (reverse EOF seek; --json for age_s)\n"
         "\n"
         "Aggregation, Schema & Latency Percentiles:\n"
         "  -c, --count            Count matching records (or distinct count with --distinct)\n"
@@ -152,6 +153,7 @@ int main(int argc, char **argv) {
     const char *ts_field_name = nullptr;
     bool explicit_count = false;
     bool schema_mode = false;
+    bool last_ts_mode = false;
     bool end_of_opts = false;
 
     const char **files = (const char **)malloc((size_t)(argc + 1) * sizeof(const char *));
@@ -205,6 +207,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(arg, "--schema") == 0) {
             schema_mode = true;
+            continue;
+        }
+        if (strcmp(arg, "--last-ts") == 0) {
+            last_ts_mode = true;
             continue;
         }
         if (strcmp(arg, "--distinct") == 0) {
@@ -350,7 +356,9 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    if (schema_mode) {
+    if (last_ts_mode) {
+        cfg.mode = CJSONL_MODE_LAST_TS;
+    } else if (schema_mode) {
         cfg.mode = CJSONL_MODE_SCHEMA;
     } else if (cfg.stats_field != nullptr) {
         cfg.mode = CJSONL_MODE_STATS;
@@ -385,7 +393,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (cfg.has_since || cfg.has_until) {
+    if (cfg.has_since || cfg.has_until || cfg.mode == CJSONL_MODE_LAST_TS) {
         if (ts_field_name != nullptr) {
             cfg.ts_slot = cjsonl_plan_add_path(&cfg.plan, ts_field_name, false);
             if (cfg.ts_slot == CJSONL_INVALID_SLOT) {

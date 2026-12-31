@@ -1081,7 +1081,10 @@ int cdu_cli_parse(int argc, char **argv, cdu_config_t *cfg) {
         cfg->mode = CDU_MODE_BY_EXT;
     } else if (cfg->no_tui || cfg->human || cfg->has_top || cfg->has_max_depth ||
                cfg->has_min_bytes || cfg->has_threshold || has_sort || cfg->path_count > 1 ||
-               !isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) {
+               !isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO) ||
+               getenv("TERM") == nullptr || getenv("TERM")[0] == '\0' ||
+               strcmp(getenv("TERM"), "dumb") == 0 || getenv("CI") != nullptr ||
+               getenv("NO_TUI") != nullptr) {
         cfg->mode = CDU_MODE_SUMMARY;
     } else {
         cfg->mode = CDU_MODE_TUI;

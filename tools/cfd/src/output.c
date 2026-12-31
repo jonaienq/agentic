@@ -207,7 +207,7 @@ bool cfd_output_init(cfd_output_t *out, const cfd_config_t *cfg, const cfd_match
 
     out->term_char = cfg->print0 ? '\0' : '\n';
     out->dir_trailing_slash = !cfg->exec_mode && !cfg->exec_batch && !cfg->list_details &&
-                              cfg->format_tpl == nullptr;
+                              !(cfg->delete_matches && !cfg->dry_run) && cfg->format_tpl == nullptr;
 
     if (cfg->path_sep != nullptr && !(cfg->path_sep[0] == '/' && cfg->path_sep[1] == '\0')) {
         out->custom_path_sep = true;
@@ -221,8 +221,8 @@ bool cfd_output_init(cfd_output_t *out, const cfd_config_t *cfg, const cfd_match
 
     out->plain_mode = !out->use_color && !out->use_hyperlink && !out->custom_path_sep &&
                       !cfg->list_details && cfg->format_tpl == nullptr && !cfg->exec_mode &&
-                      !cfg->exec_batch && !cfg->quiet && cfg->max_results == 0 &&
-                      cfg->sort_key == CFD_SORT_NONE;
+                      !cfg->exec_batch && !cfg->delete_matches && !cfg->quiet &&
+                      cfg->max_results == 0 && cfg->sort_key == CFD_SORT_NONE;
 
     atomic_init(&out->emitted_count, 0);
     atomic_init(&out->found_any, 0);
@@ -258,6 +258,15 @@ void cfd_output_destroy(cfd_output_t *out) {
         out->sort_items = nullptr;
         out->sort_count = 0;
         out->sort_cap = 0;
+    }
+    if (out->delete_dirs != nullptr) {
+        for (size_t i = 0; i < out->delete_dirs_count; ++i) {
+            free(out->delete_dirs[i]);
+        }
+        free(out->delete_dirs);
+        out->delete_dirs = nullptr;
+        out->delete_dirs_count = 0;
+        out->delete_dirs_cap = 0;
     }
 #if !defined(__APPLE__)
     pthread_mutex_destroy(&out->write_lock);
@@ -1234,6 +1243,82 @@ void cfd_output_finish(cfd_output_t *out) {
         }
     }
 
+    if (out->delete_dirs_count > 0) {
+        char **dirs = nullptr;
+        size_t dcount = 0;
+        out_lock(out);
+        dirs = out->delete_dirs;
+        dcount = out->delete_dirs_count;
+        out->delete_dirs = nullptr;
+        out->delete_dirs_count = 0;
+        out->delete_dirs_cap = 0;
+        out_unlock(out);
+
+        // Sort deepest paths first (descending length, tie-break reverse lex) for bottom-up rmdir
+        for (size_t i = dcount / 2u; i > 0; --i) {
+            size_t root = i - 1u;
+            while (root * 2u + 1u < dcount) {
+                size_t child = root * 2u + 1u;
+                size_t sw = root;
+                size_t lsw = strlen(dirs[sw]);
+                size_t lc = strlen(dirs[child]);
+                if (lc < lsw || (lc == lsw && strcmp(dirs[child], dirs[sw]) < 0)) {
+                    sw = child;
+                    lsw = lc;
+                }
+                if (child + 1u < dcount) {
+                    size_t lr = strlen(dirs[child + 1u]);
+                    if (lr < lsw || (lr == lsw && strcmp(dirs[child + 1u], dirs[sw]) < 0)) {
+                        sw = child + 1u;
+                    }
+                }
+                if (sw == root) break;
+                char *tmp = dirs[root];
+                dirs[root] = dirs[sw];
+                dirs[sw] = tmp;
+                root = sw;
+            }
+        }
+        for (size_t end = dcount; end > 1u; --end) {
+            char *tmp = dirs[0];
+            dirs[0] = dirs[end - 1u];
+            dirs[end - 1u] = tmp;
+            size_t root = 0;
+            while (root * 2u + 1u < end - 1u) {
+                size_t child = root * 2u + 1u;
+                size_t sw = root;
+                size_t lsw = strlen(dirs[sw]);
+                size_t lc = strlen(dirs[child]);
+                if (lc < lsw || (lc == lsw && strcmp(dirs[child], dirs[sw]) < 0)) {
+                    sw = child;
+                    lsw = lc;
+                }
+                if (child + 1u < end - 1u) {
+                    size_t lr = strlen(dirs[child + 1u]);
+                    if (lr < lsw || (lr == lsw && strcmp(dirs[child + 1u], dirs[sw]) < 0)) {
+                        sw = child + 1u;
+                    }
+                }
+                if (sw == root) break;
+                char *t2 = dirs[root];
+                dirs[root] = dirs[sw];
+                dirs[sw] = t2;
+                root = sw;
+            }
+        }
+
+        for (size_t i = 0; i < dcount; ++i) {
+            if (rmdir(dirs[i]) != 0 && errno != ENOENT) {
+                cfd_stderr_write_safe_path("cfd: cannot delete directory '", dirs[i],
+                                           strlen(dirs[i]), nullptr, nullptr, 0, "': ",
+                                           strerror(errno));
+                atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+            }
+            free(dirs[i]);
+        }
+        free(dirs);
+    }
+
     if (!out->cfg->exec_batch || out->cfg->num_exec_cmds == 0) {
         return;
     }
@@ -1422,11 +1507,69 @@ static void emit_list_details(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd, co
     sb_destroy(&line);
 }
 
+static bool is_unsafe_delete_path(const char *path, size_t len) {
+    if (len == 0) return true;
+    if (len == 1 && (path[0] == '.' || path[0] == '/')) return true;
+    if (len == 2 && path[0] == '.' && path[1] == '.') return true;
+    return false;
+}
+
+static void enqueue_delete_dir(cfd_output_t *out, const char *path, size_t plen) {
+    char *copy = (char *)malloc(plen + 1u);
+    if (copy == nullptr) {
+        atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+        return;
+    }
+    memcpy(copy, path, plen);
+    copy[plen] = '\0';
+
+    out_lock(out);
+    if (out->delete_dirs_count == out->delete_dirs_cap) {
+        size_t ncap = out->delete_dirs_cap ? out->delete_dirs_cap * 2u : 64u;
+        char **ndirs = (char **)realloc(out->delete_dirs, ncap * sizeof(char *));
+        if (ndirs == nullptr) {
+            out_unlock(out);
+            free(copy);
+            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+            return;
+        }
+        out->delete_dirs = ndirs;
+        out->delete_dirs_cap = ncap;
+    }
+    out->delete_dirs[out->delete_dirs_count++] = copy;
+    out_unlock(out);
+}
+
 static void emit_resolved_item(cfd_output_t *out, cfd_outbuf_t *ob, int dirfd,
                                const char *full_path, size_t full_len, const char *prefix,
                                uint32_t prefix_len, const char *name, uint32_t name_len,
                                bool is_dir, cfd_match_scratch_t *scratch) {
     const cfd_config_t *cfg = out->cfg;
+
+    if (cfg->delete_matches && !cfg->dry_run) {
+        if (is_unsafe_delete_path(full_path, full_len)) {
+            cfd_stderr_write_safe_path("cfd: refusing to delete unsafe path '", full_path, full_len,
+                                       nullptr, nullptr, 0, "'", "");
+            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+            return;
+        }
+        if (is_dir) {
+            enqueue_delete_dir(out, full_path, full_len);
+            return;
+        }
+        int urc = -1;
+        if (dirfd >= 0 && name != nullptr && name_len > 0 && name[name_len] == '\0') {
+            urc = unlinkat(dirfd, name, 0);
+        } else {
+            urc = unlink(full_path);
+        }
+        if (urc != 0 && errno != ENOENT) {
+            cfd_stderr_write_safe_path("cfd: cannot delete '", full_path, full_len, nullptr,
+                                       nullptr, 0, "': ", strerror(errno));
+            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+        }
+        return;
+    }
 
     if (cfg->exec_batch) {
         enqueue_batch_item(out, full_path, full_len);

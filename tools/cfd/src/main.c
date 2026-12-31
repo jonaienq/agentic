@@ -113,6 +113,16 @@ int main(int argc, char **argv) {
     if (!cfd_matcher_init(&matcher, cfg.patterns, cfg.num_patterns, cfg.pat_mode, cfg.case_mode,
                           cfg.full_path, cfg.exts, cfg.num_exts, err_buf, sizeof(err_buf))) {
         fprintf(stderr, "cfd: %s\n", err_buf[0] != '\0' ? err_buf : "invalid pattern");
+        if (cfg.pat_mode == CFD_PAT_MODE_REGEX) {
+            for (size_t i = 0; i < cfg.num_patterns; ++i) {
+                const char *p = cfg.patterns[i];
+                if (p != nullptr && (p[0] == '*' || p[0] == '?')) {
+                    fprintf(stderr,
+                            "hint: '%s' looks like a glob — did you mean 'cfd -g %s'?\n", p, p);
+                    break;
+                }
+            }
+        }
         int rc = (cfg.pat_mode == CFD_PAT_MODE_GLOB) ? 1 : 2;
         cfd_config_destroy(&cfg);
         return rc;

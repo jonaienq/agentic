@@ -546,6 +546,21 @@ def main():
         with open(si2, "r", encoding="utf-8") as f:
             check("inplace_implies_s_f2", f.read() == "FIRST:b1\nb2:LAST\n", "si2 mismatch")
 
+        # v0.5.0: BSD sed `-i ''` empty suffix compatibility & helpful numeric/comma hints
+        bsd_f = os.path.join(td, "bsd_inplace.txt")
+        with open(bsd_f, "w", encoding="utf-8") as f:
+            f.write("hello world\n")
+        rc, out, err = run_cmd([csed_bin, "-i", "", "s/world/bsd/", bsd_f])
+        check("bsd_inplace_empty_suffix_rc", rc == 0 and out == b"", f"rc={rc} err={err!r}")
+        with open(bsd_f, "r", encoding="utf-8") as f:
+            check("bsd_inplace_empty_suffix_content", f.read() == "hello bsd\n", "bsd_f mismatch")
+
+        rc, _, err = run_cmd([csed_bin, "-n1,5p", bsd_f])
+        check("numeric_opt_hint", rc == 2 and b"space before a line range" in err, f"rc={rc} err={err!r}")
+
+        rc, _, err = run_cmd([csed_bin, ",5p", bsd_f])
+        check("comma_cmd_hint", rc == 1 and b"unexpected ','" in err, f"rc={rc} err={err!r}")
+
     gsed_note = f" (diff vs {gsed_bin})" if gsed_bin else " (standalone)"
     print(f"csed_parity_tests{gsed_note}: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

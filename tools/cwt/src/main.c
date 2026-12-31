@@ -12,7 +12,7 @@ static void print_help(void) {
         "cwt - high-speed parallel multi-worktree git/stat/du scanner\n"
         "\n"
         "Usage:\n"
-        "  cwt [OPTIONS] [DIR_OR_REPO...]\n"
+        "  cwt [status] [OPTIONS] [DIR_OR_REPO...]\n"
         "\n"
         "Options:\n"
         "  -g, --glob PATTERN    Filter discovered worktrees/repos by glob pattern\n"
@@ -22,6 +22,8 @@ static void print_help(void) {
         "  -s, --size            Calculate target/ disk usage per worktree\n"
         "      --target-size     Alias for --size (target/ disk usage)\n"
         "      --full-size       Calculate full worktree disk usage (and target/)\n"
+        "      --commit-info     Include HEAD commit timestamp, age, and subject\n"
+        "      --pulse           Preset for parallel org/repo pulse (-w -u -a -s --commit-info --sort mtime)\n"
         "  -d, --dirty-only      Show only dirty worktrees\n"
         "      --json            Emit compact RFC 8259 JSON array\n"
         "      --sort KEY        Sort by: name (default), mtime, size\n"
@@ -81,7 +83,10 @@ int main(int argc, char **argv) {
         .calc_full_size = false,
         .dirty_only = false,
         .json_output = false,
+        .pulse_mode = false,
+        .include_commit_info = false,
     };
+    bool explicit_sort = false;
 
     const char **inputs = nullptr;
     size_t input_count = 0;
@@ -94,6 +99,7 @@ int main(int argc, char **argv) {
     }
 
     bool end_opts = false;
+    bool consumed_subcmd = false;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
@@ -132,6 +138,22 @@ int main(int argc, char **argv) {
                 cfg.calc_full_size = true;
                 continue;
             }
+            if (strcmp(arg, "--commit-info") == 0) {
+                cfg.include_commit_info = true;
+                continue;
+            }
+            if (strcmp(arg, "--pulse") == 0) {
+                cfg.pulse_mode = true;
+                cfg.worktrees_mode = true;
+                cfg.check_untracked = true;
+                cfg.check_ahead_behind = true;
+                cfg.calc_target_size = true;
+                cfg.include_commit_info = true;
+                if (!explicit_sort) {
+                    cfg.sort_by = CWT_SORT_MTIME;
+                }
+                continue;
+            }
             if (strcmp(arg, "-d") == 0 || strcmp(arg, "--dirty-only") == 0) {
                 cfg.dirty_only = true;
                 continue;
@@ -159,6 +181,7 @@ int main(int argc, char **argv) {
                     free(inputs);
                     return 2;
                 }
+                explicit_sort = true;
                 i++;
                 continue;
             }
@@ -169,6 +192,7 @@ int main(int argc, char **argv) {
                     free(inputs);
                     return 2;
                 }
+                explicit_sort = true;
                 continue;
             }
             if (strcmp(arg, "-j") == 0 || strcmp(arg, "--threads") == 0) {
@@ -200,6 +224,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cwt: unknown option '%s' (use --help)\n", arg);
             free(inputs);
             return 2;
+        }
+        if (!end_opts && !consumed_subcmd && input_count == 0 && strcmp(arg, "status") == 0 &&
+            access("status", F_OK) != 0) {
+            consumed_subcmd = true;
+            continue;
         }
         inputs[input_count++] = arg;
     }

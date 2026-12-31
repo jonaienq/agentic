@@ -626,6 +626,78 @@ class ParityRunner:
                     self.check(rc_z == 0 and out_z.strip() == "2500",
                                f"zst count: rc={rc_z} out={out_z!r} err={err_z!r}")
 
+    def test_v050_reverse_tail_and_last_ts(self, tmp: str):
+        p = Path(tmp) / "rev_seek"
+        p.mkdir()
+
+        # 1. Multi-chunk (>300 KiB) file including a >120 KiB single line near EOF
+        big = p / "big.jsonl"
+        lines = []
+        for i in range(4000):
+            lvl = "err" if (i % 50 == 0) else "info"
+            ts = f"2026-12-31T10:{(i // 60) % 60:02d}:{i % 60:02d}Z"
+            pad = ("x" * 130000) if i == 3995 else ("p" * 40)
+            lines.append(f'{{"id":{i},"level":"{lvl}","ts":"{ts}","pad":"{pad}"}}')
+        big.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Reverse seek --tail 7 must be byte-identical to streaming via stdin
+        rc_f, out_f, err_f = run([self.cjsonl, "--tail", "7", str(big)])
+        rc_s, out_s, err_s = run([self.cjsonl, "--tail", "7"], stdin_data=big.read_bytes())
+        self.check(rc_f == 0 and rc_s == 0 and out_f == out_s and len(out_f.splitlines()) == 7,
+                   f"reverse tail big+130K line: rc={rc_f}/{rc_s} err={err_f!r}")
+
+        # Filtered + projected CSV --tail across multiple reverse chunks
+        rc_w, out_w, err_w = run([self.cjsonl, "-w", "level=err", "-f", "id,ts", "--csv", "--tail", "5", str(big)])
+        rc_ws, out_ws, _ = run([self.cjsonl, "-w", "level=err", "-f", "id,ts", "--csv", "--tail", "5"], stdin_data=big.read_bytes())
+        self.check(rc_w == 0 and out_w == out_ws and out_w.splitlines()[0] == "id,ts" and len(out_w.splitlines()) == 6,
+                   f"reverse tail filtered csv: rc={rc_w} out={out_w!r} err={err_w!r}")
+
+        # --tail 0 emits nothing (or CSV header only)
+        rc_0, out_0, _ = run([self.cjsonl, "--tail", "0", str(big)])
+        self.check(rc_0 == 0 and out_0 == "", f"tail 0: rc={rc_0} out={out_0!r}")
+
+        # Multi-file --tail spans backwards across file boundary
+        f1 = p / "part1.jsonl"
+        f2 = p / "part2.jsonl"
+        f1.write_text('{"id":1,"ts":"2026-12-31T01:00:00Z"}\n{"id":2,"ts":"2026-12-31T02:00:00Z"}\n', encoding="utf-8")
+        f2.write_text('{"id":3,"ts":"2026-12-31T03:00:00Z"}', encoding="utf-8")  # intentionally no trailing \n
+        rc_m, out_m, _ = run([self.cjsonl, "--tail", "2", "-f", "id", "-r", str(f1), str(f2)])
+        self.check(rc_m == 0 and out_m == "2\n3\n", f"multi-file reverse tail: rc={rc_m} out={out_m!r}")
+
+        # --last-ts single file plain & JSON (with and without --where)
+        rc_lt, out_lt, err_lt = run([self.cjsonl, "--last-ts", str(big)])
+        self.check(rc_lt == 0 and out_lt.strip() == "2026-12-31T10:06:39Z",
+                   f"last-ts plain: rc={rc_lt} out={out_lt!r} err={err_lt!r}")
+
+        rc_ltj, out_ltj, _ = run([self.cjsonl, "--last-ts", "--json", "-w", "level=err", str(big)])
+        obj = json.loads(out_ltj)
+        self.check(rc_ltj == 0 and obj["ts"] == "2026-12-31T10:05:50Z" and obj["epoch_ms"] > 1700000000000 and "age_s" in obj,
+                   f"last-ts json filtered: rc={rc_ltj} obj={obj}")
+
+        # --last-ts multi-file JSON & plain + file with no timestamps
+        nots = p / "nots.jsonl"
+        nots.write_text('{"a":1}\n{"a":2}\n', encoding="utf-8")
+        rc_mt, out_mt, _ = run([self.cjsonl, "--last-ts", "--json", str(f1), str(nots), str(f2)])
+        mt_objs = [json.loads(ln) for ln in out_mt.splitlines()]
+        self.check(rc_mt == 0 and len(mt_objs) == 3 and mt_objs[0]["ts"] == "2026-12-31T02:00:00Z" and
+                   mt_objs[1]["ts"] is None and mt_objs[2]["ts"] == "2026-12-31T03:00:00Z",
+                   f"multi-file last-ts json: rc={rc_mt} objs={mt_objs}")
+
+        # Missing timestamp on single file returns exit 1
+        rc_miss, out_miss, _ = run([self.cjsonl, "--last-ts", str(nots)])
+        self.check(rc_miss == 1 and out_miss == "", f"last-ts missing: rc={rc_miss} out={out_miss!r}")
+
+        # Stdin & gzip fallback for --last-ts
+        rc_st, out_st, _ = run([self.cjsonl, "--last-ts"], stdin_data=f1.read_bytes())
+        self.check(rc_st == 0 and out_st.strip() == "2026-12-31T02:00:00Z",
+                   f"last-ts stdin: rc={rc_st} out={out_st!r}")
+        gz_f = p / "part1.jsonl.gz"
+        with gzip.open(gz_f, "wb") as gz:
+            gz.write(f1.read_bytes())
+        rc_gz, out_gz, _ = run([self.cjsonl, "--last-ts", str(gz_f)])
+        self.check(rc_gz == 0 and out_gz.strip() == "2026-12-31T02:00:00Z",
+                   f"last-ts gz: rc={rc_gz} out={out_gz!r}")
+
     def run_all(self):
         with tempfile.TemporaryDirectory(prefix="cjsonl_parity_") as tmp:
             self.test_nested_types_escapes_and_ops(tmp)
@@ -634,6 +706,7 @@ class ParityRunner:
             self.test_malformed_empty_and_huge_lines(tmp)
             self.test_parallel_vs_serial_parity(tmp)
             self.test_wishlist_features(tmp)
+            self.test_v050_reverse_tail_and_last_ts(tmp)
         oracle_names = ", ".join(n for n, _ in self.oracles) or "standalone-py"
         print(f"cjsonl_parity_tests ({oracle_names}): {self.passed} passed, {self.failed} failed")
         return 0 if self.failed == 0 else 1

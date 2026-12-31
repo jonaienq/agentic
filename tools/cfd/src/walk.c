@@ -3675,6 +3675,13 @@ static void choose_thread_counts(cfd_walk_ctx_t *ctx, uint32_t *base_out, uint32
     if (ncpu < 1) {
         ncpu = 1;
     }
+    if (cfg->delete_matches && !cfg->dry_run) {
+        // APFS unlinkat() contends heavily on the volume mutation lock above ~4 concurrent workers
+        uint32_t t = (ncpu > 4) ? 4u : (uint32_t)ncpu;
+        *base_out = t;
+        *max_out = t;
+        return;
+    }
     if (ctx->use_getattrlistbulk) {
         // getattrlistbulk unpacks rich APFS metadata per thread and scales across all cores (P + E)
         uint32_t t = (ncpu > 24) ? 24u : (uint32_t)ncpu;

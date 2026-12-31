@@ -96,6 +96,8 @@ typedef struct {
     bool list_details;
     bool quiet;
     bool show_errors;
+    bool delete_matches;
+    bool dry_run;
     cfd_tristate_t strip_cwd_prefix;
     cfd_tristate_t color;
     cfd_tristate_t hyperlink;

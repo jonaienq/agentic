@@ -953,7 +953,7 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
                     goto fail;
                 }
             } else if (OPT_IS("changed-within") || OPT_IS("change-newer-than") || OPT_IS("newer") ||
-                       OPT_IS("changed-after")) {
+                       OPT_IS("newer-than") || OPT_IS("changed-after")) {
                 REQUIRE_VAL("changed-within");
                 int64_t ts = 0;
                 if (!parse_time_spec(val, &ts)) {
@@ -963,7 +963,8 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
                 }
                 cfg->has_changed_within = true;
                 cfg->changed_within_sec = ts;
-            } else if (OPT_IS("changed-before") || OPT_IS("change-older-than") || OPT_IS("older")) {
+            } else if (OPT_IS("changed-before") || OPT_IS("change-older-than") || OPT_IS("older") ||
+                       OPT_IS("older-than")) {
                 REQUIRE_VAL("changed-before");
                 int64_t ts = 0;
                 if (!parse_time_spec(val, &ts)) {
@@ -1166,6 +1167,12 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
             } else if (OPT_IS("show-errors")) {
                 PARSE_BOOL("show-errors", bval);
                 cfg->show_errors = bval;
+            } else if (OPT_IS("delete")) {
+                PARSE_BOOL("delete", bval);
+                cfg->delete_matches = bval;
+            } else if (OPT_IS("dry-run")) {
+                PARSE_BOOL("dry-run", bval);
+                cfg->dry_run = bval;
             } else {
                 set_err(err_buf, err_cap, "unknown option '--%.*s'", (int)opt_len, opt);
                 goto fail;
@@ -1177,6 +1184,69 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
 #undef NO_VAL_ALLOWED
 #undef PARSE_BOOL
             continue;
+        }
+
+        // Catch common POSIX/GNU find single-dash flags before short-flag clustering
+        if (arg[1] != '\0' && arg[2] != '\0') {
+            if (strcmp(arg, "-type") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-type' (did you mean '-t f' / '-t d' / '--type f'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-name") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-name' (did you mean 'cfd -g PATTERN' or positional regex?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-iname") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-iname' (did you mean 'cfd -i -g PATTERN'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-maxdepth") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-maxdepth' (did you mean '-d N' or '--max-depth N'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-mindepth") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-mindepth' (did you mean '--min-depth N'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-mtime") == 0 || strcmp(arg, "-mmin") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '%s' (did you mean '--older-than 24h' / '--changed-within 1h'?)",
+                        arg);
+                goto fail;
+            }
+            if (strcmp(arg, "-delete") == 0) {
+                set_err(err_buf, err_cap, "unknown option '-delete' (did you mean '--delete'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-size") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-size' (did you mean '-S +1m' or '--size +1m'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-path") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-path' (did you mean '-p -g PATTERN'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-print0") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-print0' (did you mean '-0' or '--print0'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-exec") == 0) {
+                set_err(err_buf, err_cap,
+                        "unknown option '-exec' (did you mean '-x CMD ;' or '--exec CMD ;'?)");
+                goto fail;
+            }
+            if (strcmp(arg, "-prune") == 0) {
+                set_err(err_buf, err_cap, "unknown option '-prune' (did you mean '--prune'?)");
+                goto fail;
+            }
         }
 
         // Short flags (supports clustering like -HI, -uL, -d2, -ejpg, -tf, -S+1M)
@@ -1429,6 +1499,17 @@ int cfd_cli_parse(int argc, char **argv, cfd_config_t *cfg, char *err_buf, size_
                 "the argument '--search-path' cannot be used with positional '[PATH]...'");
         goto fail;
     }
+    if (cfg->dry_run && !cfg->delete_matches) {
+        set_err(err_buf, err_cap, "the argument '--dry-run' requires '--delete'");
+        goto fail;
+    }
+    if (cfg->delete_matches &&
+        (cfg->exec_mode || cfg->exec_batch || cfg->list_details || cfg->quiet)) {
+        set_err(err_buf, err_cap,
+                "the argument '--delete' cannot be used with '--exec', '--exec-batch', "
+                "'--list-details', or '--quiet'");
+        goto fail;
+    }
 
     // Assemble patterns: primary positional pattern (if any) followed by --and patterns
     size_t pat_cap = 0;
@@ -1587,11 +1668,13 @@ void cfd_print_help(void) {
           "    -E, --exclude <pattern>        Exclude entries matching glob pattern\n"
           "    -S, --size <size>              Limit results based on file size (+|-N[bkmgt][i])\n",
           stdout);
-    fputs("        --changed-within <date>    Filter by modification time (newer than)\n"
-          "        --changed-before <date>    Filter by modification time (older than)\n"
+    fputs("        --changed-within <date>    Filter by modification time (newer than; alias --newer-than)\n"
+          "        --changed-before <date>    Filter by modification time (older than; alias --older-than)\n"
           "        --ctime                    Use creation/birth time for --changed-* filters\n"
           "        --changed-within-ctime <d> Filter by creation/birth time (newer than)\n"
           "        --changed-before-ctime <d> Filter by creation/birth time (older than)\n"
+          "        --delete                   Delete matched files (and empty dirs bottom-up)\n"
+          "        --dry-run                  Print paths that --delete would remove without deleting\n"
           "    -v, --invert-match             Invert pattern match (keep other filters)\n"
           "        --sort <key>[:asc|desc]    Sort results by path, size, or mtime\n"
           "        --reverse                  Reverse sort order (implies --sort path:desc)\n"

@@ -1093,6 +1093,12 @@ bool csed_parse_program(csed_prog_t *prog, const char *script, size_t script_len
         case '=': cmd.kind = CSED_CMD_LINE_NUM; if (!prog_push_cmd(&p, cmd, nullptr)) goto fail; break;
         case 'l': cmd.kind = CSED_CMD_LIST; if (!prog_push_cmd(&p, cmd, nullptr)) goto fail; break;
 
+        case ',':
+            parse_err(&p,
+                      "unexpected ',' (expected an address before ',', e.g. '1,50p'; at most two "
+                      "addresses 'a,b' are allowed)");
+            goto fail;
+
         case 'R':
         case 'W':
         case 'e':

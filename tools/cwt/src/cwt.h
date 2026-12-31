@@ -44,6 +44,8 @@ typedef struct {
     bool calc_full_size;
     bool dirty_only;
     bool json_output;
+    bool pulse_mode;
+    bool include_commit_info;
 } cwt_config_t;
 
 // Cache-line aligned so concurrent workers writing disjoint slots never false-share.
@@ -52,6 +54,7 @@ typedef struct {
     const char *hint_git_dir;
     const char *hint_common_dir;
     int64_t mtime;
+    int64_t commit_mtime;
     uint64_t staged_count;
     uint64_t modified_count;
     uint64_t deleted_count;
@@ -79,6 +82,7 @@ typedef struct {
     char branch[CWT_MAX_BRANCH];
     char sha[CWT_MAX_SHA];
     char lock_reason[128];
+    char commit_subject[128];
 } cwt_entry_t;
 
 typedef struct {

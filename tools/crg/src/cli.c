@@ -749,6 +749,8 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
     bool binary_explicit_text = false;
     bool consumed_stdin_for_pats = false;
     bool has_in_opt = false;
+    bool saw_short_h = false;
+    bool saw_long_help = false;
     uint32_t unrestricted_count = 0;
 
     bool has_before_ctx = false;
@@ -782,6 +784,7 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
             // Long options without value
             if (strcmp(arg, "--help") == 0) {
                 cfg->show_help = true;
+                saw_long_help = true;
                 continue;
             }
             if (strcmp(arg, "--version") == 0) {
@@ -1641,7 +1644,10 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                 continue;
             }
 
-            fprintf(stderr, "crg: unrecognized option '%s'\n", arg);
+            fprintf(stderr,
+                    "crg: unrecognized option '%s' (if searching for a pattern starting with '-', "
+                    "pass '-e PATTERN' or '-- PATTERN')\n",
+                    arg);
             goto fail;
         }
 
@@ -1865,12 +1871,16 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
                 break;
             case 'h':
                 cfg->show_help = true;
+                saw_short_h = true;
                 break;
             case 'V':
                 cfg->show_version = true;
                 break;
             default:
-                fprintf(stderr, "crg: unrecognized option '-%c'\n", ch);
+                fprintf(stderr,
+                        "crg: unrecognized option '-%c' (if searching for a pattern starting with "
+                        "'-', pass '-e PATTERN' or '-- PATTERN')\n",
+                        ch);
                 goto fail;
             }
         }
@@ -1894,6 +1904,20 @@ int crg_cli_parse(int argc, char **argv, crg_config_t *cfg) {
     }
     if (unrestricted_count >= 3 && !binary_explicit_text) {
         cfg->binary_mode = CRG_BINARY_SEARCH;
+    }
+
+    // Catch grep -h (--no-filename) muscle memory before exiting 0 with help text
+    if (saw_short_h && !saw_long_help &&
+        (pos_count > 0 || explicit_pat_opt || cfg->list_files || cfg->only_matching ||
+         cfg->count_only || cfg->count_matches || cfg->files_with_matches ||
+         cfg->files_without_match || cfg->quiet || cfg->invert_match || cfg->line_number_set ||
+         cfg->has_max_count || has_before_ctx || has_after_ctx || has_both_ctx ||
+         cfg->case_mode != CRG_CASE_SENSITIVE || cfg->fixed_strings || cfg->word_regexp ||
+         cfg->line_regexp || cfg->glob_count > 0 || cfg->type_count > 0)) {
+        fprintf(stderr,
+                "crg: '-h' shows help, not --no-filename (use '-I' or '--no-filename' to omit "
+                "filenames; run 'crg --help' for usage)\n");
+        goto fail;
     }
 
     // Early exit modes (--help, --version, --type-list) do not require a pattern

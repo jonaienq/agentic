@@ -529,23 +529,41 @@ bool cjsonl_parse_ts_ns(const char *s, size_t len, int64_t *out_ns) {
     return true;
 }
 
-bool cjsonl_extract_ts_ns(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row, int64_t *out_ns) {
+bool cjsonl_extract_ts_raw_and_ns(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row,
+                                  const char **raw_out, size_t *raw_len_out, int64_t *out_ns) {
+    const cjsonl_val_t *found_v = nullptr;
     if (cfg->ts_slot != CJSONL_INVALID_SLOT) {
         const cjsonl_val_t *v = &row->vals[cfg->ts_slot];
-        if (v->kind != CJSONL_VAL_STRING && v->kind != CJSONL_VAL_NUMBER) return false;
-        return cjsonl_parse_ts_ns(v->raw, v->raw_len, out_ns);
-    }
-    for (size_t i = 0; i < 4u; ++i) {
-        uint16_t sid = cfg->plan.auto_ts_slots[i];
-        if (sid == CJSONL_INVALID_SLOT) continue;
-        const cjsonl_val_t *v = &row->vals[sid];
-        if (v->kind == CJSONL_VAL_STRING || v->kind == CJSONL_VAL_NUMBER) {
-            if (cjsonl_parse_ts_ns(v->raw, v->raw_len, out_ns)) {
-                return true;
+        if ((v->kind == CJSONL_VAL_STRING || v->kind == CJSONL_VAL_NUMBER) &&
+            cjsonl_parse_ts_ns(v->raw, v->raw_len, out_ns)) {
+            found_v = v;
+        }
+    } else {
+        for (size_t i = 0; i < 4u; ++i) {
+            uint16_t sid = cfg->plan.auto_ts_slots[i];
+            if (sid == CJSONL_INVALID_SLOT) continue;
+            const cjsonl_val_t *v = &row->vals[sid];
+            if ((v->kind == CJSONL_VAL_STRING || v->kind == CJSONL_VAL_NUMBER) &&
+                cjsonl_parse_ts_ns(v->raw, v->raw_len, out_ns)) {
+                found_v = v;
+                break;
             }
         }
     }
-    return false;
+    if (found_v == nullptr) return false;
+    const char *r = found_v->raw;
+    size_t rl = found_v->raw_len;
+    if (found_v->kind == CJSONL_VAL_STRING && rl >= 2u && r[0] == '"' && r[rl - 1u] == '"') {
+        r++;
+        rl -= 2u;
+    }
+    if (raw_out != nullptr) *raw_out = r;
+    if (raw_len_out != nullptr) *raw_len_out = rl;
+    return true;
+}
+
+bool cjsonl_extract_ts_ns(const cjsonl_cfg_t *cfg, const cjsonl_row_t *row, int64_t *out_ns) {
+    return cjsonl_extract_ts_raw_and_ns(cfg, row, nullptr, nullptr, out_ns);
 }
 
 // ---------------------------------------------------------------------------
