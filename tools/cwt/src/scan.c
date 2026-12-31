@@ -1360,14 +1360,26 @@ bool cwt_format_json(const cwt_list_t *list, const cwt_config_t *cfg, ag_buf_t *
             int64_t commit_age = (e->commit_mtime > 0 && now_sec >= e->commit_mtime)
                                      ? (now_sec - e->commit_mtime)
                                      : -1;
-            int64_t edit_age = (e->mtime > 0 && now_sec >= e->mtime) ? (now_sec - e->mtime) : -1;
             if (!ag_buf_append_str(out, ",\"commit_mtime\":") ||
                 !ag_buf_append_i64(out, e->commit_mtime) ||
                 !ag_buf_append_str(out, ",\"commit_age_s\":") ||
-                !ag_buf_append_i64(out, commit_age) ||
-                !ag_buf_append_str(out, ",\"edit_age_s\":") ||
-                !ag_buf_append_i64(out, edit_age) ||
-                !ag_buf_append_str(out, ",\"commit_subject\":") ||
+                !ag_buf_append_i64(out, commit_age)) {
+                return false;
+            }
+            if (e->edit_mtime > 0) {
+                int64_t edit_age = (now_sec >= e->edit_mtime) ? (now_sec - e->edit_mtime) : 0;
+                if (!ag_buf_append_str(out, ",\"edit_mtime\":") ||
+                    !ag_buf_append_i64(out, e->edit_mtime) ||
+                    !ag_buf_append_str(out, ",\"edit_age_s\":") ||
+                    !ag_buf_append_i64(out, edit_age)) {
+                    return false;
+                }
+            } else {
+                if (!ag_buf_append_str(out, ",\"edit_mtime\":null,\"edit_age_s\":null")) {
+                    return false;
+                }
+            }
+            if (!ag_buf_append_str(out, ",\"commit_subject\":") ||
                 !ag_buf_append_json_str(out, e->commit_subject, strlen(e->commit_subject))) {
                 return false;
             }
@@ -1582,7 +1594,7 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
         if (dlen > w_dirty) {
             w_dirty = dlen;
         }
-        fmt_age_col(e->mtime, now_sec, tmp, sizeof(tmp));
+        fmt_age_col(show_commit ? e->edit_mtime : e->mtime, now_sec, tmp, sizeof(tmp));
         size_t alen = utf8_display_width(tmp);
         if (alen > w_age) {
             w_age = alen;
@@ -1667,7 +1679,7 @@ bool cwt_format_table(const cwt_list_t *list, const cwt_config_t *cfg, int64_t n
         char age_buf[32];
         fmt_state_col(e, state_buf, sizeof(state_buf));
         fmt_dirty_col(e, dirty_buf, sizeof(dirty_buf));
-        fmt_age_col(e->mtime, now_sec, age_buf, sizeof(age_buf));
+        fmt_age_col(show_commit ? e->edit_mtime : e->mtime, now_sec, age_buf, sizeof(age_buf));
 
         if (!append_padded(out, e->name, w_name, false) || !ag_buf_append(out, "  ", 2) ||
             !append_padded(out, branch_disp, w_branch, false) || !ag_buf_append(out, "  ", 2) ||

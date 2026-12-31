@@ -560,8 +560,12 @@ class CwtParity:
         git(main_wt, "commit", "-m", "feat: initial pulse commit\n\nbody text")
         git(main_wt, "worktree", "add", "-b", "feat/pulse", str(wt1))
         (wt1 / "untracked.tmp").write_text("x\n", encoding="utf-8")
+        # Backdate dirty untracked file by 2h and pack refs after a new commit on main
+        old_dirty_ts = int(time.time()) - 7200
+        os.utime(wt1 / "untracked.tmp", (old_dirty_ts, old_dirty_ts))
         (wt1 / "target").mkdir()
         (wt1 / "target" / "blob.bin").write_bytes(b"0" * 8192)
+        git(main_wt, "pack-refs", "--all")
 
         # cwt --pulse --json & cwt status --pulse --json
         for extra in ([], ["status"]):
@@ -569,11 +573,17 @@ class CwtParity:
             by_name = {x["name"]: x for x in items}
             self.check(set(by_name.keys()) == {"repo", "repo-wt1"},
                        f"pulse discovery ({extra}): {set(by_name.keys())}")
+            m = by_name["repo"]
+            self.check(m["dirty"] is False and m["dirty_count"] == 0 and
+                       m["edit_mtime"] is None and m["edit_age_s"] is None,
+                       f"pulse clean edit_mtime/edit_age_s must be null: {m}")
             w = by_name["repo-wt1"]
             self.check(w["dirty"] is True and w["dirty_count"] == 1 and w["untracked_count"] == 1,
                        f"pulse dirty_count: {w}")
-            self.check(w["commit_mtime"] > 1700000000 and w["commit_age_s"] >= 0 and w["edit_age_s"] >= 0,
-                       f"pulse commit/edit ages: {w}")
+            self.check(w["commit_mtime"] > 1700000000 and w["commit_age_s"] >= 0,
+                       f"pulse commit age: {w}")
+            self.check(w["edit_mtime"] == old_dirty_ts and w["edit_age_s"] >= 7100,
+                       f"pulse dirty edit_mtime must reflect actual dirty file, not shared .git: {w}")
             self.check(w["commit_subject"] == "feat: initial pulse commit",
                        f"pulse commit_subject: {w.get('commit_subject')!r}")
             self.check(w["target_bytes"] >= 8192, f"pulse target_bytes: {w}")

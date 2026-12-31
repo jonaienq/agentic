@@ -852,6 +852,9 @@ static bool search_packed_refs_buf(const char *body, const char *end, bool is_so
 
 static bool resolve_packed_ref(int common_fd, cwt_common_entry_t *ce, const char *ref_name,
                                size_t ref_len, char *sha_out, size_t sha_cap, int64_t *mtime_out) {
+    // Shared packed-refs is rewritten whenever any branch/worktree packs refs; do not
+    // pollute an individual worktree's mtime with shared packed-refs writes.
+    (void)mtime_out;
     if (ce != nullptr) {
         ensure_packed_refs_loaded(ce);
         if (ce->packed_refs_data == nullptr) {
@@ -859,12 +862,8 @@ static bool resolve_packed_ref(int common_fd, cwt_common_entry_t *ce, const char
         }
         const char *body = ce->packed_refs_data + ce->packed_refs_body_off;
         const char *end = ce->packed_refs_data + ce->packed_refs_len;
-        bool found = search_packed_refs_buf(body, end, ce->packed_refs_sorted, ref_name, ref_len,
-                                            sha_out, sha_cap);
-        if (found && mtime_out != nullptr && ce->packed_refs_mtime > *mtime_out) {
-            *mtime_out = ce->packed_refs_mtime;
-        }
-        return found;
+        return search_packed_refs_buf(body, end, ce->packed_refs_sorted, ref_name, ref_len,
+                                      sha_out, sha_cap);
     }
 
     int fd = openat(common_fd, "packed-refs", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -919,13 +918,6 @@ static bool resolve_packed_ref(int common_fd, cwt_common_entry_t *ce, const char
     }
 
     bool found = search_packed_refs_buf(p, end, is_sorted, ref_name, ref_len, sha_out, sha_cap);
-
-    if (found && mtime_out != nullptr) {
-        int64_t mt = stat_mtime_sec(&st);
-        if (mt > *mtime_out) {
-            *mtime_out = mt;
-        }
-    }
 
     if (mapped != nullptr) {
         munmap(mapped, (size_t)st.st_size);
@@ -2177,6 +2169,7 @@ typedef struct {
     size_t sub_count;
     size_t sub_cap;
     uint64_t untracked;
+    int64_t untracked_mtime;
 #if defined(__APPLE__)
     bulk_cache_t *bulk_cache;
 #endif
@@ -2262,6 +2255,13 @@ static inline void walk_handle_entry(walk_ctx_t *ctx, const char *rel_prefix, si
         }
         if (!is_ignored(ctx->ignores, child_rel, clen, dname, nlen, false)) {
             ctx->untracked++;
+            struct stat ust;
+            if (fstatat(ctx->wt_fd, child_rel, &ust, AT_SYMLINK_NOFOLLOW) == 0) {
+                int64_t umt = stat_mtime_sec(&ust);
+                if (umt > ctx->untracked_mtime) {
+                    ctx->untracked_mtime = umt;
+                }
+            }
         }
         return;
     }
@@ -2606,7 +2606,7 @@ static void walk_untracked(int wt_fd, const tracked_set_t *tracked, ignore_list_
 #if defined(__APPLE__)
                            bulk_cache_t *bulk_cache,
 #endif
-                           uint64_t *untracked_out) {
+                           uint64_t *untracked_out, int64_t *untracked_mtime_out) {
     uint8_t *local_buf = io_buf;
     bool free_buf = false;
     if (local_buf == nullptr) {
@@ -2628,6 +2628,9 @@ static void walk_untracked(int wt_fd, const tracked_set_t *tracked, ignore_list_
 
     walk_untracked_rec(&ctx, -1, "", 0, 0);
     *untracked_out = ctx.untracked;
+    if (untracked_mtime_out != nullptr && ctx.untracked_mtime > *untracked_mtime_out) {
+        *untracked_mtime_out = ctx.untracked_mtime;
+    }
 
     walk_ctx_destroy(&ctx);
     if (free_buf) free(local_buf);
@@ -4984,46 +4987,50 @@ static inline void verify_entry_stat_values(int wt_fd, const char *entry_path, u
                                             uint32_t idx_mt_nsec, int64_t f_sec, uint32_t f_nsec,
                                             uint64_t f_size, bool f_is_reg, bool f_is_lnk,
                                             bool f_exec, uint64_t *modified_io,
-                                            int64_t *max_mtime_io) {
+                                            int64_t *max_mtime_io, int64_t *dirty_mtime_io) {
     if (f_sec > *max_mtime_io) {
         *max_mtime_io = f_sec;
     }
+    bool is_mod = false;
     if (obj_type == 0100000u) {
         if (!f_is_reg) {
-            (*modified_io)++;
-            return;
-        }
-        if (check_filemode && (((mode & 0100u) != 0) != f_exec)) {
-            (*modified_io)++;
-            return;
+            is_mod = true;
+        } else if (check_filemode && (((mode & 0100u) != 0) != f_exec)) {
+            is_mod = true;
         }
     } else if (obj_type == 0120000u) {
         if (!f_is_lnk) {
-            (*modified_io)++;
-            return;
+            is_mod = true;
         }
     }
-    if ((uint32_t)f_size != file_size) {
-        (*modified_io)++;
-        return;
+    if (!is_mod && (uint32_t)f_size != file_size) {
+        is_mod = true;
     }
-    bool need_content_check = false;
-    if (mtime_sec != 0) {
-        if ((uint32_t)f_sec != mtime_sec || (mtime_nsec != 0 && f_nsec != mtime_nsec)) {
-            need_content_check = true;
-        } else if (f_size <= 4u * 1024u * 1024u &&
-                   is_racy_git_mtime(f_sec, f_nsec, mtime_nsec, idx_mt, idx_mt_nsec)) {
-            need_content_check = true;
-        }
-    }
-    if (need_content_check) {
-        if (oid_len == 20u) {
-            if (!verify_worktree_blob_sha1(wt_fd, entry_path, obj_type == 0120000u, f_size,
-                                           entry_oid)) {
-                (*modified_io)++;
+    if (!is_mod) {
+        bool need_content_check = false;
+        if (mtime_sec != 0) {
+            if ((uint32_t)f_sec != mtime_sec || (mtime_nsec != 0 && f_nsec != mtime_nsec)) {
+                need_content_check = true;
+            } else if (f_size <= 4u * 1024u * 1024u &&
+                       is_racy_git_mtime(f_sec, f_nsec, mtime_nsec, idx_mt, idx_mt_nsec)) {
+                need_content_check = true;
             }
-        } else {
-            (*modified_io)++;
+        }
+        if (need_content_check) {
+            if (oid_len == 20u) {
+                if (!verify_worktree_blob_sha1(wt_fd, entry_path, obj_type == 0120000u, f_size,
+                                               entry_oid)) {
+                    is_mod = true;
+                }
+            } else {
+                is_mod = true;
+            }
+        }
+    }
+    if (is_mod) {
+        (*modified_io)++;
+        if (dirty_mtime_io != nullptr && f_sec > *dirty_mtime_io) {
+            *dirty_mtime_io = f_sec;
         }
     }
 }
@@ -5068,6 +5075,7 @@ typedef struct {
     alignas(AG_CACHE_LINE) uint64_t modified_count;
     uint64_t deleted_count;
     int64_t max_mtime;
+    int64_t dirty_mtime;
 } idx_par_res_t;
 
 typedef struct {
@@ -5095,6 +5103,7 @@ static void *intra_stat_worker_fn(void *arg) {
     uint64_t local_mod = 0;
     uint64_t local_del = 0;
     int64_t local_max_mt = 0;
+    int64_t local_dirty_mt = 0;
 
 #if defined(__APPLE__)
     uint8_t *io_buf = (pool->io_bufs != nullptr)
@@ -5166,7 +5175,7 @@ static void *intra_stat_worker_fn(void *arg) {
                                      e->mtime_sec, e->mtime_nsec, e->oid, pool->oid_len,
                                      pool->check_filemode, pool->idx_mt, pool->idx_mt_nsec, f_sec,
                                      f_nsec, f_size, f_is_reg, f_is_lnk, f_exec, &local_mod,
-                                     &local_max_mt);
+                                     &local_max_mt, &local_dirty_mt);
         }
 
 #if defined(__APPLE__)
@@ -5213,6 +5222,7 @@ static void *intra_stat_worker_fn(void *arg) {
     pool->results[tid].modified_count = local_mod;
     pool->results[tid].deleted_count = local_del;
     pool->results[tid].max_mtime = local_max_mt;
+    pool->results[tid].dirty_mtime = local_dirty_mt;
     return nullptr;
 }
 
@@ -5254,7 +5264,10 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
 #if defined(__APPLE__)
                            nullptr,
 #endif
-                           &out->untracked_count);
+                           &out->untracked_count, &out->edit_mtime);
+            if (out->edit_mtime > *max_mtime) {
+                *max_mtime = out->edit_mtime;
+            }
             ignore_list_destroy(&ignores);
         }
         return true;
@@ -5673,6 +5686,9 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
                         if (res_slots[wi].max_mtime > *max_mtime) {
                             *max_mtime = res_slots[wi].max_mtime;
                         }
+                        if (res_slots[wi].dirty_mtime > out->edit_mtime) {
+                            out->edit_mtime = res_slots[wi].dirty_mtime;
+                        }
                     }
 
 #if defined(__APPLE__)
@@ -5995,7 +6011,7 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
             verify_entry_stat_values(wt_fd, entry_path, obj_type, mode, file_size, mtime_sec,
                                      mtime_nsec, entry_oid, oid_len, check_filemode, idx_mt,
                                      idx_mt_nsec, f_sec, f_nsec, f_size, f_is_reg, f_is_lnk,
-                                     f_exec, &out->modified_count, max_mtime);
+                                     f_exec, &out->modified_count, max_mtime, &out->edit_mtime);
         }
 
 #if defined(__linux__)
@@ -6148,8 +6164,15 @@ static bool scan_git_index(int wt_fd, int git_fd, int common_fd, cwt_common_entr
 #if defined(__APPLE__)
                        use_bulk_cache ? &bulk_cache : nullptr,
 #endif
-                       &out->untracked_count);
+                       &out->untracked_count, &out->edit_mtime);
         ignore_list_destroy(&ignores);
+    }
+
+    if (out->edit_mtime == 0 && (out->staged_count > 0 || out->deleted_count > 0)) {
+        out->edit_mtime = idx_mt;
+    }
+    if (out->edit_mtime > *max_mtime) {
+        *max_mtime = out->edit_mtime;
     }
 
 #if defined(__APPLE__)

@@ -55,6 +55,7 @@ typedef struct {
     const char *hint_common_dir;
     int64_t mtime;
     int64_t commit_mtime;
+    int64_t edit_mtime;
     uint64_t staged_count;
     uint64_t modified_count;
     uint64_t deleted_count;
